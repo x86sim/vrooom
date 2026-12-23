@@ -896,6 +896,15 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         crate::texture::vrooom_sample_2d_quad as *const u8,
     ),
     (
+        "vrooom_sample_2d_quad_shared",
+        crate::texture::vrooom_sample_2d_quad_shared as *const u8,
+    ),
+    #[cfg(target_arch = "x86_64")]
+    (
+        "vrooom_sample_2d_quad_planned",
+        crate::texture::vrooom_sample_2d_quad_planned as *const u8,
+    ),
+    (
         "vrooom_image_fetch_quad",
         crate::texture::vrooom_image_fetch_quad as *const u8,
     ),

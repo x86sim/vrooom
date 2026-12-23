@@ -24,6 +24,8 @@
 use core::cell::{RefCell, UnsafeCell};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+use crate::sparse_slots::SparseSlots;
 use std::thread;
 
 use vrooom_cmd::{
@@ -2492,8 +2494,8 @@ impl SuperTileCache {
         overwrite_all: bool,
     ) -> *mut u8 {
         let bit = 1u64 << sub_idx;
-        let s = self.color_slots[slot_idx];
-        let tile_ptr = Self::slot_tile_ptr_mut(&s, self.st_size, sub_idx);
+        let s = &self.color_slots[slot_idx];
+        let tile_ptr = Self::slot_tile_ptr_mut(s, self.st_size, sub_idx);
         if (s.loaded & bit) == 0 {
             if !overwrite_all {
                 if (s.fc_pending & bit) != 0 && s.tile_bpp == 4 {
@@ -4552,17 +4554,79 @@ unsafe impl Sync for ActiveAttachment {}
 
 /// Heap-backed extended descriptor arrays for descriptor sets with `> MAX_BINDINGS_PER_SET`
 /// slots (`VK_EXT_descriptor_indexing`, variable/runtime descriptor arrays, update-after-bind).
-/// Held via `Arc` on `DescriptorSetState` (CoW via `Arc::make_mut` on update) and snapshotted
-/// into `GraphicsDrawState`/`ComputeDispatchState` so `UPDATE_UNUSED_WHILE_PENDING` is 100%
-/// data-race-free.
-#[derive(Clone, Default)]
+/// Held via `Arc` on `DescriptorSetState`, written in place (`SparseSlots`) and shared with
+/// `GraphicsDrawState`/`ComputeDispatchState`, whose draws keep it alive.
 pub struct DescriptorSetExtStorage {
-    pub buffers: Vec<vrooom_jit::DescriptorBufferBinding>,
-    pub buffer_avail_sizes: Vec<u64>,
-    pub buffer_whole_size: Vec<bool>,
-    pub images: Vec<vrooom_jit::DescriptorImageBinding>,
-    pub samplers: Vec<vrooom_jit::DescriptorSamplerBinding>,
-    pub has_immutable_sampler: Vec<bool>,
+    pub buffers: SparseSlots<vrooom_jit::DescriptorBufferBinding>,
+    pub buffer_avail_sizes: SparseSlots<u64>,
+    pub buffer_whole_size: SparseSlots<bool>,
+    pub images: Arc<SparseSlots<vrooom_jit::DescriptorImageBinding>>,
+    pub samplers: Arc<SparseSlots<vrooom_jit::DescriptorSamplerBinding>>,
+    pub has_immutable_sampler: SparseSlots<bool>,
+}
+
+impl DescriptorSetExtStorage {
+    pub fn new(slots: usize) -> Self {
+        Self {
+            buffers: SparseSlots::new(slots),
+            buffer_avail_sizes: SparseSlots::new(slots),
+            buffer_whole_size: SparseSlots::new(slots),
+            images: Arc::new(SparseSlots::new(slots)),
+            samplers: Arc::new(SparseSlots::new(slots)),
+            has_immutable_sampler: SparseSlots::new(slots),
+        }
+    }
+
+    /// The same images and samplers with buffers of its own, for one draw's dynamic offsets.
+    pub fn with_own_buffers(&self) -> Self {
+        let n = self.buffers.len();
+        Self {
+            buffers: self.buffers.copy_prefix(n),
+            buffer_avail_sizes: self.buffer_avail_sizes.copy_prefix(n),
+            buffer_whole_size: self.buffer_whole_size.copy_prefix(n),
+            images: Arc::clone(&self.images),
+            samplers: Arc::clone(&self.samplers),
+            has_immutable_sampler: SparseSlots::new(0),
+        }
+    }
+}
+
+/// A triangle whose shader computes the same colors at every pixel (a solid fill): what its first
+/// tile in a super-tile left, for the others. The worker's color scratch keeps the shader's output.
+#[derive(Default)]
+struct ConstantRun {
+    shaded: bool,
+    /// The first tile an opaque fill covers whole, as attachment 0 stores it.
+    tile: Option<[u32; 64]>,
+}
+
+impl ConstantRun {
+    /// The shader reads nothing that depends on the pixel (as its fast variant requires) but its
+    /// varyings, and those are the same at the triangle's three vertices.
+    fn applies(state: &GraphicsDrawState, pipe: &GraphicsPipelineState, tri: &TriangleSetup) -> bool {
+        let Some(fs) = &pipe.fs else {
+            return false;
+        };
+        state.wave_width == 64
+            && fs.fast_affine_nodepth_fn.is_some()
+            && !fs.has_mem_writes
+            && !fs.uses_discard
+            && state.fs_invocations_counter.is_null()
+            && !state.alpha_to_coverage_enable
+            && !state.alpha_to_one_enable
+            && !state.line_stipple_enable
+            // Without perspective: no division that could spoil a lane outside the triangle.
+            && tri.q1 == tri.q0
+            && tri.q2 == tri.q0
+            && tri.q0.abs() >= 1e-20
+            && tri.varyings[..fs.input_varying_scalars.min(MAX_VARYING_SCALARS)]
+                .iter()
+                .enumerate()
+                .all(|(slot, v)| {
+                    let flat = slot < 64 && fs.flat_varying_mask & (1 << slot) != 0;
+                    flat || (v[1] == 0.0 && v[2] == 0.0 && v[0].is_finite())
+                })
+    }
 }
 
 pub struct GraphicsDrawState {
@@ -5176,7 +5240,7 @@ impl GraphicsArena {
         let spin_iters = std::env::var("VROOOM_SPIN_ITERS")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(32768);
+            .unwrap_or(vrooom_sched::DEFAULT_SPIN_ITERS);
         let mut states_v: Vec<UnsafeCell<GraphicsDrawState>> =
             Vec::with_capacity(GRAPHICS_STATE_RING_CAP);
         for _ in 0..GRAPHICS_STATE_RING_CAP {
@@ -8519,6 +8583,16 @@ impl GraphicsArena {
             None
         };
 
+        let mut constant = (!MSAA && ConstantRun::applies(state, pipe, tri)).then(ConstantRun::default);
+        // Nothing but the color of a covered tile depends on this triangle.
+        let color_only = color_count == 1
+            && cached_color_mask & 1 != 0
+            && !can_hiz
+            && state.ds_wave_fn.is_none()
+            && state.occlusion_query_counter.is_null()
+            && !state.track_subpass_dirty
+            && !stats_on
+            && kill == crate::stats::KillStage::None;
         for ty in ty0..ty1 {
             let tile_px_y = ty * 8;
             for tx in tx0..tx1 {
@@ -8581,6 +8655,23 @@ impl GraphicsArena {
                         *stat_tiles += 1;
                     }
                     continue;
+                }
+                let solid = constant.as_ref().and_then(|c| c.tile.as_ref());
+                if let (Some(tile), true) = (solid, color_only && tile_live == u64::MAX) {
+                    let att = &state.color_targets[0];
+                    if is_tile_interior(tile_px_x, tile_px_y, att.width, att.height) {
+                        let slot = state.color_cache_plans[0].slot as usize;
+                        let sub_idx = ((ty - st_ty0) * st_tps + (tx - st_tx0)) as usize;
+                        // SAFETY: the slot is bound, and `ConstantRun::tile` is of its format.
+                        unsafe {
+                            let to = cache
+                                .get_color_tile_ptr_mut(slot, sub_idx, tile_px_x, tile_px_y, true, true);
+                            *(to as *mut [u32; 64]) = *tile;
+                        }
+                        cache.mark_color_slot_dirty(slot, sub_idx);
+                        prof_waves += u64::from(prof_on);
+                        continue;
+                    }
                 }
                 let tile_idx = morton_tile_idx(tx as u32, ty as u32);
                 if stats_on {
@@ -8709,6 +8800,7 @@ impl GraphicsArena {
                                 stat_fs_ran,
                                 stat_ds_surv,
                                 kill,
+                                constant.as_mut(),
                             )
                         };
                         if let Some((zmin, zmax, cnt)) = ds_res {
@@ -8844,6 +8936,7 @@ fn expand_to_quad_exec(live: u64) -> u64 {
         stat_fs_ran: &mut u64,
         stat_ds_surv: &mut u64,
         kill: crate::stats::KillStage,
+        mut constant: Option<&mut ConstantRun>,
     ) -> Option<(f32, f32, u32)> {
         let depth_att = state.depth_target;
         let depth_interior =
@@ -9043,7 +9136,19 @@ fn expand_to_quad_exec(live: u64) -> u64 {
             early_stencil_done = true;
         }
 
-        if !skip_fs_no_color_output {
+        let skip_ds_after_fs = early_stencil_done
+            || state.ds_wave_fn.is_none()
+            || (early_z_passed
+                && !state.depth_write_enable
+                && !state.stencil_test_enable
+                && hiz_res != HiZResult::TrivialReject
+                && state.depth_compare_op != sys::VK_COMPARE_OP_NEVER);
+        // The colors of an earlier tile are this one's too; only the depth ever differs.
+        let reuse = skip_ds_after_fs && constant.as_ref().is_some_and(|c| c.shaded);
+        if constant.is_some() {
+            w_exec_eff = u64::MAX;
+        }
+        if !skip_fs_no_color_output && !reuse {
             if let Some(ref fs) = pipe.fs {
                 let mut active_mask = if color_count > 0 {
                     ((1u16 << color_count) - 1) as u8
@@ -9078,13 +9183,6 @@ fn expand_to_quad_exec(live: u64) -> u64 {
             }
         }
 
-        let skip_ds_after_fs = early_stencil_done
-            || state.ds_wave_fn.is_none()
-            || (early_z_passed
-                && !state.depth_write_enable
-                && !state.stencil_test_enable
-                && hiz_res != HiZResult::TrivialReject
-                && state.depth_compare_op != sys::VK_COMPARE_OP_NEVER);
         let fs_flags = if skip_ds_after_fs {
             FS_FLAG_SKIP_DEPTH
         } else {
@@ -9096,8 +9194,9 @@ fn expand_to_quad_exec(live: u64) -> u64 {
         } else {
             (0.5, 0.5)
         };
-        let mut sm_in_buf = [0u32; 64];
-        let sm_in_ptr = if fs_uses_sample_mask_in {
+        // Filled only where the shader uses them: this runs for every tile.
+        let mut sm_in_buf = fs_uses_sample_mask_in.then_some([0u32; 64]);
+        let sm_in_ptr = if let Some(sm_in_buf) = &mut sm_in_buf {
             let ww = (state.wave_width as usize).min(64);
             for lane in 0..ww {
                 sm_in_buf[lane] = ((pre_live_mask >> lane) & 1) as u32;
@@ -9106,18 +9205,10 @@ fn expand_to_quad_exec(live: u64) -> u64 {
         } else {
             core::ptr::null()
         };
-        let mut sm_out_buf = [u32::MAX; 64];
-        let sm_out_ptr = if fs_writes_sample_mask {
-            sm_out_buf.as_mut_ptr()
-        } else {
-            core::ptr::null_mut()
-        };
-        let mut sref_out_buf = [0u32; 64];
-        let sref_out_ptr = if fs_writes_stencil_ref {
-            sref_out_buf.as_mut_ptr()
-        } else {
-            core::ptr::null_mut()
-        };
+        let mut sm_out_buf = fs_writes_sample_mask.then_some([u32::MAX; 64]);
+        let sm_out_ptr = sm_out_buf.as_mut().map_or(core::ptr::null_mut(), |b| b.as_mut_ptr());
+        let mut sref_out_buf = fs_writes_stencil_ref.then_some([0u32; 64]);
+        let sref_out_ptr = sref_out_buf.as_mut().map_or(core::ptr::null_mut(), |b| b.as_mut_ptr());
 
         // Execute Cranelift pull-model Fragment Shader.
         let t_fs = if stats_on && !skip_fs_no_color_output && pipe.fs.is_some() {
@@ -9126,7 +9217,9 @@ fn expand_to_quad_exec(live: u64) -> u64 {
         } else {
             None
         };
-        let mut live_mask = if !skip_fs_no_color_output {
+        let mut live_mask = if reuse {
+            pre_live_mask
+        } else if !skip_fs_no_color_output {
             if let Some(ref fs) = pipe.fs {
                 if !state.fs_invocations_counter.is_null() {
                     unsafe {
@@ -9189,6 +9282,9 @@ fn expand_to_quad_exec(live: u64) -> u64 {
                 unsafe {
                     entry(&mut ctx);
                 }
+                if let Some(c) = constant.as_deref_mut() {
+                    c.shaded = true;
+                }
                 ctx.live_mask
             } else {
                 if !skip_ds_after_fs && format_has_depth(depth_att.format) {
@@ -9246,7 +9342,7 @@ fn expand_to_quad_exec(live: u64) -> u64 {
             }
             live_mask = next;
         }
-        if fs_writes_sample_mask && live_mask != 0 {
+        if let (Some(sm_out_buf), true) = (&sm_out_buf, live_mask != 0) {
             let mut m = live_mask;
             let mut next = 0u64;
             while m != 0 {
@@ -9298,11 +9394,7 @@ fn expand_to_quad_exec(live: u64) -> u64 {
                 &state.stencil_back
             };
             let out_depth_slice: &[f32; 64] = unsafe { &*(out_depth_ptr as *const [f32; 64]) };
-            let out_sref_opt = if fs_writes_stencil_ref {
-                Some(&sref_out_buf)
-            } else {
-                None
-            };
+            let out_sref_opt = sref_out_buf.as_ref();
             let summary = if use_depth_cache {
                 #[cfg(feature = "workload-hist")]
                 {
@@ -9518,6 +9610,15 @@ fn expand_to_quad_exec(live: u64) -> u64 {
                                 interior,
                                 overwrite_all,
                             );
+                            let packed = constant.as_deref_mut().filter(|_| {
+                                rt == 0 && overwrite_all && is_cached_color_32_format(att.format)
+                            });
+                            let tile = c_tile_ptr as *mut [u32; 64];
+                            if let Some(ConstantRun { tile: Some(done), .. }) = packed {
+                                *tile = *done;
+                                cache.mark_color_slot_dirty(plan.slot as usize, sub_idx);
+                                continue;
+                            }
                             tile_fn(
                                 c_tile_ptr,
                                 tile_px_x,
@@ -9533,6 +9634,9 @@ fn expand_to_quad_exec(live: u64) -> u64 {
                                 state.blend_constants,
                                 state.logic_op,
                             );
+                            if let Some(c) = packed {
+                                c.tile = Some(*tile);
+                            }
                         }
                         cache.mark_color_slot_dirty(plan.slot as usize, sub_idx);
                         continue;

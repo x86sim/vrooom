@@ -18,7 +18,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1461,6 +1461,8 @@ pub struct DeviceMemoryState {
     pub memory_object_id: u64,
     pub imported: bool,
     pub is_uncached_external: bool,
+    /// The application's own pages (`VK_EXT_external_memory_host`): used in place, never unmapped.
+    pub host_owned: bool,
 }
 
 unsafe impl Send for DeviceMemoryState {}
@@ -1480,6 +1482,11 @@ const UDMABUF_CREATE_IOCTL: libc::c_ulong = 0x4018_7542;
 type IoctlRequest = libc::c_ulong;
 #[cfg(not(target_env = "gnu"))]
 type IoctlRequest = libc::c_int;
+
+/// The host's page size, `minImportedHostPointerAlignment`.
+pub fn host_page_size() -> usize {
+    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize
+}
 
 impl DeviceMemoryState {
     pub fn allocate(size: usize) -> Option<Self> {
@@ -1511,6 +1518,7 @@ impl DeviceMemoryState {
             memory_object_id: 0,
             imported: false,
             is_uncached_external: false,
+            host_owned: false,
         })
     }
 
@@ -1568,6 +1576,32 @@ impl DeviceMemoryState {
             memory_object_id: mem_id,
             imported: false,
             is_uncached_external: false,
+            host_owned: false,
+        })
+    }
+
+    /// `size` bytes of the application's memory at `ptr`, which it keeps mapped until the memory
+    /// object is freed. None: not whole pages.
+    pub fn import_host(size: usize, ptr: *mut c_void) -> Option<Self> {
+        let page = host_page_size();
+        if ptr.is_null() || size == 0 || ptr as usize % page != 0 || size % page != 0 {
+            return None;
+        }
+        Some(Self {
+            ptr: ptr as *mut u8,
+            size,
+            mapped: false,
+            fd: None,
+            ahb: core::ptr::null_mut(),
+            ahb_locked: false,
+            ahb_planes: [AhbLockedPlane::default(); 3],
+            ahb_plane_count: 0,
+            ahb_format: 0,
+            ahb_stride_pixels: 0,
+            memory_object_id: 0,
+            imported: true,
+            is_uncached_external: false,
+            host_owned: true,
         })
     }
 
@@ -1637,6 +1671,7 @@ impl DeviceMemoryState {
             memory_object_id: mem_id,
             imported: true,
             is_uncached_external: false,
+            host_owned: false,
         })
     }
 
@@ -1669,6 +1704,7 @@ impl DeviceMemoryState {
             memory_object_id: ahb as u64,
             imported: true,
             is_uncached_external,
+            host_owned: false,
         }
     }
 
@@ -1697,6 +1733,9 @@ impl DeviceMemoryState {
 
 impl Drop for DeviceMemoryState {
     fn drop(&mut self) {
+        if self.host_owned {
+            return;
+        }
         #[cfg(target_os = "android")]
         if !self.ahb.is_null() {
             if self.ahb_locked {
@@ -2096,21 +2135,14 @@ impl DescriptorSetState {
                 self.buffers_mask &= !(1u16 << slot);
             }
         }
-        if let Some(ref mut ext_arc) = self.ext {
+        if let Some(ref ext) = self.ext {
             if slot < self.total_slots as usize {
-                let ext = Arc::make_mut(ext_arc);
-                if slot >= ext.buffers.len() {
-                    if binding.ptr.is_null() {
-                        return;
-                    }
-                    let new_len = slot + 1;
-                    ext.buffers.resize(new_len, DescriptorBufferBinding::default());
-                    ext.buffer_avail_sizes.resize(new_len, 0);
-                    ext.buffer_whole_size.resize(new_len, false);
+                if binding.ptr.is_null() && ext.buffers.len() == 0 {
+                    return;
                 }
-                ext.buffers[slot] = binding;
-                ext.buffer_avail_sizes[slot] = avail;
-                ext.buffer_whole_size[slot] = whole;
+                ext.buffers.set(slot, binding);
+                ext.buffer_avail_sizes.set(slot, avail);
+                ext.buffer_whole_size.set(slot, whole);
             }
         }
     }
@@ -2132,16 +2164,12 @@ impl DescriptorSetState {
                 self.images_mask &= !(1u16 << slot);
             }
         }
-        if let Some(ref mut ext_arc) = self.ext {
+        if let Some(ref ext) = self.ext {
             if slot < self.total_slots as usize {
-                let ext = Arc::make_mut(ext_arc);
-                if slot >= ext.images.len() {
-                    if binding.ptr.is_null() {
-                        return;
-                    }
-                    ext.images.resize(slot + 1, DescriptorImageBinding::default());
+                if binding.ptr.is_null() && ext.images.len() == 0 {
+                    return;
                 }
-                ext.images[slot] = *binding;
+                ext.images.set(slot, *binding);
             }
         }
     }
@@ -2157,7 +2185,6 @@ impl DescriptorSetState {
             ext_arc
                 .has_immutable_sampler
                 .get(slot)
-                .copied()
                 .unwrap_or(false)
         } else if slot < MAX_BINDINGS_PER_SET {
             self.has_immutable_sampler[slot]
@@ -2171,14 +2198,9 @@ impl DescriptorSetState {
             self.samplers[slot] = *binding;
             self.samplers_mask |= 1u16 << slot;
         }
-        if let Some(ref mut ext_arc) = self.ext {
+        if let Some(ref ext) = self.ext {
             if slot < self.total_slots as usize {
-                let ext = Arc::make_mut(ext_arc);
-                if slot >= ext.samplers.len() {
-                    ext.samplers
-                        .resize(slot + 1, DescriptorSamplerBinding::default());
-                }
-                ext.samplers[slot] = *binding;
+                ext.samplers.set(slot, *binding);
             }
         }
     }
@@ -2190,18 +2212,10 @@ impl DescriptorSetState {
             self.has_immutable_sampler[slot] = true;
             self.samplers_mask |= 1u16 << slot;
         }
-        if let Some(ref mut ext_arc) = self.ext {
+        if let Some(ref ext) = self.ext {
             if slot < self.total_slots as usize {
-                let ext = Arc::make_mut(ext_arc);
-                if slot >= ext.samplers.len() {
-                    ext.samplers
-                        .resize(slot + 1, DescriptorSamplerBinding::default());
-                }
-                if slot >= ext.has_immutable_sampler.len() {
-                    ext.has_immutable_sampler.resize(slot + 1, false);
-                }
-                ext.samplers[slot] = binding;
-                ext.has_immutable_sampler[slot] = true;
+                ext.samplers.set(slot, binding);
+                ext.has_immutable_sampler.set(slot, true);
             }
         }
     }
@@ -2243,12 +2257,11 @@ impl DescriptorSetState {
         }
 
         let (buf, avail, whole, has_buf) = if let Some(ref src_ext) = src.ext {
-            if s_idx < src_ext.buffers.len() {
-                let b = src_ext.buffers[s_idx];
+            if let Some(b) = src_ext.buffers.get(s_idx) {
                 (
                     b,
-                    src_ext.buffer_avail_sizes[s_idx],
-                    src_ext.buffer_whole_size[s_idx],
+                    src_ext.buffer_avail_sizes.get(s_idx).unwrap_or(0),
+                    src_ext.buffer_whole_size.get(s_idx).unwrap_or(false),
                     !b.ptr.is_null(),
                 )
             } else {
@@ -2286,8 +2299,7 @@ impl DescriptorSetState {
         }
 
         let (img, has_img) = if let Some(ref src_ext) = src.ext {
-            if s_idx < src_ext.images.len() {
-                let im = src_ext.images[s_idx];
+            if let Some(im) = src_ext.images.get(s_idx) {
                 (im, !im.ptr.is_null())
             } else {
                 (DescriptorImageBinding::default(), false)
@@ -2319,8 +2331,8 @@ impl DescriptorSetState {
         }
 
         let (samp, has_samp) = if let Some(ref src_ext) = src.ext {
-            if s_idx < src_ext.samplers.len() {
-                (src_ext.samplers[s_idx], true)
+            if let Some(s) = src_ext.samplers.get(s_idx) {
+                (s, true)
             } else {
                 (DescriptorSamplerBinding::default(), false)
             }
@@ -2340,7 +2352,6 @@ impl DescriptorSetState {
                 ext_arc
                     .has_immutable_sampler
                     .get(d_idx)
-                    .copied()
                     .unwrap_or(false)
             } else if d_idx < MAX_BINDINGS_PER_SET {
                 self.has_immutable_sampler[d_idx]
@@ -2352,10 +2363,9 @@ impl DescriptorSetState {
                     self.samplers[d_idx] = DescriptorSamplerBinding::default();
                     self.samplers_mask &= !(1u16 << d_idx);
                 }
-                if let Some(ref mut ext_arc) = self.ext {
-                    if d_idx < ext_arc.samplers.len() {
-                        Arc::make_mut(ext_arc).samplers[d_idx] =
-                            DescriptorSamplerBinding::default();
+                if let Some(ref ext) = self.ext {
+                    if d_idx < ext.samplers.len() {
+                        ext.samplers.set(d_idx, DescriptorSamplerBinding::default());
                     }
                 }
             }
@@ -2418,12 +2428,28 @@ impl Default for PrivateDataSlotState {
 
 pub struct PipelineCacheState {
     pub keys: Mutex<HashSet<u64>>,
+    /// The shaders of its pipelines, by `code_hash`: their compiled code is the cache's data.
+    pub shaders: Mutex<BTreeSet<[u8; 32]>>,
+}
+
+impl PipelineCacheState {
+    pub fn add_pipeline(&self, key: u64, pipeline: &PipelineState) {
+        self.keys.lock().unwrap().insert(key);
+        let mut shaders = self.shaders.lock().unwrap();
+        shaders.extend(pipeline.compute.as_ref().map(|s| s.code_hash));
+        if let Some(part) = &pipeline.graphics_library {
+            shaders.extend(part.vs.as_ref().map(|s| s.code_hash));
+            shaders.extend(part.gs.as_ref().map(|s| s.code_hash));
+            shaders.extend(part.fs.as_ref().map(|s| s.code_hash));
+        }
+    }
 }
 
 impl Default for PipelineCacheState {
     fn default() -> Self {
         Self {
             keys: Mutex::new(HashSet::new()),
+            shaders: Mutex::new(BTreeSet::new()),
         }
     }
 }
@@ -9570,7 +9596,7 @@ impl CpTokenSink<'_> {
                 ds.ext_bindings = dsl.ext_bindings.clone();
                 ds.total_slots = dsl.total_slots;
                 if (dsl.total_slots as usize) > MAX_BINDINGS_PER_SET {
-                    ds.ext = Some(Arc::new(DescriptorSetExtStorage::default()));
+                    ds.ext = Some(Arc::new(DescriptorSetExtStorage::new(dsl.total_slots as usize)));
                 }
                 ds.inline_offsets = dsl.inline_offsets;
                 ds.inline_sizes = dsl.inline_sizes;
@@ -9863,22 +9889,21 @@ impl CpTokenSink<'_> {
                             break;
                         }
                     }
-                    let snap_arc = if any_nz_dyn && !ext_arc.buffers.is_empty() {
-                        let mut cloned = (**ext_arc).clone();
+                    let snap_arc = if any_nz_dyn && ext_arc.buffers.len() != 0 {
+                        let own = ext_arc.with_own_buffers();
                         for k in 0..dyn_cnt {
                             let dyn_off = dyn_offsets[set_idx][k] as u64;
                             if dyn_off == 0 {
                                 continue;
                             }
                             let b = ds.dynamic_bindings[k] as usize;
-                            if b < cloned.buffers.len() {
-                                let binding = &mut cloned.buffers[b];
+                            if let Some(mut binding) = own.buffers.get(b) {
                                 if !binding.ptr.is_null() {
-                                    let avail = cloned.buffer_avail_sizes[b];
+                                    let avail = own.buffer_avail_sizes.get(b).unwrap_or(0);
                                     if dyn_off < avail {
                                         binding.ptr = unsafe { binding.ptr.add(dyn_off as usize) };
                                         let rem = avail - dyn_off;
-                                        binding.size = if cloned.buffer_whole_size[b] {
+                                        binding.size = if own.buffer_whole_size.get(b) == Some(true) {
                                             rem
                                         } else {
                                             binding.size.min(rem)
@@ -9888,31 +9913,20 @@ impl CpTokenSink<'_> {
                                         binding.size = 0;
                                     }
                                 }
+                                own.buffers.set(b, binding);
                                 if b < MAX_BINDINGS_PER_SET {
-                                    out.buffers[set_idx][b] = *binding;
+                                    out.buffers[set_idx][b] = binding;
                                 }
                             }
                         }
-                        Arc::new(cloned)
+                        Arc::new(own)
                     } else {
                         Arc::clone(ext_arc)
                     };
                     out.set_ext[set_idx] = DescriptorSetExt {
-                        buffers_ptr: if snap_arc.buffers.is_empty() {
-                            core::ptr::null()
-                        } else {
-                            snap_arc.buffers.as_ptr()
-                        },
-                        images_ptr: if snap_arc.images.is_empty() {
-                            core::ptr::null()
-                        } else {
-                            snap_arc.images.as_ptr()
-                        },
-                        samplers_ptr: if snap_arc.samplers.is_empty() {
-                            core::ptr::null()
-                        } else {
-                            snap_arc.samplers.as_ptr()
-                        },
+                        buffers_ptr: snap_arc.buffers.as_ptr(),
+                        images_ptr: snap_arc.images.as_ptr(),
+                        samplers_ptr: snap_arc.samplers.as_ptr(),
                         buffers_len: snap_arc.buffers.len() as u32,
                         images_len: snap_arc.images.len() as u32,
                         samplers_len: snap_arc.samplers.len() as u32,

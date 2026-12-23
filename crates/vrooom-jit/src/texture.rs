@@ -153,6 +153,15 @@ pub const SAMPLE_FLAG_CONST_OFFSETS: u32 = 1 << 15;
 // IEEE-754 Half-Float (f16) & Packed Format Conversions
 // ============================================================================
 
+/// Every f16's value, by its bits.
+pub(crate) fn f16_table() -> &'static [f32; 65536] {
+    static TABLE: std::sync::OnceLock<Box<[f32; 65536]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let values: Box<[f32]> = (0..=u16::MAX).map(f16_to_f32_bits).collect();
+        values.try_into().unwrap()
+    })
+}
+
 #[inline]
 pub fn f16_to_f32_bits(h: u16) -> f32 {
     let sign = ((h as u32) & 0x8000) << 16;
@@ -467,7 +476,7 @@ fn is_integer_format(fmt: u32) -> bool {
 }
 
 #[inline(always)]
-fn is_identity_swizzle(s: [u8; 4]) -> bool {
+pub(crate) fn is_identity_swizzle(s: [u8; 4]) -> bool {
     (s[0] == 0 || s[0] == 3)
         && (s[1] == 0 || s[1] == 4)
         && (s[2] == 0 || s[2] == 5)
@@ -553,7 +562,7 @@ const fn format_channel_count(fmt: u32) -> usize {
 
 #[cold]
 #[inline(never)]
-fn border_color_for_image(
+pub(crate) fn border_color_for_image(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
 ) -> [f32; 4] {
@@ -614,7 +623,7 @@ fn compare_f32(op: u32, reference: f32, texel: f32) -> f32 {
 }
 
 #[inline]
-fn wrap_texel_coord(i: i32, size: i32, mode: u32) -> Option<i32> {
+pub(crate) fn wrap_texel_coord(i: i32, size: i32, mode: u32) -> Option<i32> {
     if size <= 0 {
         return None;
     }
@@ -643,7 +652,7 @@ fn wrap_texel_coord(i: i32, size: i32, mode: u32) -> Option<i32> {
 }
 
 #[inline]
-fn mip_dim(base: u32, mip: u32) -> u32 {
+pub(crate) fn mip_dim(base: u32, mip: u32) -> u32 {
     (base >> mip).max(1)
 }
 
@@ -783,7 +792,7 @@ unsafe fn cube_wave_all_interior(
 // ============================================================================
 
 #[inline]
-fn texel_byte_offset(
+pub(crate) fn texel_byte_offset(
     img: &DescriptorImageBinding,
     mip: u32,
     layer: u32,
@@ -11422,9 +11431,161 @@ fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     ]
 }
 
+/// One lane of `sample_level_2d` for the common linear-layout formats, with the texels decoded and
+/// blended as vectors. None: only the general path does this image or sampler.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample_level_2d_f16c(
+    img: &DescriptorImageBinding,
+    samp: &DescriptorSamplerBinding,
+    mip: u32,
+    layer: u32,
+    u: f32,
+    v: f32,
+    ox: i32,
+    oy: i32,
+    linear: bool,
+) -> Option<[f32; 4]> {
+    use core::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma,f16c")]
+    unsafe fn decode(p: *const u8, format: u32) -> __m128 {
+        let unorm8 = |raw: u32| {
+            let i = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(raw as i32));
+            _mm_mul_ps(_mm_cvtepi32_ps(i), _mm_set1_ps(1.0 / 255.0))
+        };
+        let half = |raw: __m128i| _mm_cvtph_ps(raw);
+        let ones = _mm_set_ps(1.0, 0.0, 0.0, 0.0);
+        match format {
+            VK_FORMAT_B8G8R8A8_UNORM => {
+                let c = unorm8(core::ptr::read_unaligned(p as *const u32));
+                _mm_shuffle_ps::<0b11_00_01_10>(c, c)
+            }
+            VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => {
+                unorm8(core::ptr::read_unaligned(p as *const u32))
+            }
+            VK_FORMAT_R8_UNORM => _mm_blend_ps::<0b1000>(unorm8(*p as u32), ones),
+            VK_FORMAT_R8G8_UNORM => {
+                let raw = core::ptr::read_unaligned(p as *const u16);
+                _mm_blend_ps::<0b1000>(unorm8(raw as u32), ones)
+            }
+            VK_FORMAT_R16_SFLOAT => {
+                let raw = core::ptr::read_unaligned(p as *const u16);
+                _mm_blend_ps::<0b1000>(half(_mm_cvtsi32_si128(raw as i32)), ones)
+            }
+            VK_FORMAT_R16G16_SFLOAT => {
+                let raw = core::ptr::read_unaligned(p as *const i32);
+                _mm_blend_ps::<0b1000>(half(_mm_cvtsi32_si128(raw)), ones)
+            }
+            // VK_FORMAT_R16G16B16A16_SFLOAT, the last the caller lets through
+            _ => half(_mm_loadl_epi64(p as *const __m128i)),
+        }
+    }
+
+    let bpp = match img.format {
+        VK_FORMAT_R8_UNORM => 1usize,
+        VK_FORMAT_R8G8_UNORM | VK_FORMAT_R16_SFLOAT => 2,
+        VK_FORMAT_B8G8R8A8_UNORM
+        | VK_FORMAT_R8G8B8A8_UNORM
+        | VK_FORMAT_A8B8G8R8_UNORM_PACK32
+        | VK_FORMAT_R16G16_SFLOAT => 4,
+        VK_FORMAT_R16G16B16A16_SFLOAT => 8,
+        _ => return None,
+    };
+    if img.layout_kind != IMG_LAYOUT_LINEAR
+        || (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) != 0
+        || img.samples > 1
+        || img.view_type == VIEW_TYPE_BUFFER
+        || img.bpp as usize != bpp
+    {
+        return None;
+    }
+    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, abs_mip) as i32;
+    let mh = mip_dim(img.height, abs_mip) as i32;
+    // The level's last texel in bounds (and no null image) bounds every other.
+    texel_byte_offset(img, mip, layer, mw - 1, mh - 1, 0)?;
+    let base = img.ptr.add(texel_byte_offset(img, mip, layer, 0, 0, 0)?);
+    let stride = img.mip_strides[abs_mip as usize] as usize;
+
+    let (fu, fv) = if samp.unnormalized != 0 {
+        (u + ox as f32, v + oy as f32)
+    } else {
+        (u * (mw as f32) + ox as f32, v * (mh as f32) + oy as f32)
+    };
+    // The border color comes swizzled already, so it can only be blended with unswizzled texels.
+    let identity = is_identity_swizzle(img.swizzle);
+    let texel = |x: Option<i32>, y: Option<i32>| -> Option<__m128> {
+        match (x, y) {
+            (Some(x), Some(y)) => {
+                Some(decode(base.add(y as usize * stride + x as usize * bpp), img.format))
+            }
+            _ if identity => {
+                let c = border_color_for_image(img, samp);
+                Some(_mm_loadu_ps(c.as_ptr()))
+            }
+            _ => None,
+        }
+    };
+    let c = if linear {
+        let su = fu - 0.5;
+        let sv = fv - 0.5;
+        let flu = _mm_cvtss_f32(_mm_floor_ps(_mm_set_ss(su)));
+        let flv = _mm_cvtss_f32(_mm_floor_ps(_mm_set_ss(sv)));
+        let (x0, y0) = (flu as i32, flv as i32);
+        let fx = _mm_set1_ps(su - x0 as f32);
+        let fy = _mm_set1_ps(sv - y0 as f32);
+        let xa = wrap_texel_coord(x0, mw, samp.address_u);
+        let xb = wrap_texel_coord(x0.wrapping_add(1), mw, samp.address_u);
+        let ya = wrap_texel_coord(y0, mh, samp.address_v);
+        let yb = wrap_texel_coord(y0.wrapping_add(1), mh, samp.address_v);
+        let (c00, c10) = (texel(xa, ya)?, texel(xb, ya)?);
+        let (c01, c11) = (texel(xa, yb)?, texel(xb, yb)?);
+        let top = _mm_fmadd_ps(fx, _mm_sub_ps(c10, c00), c00);
+        let bot = _mm_fmadd_ps(fx, _mm_sub_ps(c11, c01), c01);
+        _mm_fmadd_ps(fy, _mm_sub_ps(bot, top), top)
+    } else {
+        let flu = _mm_cvtss_f32(_mm_floor_ps(_mm_set_ss(fu)));
+        let flv = _mm_cvtss_f32(_mm_floor_ps(_mm_set_ss(fv)));
+        texel(
+            wrap_texel_coord(flu as i32, mw, samp.address_u),
+            wrap_texel_coord(flv as i32, mh, samp.address_v),
+        )?
+    };
+    let mut out = [0.0f32; 4];
+    _mm_storeu_ps(out.as_mut_ptr(), c);
+    Some(apply_swizzle(out, img.swizzle, false))
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn sample_level_2d(
+    img: &DescriptorImageBinding,
+    samp: &DescriptorSamplerBinding,
+    mip: u32,
+    layer: u32,
+    u: f32,
+    v: f32,
+    ox: i32,
+    oy: i32,
+    linear: bool,
+    dref: Option<f32>,
+    is_1d: bool,
+) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if dref.is_none() && !is_1d && has_avx2_fma_f16c() {
+        if let Some(c) = sample_level_2d_f16c(img, samp, mip, layer, u, v, ox, oy, linear) {
+            return c;
+        }
+    }
+    sample_level_2d_general(img, samp, mip, layer, u, v, ox, oy, linear, dref, is_1d)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample_level_2d_general(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
     mip: u32,
@@ -11803,7 +11964,7 @@ pub extern "C" fn vrooom_sample_2d_quad(
 }
 
 #[inline]
-fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
+pub(crate) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
     u4: *const f32,
@@ -14342,6 +14503,97 @@ pub extern "C" fn vrooom_image_texel_ptr(
 // `quadDivergentImplicitLod = VK_TRUE` and skips inactive/partially-bound lanes)
 // ============================================================================
 
+/// `vrooom_sample_2d_quad` for an image and sampler of a descriptor array, the same for the quad.
+pub extern "C" fn vrooom_sample_2d_quad_shared(
+    desc: *const DescriptorTable,
+    img_sb: u32,
+    samp_sb: u32,
+    u4: *const f32,
+    v4: *const f32,
+    extra4: *const f32,
+    flags: u32,
+    out_rgba4: *mut f32,
+) {
+    // SAFETY: the compiler passes the four-lane arrays of its scratch slot.
+    unsafe { sample_2d_quad_dynamic(desc, img_sb, samp_sb, u4, v4, extra4, flags, out_rgba4) }
+}
+
+/// `vrooom_sample_2d_quad_shared` with a plan the shader keeps for the quads of its wave. `scratch`
+/// holds `u4`, `v4`, `extra4` and, at `TEX_SCRATCH_OUT`, the result.
+#[cfg(target_arch = "x86_64")]
+pub(crate) extern "C" fn vrooom_sample_2d_quad_planned(
+    plan: *mut crate::quad_avx2::Plan,
+    desc: *const DescriptorTable,
+    img_sb: u32,
+    samp_sb: u32,
+    flags: u32,
+    scratch: *mut f32,
+) {
+    // SAFETY: the compiler passes its own stack slots, and plans only for a CPU with AVX2, FMA and
+    // F16C.
+    unsafe {
+        let plan = &mut *plan;
+        if !plan.is_for(img_sb, samp_sb, flags) {
+            let found = lookup_img_samp(desc, img_sb, samp_sb);
+            *plan = crate::quad_avx2::Plan::new(found, img_sb, samp_sb, flags);
+        }
+        let (u4, v4, extra4) = (scratch, scratch.add(4), scratch.add(8));
+        let out = scratch.byte_add(TEX_SCRATCH_OUT);
+        if !plan.sample(u4, v4, extra4, out) {
+            sample_2d_quad_dynamic(desc, img_sb, samp_sb, u4, v4, extra4, flags, out);
+        }
+    }
+}
+
+/// Whether shaders may call `vrooom_sample_2d_quad_planned`.
+pub(crate) fn has_quad_plans() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return has_avx2_fma_f16c() && !kill_tex_enabled();
+    #[cfg(not(target_arch = "x86_64"))]
+    return false;
+}
+
+/// A sampling plan's room on a shader's stack, and what its first word holds while it is empty.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const TEX_PLAN_BYTES: usize = core::mem::size_of::<crate::quad_avx2::Plan>();
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) const TEX_PLAN_BYTES: usize = 0;
+/// No sample has all flags.
+pub(crate) const NO_TEX_PLAN: u32 = u32::MAX;
+
+/// Where the result goes in the scratch memory the compiler passes to sampling helpers.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const TEX_SCRATCH_OUT: usize = 64;
+
+/// One quad whose image and sampler were picked at run time: the SIMD kernel for them where there is
+/// one, else the general sampler.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample_2d_quad_dynamic(
+    desc: *const DescriptorTable,
+    img_sb: u32,
+    samp_sb: u32,
+    u4: *const f32,
+    v4: *const f32,
+    extra4: *const f32,
+    flags: u32,
+    out_rgba4: *mut f32,
+) {
+    if let Some((img, samp)) = lookup_img_samp(desc, img_sb, samp_sb) {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma_f16c()
+            && !kill_tex_enabled()
+            && crate::quad_avx2::sample_quad(img, samp, u4, v4, extra4, flags, out_rgba4)
+        {
+            return;
+        }
+        if let Some(kernel) = crate::sampler_jit::dynamic_quad_kernel(img, samp, flags) {
+            return kernel(desc, img_sb, samp_sb, u4, v4, extra4, flags, out_rgba4);
+        }
+    }
+    vrooom_sample_2d_quad(desc, img_sb, samp_sb, u4, v4, extra4, flags, out_rgba4);
+}
+
 pub extern "C" fn vrooom_sample_2d_quad_nu(
     desc: *const DescriptorTable,
     img_sb4: *const u32,
@@ -14357,11 +14609,22 @@ pub extern "C" fn vrooom_sample_2d_quad_nu(
         return;
     }
     unsafe {
-        let mut saved_in = [0.0f32; 64];
-        core::ptr::copy_nonoverlapping(out_rgba4, saved_in.as_mut_ptr(), 64);
         let isbs = *(img_sb4 as *const [u32; 4]);
         let ssbs = *(samp_sb4 as *const [u32; 4]);
         let m4 = *(mask4 as *const [i32; 4]);
+        if isbs == [isbs[0]; 4] && ssbs == [ssbs[0]; 4] {
+            if m4 != [0; 4] {
+                sample_2d_quad_dynamic(desc, isbs[0], ssbs[0], u4, v4, extra4, flags, out_rgba4);
+            }
+            for l in (0..4).filter(|&l| m4[l] == 0) {
+                for c in 0..4 {
+                    *out_rgba4.add(c * 4 + l) = 0.0;
+                }
+            }
+            return;
+        }
+        let mut saved_in = [0.0f32; 64];
+        core::ptr::copy_nonoverlapping(out_rgba4, saved_in.as_mut_ptr(), 64);
         let mut acc = [0.0f32; 16];
         let mut done = 0u8;
         for l in 0..4usize {
@@ -14378,7 +14641,7 @@ pub extern "C" fn vrooom_sample_2d_quad_nu(
             }
             done |= sub;
             let mut tmp = saved_in;
-            vrooom_sample_2d_quad(desc, isb, ssb, u4, v4, extra4, flags, tmp.as_mut_ptr());
+            sample_2d_quad_dynamic(desc, isb, ssb, u4, v4, extra4, flags, tmp.as_mut_ptr());
             for k in 0..4usize {
                 if (sub & (1u8 << k)) != 0 {
                     for c in 0..4usize {
@@ -14579,6 +14842,97 @@ pub extern "C" fn vrooom_image_write_quad_nu(
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
+
+    /// Every format, addressing mode, filter and swizzle of the vector path against the general one.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn level_2d_vector_path_matches_general() {
+        if !has_avx2_fma_f16c() {
+            return;
+        }
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let (w, h) = (13u32, 7u32);
+        let mut taken = 0;
+        for (format, bpp) in [
+            (VK_FORMAT_R8_UNORM, 1u32),
+            (VK_FORMAT_R8G8_UNORM, 2),
+            (VK_FORMAT_R16_SFLOAT, 2),
+            (VK_FORMAT_B8G8R8A8_UNORM, 4),
+            (VK_FORMAT_R8G8B8A8_UNORM, 4),
+            (VK_FORMAT_R16G16_SFLOAT, 4),
+            (VK_FORMAT_R16G16B16A16_SFLOAT, 8),
+        ] {
+            // Two levels; halves stay below the infinities (bit 14 clear).
+            let stride = w * bpp + 5;
+            let mut data: Vec<u8> = (0..stride * h * 2).map(|_| rnd() as u8).collect();
+            if matches!(
+                format,
+                VK_FORMAT_R16_SFLOAT | VK_FORMAT_R16G16_SFLOAT | VK_FORMAT_R16G16B16A16_SFLOAT
+            ) {
+                for row in data.chunks_mut(stride as usize) {
+                    for half in row.chunks_mut(2).filter(|c| c.len() == 2) {
+                        half[1] &= 0xBF;
+                    }
+                }
+            }
+            let mut img = DescriptorImageBinding {
+                ptr: data.as_mut_ptr(),
+                size: data.len() as u64,
+                width: w,
+                height: h,
+                depth: 1,
+                format,
+                bpp,
+                mip_count: 2,
+                layer_count: 1,
+                view_type: 1,
+                samples: 1,
+                ..Default::default()
+            };
+            img.mip_strides[0] = stride;
+            img.mip_strides[1] = stride;
+            img.mip_offsets[1] = (stride * h) as u64;
+            for case in 0..40_000u32 {
+                img.swizzle = if case % 3 == 0 { [1, 2, 4, 3] } else { [0; 4] };
+                let samp = DescriptorSamplerBinding {
+                    address_u: rnd() % 5,
+                    address_v: rnd() % 5,
+                    border_color: [0, 2, 4][(rnd() % 3) as usize],
+                    unnormalized: u32::from(rnd() % 8 == 0),
+                    ..Default::default()
+                };
+                let scale = if samp.unnormalized != 0 { 20.0 } else { 3.0 };
+                let mut coord = || (rnd() as f32 / u32::MAX as f32 - 0.4) * scale;
+                let (u, v) = (coord(), coord());
+                let (mip, linear) = (case & 1, case & 2 != 0);
+                let (ox, oy) = ((case % 5) as i32 - 2, (case % 7) as i32 - 3);
+                let (fast, slow) = unsafe {
+                    (
+                        sample_level_2d_f16c(&img, &samp, mip, 0, u, v, ox, oy, linear),
+                        sample_level_2d_general(
+                            &img, &samp, mip, 0, u, v, ox, oy, linear, None, false,
+                        ),
+                    )
+                };
+                let Some(fast) = fast else { continue };
+                taken += 1;
+                for c in 0..4 {
+                    let tol = 1e-5 * slow[c].abs().max(1.0);
+                    assert!(
+                        (fast[c] - slow[c]).abs() <= tol,
+                        "format {format} case {case} channel {c}: {fast:?} against {slow:?}"
+                    );
+                }
+            }
+        }
+        assert!(taken > 200_000, "the vector path took {taken} cases only");
+    }
 
     #[test]
     fn avx2_srgb_ch8_accuracy_and_roundtrip() {

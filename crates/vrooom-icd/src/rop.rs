@@ -4838,37 +4838,32 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
     logic_op: sys::VkLogicOp,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if surviving_mask == u64::MAX && quad_base == 0 && interior && has_avx2_fma() {
-        match mode {
-            MODE_OPAQUE_FULL => {
-                rt_tile_opaque_full_avx2::<IS_BGRA>(tile, soa);
-                return;
+    if quad_base == 0 && interior && has_avx2_fma() {
+        let whole: Option<unsafe fn(&mut TileU32, &[f32; 256])> = match mode {
+            MODE_OPAQUE_FULL => Some(rt_tile_opaque_full_avx2::<IS_BGRA>),
+            MODE_ALPHA_OVER => Some(rt_tile_alpha_over_fx16_avx2::<IS_BGRA, false>),
+            MODE_ALPHA_OVER_SAME => Some(rt_tile_alpha_over_fx16_avx2::<IS_BGRA, true>),
+            MODE_PREMUL_OVER => Some(rt_tile_premul_over_fx16_avx2::<IS_BGRA>),
+            MODE_ADDITIVE => Some(rt_tile_additive_avx2::<IS_BGRA>),
+            MODE_MODULATE => Some(rt_tile_modulate_fx16_avx2::<IS_BGRA, false>),
+            MODE_MODULATE_2X => Some(rt_tile_modulate_fx16_avx2::<IS_BGRA, true>),
+            _ => None,
+        };
+        if let Some(whole) = whole {
+            if surviving_mask == u64::MAX {
+                whole(tile, soa);
+            } else if surviving_mask.count_ones() > 4 {
+                // The whole tile, then only the covered pixels of it.
+                let mut written = TileU32(tile.0);
+                whole(&mut written, soa);
+                merge_tile_avx2(tile, &written, surviving_mask);
+            } else {
+                write_rt_tile_unorm8_lanes::<IS_BGRA>(
+                    tile, tile_px_x, tile_px_y, width, height, interior, quad_base, surviving_mask,
+                    soa, src1_soa, blend, blend_constants, mode, logic_op,
+                );
             }
-            MODE_ALPHA_OVER => {
-                rt_tile_alpha_over_fx16_avx2::<IS_BGRA, false>(tile, soa);
-                return;
-            }
-            MODE_ALPHA_OVER_SAME => {
-                rt_tile_alpha_over_fx16_avx2::<IS_BGRA, true>(tile, soa);
-                return;
-            }
-            MODE_PREMUL_OVER => {
-                rt_tile_premul_over_fx16_avx2::<IS_BGRA>(tile, soa);
-                return;
-            }
-            MODE_ADDITIVE => {
-                rt_tile_additive_avx2::<IS_BGRA>(tile, soa);
-                return;
-            }
-            MODE_MODULATE => {
-                rt_tile_modulate_fx16_avx2::<IS_BGRA, false>(tile, soa);
-                return;
-            }
-            MODE_MODULATE_2X => {
-                rt_tile_modulate_fx16_avx2::<IS_BGRA, true>(tile, soa);
-                return;
-            }
-            _ => {}
+            return;
         }
     }
 
@@ -4907,6 +4902,45 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
         }
     }
 
+    write_rt_tile_unorm8_lanes::<IS_BGRA>(
+        tile, tile_px_x, tile_px_y, width, height, interior, quad_base, surviving_mask, soa,
+        src1_soa, blend, blend_constants, mode, logic_op,
+    );
+}
+
+/// The pixels of `mask` from `from`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn merge_tile_avx2(tile: &mut TileU32, from: &TileU32, mask: u64) {
+    use core::arch::x86_64::*;
+    let bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    for i in 0..8 {
+        let covered = _mm256_set1_epi32((mask >> (i * 8)) as u8 as i32);
+        let covered = _mm256_cmpeq_epi32(_mm256_and_si256(covered, bits), bits);
+        let to = tile.0.as_mut_ptr().add(i * 8);
+        let new = _mm256_loadu_si256(from.0.as_ptr().add(i * 8) as *const __m256i);
+        _mm256_maskstore_epi32(to as *mut i32, covered, new);
+    }
+}
+
+/// `write_rt_tile_unorm8` pixel by pixel.
+#[allow(clippy::too_many_arguments)]
+unsafe fn write_rt_tile_unorm8_lanes<const IS_BGRA: bool>(
+    tile: &mut TileU32,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    width: u32,
+    height: u32,
+    interior: bool,
+    quad_base: u32,
+    surviving_mask: u64,
+    soa: &[f32; 256],
+    src1_soa: *const f32,
+    blend: &ColorBlendState,
+    blend_constants: [f32; 4],
+    mode: u8,
+    logic_op: sys::VkLogicOp,
+) {
     let base_lane = (quad_base as usize) * 4;
     let write_mask = blend.write_mask;
     let mut mask = surviving_mask;
@@ -8961,6 +8995,52 @@ pub fn clear_color_attachment_fast(att: &ActiveAttachment, area: PixelRect, rgba
 
 #[cfg(test)]
 mod tests {
+    /// A partly covered tile, blended whole and merged, against the same pixel by pixel.
+    #[test]
+    fn partly_covered_tiles_match_single_pixels() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let blend = ColorBlendState { write_mask: 0xF, ..Default::default() };
+        let modes = [
+            super::MODE_OPAQUE_FULL,
+            super::MODE_ALPHA_OVER,
+            super::MODE_ALPHA_OVER_SAME,
+            super::MODE_PREMUL_OVER,
+            super::MODE_ADDITIVE,
+            super::MODE_MODULATE,
+            super::MODE_MODULATE_2X,
+        ];
+        for round in 0..2000 {
+            let mode = modes[round % modes.len()];
+            let mut soa = [0.0f32; 256];
+            for v in &mut soa {
+                // Also outside 0 to 1.
+                *v = next() as f32 / u32::MAX as f32 * 1.4 - 0.2;
+            }
+            let mask = (u64::from(next()) << 32 | u64::from(next()))
+                & (u64::from(next()) << 32 | u64::from(next()));
+            let mut tile = super::TileU32([0; 64]);
+            tile.0.fill_with(&mut next);
+            let mut single = tile;
+            let (none, consts) = (core::ptr::null(), [0.0; 4]);
+            // SAFETY: both only touch the tile.
+            unsafe {
+                super::write_rt_tile_unorm8::<true>(
+                    &mut tile, 0, 0, 8, 8, true, 0, mask, &soa, none, &blend, consts, mode, 0,
+                );
+                super::write_rt_tile_unorm8_lanes::<true>(
+                    &mut single, 0, 0, 8, 8, true, 0, mask, &soa, none, &blend, consts, mode, 0,
+                );
+            }
+            assert_eq!(tile.0, single.0, "mode {mode} mask {mask:#x}");
+        }
+    }
+
     use super::*;
 
     #[test]

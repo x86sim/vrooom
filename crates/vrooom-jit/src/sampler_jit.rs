@@ -533,6 +533,39 @@ fn select_fast_simd_single_mip(key: &SamplerCacheKey) -> Option<SpecializedSampl
     })
 }
 
+/// The SIMD kernel for one quad of a plain 2D sample whose image and sampler are only known when the
+/// shader runs (descriptor arrays), or None where only the general sampler does. `flags` are the
+/// sample's `SAMPLE_FLAG_*`.
+#[inline]
+pub(crate) fn dynamic_quad_kernel(
+    img: &DescriptorImageBinding,
+    samp: &DescriptorSamplerBinding,
+    flags: u32,
+) -> Option<SpecializedSampleFn> {
+    if (flags & 0xFFFF) & !(SAMPLE_FLAG_EXPLICIT_LOD | SAMPLE_FLAG_BIAS) != 0
+        || img.ptr.is_null()
+        || crate::texture::kill_tex_enabled()
+    {
+        return None;
+    }
+    let site = SampleSiteDesc {
+        img_set: 0,
+        img_binding: 0,
+        samp_set: 0,
+        samp_binding: 0,
+        is_explicit_lod: (flags & SAMPLE_FLAG_EXPLICIT_LOD) != 0,
+        is_dref: false,
+        is_arrayed: false,
+        has_bias: (flags & SAMPLE_FLAG_BIAS) != 0,
+        has_offset: false,
+        has_grad: false,
+        has_min_lod: false,
+        dim_kind: 0,
+    };
+    let key = SamplerCacheKey::from_bindings(img, samp, &site);
+    select_fast_simd_single_mip(&key).or_else(|| select_fast_simd_mip_rgba8(&key))
+}
+
 /// Fast 4-lane vectorized quad sampler for mipmapped & anisotropic 2D `RGBA8`/`BGRA8`
 /// (`UNORM` & `SRGB`), covering conditional/loop/compute samples that bypass wave batching.
 fn select_fast_simd_mip_rgba8(key: &SamplerCacheKey) -> Option<SpecializedSampleFn> {

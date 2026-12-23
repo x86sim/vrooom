@@ -290,6 +290,20 @@ pub fn hash_shader_content(
 // Cached Compile Environment & Pinned Native TargetIsa
 // ============================================================================
 
+/// Name code for `perf` (`VROOOM_PERF_MAP=1`: `/tmp/perf-<pid>.map`, where it looks up generated code).
+pub fn perf_map(name: std::fmt::Arguments, code: *const u8, len: usize) {
+    use std::io::Write;
+    static MAP: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        std::env::var_os("VROOOM_PERF_MAP").filter(|v| v == "1")?;
+        let path = format!("/tmp/perf-{}.map", std::process::id());
+        std::fs::File::create(path).ok().map(Mutex::new)
+    });
+    if let Some(map) = map {
+        let _ = writeln!(map.lock().unwrap(), "{:x} {len:x} {name}", code as usize);
+    }
+}
+
 #[inline]
 pub fn verify_ir_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -853,9 +867,20 @@ pub struct JitArenaPool {
     retire_epoch: AtomicU64,
     shader_cache_hits: AtomicU64,
     shader_cache_misses: AtomicU64,
+    /// Compiled shaders as bytes (`code_cache`), by content hash: those compiled here and those of
+    /// the application's pipeline caches.
+    saved_code: Mutex<HashMap<[u8; 32], Arc<[u8]>>>,
 }
 
 impl JitArenaPool {
+    pub fn save_code(&self, hash: [u8; 32], code: Arc<[u8]>) {
+        self.saved_code.lock().unwrap().entry(hash).or_insert(code);
+    }
+
+    pub fn saved_code(&self, hash: &[u8; 32]) -> Option<Arc<[u8]>> {
+        self.saved_code.lock().unwrap().get(hash).cloned()
+    }
+
     pub fn new() -> Arc<Self> {
         Self::with_slab_sizes(DEFAULT_EXEC_SLAB_BYTES, DEFAULT_DATA_SLAB_BYTES)
     }
@@ -878,6 +903,7 @@ impl JitArenaPool {
             retire_epoch: AtomicU64::new(0),
             shader_cache_hits: AtomicU64::new(0),
             shader_cache_misses: AtomicU64::new(0),
+            saved_code: Mutex::new(HashMap::new()),
         })
     }
 

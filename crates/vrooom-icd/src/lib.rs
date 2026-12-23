@@ -24,6 +24,7 @@ mod device;
 mod graphics;
 mod pipeline_bin;
 mod rop;
+mod sparse_slots;
 mod stats;
 pub mod sync_file;
 mod wsi;
@@ -84,7 +85,7 @@ use vrooom_cmd::{
     CmdWaitEventsPayload, DynVertexAttr, DynVertexBinding, PushDescriptorWriteEntry, TokenChunk,
 };
 use vrooom_jit::{
-    astc, compile_compute_shader_in_arena, compile_fragment_shader_in_arena,
+    astc, code_cache, compile_compute_shader_in_arena, compile_fragment_shader_in_arena,
     compile_geometry_shader_in_arena, compile_vertex_shader_in_arena, etc2, ycbcr, CompileError,
     DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding,
     MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_PUSH_CONSTANT_BYTES,
@@ -151,6 +152,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_external_memory",
     "VK_KHR_external_memory_fd",
     "VK_EXT_external_memory_dma_buf",
+    "VK_EXT_external_memory_host",
     "VK_EXT_image_drm_format_modifier",
     "VK_KHR_external_semaphore",
     "VK_KHR_external_semaphore_fd",
@@ -3308,6 +3310,10 @@ impl VulkanDriver for VrooomDriver {
                 dr.independentResolveNone = sys::VK_TRUE;
                 dr.independentResolve = sys::VK_TRUE;
             }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT => {
+                let p = zero_out_struct::<sys::VkPhysicalDeviceExternalMemoryHostPropertiesEXT>(node);
+                p.minImportedHostPointerAlignment = device::host_page_size() as sys::VkDeviceSize;
+            }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT => {
                 let sl =
                     zero_out_struct::<sys::VkPhysicalDeviceSampleLocationsPropertiesEXT>(node);
@@ -4260,7 +4266,13 @@ impl VulkanDriver for VrooomDriver {
         let supported = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
             | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
         let out = &mut (*p_external_buffer_properties).externalMemoryProperties;
-        if (ht & supported) != 0 {
+        if ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT {
+            *out = sys::VkExternalMemoryProperties {
+                externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+                exportFromImportedHandleTypes: 0,
+                compatibleHandleTypes: ht,
+            };
+        } else if (ht & supported) != 0 {
             *out = sys::VkExternalMemoryProperties {
                 externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
                     | sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
@@ -4546,6 +4558,7 @@ impl VulkanDriver for VrooomDriver {
         let info = &*p_allocate_info;
         let mut import_fd: Option<i32> = None;
         let mut import_fd_handle_type: sys::VkExternalMemoryHandleTypeFlagBits = 0;
+        let mut import_host: Option<*mut c_void> = None;
         #[cfg(target_os = "android")]
         let mut import_ahb: *mut android::AHardwareBuffer = core::ptr::null_mut();
         #[cfg(target_os = "android")]
@@ -4553,6 +4566,12 @@ impl VulkanDriver for VrooomDriver {
         let mut export_handle_types: u32 = 0;
         let mut exportable = false;
         walk_pnext(info.pNext, |node| match (*node).sType {
+            sys::VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT => {
+                let imp = &*(node as *const sys::VkImportMemoryHostPointerInfoEXT);
+                if imp.handleType == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT {
+                    import_host = Some(imp.pHostPointer);
+                }
+            }
             sys::VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR => {
                 let imp = &*(node as *const sys::VkImportMemoryFdInfoKHR);
                 if imp.fd >= 0 {
@@ -4626,6 +4645,11 @@ impl VulkanDriver for VrooomDriver {
 
         let mut mem = if let Some(m) = mem_ahb_opt {
             m
+        } else if let Some(ptr) = import_host {
+            match DeviceMemoryState::import_host(info.allocationSize as usize, ptr) {
+                Some(m) => m,
+                None => return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE,
+            }
         } else if let Some(fd) = import_fd {
             match DeviceMemoryState::import_fd(info.allocationSize as usize, fd) {
                 Some(mut m) => {
@@ -4768,6 +4792,22 @@ impl VulkanDriver for VrooomDriver {
             return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
         (*p_memory_fd_properties).memoryTypeBits = 1;
+        sys::VK_SUCCESS
+    }
+
+    unsafe fn get_memory_host_pointer_properties_ext(
+        _device: sys::VkDevice,
+        handle_type: sys::VkExternalMemoryHandleTypeFlagBits,
+        p_host_pointer: *const c_void,
+        p_memory_host_pointer_properties: *mut sys::VkMemoryHostPointerPropertiesEXT,
+    ) -> sys::VkResult {
+        if handle_type != sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
+            || p_host_pointer.is_null()
+            || p_memory_host_pointer_properties.is_null()
+        {
+            return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+        (*p_memory_host_pointer_properties).memoryTypeBits = 1;
         sys::VK_SUCCESS
     }
 
@@ -7607,7 +7647,7 @@ impl VulkanDriver for VrooomDriver {
 
                     ds.total_slots = actual_total_slots;
                     if (actual_total_slots as usize) > MAX_BINDINGS_PER_SET {
-                        ds.ext = Some(Arc::new(DescriptorSetExtStorage::default()));
+                        ds.ext = Some(Arc::new(DescriptorSetExtStorage::new(actual_total_slots as usize)));
                     }
                     if let Some(ref ext_imm) = layout.ext_immutable_samplers {
                         for &(s_idx, imm) in ext_imm.iter() {
@@ -8562,14 +8602,15 @@ impl VulkanDriver for VrooomDriver {
     }
 
     unsafe fn create_pipeline_cache(
-        _device: sys::VkDevice,
+        device: sys::VkDevice,
         p_create_info: *const sys::VkPipelineCacheCreateInfo,
         _p_allocator: *const sys::VkAllocationCallbacks,
         p_pipeline_cache: *mut sys::VkPipelineCache,
     ) -> sys::VkResult {
-        if p_pipeline_cache.is_null() {
+        if device.is_null() || p_pipeline_cache.is_null() {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
+        let dev = &*(device as *const VrooomDevice);
         let cache = PipelineCacheState::default();
         if !p_create_info.is_null() {
             let ci = &*p_create_info;
@@ -8600,6 +8641,11 @@ impl VulkanDriver for VrooomDriver {
                         let h = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
                         keys.insert(h);
                     }
+                    let mut shaders = cache.shaders.lock().unwrap();
+                    for (hash, code) in code_cache::unpack_shaders(&bytes[hdr_sz + 8 + n * 8..]) {
+                        dev.cp_shared.jit_arena.save_code(hash, code);
+                        shaders.insert(hash);
+                    }
                 }
             }
         }
@@ -8619,14 +8665,15 @@ impl VulkanDriver for VrooomDriver {
     }
 
     unsafe fn get_pipeline_cache_data(
-        _device: sys::VkDevice,
+        device: sys::VkDevice,
         pipeline_cache: sys::VkPipelineCache,
         p_data_size: *mut usize,
         p_data: *mut c_void,
     ) -> sys::VkResult {
-        if p_data_size.is_null() {
+        if device.is_null() || p_data_size.is_null() {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
+        let dev = &*(device as *const VrooomDevice);
         let hdr = sys::VkPipelineCacheHeaderVersionOne {
             headerSize: core::mem::size_of::<sys::VkPipelineCacheHeaderVersionOne>() as u32,
             headerVersion: sys::VK_PIPELINE_CACHE_HEADER_VERSION_ONE,
@@ -8642,7 +8689,16 @@ impl VulkanDriver for VrooomDriver {
             Vec::new()
         };
         sorted_keys.sort_unstable();
-        let total_sz = hdr_sz + 8 + sorted_keys.len() * 8;
+        let shaders: Vec<code_cache::SavedShader> = if pipeline_cache.is_null() {
+            Vec::new()
+        } else {
+            let cache = &*(pipeline_cache as *const PipelineCacheState);
+            let hashes = cache.shaders.lock().unwrap();
+            let arena = &dev.cp_shared.jit_arena;
+            hashes.iter().filter_map(|h| Some((*h, arena.saved_code(h)?))).collect()
+        };
+        let code_off = hdr_sz + 8 + sorted_keys.len() * 8;
+        let total_sz = code_off + code_cache::packed_len(&shaders);
         if p_data.is_null() {
             *p_data_size = total_sz;
             return sys::VK_SUCCESS;
@@ -8659,7 +8715,7 @@ impl VulkanDriver for VrooomDriver {
         );
         if *p_data_size < total_sz {
             if *p_data_size >= hdr_sz + 8 {
-                let fit = (*p_data_size - hdr_sz - 8) / 8;
+                let fit = ((*p_data_size - hdr_sz - 8) / 8).min(sorted_keys.len());
                 dst[hdr_sz..hdr_sz + 8].copy_from_slice(&(fit as u64).to_le_bytes());
                 for (k, &h) in sorted_keys.iter().take(fit).enumerate() {
                     let off = hdr_sz + 8 + k * 8;
@@ -8676,6 +8732,7 @@ impl VulkanDriver for VrooomDriver {
             let off = hdr_sz + 8 + k * 8;
             dst[off..off + 8].copy_from_slice(&h.to_le_bytes());
         }
+        dst[code_off..total_sz].copy_from_slice(&code_cache::pack_shaders(&shaders));
         *p_data_size = total_sz;
         sys::VK_SUCCESS
     }
@@ -8698,6 +8755,8 @@ impl VulkanDriver for VrooomDriver {
             let src = &*(src_raw as *const PipelineCacheState);
             let src_keys: Vec<u64> = src.keys.lock().unwrap().iter().copied().collect();
             dst.keys.lock().unwrap().extend(src_keys);
+            let src_shaders = src.shaders.lock().unwrap().clone();
+            dst.shaders.lock().unwrap().extend(src_shaders);
         }
         sys::VK_SUCCESS
     }
@@ -8865,17 +8924,18 @@ impl VulkanDriver for VrooomDriver {
             } else {
                 None
             };
-            if !pipeline_cache.is_null() {
-                let cache = &*(pipeline_cache as *const PipelineCacheState);
-                cache.keys.lock().unwrap().insert(pipe_hash);
-            }
-            let mut pipes = dev.pools.pipelines.lock().unwrap();
-            let Some((slot, gen)) = pipes.insert(PipelineState {
+            let pipe_state = PipelineState {
                 compute: Some(compiled),
                 graphics: None,
                 graphics_library: None,
                 captured_binary: Mutex::new(captured_bin),
-            }) else {
+            };
+            if !pipeline_cache.is_null() {
+                let cache = &*(pipeline_cache as *const PipelineCacheState);
+                cache.add_pipeline(pipe_hash, &pipe_state);
+            }
+            let mut pipes = dev.pools.pipelines.lock().unwrap();
+            let Some((slot, gen)) = pipes.insert(pipe_state) else {
                 return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
             };
             *p_pipelines.add(i) =
@@ -9231,7 +9291,7 @@ impl VulkanDriver for VrooomDriver {
 
             if !pipeline_cache.is_null() {
                 let cache = &*(pipeline_cache as *const PipelineCacheState);
-                cache.keys.lock().unwrap().insert(pipe_hash);
+                cache.add_pipeline(pipe_hash, &pipe_state);
             }
             let mut pipes = dev.pools.pipelines.lock().unwrap();
             let Some((slot, gen)) = pipes.insert(pipe_state) else {

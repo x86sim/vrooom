@@ -127,12 +127,13 @@ vkCmd* → TokenChunk (64B-aligned slabs, direct-threaded CmdFnPtr) → vkQueueS
 | `VROOOM_SUPER_TILE` | Super-tile dimension in pixels: `32` or `64` (default `64`). |
 | `VROOOM_TILE_QUANTUM` | Max bin blocks drained per super-tile claim before re-checking pressure. |
 | `VROOOM_RAST_THREADS` | Parallel geometry/rasterization thread override. |
-| `VROOOM_SPIN_ITERS` | Adaptive worker spin iterations before Condvar sleep (default `32768`). |
+| `VROOOM_SPIN_ITERS` | Adaptive worker spin iterations before Condvar sleep (default `1000`). |
 | `VROOOM_SCREEN_TILE_CACHE_MB` | Persistent `ScreenTileQuarterPool` size in MiB (default `16`). |
 | `VROOOM_SHARED_CACHE_MB` | Global `SharedCachePool` size in MiB for overflow RTs & uncached RO textures (default `16`). |
 | `VROOOM_SHARED_CACHE_DISCARD_ON_END` | `1` to `MADV_DONTNEED` idle texture cache pages on pass/barrier invalidation. |
 | `VROOOM_FAST_F16` | Toggle fast FP16 arithmetic lowering in Cranelift shader JIT. |
 | `VROOOM_VERIFY_IR` | `1` to run Cranelift IR verifier on every compiled shader. |
+| `VROOOM_PERF_MAP` | `1` to name compiled shaders for `perf` (`/tmp/perf-<pid>.map`). |
 | `VROOOM_DUMP_CLIF` / `VROOOM_DUMP_ASM` | Dump Cranelift IR / disassembled machine code for debugging. |
 | `VROOOM_STATS` / `VROOOM_PROFILE` | Enable per-stage counters or nanosecond profiler summary on device drop. |
 | `VROOOM_HIST` / `VROOOM_HIST_FILE` | Dump texture/framebuffer workload histograms (requires `--features workload-hist`). |

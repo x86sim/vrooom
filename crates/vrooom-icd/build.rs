@@ -20,6 +20,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/wsi_wayland.c");
     println!("cargo:rerun-if-changed=src/wsi_xcb.c");
+    println!("cargo:rerun-if-changed=src/wsi_none.c");
+    println!("cargo:rerun-if-env-changed=VROOOM_WSI");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         println!("cargo:rustc-link-lib=nativewindow");
@@ -28,6 +30,17 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    if env::var("VROOOM_WSI").as_deref() == Ok("none") {
+        let none_o = out_dir.join("wsi_none.o");
+        let st = Command::new("clang")
+            .args(["-O2", "-fPIC", "-Wall", "-Wextra", "-c", "src/wsi_none.c", "-o"])
+            .arg(&none_o)
+            .status()
+            .expect("failed to compile src/wsi_none.c");
+        assert!(st.success(), "clang failed on src/wsi_none.c");
+        archive(&out_dir, &[none_o]);
+        return;
+    }
     let dmabuf_xml_candidates = [
         "/usr/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml",
         "/usr/share/wayland-protocols/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml",
@@ -57,7 +70,6 @@ fn main() {
     let proto_o = out_dir.join("linux-dmabuf-client-protocol.o");
     let shim_o = out_dir.join("wsi_wayland.o");
     let xcb_o = out_dir.join("wsi_xcb.o");
-    let lib_a = out_dir.join("libvrooom_wsi_wl.a");
 
     let st = Command::new("clang")
         .args(["-O2", "-fPIC", "-Wall", "-Wextra", "-c"])
@@ -84,19 +96,21 @@ fn main() {
         .expect("failed to compile src/wsi_xcb.c");
     assert!(st.success(), "clang failed on src/wsi_xcb.c");
 
-    let st = Command::new("ar")
-        .arg("rcs")
-        .arg(&lib_a)
-        .arg(&proto_o)
-        .arg(&shim_o)
-        .arg(&xcb_o)
-        .status()
-        .expect("failed to run ar");
-    assert!(st.success(), "ar failed");
-
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=vrooom_wsi_wl");
+    archive(&out_dir, &[proto_o, shim_o, xcb_o]);
     println!("cargo:rustc-link-lib=wayland-client");
     println!("cargo:rustc-link-lib=xcb");
     println!("cargo:rustc-link-lib=xcb-shm");
+}
+
+/// Link the C objects into the driver.
+fn archive(out_dir: &Path, objects: &[PathBuf]) {
+    let st = Command::new("ar")
+        .arg("rcs")
+        .arg(out_dir.join("libvrooom_wsi_wl.a"))
+        .args(objects)
+        .status()
+        .expect("failed to run ar");
+    assert!(st.success(), "ar failed");
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=vrooom_wsi_wl");
 }

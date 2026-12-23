@@ -1278,6 +1278,11 @@ pub struct DeviceScheduler {
     pub worker_sleep_count: AtomicU64,
 }
 
+/// Idle checks before a worker or the command processor sleeps. A `pause` is about 140 cycles on
+/// Intel since Skylake: 32768 of them kept every idle worker busy for over a millisecond.
+/// With 200, scrolling took 8% less CPU, but an app's launch, many small passes, some 40% longer.
+pub const DEFAULT_SPIN_ITERS: u32 = 1000;
+
 impl DeviceScheduler {
     pub fn new(mut config: SchedulerConfig) -> Arc<Self> {
         config.worker_threads = config.worker_threads.clamp(1, MAX_MAG_WORKERS - 1);
@@ -1288,7 +1293,7 @@ impl DeviceScheduler {
         let spin_iters = std::env::var("VROOOM_SPIN_ITERS")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(32768);
+            .unwrap_or(DEFAULT_SPIN_ITERS);
         Arc::new(Self {
             config,
             backend_shader: BoundedRing::new_boxed(),
