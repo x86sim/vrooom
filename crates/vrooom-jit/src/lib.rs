@@ -19,6 +19,8 @@ pub mod astc;
 pub mod code_cache;
 pub mod compiler;
 pub mod etc2;
+#[cfg(target_arch = "x86_64")]
+mod f16c;
 pub mod hist;
 pub mod jit_arena;
 #[cfg(target_arch = "x86_64")]

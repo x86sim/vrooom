@@ -200,6 +200,8 @@ fn code_id() -> Option<[u8; 32]> {
         for flag in isa.isa_flags() {
             h.update(flag.to_string().as_bytes());
         }
+        #[cfg(target_arch = "x86_64")]
+        h.update_u8(u8::from(crate::texture::has_avx2_fma_f16c()));
         h.update_u8(u8::from(crate::texture::kill_tex_enabled()));
         h.update_u8(u8::from(cfg!(feature = "workload-hist")));
         Some(h.finalize())

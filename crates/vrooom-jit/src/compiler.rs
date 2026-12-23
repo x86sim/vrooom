@@ -85,6 +85,8 @@ pub enum CompileError {
     Unsupported(String),
     Cranelift(String),
     OutOfMemory(String),
+    /// `f16c::patch` didn't find its instructions: compile again without them. Never returned to callers.
+    F16cPatch,
 }
 
 impl From<SpirvDecodeError> for CompileError {
@@ -4825,6 +4827,8 @@ fn define_optimized_function(
     }
     let emit_isa = build_native_isa("none")?;
     let mut ctrl_plane = Default::default();
+    #[cfg(target_arch = "x86_64")]
+    let roundings = crate::f16c::split(&mut ctx.func);
     let alignment = ctx
         .compile(emit_isa.as_ref(), &mut ctrl_plane)
         .map_err(|e| CompileError::Cranelift(format!("compile({label}) failed: {e:?}")))?
@@ -4840,19 +4844,53 @@ fn define_optimized_function(
         .iter()
         .map(|reloc| ModuleReloc::from_mach_reloc(reloc, &ctx.func, func_id))
         .collect();
-    match (function.set_code(align, compiled.code_buffer(), &relocs), &mut *saved) {
+    #[cfg(target_arch = "x86_64")]
+    let patched = crate::f16c::patch(&compiled.buffer, roundings).ok_or(CompileError::F16cPatch)?;
+    #[cfg(target_arch = "x86_64")]
+    let code = patched.as_slice();
+    #[cfg(not(target_arch = "x86_64"))]
+    let code = compiled.code_buffer();
+    match (function.set_code(align, code, &relocs), &mut *saved) {
         (Some(()), Some(functions)) => functions.push(function),
         _ => *saved = None,
     }
     jit_module
-        .define_function_bytes(func_id, align, compiled.code_buffer(), &relocs)
+        .define_function_bytes(func_id, align, code, &relocs)
         .map_err(|e| CompileError::Cranelift(format!("define_function({label}) failed: {e:?}")))
 }
 
 /// SPIR-V words past which `compile_stage_internal` compiles one shader at a time.
 const LARGE_SPIRV_WORDS: usize = 100_000;
 
+#[allow(clippy::too_many_arguments)]
 fn compile_stage_internal(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    model: ExecutionModel,
+    stage: CompileStage,
+    export_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+) -> Result<StageCompileOut, CompileError> {
+    let compile = || {
+        compile_stage_once(
+            arena, spirv_words, entry_point_name, model, stage, export_name, spec_overrides,
+            binding_remap,
+        )
+    };
+    match compile() {
+        #[cfg(target_arch = "x86_64")]
+        Err(CompileError::F16cPatch) => {
+            crate::f16c::give_up();
+            compile()
+        }
+        out => out,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_stage_once(
     arena: &Arc<JitArenaPool>,
     spirv_words: &[u32],
     entry_point_name: &str,
@@ -7314,6 +7352,10 @@ impl<'a> WaveLowerer<'a> {
     /// in FP32 space (~10 ops vs ~55 ops for pack+unpack). Bit-exact across all `f32` values
     /// including subnormals, ties-to-even boundaries, overflow to `±Inf`, `-0.0`, and `NaN`.
     fn emit_f32x4_quantize_f16_rte(&mut self, v_f32x4: Value) -> Value {
+        #[cfg(target_arch = "x86_64")]
+        if crate::f16c::enabled() {
+            return crate::f16c::quantize(&mut self.fb, v_f32x4);
+        }
         // Adding and subtracting 2^13 times the power of two at or below |x| leaves the 11 bits an
         // f16 holds, rounded by the hardware to even. Below 2^-14 the power stays there: the grid
         // of the subnormals. A NaN stays one through the sum (`maxps` passes the bound for it).
