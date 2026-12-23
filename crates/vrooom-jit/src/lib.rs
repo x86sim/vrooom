@@ -16,10 +16,13 @@
 //! supporting Compute, Vertex, and Pull-Model Fragment shaders.
 
 pub mod astc;
+pub mod code_cache;
 pub mod compiler;
 pub mod etc2;
 pub mod hist;
 pub mod jit_arena;
+#[cfg(target_arch = "x86_64")]
+mod quad_avx2;
 pub mod rt;
 pub mod runtime;
 pub mod sampler_jit;
