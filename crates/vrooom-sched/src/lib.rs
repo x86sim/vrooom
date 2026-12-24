@@ -604,6 +604,7 @@ pub struct SlotPool<T, const CAP: usize> {
     entries: Vec<SlotEntry<T>>,
     free_queue: VecDeque<u32>,
     live: usize,
+    changes: u64,
 }
 
 struct SlotEntry<T> {
@@ -620,7 +621,19 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
             entries: Vec::with_capacity(init_cap),
             free_queue: VecDeque::with_capacity(init_cap),
             live: 0,
+            changes: 0,
         }
+    }
+
+    /// Moves with every insertion and removal.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    pub fn live_values(&self) -> impl Iterator<Item = &T> {
+        let live = self.entries.iter().filter(|e| e.occupied);
+        // SAFETY: an occupied entry holds a value.
+        live.map(|e| unsafe { e.value.assume_init_ref() })
     }
 
     pub fn insert(&mut self, value: T) -> Option<(u32, u32)> {
@@ -638,6 +651,7 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
             entry.initialized = true;
             entry.value.write(value);
             self.live += 1;
+            self.changes += 1;
             return Ok((slot, entry.generation));
         }
         if self.entries.len() >= MAX_SLOT_POOL_CAP {
@@ -654,6 +668,7 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
             value: MaybeUninit::new(value),
         });
         self.live += 1;
+            self.changes += 1;
         Ok((slot, 1))
     }
 
@@ -676,6 +691,7 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
             init(val_ref);
             entry.occupied = true;
             self.live += 1;
+            self.changes += 1;
             return Some((slot, entry.generation));
         }
         if self.entries.len() >= MAX_SLOT_POOL_CAP {
@@ -694,6 +710,7 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
             value: MaybeUninit::new(val),
         });
         self.live += 1;
+            self.changes += 1;
         Some((slot, 1))
     }
 
@@ -766,6 +783,7 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
             self.free_queue.push_back(slot);
         }
         self.live -= 1;
+        self.changes += 1;
         Some(val)
     }
 
@@ -791,6 +809,7 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
             self.free_queue.push_back(slot);
         }
         self.live -= 1;
+        self.changes += 1;
         true
     }
 

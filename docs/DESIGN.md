@@ -125,6 +125,7 @@ vkCmd* → TokenChunk (64B-aligned slabs, direct-threaded CmdFnPtr) → vkQueueS
 | `VROOOM_THREADS` | Worker thread count (`1..=255`; defaults to available parallelism). |
 | `VROOOM_WAVE_WIDTH` | Logical wave width: `4`, `16`, or `64` (default `64`). |
 | `VROOOM_SUPER_TILE` | Super-tile dimension in pixels: `32` or `64` (default `64`). |
+| `VROOOM_FS_VERSIONS` | `0` turns off versions of large fragment shaders with their settings built in (`crates/vrooom-icd/src/fs_versions.rs`; default on). |
 | `VROOOM_TILE_QUANTUM` | Max bin blocks drained per super-tile claim before re-checking pressure. |
 | `VROOOM_RAST_THREADS` | Parallel geometry/rasterization thread override. |
 | `VROOOM_SPIN_ITERS` | Adaptive worker spin iterations before Condvar sleep (default `1000`). |

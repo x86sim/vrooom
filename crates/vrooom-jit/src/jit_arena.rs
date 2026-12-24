@@ -877,6 +877,11 @@ impl JitArenaPool {
         self.saved_code.lock().unwrap().entry(hash).or_insert(code);
     }
 
+    /// `save_code` in place of what was there.
+    pub fn replace_code(&self, hash: [u8; 32], code: Arc<[u8]>) {
+        self.saved_code.lock().unwrap().insert(hash, code);
+    }
+
     pub fn saved_code(&self, hash: &[u8; 32]) -> Option<Arc<[u8]>> {
         self.saved_code.lock().unwrap().get(hash).cloned()
     }

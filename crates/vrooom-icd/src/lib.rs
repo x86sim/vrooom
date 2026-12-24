@@ -21,6 +21,7 @@
 pub mod android;
 mod depth_stencil;
 mod device;
+mod fs_versions;
 mod graphics;
 mod pipeline_bin;
 mod rop;
@@ -8695,7 +8696,9 @@ impl VulkanDriver for VrooomDriver {
             let cache = &*(pipeline_cache as *const PipelineCacheState);
             let hashes = cache.shaders.lock().unwrap();
             let arena = &dev.cp_shared.jit_arena;
-            hashes.iter().filter_map(|h| Some((*h, arena.saved_code(h)?))).collect()
+            let versions = hashes.iter().flat_map(|h| fs_versions::FsVersions::saved(arena, h));
+            let all: std::collections::BTreeSet<_> = hashes.iter().copied().chain(versions).collect();
+            all.iter().filter_map(|h| Some((*h, arena.saved_code(h)?))).collect()
         };
         let code_off = hdr_sz + 8 + sorted_keys.len() * 8;
         let total_sz = code_off + code_cache::packed_len(&shaders);
@@ -9235,6 +9238,16 @@ impl VulkanDriver for VrooomDriver {
                     vs,
                     gs: part.gs.clone(),
                     fs: part.fs.clone(),
+                    fs_versions: part.fs.as_ref().zip(part.fs_raw.as_ref()).and_then(|(fs, raw)| {
+                        fs_versions::FsVersions::of(
+                            &dev.cp_shared.jit_arena,
+                            fs,
+                            &raw.words,
+                            &raw.entry_name,
+                            &raw.spec_overrides,
+                            &part.binding_remap,
+                        )
+                    }),
                     vertex_bindings: part.vertex_bindings,
                     vertex_attrs: part.vertex_attrs,
                     vertex_attr_count: part.vertex_attr_count,
