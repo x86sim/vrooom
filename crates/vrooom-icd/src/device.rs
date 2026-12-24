@@ -3549,6 +3549,8 @@ struct CpState {
     /// True whenever an async worker task (compute dispatch or FS with SSBO/BDA/image/atomic
     /// writes) may still be writing host-visible buffer/image memory since the last idle drain.
     async_mem_write_dirty: bool,
+    /// Where `FsVersions` may read.
+    device_memory: crate::fs_versions::DeviceMemory,
     active_color0_discard_on_end: bool,
     active_depth_discard_on_end: bool,
     active_color0_direct_resolve_ok: bool,
@@ -11347,6 +11349,11 @@ impl CpTokenSink<'_> {
                     dst_state.subpass_inputs_use_dirty_mask =
                         self.state.active_subpass_inputs_use_dirty_mask;
 
+                    dst_state.fs_version = pipe.fs_versions.as_ref().and_then(|versions| {
+                        let push = &dst_state.push_constants[..dst_state.push_constants_size as usize];
+                        self.state.device_memory.refresh(&self.shared.pools.memories);
+                        versions.pick(push, |at, len| self.state.device_memory.holds(at, len))
+                    });
                     if let Some(ref gs) = pipe.gs {
                         // Keep independent VS & GS descriptor copies in `vs_scratch` so multi-layer
                         // state-ring wraps can never invalidate VS/GS descriptor pointers mid-draw.
@@ -11364,7 +11371,7 @@ impl CpTokenSink<'_> {
                                 &self.shared.sampler_cache,
                             );
                         }
-                        if let Some(ref fs) = pipe.fs {
+                        if let Some(fs) = dst_state.fs_version.as_ref().or(pipe.fs.as_ref()) {
                             fs.resolve_sampler_sites(
                                 &mut dst_state.descriptors,
                                 &self.shared.sampler_cache,
@@ -11372,7 +11379,7 @@ impl CpTokenSink<'_> {
                         }
                         &*self.state.vs_scratch.vs_descriptors as *const DescriptorTable
                     } else {
-                        if let Some(ref fs) = pipe.fs {
+                        if let Some(fs) = dst_state.fs_version.as_ref().or(pipe.fs.as_ref()) {
                             fs.resolve_sampler_sites(
                                 &mut dst_state.descriptors,
                                 &self.shared.sampler_cache,
@@ -13920,6 +13927,7 @@ impl CpTokenSink<'_> {
             );
             dst_state.push_constants = self.state.push_constants;
             dst_state.push_constants_size = self.state.push_constants_size;
+            dst_state.fs_version = None;
             let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
             dst_state.depth_target = offset_attachment_layer(&self.state.active_depth, layer);
             dst_state.blend_constants = eff_blend_constants;
@@ -16100,6 +16108,7 @@ impl VrooomDevice {
                     cp_staged_tris: 0,
                     gpu_work_dirty: false,
                     async_mem_write_dirty: false,
+                    device_memory: Default::default(),
                     active_color0_discard_on_end: false,
                     active_depth_discard_on_end: false,
                     active_color0_direct_resolve_ok: false,

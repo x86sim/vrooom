@@ -87,6 +87,8 @@ pub enum CompileError {
     OutOfMemory(String),
     /// `f16c::patch` didn't find its instructions: compile again without them. Never returned to callers.
     F16cPatch,
+    /// No code was asked for (`FragmentSource`). Never returned to callers.
+    InputsOnly,
 }
 
 impl From<SpirvDecodeError> for CompileError {
@@ -4872,11 +4874,12 @@ fn compile_stage_internal(
     export_name: &str,
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
+    inputs: Option<&Inputs>,
 ) -> Result<StageCompileOut, CompileError> {
     let compile = || {
         compile_stage_once(
             arena, spirv_words, entry_point_name, model, stage, export_name, spec_overrides,
-            binding_remap,
+            binding_remap, inputs,
         )
     };
     match compile() {
@@ -4889,6 +4892,17 @@ fn compile_stage_internal(
     }
 }
 
+/// The hash of a shader with values built in, from its own.
+fn hash_values(hash: [u8; 32], values: &[Option<u64>]) -> [u8; 32] {
+    let mut h = crate::jit_arena::Sha256::new();
+    h.update(&hash);
+    for v in values {
+        h.update_u8(u8::from(v.is_some()));
+        h.update_u64(v.unwrap_or(0));
+    }
+    h.finalize()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_stage_once(
     arena: &Arc<JitArenaPool>,
@@ -4899,6 +4913,7 @@ fn compile_stage_once(
     export_name: &str,
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
+    inputs: Option<&Inputs>,
 ) -> Result<StageCompileOut, CompileError> {
     let hash = hash_shader_content(
         stage as u8,
@@ -4907,11 +4922,21 @@ fn compile_stage_once(
         spec_overrides,
         binding_remap,
     );
-    if let Some(code) = arena.saved_code(&hash) {
+    let hash = match inputs {
+        Some(Inputs { known: Some((_, values)), .. }) => hash_values(hash, values),
+        _ => hash,
+    };
+    let purpose = inputs.map(|i| i.purpose);
+    // (what a version's saved code doesn't tell is which inputs it used)
+    let saved = if matches!(purpose, None | Some(Purpose::Load)) { arena.saved_code(&hash) } else { None };
+    if let Some(code) = saved {
         if let Some((out, functions)) = load_stage(arena, hash, &code, stage, export_name) {
             map_stage(&out, stage, &functions, spirv_words.len());
             return Ok(out);
         }
+    }
+    if purpose == Some(Purpose::Load) {
+        return Err(CompileError::InputsOnly);
     }
     // The largest shaders take close to a gigabyte while they compile: one at a time.
     static LARGE: Mutex<()> = Mutex::new(());
@@ -5050,7 +5075,11 @@ fn compile_stage_once(
             math_refs,
         );
         lowerer.reads_only = stage != CompileStage::Compute && !has_mem_writes;
+        lowerer.inputs = inputs.filter(|_| lowerer.reads_only);
         lowerer.emit_wave_function()?;
+        if purpose == Some(Purpose::Look) {
+            return Err(CompileError::InputsOnly);
+        }
         let spill_bytes = if lowerer.has_barrier_coroutine {
             ((lowerer.spill_next_off as usize) + 15) & !15
         } else {
@@ -5137,7 +5166,8 @@ fn compile_stage_once(
                 math_refs,
             );
             lowerer.reads_only = stage != CompileStage::Compute && !has_mem_writes;
-        lowerer.emit_wave_function()?;
+            lowerer.inputs = inputs.filter(|_| lowerer.reads_only);
+            lowerer.emit_wave_function()?;
             debug_assert_eq!(lowerer.sample_sites.len(), sample_sites.len());
             lowerer.fb.finalize(target_cfg);
         }
@@ -5404,6 +5434,7 @@ fn compile_compute_shader_uncached(
         "vrooom_compute_wave",
         spec_overrides,
         binding_remap,
+        None,
     )?;
     let entry_fn: ComputeWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledComputeShader {
@@ -5488,6 +5519,7 @@ fn compile_vertex_shader_uncached(
         "vrooom_vertex_wave",
         spec_overrides,
         binding_remap,
+        None,
     )?;
     let entry_fn: VertexWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledVertexShader {
@@ -5575,6 +5607,7 @@ fn compile_geometry_shader_uncached(
         "vrooom_geometry_wave",
         spec_overrides,
         binding_remap,
+        None,
     )?;
     let entry_fn: GeometryWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledGeometryShader {
@@ -5648,6 +5681,7 @@ pub fn compile_fragment_shader_with_spec_and_remap(
         entry_point_name,
         spec_overrides,
         binding_remap,
+        None,
     )
 }
 
@@ -5657,6 +5691,7 @@ fn compile_fragment_shader_uncached(
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
+    inputs: Option<&Inputs>,
 ) -> Result<CompiledFragmentShader, CompileError> {
     let out = compile_stage_internal(
         arena,
@@ -5667,6 +5702,7 @@ fn compile_fragment_shader_uncached(
         "vrooom_fragment_wave",
         spec_overrides,
         binding_remap,
+        inputs,
     )?;
     let entry_fn: FragmentWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     let fast_affine_nodepth_fn: Option<FragmentWaveFn> =
@@ -5702,6 +5738,110 @@ fn compile_fragment_shader_uncached(
 }
 
 /// Compile or reuse a SHA-256 content-hashed fragment shader in the shared multi-buffered `arena`.
+/// A value of a draw that all its lanes share, by where the shader reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Input {
+    Push { offset: u32, len: u32 },
+    /// `delta` past the 64-bit address in the push constants at `pointer`.
+    Memory { pointer: u32, delta: u64, len: u32 },
+}
+
+/// What a compile of a fragment shader does with its `Input`s.
+struct Inputs<'a> {
+    /// The inputs, and the values to build in.
+    known: Option<(&'a [Input], &'a [Option<u64>])>,
+    purpose: Purpose,
+    /// What the search met.
+    found: std::cell::RefCell<Vec<Input>>,
+    /// The known inputs whose values were taken; and whether it decided a branch or an address.
+    taken: std::cell::RefCell<std::collections::BTreeMap<usize, bool>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// `found` or `taken`, and no code.
+    Look,
+    Compile,
+    /// Only what was saved.
+    Load,
+}
+
+impl<'a> Inputs<'a> {
+    fn new(known: Option<(&'a [Input], &'a [Option<u64>])>, purpose: Purpose) -> Self {
+        Self { known, purpose, found: Default::default(), taken: Default::default() }
+    }
+}
+
+/// A fragment shader for `fragment_inputs` and what follows from it.
+pub struct FragmentSource {
+    pub words: Vec<u32>,
+    pub entry_point: String,
+    pub spec_overrides: HashMap<u32, u64>,
+    pub binding_remap: Vec<(u32, u32, u32)>,
+}
+
+impl FragmentSource {
+    fn compile(
+        &self,
+        arena: &Arc<JitArenaPool>,
+        inputs: &Inputs,
+    ) -> Result<CompiledFragmentShader, CompileError> {
+        compile_fragment_shader_uncached(
+            arena,
+            &self.words,
+            &self.entry_point,
+            &self.spec_overrides,
+            &self.binding_remap,
+            Some(inputs),
+        )
+    }
+
+    /// The inputs of the shader, if it writes no memory: its push constants, and what it reads at fixed
+    /// distances from addresses in them.
+    pub fn inputs(&self, arena: &Arc<JitArenaPool>) -> Option<Vec<Input>> {
+        let inputs = Inputs::new(None, Purpose::Look);
+        let end = self.compile(arena, &inputs).err();
+        matches!(end, Some(CompileError::InputsOnly)).then(|| inputs.found.into_inner())
+    }
+
+    /// Of inputs with these values, the indices of those the shader reads, each with whether it decides
+    /// a branch or an address.
+    pub fn used_inputs(
+        &self,
+        arena: &Arc<JitArenaPool>,
+        inputs: &[Input],
+        values: &[Option<u64>],
+    ) -> Option<Vec<(usize, bool)>> {
+        let inputs = Inputs::new(Some((inputs, values)), Purpose::Look);
+        let end = self.compile(arena, &inputs).err();
+        let looked = matches!(end, Some(CompileError::InputsOnly));
+        looked.then(|| inputs.taken.into_inner().into_iter().collect())
+    }
+
+    /// The shader with values of its inputs built in where given, and the indices of those it used. It
+    /// is the shader itself for every draw that has these values.
+    pub fn version(
+        &self,
+        arena: &Arc<JitArenaPool>,
+        inputs: &[Input],
+        values: &[Option<u64>],
+    ) -> Result<(CompiledFragmentShader, Vec<usize>), CompileError> {
+        let inputs = Inputs::new(Some((inputs, values)), Purpose::Compile);
+        let shader = self.compile(arena, &inputs)?;
+        Ok((shader, inputs.taken.into_inner().into_keys().collect()))
+    }
+
+    /// `version` from its saved code.
+    pub fn saved_version(
+        &self,
+        arena: &Arc<JitArenaPool>,
+        inputs: &[Input],
+        values: &[Option<u64>],
+    ) -> Option<CompiledFragmentShader> {
+        self.compile(arena, &Inputs::new(Some((inputs, values)), Purpose::Load)).ok()
+    }
+}
+
 pub fn compile_fragment_shader_in_arena(
     arena: &Arc<JitArenaPool>,
     spirv_words: &[u32],
@@ -5717,6 +5857,7 @@ pub fn compile_fragment_shader_in_arena(
             entry_point_name,
             spec_overrides,
             binding_remap,
+            None,
         )
     })
 }
@@ -6608,6 +6749,17 @@ enum SpillPolicy {
     Tracked,
 }
 
+impl MemElemKind {
+    fn bytes(self) -> u32 {
+        match self {
+            Self::U8 | Self::I8 => 1,
+            Self::U16 | Self::I16 | Self::F16 => 2,
+            Self::I32 | Self::F32 => 4,
+            Self::I64 => 8,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum MemElemKind {
     U8,
@@ -6816,6 +6968,15 @@ struct WaveLowerer<'a> {
     block_local: std::collections::HashSet<u32>,
     /// The shader writes no memory, so what it reads can't change under it.
     reads_only: bool,
+    /// The search for the shader's inputs, or their values to build in.
+    inputs: Option<&'a Inputs<'a>>,
+    /// The load being lowered is of push constants, from this offset; and whether of an address.
+    push_load: Option<(u32, bool)>,
+    /// The addresses loaded from the push constants, or halves of them: the offset, and how many
+    /// bytes. A buffer moves from draw to draw, so an address is no input.
+    pushed: HashMap<Value, (u32, u32)>,
+    /// The constants that are inputs' values.
+    from_input: HashMap<Value, usize>,
     /// `is_uniform`'s answers.
     uniform: HashMap<Value, bool>,
     /// Function variables and phis (`Variable`s) a definition of which may differ between lanes.
@@ -7089,6 +7250,10 @@ impl<'a> WaveLowerer<'a> {
             ssa_vals: HashMap::new(),
             block_local: block_local_results(spv),
             reads_only: false,
+            inputs: None,
+            push_load: None,
+            pushed: HashMap::new(),
+            from_input: HashMap::new(),
             uniform: HashMap::new(),
             mixed_vars: std::collections::HashSet::new(),
             loop_depth: 0,
@@ -10491,6 +10656,17 @@ impl<'a> WaveLowerer<'a> {
                         self.new_scoped_tracked_var(types::I32X4, saved_mask, bar_start);
                     let cond_v = self.eval_val(*cond_id)?.as_scalar()?;
                     if !self.has_barrier_coroutine && self.is_uniform(cond_v) {
+                        if let Some(cond) = self.decided(cond_v) {
+                            let block = self.fb.create_block();
+                            self.fb.ins().jump(block, &[]);
+                            let arm = if cond != 0 { *true_block } else { *false_block };
+                            self.emit_uniform_arms(
+                                &[(block, arm)], cur_label, merge_block, saved_mask, loop_ctx,
+                                switch_ctx, None,
+                            )?;
+                            cur_label = merge_block;
+                            continue;
+                        }
                         let lane = self.fb.ins().extractlane(cond_v, 0);
                         let clif_then = self.fb.create_block();
                         let clif_else = self.fb.create_block();
@@ -10583,6 +10759,28 @@ impl<'a> WaveLowerer<'a> {
                         let falls = order
                             .iter()
                             .any(|&t| self.find_switch_fallthrough(t, merge_block, &cases).is_some());
+                        let decided = if falls { None } else { self.decided(sel_comps[0]) };
+                        if let Some(value) = decided {
+                            let arm = targets
+                                .iter()
+                                .find(|&&(literal, _)| literal as u32 as u64 == value)
+                                .map_or(*default_block, |&(_, target)| target);
+                            let active_var = self.fb.declare_var(types::I32X4);
+                            self.fb.def_var(active_var, saved_mask);
+                            let block = self.fb.create_block();
+                            self.fb.ins().jump(block, &[]);
+                            let inner = SwitchCtx {
+                                merge_label: merge_block,
+                                active_var,
+                                target_masks: HashMap::new(),
+                            };
+                            self.emit_uniform_arms(
+                                &[(block, arm)], cur_label, merge_block, saved_mask, loop_ctx,
+                                switch_ctx, Some(&inner),
+                            )?;
+                            cur_label = merge_block;
+                            continue;
+                        }
                         if !falls {
                             let blocks: Vec<Block> =
                                 order.iter().map(|_| self.fb.create_block()).collect();
@@ -13449,6 +13647,213 @@ impl<'a> WaveLowerer<'a> {
         val
     }
 
+    /// An input's value as the four lanes a load of it gives, if it is to be built in. Else the input
+    /// is noted.
+    fn built_in(&mut self, input: Input, kind: MemElemKind) -> Option<Vec<Value>> {
+        let inputs = self.inputs?;
+        let Some((all, values)) = inputs.known else {
+            let mut found = inputs.found.borrow_mut();
+            if !found.contains(&input) {
+                found.push(input);
+            }
+            return None;
+        };
+        let i = all.iter().position(|&x| x == input)?;
+        let bits = values[i]?;
+        inputs.taken.borrow_mut().entry(i).or_default();
+        let lanes = match kind {
+            MemElemKind::I64 => vec![self.fb.ins().iconst(types::I64, bits as i64); 4],
+            MemElemKind::F32 => vec![self.splat_f32(f32::from_bits(bits as u32))],
+            MemElemKind::F16 => vec![self.splat_f32(crate::texture::f16_to_f32_bits(bits as u16))],
+            MemElemKind::I8 => vec![self.splat_i32(bits as i8 as i32)],
+            MemElemKind::I16 => vec![self.splat_i32(bits as i16 as i32)],
+            MemElemKind::U8 | MemElemKind::U16 | MemElemKind::I32 => {
+                vec![self.splat_i32(bits as u32 as i32)]
+            }
+        };
+        self.from_input.extend(lanes.iter().map(|&v| (v, i)));
+        Some(lanes)
+    }
+
+    /// The value of a uniform vector's lanes where built-in values alone decide it.
+    fn decided(&self, v: Value) -> Option<u64> {
+        let inputs = self.inputs?;
+        inputs.known?;
+        let (value, None) = self.evaluate(v, 0, [0; 8], 0)? else { return None };
+        self.note_deciding(v);
+        Some(value)
+    }
+
+    /// The inputs `v` is computed from decide the way through the shader.
+    fn note_deciding(&self, v: Value) {
+        let Some(inputs) = self.inputs else { return };
+        let mut taken = inputs.taken.borrow_mut();
+        let (mut todo, mut seen) = (vec![v], std::collections::HashSet::new());
+        while let Some(v) = todo.pop() {
+            let dfg = &self.fb.func.dfg;
+            let v = dfg.resolve_aliases(v);
+            if let Some(&i) = self.from_input.get(&v) {
+                taken.insert(i, true);
+            } else if let (true, ValueDef::Result(inst, _)) = (seen.insert(v), dfg.value_def(v)) {
+                todo.extend(dfg.inst_args(inst));
+            }
+        }
+    }
+
+    /// Where an address points that is a push constant's plus a constant: its offset in the push
+    /// constants, and that constant. Found by computing the address for two made-up values of the
+    /// push constant: only a sum moves with both alike.
+    fn pushed_address(&self, address: Value) -> Option<(u32, u64)> {
+        self.inputs?;
+        // (the second carries from its low half with nearly any constant)
+        let tries = [0x0000_1234_0000_0000u64, 0x0000_4321_FFFF_FFF0];
+        let [a, b] = tries.map(|p| {
+            let (value, from) = self.evaluate(address, 0, p.to_le_bytes(), 0)?;
+            Some((from?, value.wrapping_sub(p)))
+        });
+        let found = a.filter(|_| a == b)?;
+        self.note_deciding(address);
+        Some(found)
+    }
+
+    /// The value of a lane of `v` (of a scalar: lane 0) if constants decide it, with `pointer` for
+    /// every 64-bit push constant; and that push constant's offset, if one went into it.
+    fn evaluate(&self, v: Value, lane: u8, pointer: [u8; 8], depth: u32) -> Option<(u64, Option<u32>)> {
+        const MAX_DEPTH: u32 = 64;
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let dfg = &self.fb.func.dfg;
+        let v = dfg.resolve_aliases(v);
+        if let Some(&(offset, len)) = self.pushed.get(&v) {
+            // Half of an address, or a whole one.
+            let (at, half) = (offset & !7, (offset & 7) as usize);
+            let mut b = [0u8; 8];
+            let n = (len as usize).min(8 - half);
+            b[..n].copy_from_slice(&pointer[half..half + n]);
+            return Some((u64::from_le_bytes(b), Some(at)));
+        }
+        let bits = dfg.value_type(v).lane_type().bits();
+        let ValueDef::Result(inst, 0) = dfg.value_def(v) else { return None };
+        let args = dfg.inst_args(inst);
+        let width = |i: usize| dfg.value_type(args[i]).lane_type().bits();
+        let get = |i: usize| {
+            let lane = if dfg.value_type(args[i]).is_vector() { lane } else { 0 };
+            self.evaluate(args[i], lane, pointer, depth + 1)
+        };
+        // Two push constants in one value: neither's.
+        let join = |a: Option<u32>, b: Option<u32>| match (a, b) {
+            (Some(a), Some(b)) if a != b => None,
+            _ => Some(a.or(b)),
+        };
+        let two = |f: &dyn Fn(u64, u64) -> u64| {
+            let ((a, from_a), (b, from_b)) = (get(0)?, get(1)?);
+            Some((f(a, b), join(from_a, from_b)?))
+        };
+        let signed = |x: u64, bits: u32| ((x << (64 - bits)) as i64) >> (64 - bits);
+        let truth = |t: bool| match t {
+            false => 0,
+            true if dfg.value_type(v).is_vector() => u64::MAX,
+            true => 1,
+        };
+        let shift = |n: u64| (n & (bits as u64 - 1)) as u32;
+        let data = dfg.insts[inst];
+        let (value, from) = match data {
+            InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => (imm.bits() as u64, None),
+            InstructionData::UnaryIeee32 { imm, .. } => (imm.bits() as u64, None),
+            InstructionData::UnaryConst { opcode: Opcode::Vconst, constant_handle } => {
+                let n = (bits / 8) as usize;
+                let bytes = dfg.constants.get(constant_handle).as_slice();
+                let lane = bytes.chunks_exact(n).nth(lane as usize)?;
+                (lane.iter().rev().fold(0, |a, &b| a << 8 | b as u64), None)
+            }
+            InstructionData::BinaryImm8 { opcode: Opcode::Extractlane, arg, imm } => {
+                self.evaluate(arg, imm, pointer, depth + 1)?
+            }
+            InstructionData::TernaryImm8 { opcode: Opcode::Insertlane, args, imm } => {
+                let (v, lane) = if imm == lane { (args[1], 0) } else { (args[0], lane) };
+                self.evaluate(v, lane, pointer, depth + 1)?
+            }
+            InstructionData::IntCompare { cond, .. } => {
+                let w = width(0);
+                two(&|a, b| {
+                    let (sa, sb) = (signed(a, w), signed(b, w));
+                    truth(match cond {
+                        IntCC::Equal => a == b,
+                        IntCC::NotEqual => a != b,
+                        IntCC::UnsignedLessThan => a < b,
+                        IntCC::UnsignedLessThanOrEqual => a <= b,
+                        IntCC::UnsignedGreaterThan => a > b,
+                        IntCC::UnsignedGreaterThanOrEqual => a >= b,
+                        IntCC::SignedLessThan => sa < sb,
+                        IntCC::SignedLessThanOrEqual => sa <= sb,
+                        IntCC::SignedGreaterThan => sa > sb,
+                        IntCC::SignedGreaterThanOrEqual => sa >= sb,
+                    })
+                })?
+            }
+            InstructionData::FloatCompare { cond, .. } if width(0) == 32 => {
+                let ((a, from_a), (b, from_b)) = (get(0)?, get(1)?);
+                let (a, b) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                let t = match cond {
+                    FloatCC::Equal => a == b,
+                    FloatCC::NotEqual => a != b,
+                    FloatCC::LessThan => a < b,
+                    FloatCC::LessThanOrEqual => a <= b,
+                    FloatCC::GreaterThan => a > b,
+                    FloatCC::GreaterThanOrEqual => a >= b,
+                    _ => return None,
+                };
+                (truth(t), join(from_a, from_b)?)
+            }
+            _ => match data.opcode() {
+                Opcode::Splat | Opcode::Uextend | Opcode::Ireduce => get(0)?,
+                Opcode::Sextend => {
+                    let (a, from) = get(0)?;
+                    (signed(a, width(0)) as u64, from)
+                }
+                Opcode::Bitcast if width(0) == bits => get(0)?,
+                Opcode::Bnot => {
+                    let (a, from) = get(0)?;
+                    (!a, from)
+                }
+                Opcode::Iadd => two(&|a, b| a.wrapping_add(b))?,
+                Opcode::Isub => two(&|a, b| a.wrapping_sub(b))?,
+                Opcode::Imul => two(&|a, b| a.wrapping_mul(b))?,
+                // A constant 0 decides it, whatever the other is.
+                Opcode::Band => match (get(0), get(1)) {
+                    (Some((0, None)), _) | (_, Some((0, None))) => (0, None),
+                    (Some((a, from_a)), Some((b, from_b))) => (a & b, join(from_a, from_b)?),
+                    _ => return None,
+                },
+                Opcode::Bor => two(&|a, b| a | b)?,
+                Opcode::Bxor => two(&|a, b| a ^ b)?,
+                Opcode::Ishl => two(&|a, b| a << shift(b))?,
+                Opcode::Ushr => two(&|a, b| a >> shift(b))?,
+                Opcode::Sshr => two(&|a, b| (signed(a, bits) >> shift(b)) as u64)?,
+                Opcode::Select | Opcode::Bitselect => match get(0) {
+                    Some((c, None)) if data.opcode() == Opcode::Bitselect => {
+                        let ((a, from_a), (b, from_b)) = (get(1)?, get(2)?);
+                        (a & c | b & !c, join(from_a, from_b)?)
+                    }
+                    Some((c, None)) => get(if c != 0 { 1 } else { 2 })?,
+                    // The search doesn't know the condition (is this buffer bound?): of a constant
+                    // and an address, the address. With the values known it is looked up again, and
+                    // has to be there.
+                    _ if self.inputs.is_some_and(|i| i.known.is_none()) => {
+                        match (get(1)?, get(2)?) {
+                            (a @ (_, Some(_)), (_, None)) | ((_, None), a @ (_, Some(_))) => a,
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            },
+        };
+        Some((if bits >= 64 { value } else { value & ((1 << bits) - 1) }, from))
+    }
+
     /// Whether a vector's four lanes are sure to hold one value: a splat, or lane-wise operations on
     /// such vectors only.
     fn is_uniform(&mut self, v: Value) -> bool {
@@ -13874,6 +14279,14 @@ impl<'a> WaveLowerer<'a> {
         // One address for the four lanes (uniforms, argument buffers): one load.
         let shared = addrs[1..].iter().all(|&a| self.same_scalar(addrs[0], a, 0));
         if shared {
+            if let Some((pointer, delta)) = self.pushed_address(addrs[0]) {
+                let delta = delta.wrapping_add(byte_delta as u64);
+                let input = Input::Memory { pointer, delta, len: kind.bytes() };
+                if let Some(v) = self.built_in(input, kind) {
+                    out.extend(v);
+                    return;
+                }
+            }
             let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, addrs[0], 0);
             let (ok, flags) = self.shared_load_guard(mask, non_null);
             let addr = if byte_delta == 0 {
@@ -15255,14 +15668,17 @@ impl<'a> WaveLowerer<'a> {
             } => {
                 let size_u64 = self.fb.ins().uextend(types::I64, self.push_const_size);
                 if let Some(base_off) = const_offset {
-                    if let Some(val) = self.try_emit_uniform_ro_load(
+                    self.push_load = self.inputs.map(|_| (base_off, self.may_be_address(res_ty)));
+                    let val = self.try_emit_uniform_ro_load(
                         self.push_const_ptr,
                         size_u64,
                         base_off,
                         res_ty,
                         matrix_stride,
                         row_major,
-                    ) {
+                    );
+                    self.push_load = None;
+                    if let Some(val) = val {
                         return Ok(val);
                     }
                 }
@@ -15496,6 +15912,38 @@ impl<'a> WaveLowerer<'a> {
     }
 
     fn emit_uniform_ro_load_elem(
+        &mut self,
+        safe_ptr: Value,
+        delta: u32,
+        kind: MemElemKind,
+        out: &mut Vec<Value>,
+    ) {
+        let len = kind.bytes();
+        if let Some((at, false)) = self.push_load {
+            if let Some(v) = self.built_in(Input::Push { offset: at + delta, len }, kind) {
+                out.extend(v);
+                return;
+            }
+        }
+        let first = out.len();
+        self.emit_uniform_ro_load_at(safe_ptr, delta, kind, out);
+        if let Some((at, true)) = self.push_load {
+            self.pushed.extend(out[first..].iter().map(|&v| (v, (at + delta, len))));
+        }
+    }
+
+    /// Whether a value of this type is an address: 64 bits, or two times 32.
+    fn may_be_address(&self, ty_id: u32) -> bool {
+        match self.spv.types.get(&ty_id) {
+            Some(SpirvType::Vector { elem_ty, count: 2 }) => {
+                matches!(self.spv.types.get(elem_ty), Some(SpirvType::Int { width: 32, .. }))
+            }
+            Some(SpirvType::Int { width: 64, .. } | SpirvType::Pointer { .. }) => true,
+            _ => false,
+        }
+    }
+
+    fn emit_uniform_ro_load_at(
         &mut self,
         safe_ptr: Value,
         delta: u32,
@@ -25653,6 +26101,117 @@ mod tests {
             let want: Vec<i32> = (0..64).map(|i| scalar(i, pc[0], pc[1], pc[2])).collect();
             assert_eq!(c, want, "push constants {pc:?}");
         }
+    }
+
+    /// A fragment shader with settings built in (`FragmentSource`) draws what the shader does, for every
+    /// draw that has the values it was compiled for, whatever the others are.
+    #[test]
+    fn versions_draw_what_the_shader_does() {
+        let source = FragmentSource {
+            words: compile_glsl(
+                "frag",
+                r#"
+                #version 450
+                #extension GL_EXT_buffer_reference : require
+                #extension GL_EXT_buffer_reference_uvec2 : require
+                layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Settings {
+                    uint mode; float weight; float size; uint flags;
+                };
+                layout(push_constant) uniform PC { uvec2 at; uint unbound; float scale; } pc;
+                layout(location = 0) out vec4 color;
+                void main() {
+                    uvec2 at = mix(pc.at, uvec2(0), bvec2(pc.unbound != 0));
+                    uint carry;
+                    uint low = uaddCarry(at.x, 16u, carry);
+                    Settings s = Settings(uvec2(low, at.y + carry));
+                    float x = gl_FragCoord.x * 0.25, y = gl_FragCoord.y;
+                    vec4 r = vec4(x, y, 0.0, 1.0);
+                    if (s.mode == 2u) r = r.yxzw * s.size; else if (s.mode == 1u) r.z = x * s.weight;
+                    switch (s.flags & 3u) {
+                        case 0: break;
+                        case 1: r += 1.0; break;
+                        default: r.w = sin(x * s.size);
+                    }
+                    if (s.size > 1.0) r.x -= y;
+                    r.xy = mix(r.xy, r.yx, s.weight);
+                    color = r * pc.scale;
+                }
+                "#,
+            ),
+            entry_point: "main".into(),
+            spec_overrides: HashMap::new(),
+            binding_remap: Vec::new(),
+        };
+        let arena = JitArenaPool::new();
+        let shader = compile_fragment_shader(&source.words, "main").unwrap();
+        let inputs = source.inputs(&arena).unwrap();
+        let memory = |delta| Input::Memory { pointer: 0, delta, len: 4 };
+        let push = |offset| Input::Push { offset, len: 4 };
+        let all = [push(8), memory(16), memory(20), memory(24), memory(28), push(12)];
+        assert!(inputs.len() == all.len() && all.iter().all(|i| inputs.contains(i)), "{inputs:?}");
+
+        // (as f32 or u32 bits, by their place in `all`)
+        let draw = |shader: &CompiledFragmentShader, v: [u32; 6]| -> Vec<u32> {
+            // The low half of the address near its end: adding to it carries.
+            let block = [0, 0, 0, 0, v[1], v[2], v[3], v[4]];
+            let at = block.as_ptr() as u64;
+            let pc = [at as u32, (at >> 32) as u32, v[0], v[5]];
+            // SAFETY: zero is a valid value of every field.
+            let tri: vrooom_rast::TriangleSetup = unsafe { core::mem::zeroed() };
+            let (mut color, mut depth) = (vec![[0f32; 4]; 9 * 64], vec![[0f32; 4]; 64]);
+            let desc = DescriptorTable::default();
+            let mut ctx = FragmentWaveContext {
+                exec_mask: u64::MAX,
+                live_mask: u64::MAX,
+                tri: &tri,
+                out_color: color.as_mut_ptr() as *mut f32,
+                out_depth: depth.as_mut_ptr() as *mut f32,
+                descriptors: &desc,
+                push_constants: pc.as_ptr() as *const u8,
+                push_constants_size: 16,
+                ..Default::default()
+            };
+            unsafe { (shader.entry_fn)(&mut ctx) };
+            color[..64].iter().flatten().map(|c| c.to_bits()).collect()
+        };
+        let mut draws = Vec::new();
+        for mode in 0..4 {
+            for flags in 0..5 {
+                for (weight, size) in [(0.0f32, 1.0f32), (1.0, 0.5), (0.3, 2.0)] {
+                    draws.push([0, mode, weight.to_bits(), size.to_bits(), flags, 1.5f32.to_bits()]);
+                }
+            }
+        }
+        for &known in &draws {
+            let of = |v: &[u32; 6]| -> Vec<Option<u64>> {
+                let at = |i| v[all.iter().position(|a| a == i).unwrap()] as u64;
+                inputs.iter().map(|i| Some(at(i))).collect()
+            };
+            // Only what decides a branch is built in, as the driver does.
+            let mut values = of(&known);
+            let used = source.used_inputs(&arena, &inputs, &values).unwrap();
+            let decides: Vec<usize> = used.iter().filter(|u| u.1).map(|u| u.0).collect();
+            // Is it bound, the mode, the flags and the size: the weight and the scale decide nothing.
+            assert_eq!(decides.len(), 4, "{used:?}");
+            for (i, v) in values.iter_mut().enumerate() {
+                *v = v.filter(|_| decides.contains(&i));
+            }
+            let (version, used) = source.version(&arena, &inputs, &values).unwrap();
+            assert!(used.iter().all(|i| decides.contains(i)));
+            let saved = source.saved_version(&arena, &inputs, &values).unwrap();
+            let mut others = 0;
+            for other in &draws {
+                let has = of(other);
+                if used.iter().all(|&i| has[i] == values[i]) {
+                    let want = draw(&shader, *other);
+                    assert_eq!(draw(&version, *other), want, "{known:x?} for {other:x?}");
+                    assert_eq!(draw(&saved, *other), want, "saved {known:x?} for {other:x?}");
+                    others += 1;
+                }
+            }
+            assert!(others >= 1);
+        }
+        assert!(source.saved_version(&arena, &inputs, &vec![None; inputs.len()]).is_none());
     }
 
     /// `NMin`, `NMax` and `NClamp` over every pair of special values, with a constant on either side

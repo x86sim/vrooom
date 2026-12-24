@@ -18,6 +18,7 @@
 //! The bytes are trusted no further than the application that hands them back: a checksum rejects
 //! damage, and `code_id` rejects code of another build, CPU or option.
 
+use crate::compiler::Input;
 use crate::jit_arena::{cached_native_isa, Sha256};
 use cranelift_codegen::binemit::Reloc;
 use cranelift_module::{ModuleReloc, ModuleRelocTarget};
@@ -95,6 +96,16 @@ impl<T: Blob> Blob for Vec<T> {
         let n = usize::get(r)?;
         // Every element takes a byte at least, so a wrong length ends here, not in an allocation.
         (n <= r.0.len()).then(|| (0..n).map(|_| T::get(r)).collect())?
+    }
+}
+
+impl<T: Blob> Blob for Option<T> {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.is_some().put(out);
+        self.iter().for_each(|v| v.put(out));
+    }
+    fn get(r: &mut Reader) -> Option<Self> {
+        Some(if bool::get(r)? { Some(T::get(r)?) } else { None })
     }
 }
 
@@ -208,6 +219,58 @@ fn code_id() -> Option<[u8; 32]> {
     })
 }
 
+/// The versions of a shader with settings built in (vrooom-icd's `fs_versions`), as saved beside code.
+pub struct Saved {
+    pub inputs: Vec<Input>,
+    pub versions: Vec<SavedVersion>,
+}
+blob_struct!(Saved { inputs, versions });
+
+pub struct SavedVersion {
+    /// Its code's key.
+    pub code: [u8; 32],
+    /// By input, the values it was compiled for.
+    pub values: Vec<Option<u64>>,
+    /// The inputs whose values a draw has to have.
+    pub expects: Vec<usize>,
+}
+blob_struct!(SavedVersion { code, values, expects });
+
+impl Blob for Input {
+    fn put(&self, out: &mut Vec<u8>) {
+        let (pointer, delta, len) = match *self {
+            Self::Push { offset, len } => (None, offset as u64, len),
+            Self::Memory { pointer, delta, len } => (Some(pointer), delta, len),
+        };
+        pointer.put(out);
+        delta.put(out);
+        len.put(out);
+    }
+    fn get(r: &mut Reader) -> Option<Self> {
+        let (pointer, delta, len) = (Option::<u32>::get(r)?, u64::get(r)?, u32::get(r)?);
+        if !matches!(len, 1 | 2 | 4 | 8) {
+            return None;
+        }
+        Some(match pointer {
+            None => Self::Push { offset: delta.try_into().ok()?, len },
+            Some(pointer) => Self::Memory { pointer, delta, len },
+        })
+    }
+}
+
+impl Saved {
+    pub fn pack(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.put(&mut out);
+        out
+    }
+
+    pub fn unpack(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        Self::get(&mut r).filter(|_| r.0.is_empty())
+    }
+}
+
 /// A shader's content hash (`hash_shader_content`) and its saved code.
 pub type SavedShader = ([u8; 32], Arc<[u8]>);
 
@@ -261,4 +324,27 @@ fn checksum(bytes: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(bytes);
     h.finalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_versions_read_back() {
+        let inputs = vec![
+            Input::Push { offset: 8, len: 4 },
+            Input::Memory { pointer: 16, delta: 1 << 31, len: 2 },
+        ];
+        let version =
+            SavedVersion { code: [7; 32], values: vec![Some(1), None], expects: vec![0] };
+        let bytes = Saved { inputs: inputs.clone(), versions: vec![version] }.pack();
+        let back = Saved::unpack(&bytes).unwrap();
+        assert_eq!(back.inputs, inputs);
+        assert_eq!(back.versions[0].values, [Some(1), None]);
+        assert_eq!((back.versions[0].code, &back.versions[0].expects[..]), ([7; 32], &[0][..]));
+        for n in 0..bytes.len() {
+            assert!(Saved::unpack(&bytes[..n]).is_none());
+        }
+    }
 }

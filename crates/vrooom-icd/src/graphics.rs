@@ -4462,6 +4462,8 @@ pub struct GraphicsPipelineState {
     pub vs: Arc<CompiledVertexShader>,
     pub gs: Option<Arc<CompiledGeometryShader>>,
     pub fs: Option<Arc<CompiledFragmentShader>>,
+    /// `fs` with settings built in, for the draws that have them.
+    pub fs_versions: Option<Arc<crate::fs_versions::FsVersions>>,
     pub vertex_bindings: [Option<VertexBindingDesc>; 16],
     pub vertex_attrs: [Option<VertexAttrDesc>; 16],
     pub vertex_attr_count: usize,
@@ -4631,6 +4633,9 @@ impl ConstantRun {
 
 pub struct GraphicsDrawState {
     pub pipeline: Option<Arc<GraphicsPipelineState>>,
+    /// The version of the pipeline's fragment shader for this draw's settings: its code runs, and
+    /// its sampler sites are the descriptors'. What it writes is a part of what the shader does.
+    pub fs_version: Option<Arc<CompiledFragmentShader>>,
     pub descriptors: DescriptorTable,
     pub push_constants: [u8; MAX_PUSH_CONSTANT_BYTES],
     pub push_constants_size: u32,
@@ -4702,6 +4707,7 @@ impl Default for GraphicsDrawState {
     fn default() -> Self {
         Self {
             pipeline: None,
+            fs_version: None,
             descriptors: DescriptorTable::default(),
             push_constants: [0u8; MAX_PUSH_CONSTANT_BYTES],
             push_constants_size: 0,
@@ -9262,6 +9268,7 @@ fn expand_to_quad_exec(live: u64) -> u64 {
                     centroid_dy: core::ptr::null(),
                     view_index: state.view_index,
                 };
+                let fs = state.fs_version.as_ref().unwrap_or(fs);
                 let entry = if let Some(fast_fn) = fs.fast_affine_nodepth_fn {
                     if state.wave_width == 64
                         && quad_base == 0
@@ -10102,7 +10109,7 @@ fn expand_to_quad_exec(live: u64) -> u64 {
                     view_index: state.view_index,
                 };
                 unsafe {
-                    (fs.entry_fn)(&mut ctx);
+                    (state.fs_version.as_ref().unwrap_or(fs).entry_fn)(&mut ctx);
                 }
                 if let Some(t0) = t_fs {
                     crate::stats::STATS
@@ -10587,6 +10594,7 @@ fn expand_to_quad_exec(live: u64) -> u64 {
                     centroid_dy: c_dy_ptr,
                     view_index: state.view_index,
                 };
+                let fs = state.fs_version.as_ref().unwrap_or(fs);
                 let entry = if let Some(fast_fn) = fs.fast_affine_nodepth_fn {
                     if state.wave_width == 64
                         && quad_base == 0

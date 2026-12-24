@@ -32,6 +32,8 @@ pub mod shared_cache;
 pub mod texture;
 pub mod ycbcr;
 
+pub use code_cache::{Saved, SavedVersion};
+pub use compiler::{FragmentSource, Input};
 pub use compiler::{
     compile_compute_shader, compile_compute_shader_in_arena, compile_compute_shader_with_spec,
     compile_compute_shader_with_spec_and_remap, compile_fragment_shader,
