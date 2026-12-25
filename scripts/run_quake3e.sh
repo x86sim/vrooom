@@ -43,6 +43,10 @@
 #   --swiftshader-icd <path>        Override SwiftShader ICD manifest path
 #   --stats                         Enable VROOOM_STATS=1 (VROOOM only)
 #   --profile                       Enable VROOOM_PROFILE=1 (VROOOM only)
+#   --perfetto <path>               Record Perfetto .pftrace to <path> (auto-builds --features perfetto)
+#   --perfetto-level <frame|tile|all>
+#                                   Perfetto trace detail level (default: tile)
+#   --perfetto-max-mb <N>           Cap Perfetto trace file size in MiB (default: 256)
 #   -h, --help                      Show this help message
 #
 # Examples:
@@ -77,10 +81,13 @@ LAVAPIPE_ICD="${LAVAPIPE_ICD:-$(default_lavapipe_icd "$ROOT")}"
 SWIFTSHADER_ICD="${SWIFTSHADER_ICD:-$(default_swiftshader_icd "$ROOT")}"
 STATS=0
 PROFILE=0
+PERFETTO_FILE=""
+PERFETTO_LEVEL=""
+PERFETTO_MAX_MB=""
 EXTRA_ARGS=()
 
 usage() {
-    sed -n '17,48p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,52p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -125,6 +132,12 @@ while [[ $# -gt 0 ]]; do
         --swiftshader-icd=*) SWIFTSHADER_ICD="${1#*=}"; shift ;;
         --stats)        STATS=1; shift ;;
         --profile)      PROFILE=1; shift ;;
+        --perfetto)     PERFETTO_FILE="$2"; shift 2 ;;
+        --perfetto=*)   PERFETTO_FILE="${1#*=}"; shift ;;
+        --perfetto-level)   PERFETTO_LEVEL="$2"; shift 2 ;;
+        --perfetto-level=*) PERFETTO_LEVEL="${1#*=}"; shift ;;
+        --perfetto-max-mb)   PERFETTO_MAX_MB="$2"; shift 2 ;;
+        --perfetto-max-mb=*) PERFETTO_MAX_MB="${1#*=}"; shift ;;
         -h|--help)      usage; exit 0 ;;
         --)             shift; EXTRA_ARGS+=("$@"); break ;;
         *)              die "Unknown argument: $1 (see --help)" ;;
@@ -168,16 +181,22 @@ ensure_vrooom_icd() {
         [[ -f "$VROOOM_ICD" ]] || die "VROOOM ICD manifest not found: $VROOOM_ICD"
         return 0
     fi
+    local feat_args=()
+    [[ -n "$PERFETTO_FILE" ]] && feat_args+=(--features perfetto)
     if [[ "$DEBUG_ICD" -eq 1 ]]; then
         VROOOM_ICD="$ROOT/vrooom_icd.json"
         local lib="$ROOT/target/debug/libvulkan_vrooom.so"
-        [[ -f "$lib" ]] || cargo build --manifest-path "$ROOT/Cargo.toml" -p vrooom-icd
+        if [[ ! -f "$lib" || -n "$PERFETTO_FILE" ]]; then
+            cargo build --manifest-path "$ROOT/Cargo.toml" -p vrooom-icd "${feat_args[@]}"
+        fi
         sed -e "s|@LIBRARY_PATH@|$lib|g" -e "s|@API_VERSION@|1.4.369|g" \
             "$ROOT/vrooom_icd.json.in" > "$VROOOM_ICD"
     else
         VROOOM_ICD="$ROOT/vrooom_icd_release.json"
         local lib="$ROOT/target/release/libvulkan_vrooom.so"
-        [[ -f "$lib" ]] || cargo build --manifest-path "$ROOT/Cargo.toml" --release -p vrooom-icd
+        if [[ ! -f "$lib" || -n "$PERFETTO_FILE" ]]; then
+            cargo build --manifest-path "$ROOT/Cargo.toml" --release -p vrooom-icd "${feat_args[@]}"
+        fi
         sed -e "s|@LIBRARY_PATH@|$lib|g" -e "s|@API_VERSION@|1.4.369|g" \
             "$ROOT/vrooom_icd.json.in" > "$VROOOM_ICD"
     fi
@@ -292,6 +311,9 @@ run_one() {
         [[ -n "$WAVE_WIDTH" ]] && env_args+=("VROOOM_WAVE_WIDTH=$WAVE_WIDTH")
         [[ "$STATS" -eq 1 ]] && env_args+=("VROOOM_STATS=1")
         [[ "$PROFILE" -eq 1 ]] && env_args+=("VROOOM_PROFILE=1")
+        [[ -n "$PERFETTO_FILE" ]] && env_args+=("VROOOM_TRACE_FILE=$PERFETTO_FILE")
+        [[ -n "$PERFETTO_LEVEL" ]] && env_args+=("VROOOM_TRACE_LEVEL=$PERFETTO_LEVEL")
+        [[ -n "$PERFETTO_MAX_MB" ]] && env_args+=("VROOOM_TRACE_MAX_MB=$PERFETTO_MAX_MB")
     elif [[ "$drv" == "swiftshader" ]]; then
         env_args+=("VK_ICD_FILENAMES=$SWIFTSHADER_ICD" "VK_DRIVER_FILES=$SWIFTSHADER_ICD")
     else

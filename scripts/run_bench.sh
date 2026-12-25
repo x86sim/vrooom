@@ -24,7 +24,6 @@
 #                                   Driver(s) to benchmark (default: both)
 #   --wave-width 4|16|64            Set VROOOM_WAVE_WIDTH (VROOOM only)
 #   --threads <N>                   Set VROOOM_THREADS, LP_NUM_THREADS, SwiftShader ThreadCount
-#   --rast-threads <N>              Set VROOOM_RAST_THREADS (VROOOM only)
 #   --filter <pat>                  Run only benchmarks matching substring <pat>
 #   --iters <N>                     Timed iterations per benchmark (default: 5)
 #   --warmup <N>                    Warmup iterations per benchmark (default: 1)
@@ -43,7 +42,6 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DRIVER="both"
 WAVE_WIDTH=""
 THREADS=""
-RAST_THREADS=""
 FILTER=""
 ITERS=5
 WARMUP=1
@@ -88,11 +86,6 @@ while [[ $# -gt 0 ]]; do
             THREADS="$2"; shift 2 ;;
         --threads=*)
             THREADS="${1#*=}"; shift ;;
-        --rast-threads)
-            [[ $# -ge 2 ]] || die "--rast-threads requires an argument"
-            RAST_THREADS="$2"; shift 2 ;;
-        --rast-threads=*)
-            RAST_THREADS="${1#*=}"; shift ;;
         --filter)
             [[ $# -ge 2 ]] || die "--filter requires an argument"
             FILTER="$2"; shift 2 ;;
@@ -154,7 +147,6 @@ if [[ -n "$WAVE_WIDTH" ]]; then
 fi
 
 [[ -n "$THREADS" ]] && require_pos_int "--threads" "$THREADS"
-[[ -n "$RAST_THREADS" ]] && require_pos_int "--rast-threads" "$RAST_THREADS"
 require_pos_int "--iters" "$ITERS"
 [[ "$WARMUP" =~ ^[0-9]+$ ]] || die "--warmup requires a non-negative integer (got '$WARMUP')"
 require_pos_int "--size" "$SIZE"
@@ -218,7 +210,6 @@ run_for_driver() {
         icd="$VROOOM_ICD"
         [[ -n "$WAVE_WIDTH" ]] && env_args+=("VROOOM_WAVE_WIDTH=$WAVE_WIDTH")
         [[ -n "$THREADS" ]] && env_args+=("VROOOM_THREADS=$THREADS")
-        [[ -n "$RAST_THREADS" ]] && env_args+=("VROOOM_RAST_THREADS=$RAST_THREADS")
     elif [[ "$drv" == "swiftshader" ]]; then
         icd="$SWIFTSHADER_ICD"
     else
@@ -260,7 +251,7 @@ if [[ "$DRIVER" == "all" ]]; then
     SW_JSON="$WORKDIR/swiftshader.json"
 fi
 
-echo "[run_bench] Running VROOOM      (ICD: $VROOOM_ICD${WAVE_WIDTH:+, wave=$WAVE_WIDTH}${THREADS:+, threads=$THREADS}${RAST_THREADS:+, rast=$RAST_THREADS}) ..." >&2
+echo "[run_bench] Running VROOOM      (ICD: $VROOOM_ICD${WAVE_WIDTH:+, wave=$WAVE_WIDTH}${THREADS:+, threads=$THREADS}) ..." >&2
 run_for_driver vrooom --json > "$WORKDIR/vrooom.json"
 
 if [[ "$JSON_MODE" -eq 1 ]]; then
@@ -275,13 +266,13 @@ PYEOF
 fi
 
 if [[ -n "$SW_JSON" ]]; then
-    python3 - "$WORKDIR/lavapipe.json" "$SW_JSON" "$WORKDIR/vrooom.json" "$WAVE_WIDTH" "$THREADS" "$RAST_THREADS" <<'PYEOF'
+    python3 - "$WORKDIR/lavapipe.json" "$SW_JSON" "$WORKDIR/vrooom.json" "$WAVE_WIDTH" "$THREADS" <<'PYEOF'
 import json, math, sys
 
 lvp = json.load(open(sys.argv[1]))
 sws = json.load(open(sys.argv[2]))
 vrm = json.load(open(sys.argv[3]))
-wave_width, threads, rast_threads = sys.argv[4:7]
+wave_width, threads = sys.argv[4:6]
 
 lvp_map = {b["name"]: b for b in lvp["benchmarks"]}
 sws_map = {b["name"]: b for b in sws["benchmarks"]}
@@ -293,8 +284,6 @@ if wave_width:
     cfg_parts.append(f"VROOOM_WAVE_WIDTH={wave_width}")
 if threads:
     cfg_parts.append(f"threads={threads}")
-if rast_threads:
-    cfg_parts.append(f"VROOOM_RAST_THREADS={rast_threads}")
 
 print("=" * 114)
 print("VROOOM vs. Lavapipe vs. SwiftShader Microbenchmark Comparison")
@@ -359,12 +348,12 @@ PYEOF
     exit 0
 fi
 
-python3 - "$WORKDIR/lavapipe.json" "$WORKDIR/vrooom.json" "$WAVE_WIDTH" "$THREADS" "$RAST_THREADS" <<'PYEOF'
+python3 - "$WORKDIR/lavapipe.json" "$WORKDIR/vrooom.json" "$WAVE_WIDTH" "$THREADS" <<'PYEOF'
 import json, math, sys
 
 lvp = json.load(open(sys.argv[1]))
 vrm = json.load(open(sys.argv[2]))
-wave_width, threads, rast_threads = sys.argv[3:6]
+wave_width, threads = sys.argv[3:5]
 
 lvp_map = {b["name"]: b for b in lvp["benchmarks"]}
 vrm_map = {b["name"]: b for b in vrm["benchmarks"]}
@@ -375,8 +364,6 @@ if wave_width:
     cfg_parts.append(f"VROOOM_WAVE_WIDTH={wave_width}")
 if threads:
     cfg_parts.append(f"threads={threads}")
-if rast_threads:
-    cfg_parts.append(f"VROOOM_RAST_THREADS={rast_threads}")
 
 print("=" * 124)
 print("VROOOM vs. Lavapipe Microbenchmark Comparison")

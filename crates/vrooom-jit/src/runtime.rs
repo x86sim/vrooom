@@ -16,17 +16,15 @@
 
 use vrooom_rast::{TriangleSetup, MAX_VARYING_SCALARS, Z_ORDER_QUAD_OFFSETS};
 pub use vrooom_sched::WaveWidth;
-
-pub const MAX_DESCRIPTOR_SETS: usize = 8;
-pub const MAX_BINDINGS_PER_SET: usize = 16;
-pub const MAX_PUSH_CONSTANT_BYTES: usize = 256;
-pub const MAX_WAVE_LANES: usize = 64;
-pub const MAX_MIP_LEVELS: usize = 16;
-pub const MAX_SAMPLE_SITES: usize = 32;
-
-/// Sentinel `DescriptorImageBinding.view_type` for `VkBufferView` texel buffers
-/// (`VkImageViewType` uses 0..=6).
-pub const VIEW_TYPE_BUFFER: u32 = 7;
+pub use vrooom_tex::abi::{
+    DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt,
+    DescriptorTable, TexWaveRequest, TexelReadFn, TexelWriteFn, WaveSampleFn,
+    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC,
+    IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422,
+    MAX_BINDINGS_PER_SET,
+    MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS, MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES, MAX_WAVE_LANES,
+    VIEW_TYPE_BUFFER,
+};
 
 /// Flattened 32-byte Z-order quad offset LUT `[ox0, oy0, ox1, oy1, ...]` for FS JIT.
 pub static Z_QUAD_XY_LUT: [u8; 32] = {
@@ -59,289 +57,6 @@ pub static Z_QUAD_F32_LUT: AlignedZQuadF32Lut = {
 /// `FragmentWaveContext::flags` bit 0: caller will not read `out_depth`, so the FS
 /// may skip per-quad `frag_z` interpolation and `out_depth` stores when unused.
 pub const FS_FLAG_SKIP_DEPTH: u32 = 1 << 0;
-
-/// Resolved storage/uniform buffer binding inside a `DescriptorTable`.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default)]
-pub struct DescriptorBufferBinding {
-    pub ptr: *mut u8,
-    pub size: u64,
-}
-
-unsafe impl Send for DescriptorBufferBinding {}
-unsafe impl Sync for DescriptorBufferBinding {}
-
-/// Specialized per-format raw texel decode accessor (`*const u8 -> [f32; 4]`).
-/// Pre-resolved once when binding an image/buffer view into `DescriptorImageBinding`.
-pub type TexelReadFn = unsafe fn(*const u8) -> [f32; 4];
-
-/// Specialized per-format raw texel encode accessor (`*mut u8, [f32; 4]`).
-/// Pre-resolved once when binding an image/buffer view into `DescriptorImageBinding`.
-pub type TexelWriteFn = unsafe fn(*mut u8, [f32; 4]);
-
-/// `DescriptorImageBinding::layout_kind` values.
-pub const IMG_LAYOUT_LINEAR: u8 = 0;
-pub const IMG_LAYOUT_ETC2_EAC: u8 = 1;
-pub const IMG_LAYOUT_ASTC_LDR: u8 = 2;
-pub const IMG_LAYOUT_YCBCR_MULTIPLANE: u8 = 3;
-pub const IMG_LAYOUT_YCBCR_PACKED422: u8 = 4;
-
-/// Bit 7 of `DescriptorImageBinding::chroma_flags`: marks a read-only uncached external texture
-/// (`VM_IO` / `Normal-NC` / VRAM `dma-buf` / MTK GEM AHB) that should sample through the shared
-/// 64 KiB 2D texture tile cache (`SharedCachePool`).
-pub const IMG_CHROMA_UNCACHED_RO: u8 = 0x80;
-
-/// Resolved sampled/storage image view descriptor inside a `DescriptorTable`.
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct DescriptorImageBinding {
-    pub ptr: *mut u8,
-    pub size: u64,
-    pub width: u32,
-    pub height: u32,
-    pub depth: u32,
-    pub format: u32,
-    pub bpp: u32,
-    pub base_mip: u32,
-    pub mip_count: u32,
-    pub base_layer: u32,
-    pub layer_count: u32,
-    pub view_type: u32,
-    /// `VkComponentSwizzle` per channel `[r, g, b, a]` (0 = IDENTITY).
-    pub swizzle: [u8; 4],
-    /// `VkImageAspectFlags` from `VkImageViewCreateInfo::subresourceRange.aspectMask` (0 = default/color/depth).
-    pub aspect_mask: u32,
-    pub layer_stride: u64,
-    pub mip_offsets: [u64; MAX_MIP_LEVELS],
-    pub mip_strides: [u32; MAX_MIP_LEVELS],
-    /// Pre-resolved const-generic texel decode accessor for `format`.
-    pub read_texel_fn: Option<TexelReadFn>,
-    /// Pre-resolved const-generic texel encode accessor for `format`.
-    pub write_texel_fn: Option<TexelWriteFn>,
-    /// Sample count (`1` or `4`) for multisampled images (`sampler2DMS` / `image2DMS`).
-    pub samples: u32,
-    /// Compressed block width/height (`1` for uncompressed) and special layout tag.
-    pub block_w: u8,
-    pub block_h: u8,
-    pub layout_kind: u8,
-    /// Multi-plane YCbCr flags: bit 0 = subsampled X, bit 1 = subsampled Y, bits 2..4 = plane_count.
-    pub chroma_flags: u8,
-    /// Byte stride between adjacent sample planes within a layer (`0` when `samples == 1`).
-    pub sample_stride: u64,
-    /// Extra plane base pointers (Plane 1, Plane 2) for multi-plane YCbCr formats.
-    pub plane_ptrs: [*mut u8; 2],
-    /// Extra plane byte capacities (Plane 1, Plane 2).
-    pub plane_sizes: [u64; 2],
-    /// Extra plane layer byte strides (Plane 1, Plane 2).
-    pub plane_layer_strides: [u64; 2],
-    /// Extra plane row byte strides (Plane 1, Plane 2).
-    pub plane_strides: [u32; 2],
-}
-
-impl Default for DescriptorImageBinding {
-    fn default() -> Self {
-        Self {
-            ptr: core::ptr::null_mut(),
-            size: 0,
-            width: 0,
-            height: 0,
-            depth: 1,
-            format: 0,
-            bpp: 4,
-            base_mip: 0,
-            mip_count: 1,
-            base_layer: 0,
-            layer_count: 1,
-            view_type: 1, // VK_IMAGE_VIEW_TYPE_2D
-            swizzle: [0; 4],
-            aspect_mask: 0,
-            layer_stride: 0,
-            mip_offsets: [0; MAX_MIP_LEVELS],
-            mip_strides: [0; MAX_MIP_LEVELS],
-            read_texel_fn: None,
-            write_texel_fn: None,
-            samples: 1,
-            block_w: 1,
-            block_h: 1,
-            layout_kind: IMG_LAYOUT_LINEAR,
-            chroma_flags: 0,
-            sample_stride: 0,
-            plane_ptrs: [core::ptr::null_mut(); 2],
-            plane_sizes: [0; 2],
-            plane_layer_strides: [0; 2],
-            plane_strides: [0; 2],
-        }
-    }
-}
-
-unsafe impl Send for DescriptorImageBinding {}
-unsafe impl Sync for DescriptorImageBinding {}
-
-/// Resolved `VkSampler` parameters inside a `DescriptorTable`.
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct DescriptorSamplerBinding {
-    pub mag_filter: u32,
-    pub min_filter: u32,
-    pub mipmap_mode: u32,
-    pub address_u: u32,
-    pub address_v: u32,
-    pub address_w: u32,
-    pub border_color: u32,
-    pub unnormalized: u32,
-    pub compare_enable: u32,
-    pub compare_op: u32,
-    pub mip_lod_bias: f32,
-    pub min_lod: f32,
-    pub max_lod: f32,
-    pub anisotropy_enable: u32,
-    pub max_anisotropy: f32,
-    /// `VkSamplerYcbcrConversion` parameters (`ycbcr_enable == 0` when unused).
-    pub ycbcr_enable: u8,
-    pub ycbcr_model: u8,
-    pub ycbcr_range: u8,
-    pub ycbcr_x_chroma_offset: u8,
-    pub ycbcr_y_chroma_offset: u8,
-    pub ycbcr_chroma_filter: u8,
-    pub ycbcr_force_explicit: u8,
-    pub _ycbcr_pad: u8,
-    pub ycbcr_components: [u8; 4],
-    /// Raw 32-bit components from `VkSamplerCustomBorderColorCreateInfoEXT::customBorderColor`.
-    pub custom_border: [u32; 4],
-}
-
-impl Default for DescriptorSamplerBinding {
-    fn default() -> Self {
-        Self {
-            mag_filter: 0,
-            min_filter: 0,
-            mipmap_mode: 0,
-            address_u: 0,
-            address_v: 0,
-            address_w: 0,
-            border_color: 0,
-            unnormalized: 0,
-            compare_enable: 0,
-            compare_op: 0,
-            mip_lod_bias: 0.0,
-            min_lod: 0.0,
-            max_lod: 1000.0,
-            anisotropy_enable: 0,
-            max_anisotropy: 1.0,
-            ycbcr_enable: 0,
-            ycbcr_model: 0,
-            ycbcr_range: 0,
-            ycbcr_x_chroma_offset: 0,
-            ycbcr_y_chroma_offset: 0,
-            ycbcr_chroma_filter: 0,
-            ycbcr_force_explicit: 0,
-            _ycbcr_pad: 0,
-            ycbcr_components: [0; 4],
-            custom_border: [0; 4],
-        }
-    }
-}
-
-/// 64-lane (entire 8×8 wave) SoA texture request and in-place response buffer.
-///
-/// Callers populate `data[0..4]` with input coordinates for active 2×2 quad strips:
-/// - `data[0][0..64]`: `u` (or cube `rx`)
-/// - `data[1][0..64]`: `v` (or cube `ry`, or `layer` for `1DArray`)
-/// - `data[2][0..64]`: `w` / `layer` / cube `rz` (when `ARRAYED | DIM_3D | DIM_CUBE`)
-/// - `data[3][0..64]`: per-lane `lod` / `bias` / `dref` (when per-lane extra is present)
-///
-/// The single-argument wave sampler overwrites `data[0..4]` in place with SoA `[R, G, B, A]` f32.
-#[repr(C, align(16))]
-pub struct TexWaveRequest {
-    pub img: *const DescriptorImageBinding,
-    pub samp: *const DescriptorSamplerBinding,
-    pub lane_count: u32,
-    pub flags: u32,
-    pub lod_offset: f32,
-    pub active_quad_mask: u16,
-    pub _pad0: u16,
-    pub _pad: [u32; 8],
-    pub data: [[f32; MAX_WAVE_LANES]; 4],
-}
-
-const _: () = {
-    assert!(core::mem::align_of::<TexWaveRequest>() == 16);
-    assert!(core::mem::offset_of!(TexWaveRequest, data) == 64);
-    assert!(core::mem::size_of::<TexWaveRequest>() == 64 + MAX_WAVE_LANES * 4 * 4);
-};
-
-/// Single-argument ABI for wave-batched texture sampling (`rdi = req`).
-pub type WaveSampleFn = unsafe extern "C" fn(req: *mut TexWaveRequest);
-
-/// Out-of-line extended descriptor arrays for descriptor sets with `> MAX_BINDINGS_PER_SET`
-/// slots (`VK_EXT_descriptor_indexing`, runtime / variable descriptor arrays).
-/// When `*_ptr` is null, the inline `[...; MAX_BINDINGS_PER_SET]` array on `DescriptorTable`
-/// is used directly with zero extra indirection.
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub struct DescriptorSetExt {
-    pub buffers_ptr: *const DescriptorBufferBinding,
-    pub images_ptr: *const DescriptorImageBinding,
-    pub samplers_ptr: *const DescriptorSamplerBinding,
-    pub buffers_len: u32,
-    pub images_len: u32,
-    pub samplers_len: u32,
-    pub _pad: u32,
-}
-
-impl Default for DescriptorSetExt {
-    fn default() -> Self {
-        Self {
-            buffers_ptr: core::ptr::null(),
-            images_ptr: core::ptr::null(),
-            samplers_ptr: core::ptr::null(),
-            buffers_len: 0,
-            images_len: 0,
-            samplers_len: 0,
-            _pad: 0,
-        }
-    }
-}
-
-unsafe impl Send for DescriptorSetExt {}
-unsafe impl Sync for DescriptorSetExt {}
-
-/// Immutable snapshot of bound descriptor buffers, images, samplers, and pre-resolved
-/// specialized texture sampler function pointers passed to shader waves.
-#[repr(C, align(64))]
-#[derive(Copy, Clone)]
-pub struct DescriptorTable {
-    pub buffers: [[DescriptorBufferBinding; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
-    pub images: [[DescriptorImageBinding; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
-    pub samplers: [[DescriptorSamplerBinding; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
-    /// Direct per-quad function pointers (`SpecializedSampleFn`) resolved once per draw/dispatch.
-    pub site_fns: [usize; MAX_SAMPLE_SITES],
-    /// Direct wave-batched single-arg function pointers (`WaveSampleFn`) resolved once per draw.
-    pub site_wave_fns: [usize; MAX_SAMPLE_SITES],
-    /// Optional out-of-line extended descriptor tables for sets exceeding 16 bindings.
-    pub set_ext: [DescriptorSetExt; MAX_DESCRIPTOR_SETS],
-}
-
-impl Default for DescriptorTable {
-    fn default() -> Self {
-        Self {
-            buffers: [[DescriptorBufferBinding::default(); MAX_BINDINGS_PER_SET];
-                MAX_DESCRIPTOR_SETS],
-            images: [[DescriptorImageBinding::default(); MAX_BINDINGS_PER_SET];
-                MAX_DESCRIPTOR_SETS],
-            samplers: [[DescriptorSamplerBinding::default(); MAX_BINDINGS_PER_SET];
-                MAX_DESCRIPTOR_SETS],
-            site_fns: [crate::sampler_jit::fallback_specialized_sample as *const () as usize;
-                MAX_SAMPLE_SITES],
-            site_wave_fns: [crate::texture::vrooom_sample_wave_fallback as *const () as usize;
-                MAX_SAMPLE_SITES],
-            set_ext: [DescriptorSetExt::default(); MAX_DESCRIPTOR_SETS],
-        }
-    }
-}
-
-unsafe impl Send for DescriptorTable {}
-unsafe impl Sync for DescriptorTable {}
 
 /// Context struct passed to JIT-compiled Compute Shader waves (`W = 4 | 16 | 64`).
 #[repr(C, align(64))]
@@ -396,6 +111,8 @@ pub struct VertexWaveContext {
     pub out_clip_dist: *mut f32,
     /// Optional output `gl_CullDistance` SOA (`[8 * 64]`, null-safe).
     pub out_cull_dist: *mut f32,
+    /// Optional output `gl_ViewportIndex` SOA (`[64]`, null-safe; `shaderOutputViewportIndex`).
+    pub out_viewport_index: *mut u32,
     /// Active multiview `ViewIndex` (`0` when non-multiview).
     pub view_index: u32,
 }
@@ -696,7 +413,13 @@ pub extern "C" fn vrooom_pow_f32(x: f32, y: f32) -> f32 {
     x.powf(y)
 }
 pub extern "C" fn vrooom_sinh_f32(x: f32) -> f32 {
-    x.sinh()
+    // Match GLSL spec reference `(exp(x) - exp(-x)) / 2` overflow threshold for `|x| > ln(FLT_MAX)`
+    // while preserving full precision near zero via `f32::sinh`.
+    if x.abs() > 88.722839 {
+        (x.exp() - (-x).exp()) * 0.5
+    } else {
+        x.sinh()
+    }
 }
 pub extern "C" fn vrooom_cosh_f32(x: f32) -> f32 {
     // Match GLSL spec reference `(exp(x) + exp(-x)) / 2` so `|x| > ln(FLT_MAX)` overflows to +Inf.
@@ -985,12 +708,26 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         vrooom_idot_accsat_64 as *const u8,
     ),
     (
+        "vrooom_eval_wave_persp_varyings",
+        vrooom_rast::eval_wave_persp_varyings as *const u8,
+    ),
+    (
         "vrooom_ray_query_zero_quad",
         crate::rt::vrooom_ray_query_zero_quad as *const u8,
     ),
     (
         "vrooom_ray_query_init_quad",
         crate::rt::vrooom_ray_query_init_quad as *const u8,
+    ),
+    #[cfg(feature = "hardened")]
+    (
+        "vrooom_hardened_check_bda",
+        vrooom_hardened_check_bda as *const u8,
+    ),
+    #[cfg(feature = "hardened")]
+    (
+        "vrooom_hardened_check_as",
+        vrooom_hardened_check_as as *const u8,
     ),
     (
         "vrooom_ray_query_proceed_quad",
@@ -1013,3 +750,183 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         crate::rt::vrooom_ray_query_get_quad as *const u8,
     ),
 ];
+
+// ============================================================================
+// Hardened Mode (`--features hardened`): Live Device Memory & AS Registries
+// ============================================================================
+//
+// When compiled without `--features hardened`, all functions collapse to zero-cost
+// no-ops (or `true` for range checks) for trusted local games/CTS/benchmarks.
+// When compiled with `--features hardened`, BDA commands, PhysicalStorageBuffer
+// loads/stores/atomics, and BVH/RayQuery traversals validate every raw pointer
+// against the live device allocations owned by this process.
+
+#[cfg(not(feature = "hardened"))]
+mod hardened_reg {
+    #[inline(always)]
+    pub fn register_device_memory_range(_base: u64, _len: u64) {}
+    #[inline(always)]
+    pub fn unregister_device_memory_range(_base: u64, _len: u64) {}
+    #[inline(always)]
+    pub fn validate_device_addr_range(_addr: u64, _size: u64) -> bool {
+        true
+    }
+    #[inline(always)]
+    pub fn register_as_range(_ptr: u64, _size: u64) {}
+    #[inline(always)]
+    pub fn unregister_as_range(_ptr: u64) {}
+    #[inline(always)]
+    pub fn validate_as_ptr(_ptr: u64) -> Option<u64> {
+        Some(u64::MAX)
+    }
+}
+
+#[cfg(feature = "hardened")]
+mod hardened_reg {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+
+    static MEM_RANGES: OnceLock<RwLock<Vec<(u64, u64)>>> = OnceLock::new();
+    static AS_RANGES: OnceLock<RwLock<HashMap<u64, u64>>> = OnceLock::new();
+
+    #[inline]
+    fn mem_ranges() -> &'static RwLock<Vec<(u64, u64)>> {
+        MEM_RANGES.get_or_init(|| RwLock::new(Vec::new()))
+    }
+
+    #[inline]
+    fn as_ranges() -> &'static RwLock<HashMap<u64, u64>> {
+        AS_RANGES.get_or_init(|| RwLock::new(HashMap::new()))
+    }
+
+    pub fn register_device_memory_range(base: u64, len: u64) {
+        if base == 0 || len == 0 {
+            return;
+        }
+        let end = base.saturating_add(len);
+        if let Ok(mut g) = mem_ranges().write() {
+            let pos = g.partition_point(|&(b, _)| b < base);
+            g.insert(pos, (base, end));
+        }
+    }
+
+    pub fn unregister_device_memory_range(base: u64, len: u64) {
+        if base == 0 || len == 0 {
+            return;
+        }
+        let end = base.saturating_add(len);
+        if let Ok(mut g) = mem_ranges().write() {
+            if let Some(pos) = g.iter().position(|&(b, e)| b == base && e == end) {
+                g.remove(pos);
+            }
+        }
+        // Also prune any AS entries whose backing buffer resided in this freed memory range.
+        if let Ok(mut g) = as_ranges().write() {
+            g.retain(|&ptr, _| ptr < base || ptr >= end);
+        }
+    }
+
+    #[inline]
+    pub fn validate_device_addr_range(addr: u64, size: u64) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        let Some(end) = addr.checked_add(size) else {
+            return false;
+        };
+        let Ok(g) = mem_ranges().read() else {
+            return false;
+        };
+        // Find the last interval with start <= addr; scan backwards slightly if overlapping.
+        let idx = g.partition_point(|&(b, _)| b <= addr);
+        for &(b, e) in g[..idx].iter().rev() {
+            if addr >= b && end <= e {
+                return true;
+            }
+            if b < addr.saturating_sub(1 << 34) {
+                break;
+            }
+        }
+        false
+    }
+
+    pub fn register_as_range(ptr: u64, size: u64) {
+        if ptr == 0 || size == 0 {
+            return;
+        }
+        if let Ok(mut g) = as_ranges().write() {
+            g.insert(ptr, size);
+        }
+    }
+
+    pub fn unregister_as_range(ptr: u64) {
+        if ptr == 0 {
+            return;
+        }
+        if let Ok(mut g) = as_ranges().write() {
+            g.remove(&ptr);
+        }
+    }
+
+    #[inline]
+    pub fn validate_as_ptr(ptr: u64) -> Option<u64> {
+        if ptr == 0 {
+            return None;
+        }
+        as_ranges().read().ok()?.get(&ptr).copied()
+    }
+}
+
+pub use hardened_reg::{
+    register_as_range, register_device_memory_range, unregister_as_range,
+    unregister_device_memory_range, validate_as_ptr, validate_device_addr_range,
+};
+
+#[cfg(feature = "hardened")]
+pub extern "C" fn vrooom_hardened_check_bda(addr: u64, size: u64) -> u64 {
+    if validate_device_addr_range(addr, size) {
+        addr
+    } else {
+        0
+    }
+}
+
+#[cfg(feature = "hardened")]
+pub extern "C" fn vrooom_hardened_check_as(addr: u64) -> u64 {
+    if validate_as_ptr(addr).is_some() {
+        addr
+    } else {
+        0
+    }
+}
+
+#[cfg(all(test, feature = "hardened"))]
+mod hardened_tests {
+    use super::*;
+
+    #[test]
+    fn bda_and_as_registries_enforce_exact_bounds() {
+        let base = 0x7000_1000_0000u64;
+        let len = 4096u64;
+        assert!(!validate_device_addr_range(base, 16));
+        register_device_memory_range(base, len);
+        assert!(validate_device_addr_range(base, 4096));
+        assert!(validate_device_addr_range(base + 4088, 8));
+        assert!(!validate_device_addr_range(base + 4092, 8));
+        assert!(!validate_device_addr_range(base - 8, 16));
+        assert!(!validate_device_addr_range(u64::MAX - 4, 8));
+        assert_eq!(vrooom_hardened_check_bda(base + 64, 8), base + 64);
+        assert_eq!(vrooom_hardened_check_bda(base + 4096, 8), 0);
+        unregister_device_memory_range(base, len);
+        assert!(!validate_device_addr_range(base, 16));
+
+        let as_va = 0x7000_2000_0000u64;
+        assert_eq!(validate_as_ptr(as_va), None);
+        register_as_range(as_va, 1024);
+        assert_eq!(validate_as_ptr(as_va), Some(1024));
+        assert_eq!(vrooom_hardened_check_as(as_va), as_va);
+        assert_eq!(vrooom_hardened_check_as(as_va + 64), 0);
+        unregister_as_range(as_va);
+        assert_eq!(validate_as_ptr(as_va), None);
+    }
+}

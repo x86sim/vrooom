@@ -25,6 +25,7 @@
 //! (`libnativewindow`) and the exported `HMI` HAL symbol are gated on
 //! `#[cfg(target_os = "android")]`.
 
+use vrooom_sched::PoisonExt;
 use core::ffi::{c_char, c_int, c_void, CStr};
 
 use vrooom_vk::handles::HandleKind;
@@ -909,7 +910,13 @@ pub unsafe fn fill_ahb_properties_from_desc(
     };
 
     let mut cur = props.p_next as *mut sys::VkBaseOutStructure;
-    while !cur.is_null() {
+    let align = core::mem::align_of::<sys::VkBaseOutStructure>();
+    let mut hops = 0usize;
+    while !cur.is_null() && hops < vrooom_vk::MAX_PNEXT_CHAIN_DEPTH {
+        if (cur as usize) % align != 0 {
+            break;
+        }
+        hops += 1;
         match (*cur).sType {
             sys::VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID => {
                 let fp = &mut *(cur as *mut VkAndroidHardwareBufferFormatPropertiesANDROID);
@@ -1002,6 +1009,17 @@ pub unsafe fn resolve_rgba8_to_nv12_ycbcr(
     const INV255: f32 = 1.0 / 255.0;
     let w = width as usize;
     let h = height as usize;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    if w.checked_mul(4).is_none_or(|min_s| src_stride < min_s)
+        || dst_y_stride < w
+        || cw.checked_mul(2).is_none_or(|min_uv| dst_uv_stride < min_uv)
+        || (h - 1).checked_mul(src_stride).is_none()
+        || (h - 1).checked_mul(dst_y_stride).is_none()
+        || (ch - 1).checked_mul(dst_uv_stride).is_none()
+    {
+        return;
+    }
 
     // Plane 0: full-resolution Y.
     for y in 0..h {
@@ -1018,8 +1036,6 @@ pub unsafe fn resolve_rgba8_to_nv12_ycbcr(
     }
 
     // Plane 1: 2×2 box-downsampled interleaved CbCr (midpoint chroma offset).
-    let cw = (w + 1) / 2;
-    let ch = (h + 1) / 2;
     for cy in 0..ch {
         let y0 = cy * 2;
         let y1 = (y0 + 1).min(h - 1);
@@ -1099,6 +1115,29 @@ pub unsafe fn resolve_color_to_external_ycbcr_planes(
         dst_pixel_strides[1].max(if dst_is_p010 { 2 } else { 1 }),
         dst_pixel_strides[2].max(if dst_is_p010 { 2 } else { 1 }),
     );
+    let elem_b = if dst_is_p010 { 2usize } else { 1usize };
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let stride_ok = |count: usize, ps: usize, rs: usize| -> bool {
+        if count == 0 {
+            return true;
+        }
+        (count - 1)
+            .checked_mul(ps)
+            .and_then(|o| o.checked_add(elem_b))
+            .is_some_and(|need| rs >= need)
+    };
+    if w.checked_mul(4).is_none_or(|min_s| src_stride < min_s)
+        || !stride_ok(w, y_ps, y_rs)
+        || !stride_ok(cw, cb_ps, cb_rs)
+        || !stride_ok(cw, cr_ps, cr_rs)
+        || (h - 1).checked_mul(src_stride).is_none()
+        || (h - 1).checked_mul(y_rs).is_none()
+        || (ch - 1).checked_mul(cb_rs).is_none()
+        || (ch - 1).checked_mul(cr_rs).is_none()
+    {
+        return;
+    }
 
     if dst_is_p010 {
         let read_rgb10 = |x: usize, y: usize| -> (u32, u32, u32) {
@@ -1195,11 +1234,14 @@ pub unsafe extern "system" fn vk_get_swapchain_gralloc_usage_android(
     image_usage: sys::VkImageUsageFlags,
     gralloc_usage: *mut c_int,
 ) -> sys::VkResult {
-    if gralloc_usage.is_null() {
-        return sys::VK_ERROR_INITIALIZATION_FAILED;
-    }
-    *gralloc_usage = gralloc0_usage_for_vk_image(image_usage);
-    sys::VK_SUCCESS
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if gralloc_usage.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        *gralloc_usage = gralloc0_usage_for_vk_image(image_usage);
+        sys::VK_SUCCESS
+    }))
+    .unwrap_or(sys::VK_ERROR_INITIALIZATION_FAILED)
 }
 
 pub unsafe extern "system" fn vk_get_swapchain_gralloc_usage2_android(
@@ -1210,13 +1252,16 @@ pub unsafe extern "system" fn vk_get_swapchain_gralloc_usage2_android(
     gralloc_consumer_usage: *mut u64,
     gralloc_producer_usage: *mut u64,
 ) -> sys::VkResult {
-    if gralloc_consumer_usage.is_null() || gralloc_producer_usage.is_null() {
-        return sys::VK_ERROR_INITIALIZATION_FAILED;
-    }
-    let (c, p) = gralloc2_usage_for_vk_image(image_usage, swapchain_image_usage);
-    *gralloc_consumer_usage = c;
-    *gralloc_producer_usage = p;
-    sys::VK_SUCCESS
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if gralloc_consumer_usage.is_null() || gralloc_producer_usage.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let (c, p) = gralloc2_usage_for_vk_image(image_usage, swapchain_image_usage);
+        *gralloc_consumer_usage = c;
+        *gralloc_producer_usage = p;
+        sys::VK_SUCCESS
+    }))
+    .unwrap_or(sys::VK_ERROR_INITIALIZATION_FAILED)
 }
 
 pub unsafe extern "system" fn vk_get_swapchain_gralloc_usage3_android(
@@ -1224,11 +1269,14 @@ pub unsafe extern "system" fn vk_get_swapchain_gralloc_usage3_android(
     gralloc_usage_info: *const VkGrallocUsageInfoANDROID,
     gralloc_usage: *mut u64,
 ) -> sys::VkResult {
-    if gralloc_usage_info.is_null() || gralloc_usage.is_null() {
-        return sys::VK_ERROR_INITIALIZATION_FAILED;
-    }
-    *gralloc_usage = gralloc3_usage_for_vk_image(&*gralloc_usage_info);
-    sys::VK_SUCCESS
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if gralloc_usage_info.is_null() || gralloc_usage.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        *gralloc_usage = gralloc3_usage_for_vk_image(&*gralloc_usage_info);
+        sys::VK_SUCCESS
+    }))
+    .unwrap_or(sys::VK_ERROR_INITIALIZATION_FAILED)
 }
 
 pub unsafe extern "system" fn vk_get_swapchain_gralloc_usage4_android(
@@ -1236,13 +1284,16 @@ pub unsafe extern "system" fn vk_get_swapchain_gralloc_usage4_android(
     gralloc_usage_info: *const VkGrallocUsageInfo2ANDROID,
     gralloc_usage: *mut u64,
 ) -> sys::VkResult {
-    if gralloc_usage_info.is_null() || gralloc_usage.is_null() {
-        return sys::VK_ERROR_INITIALIZATION_FAILED;
-    }
-    let info = &*gralloc_usage_info;
-    let (c, p) = gralloc2_usage_for_vk_image(info.image_usage, info.swapchain_image_usage);
-    *gralloc_usage = c | p;
-    sys::VK_SUCCESS
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if gralloc_usage_info.is_null() || gralloc_usage.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let info = &*gralloc_usage_info;
+        let (c, p) = gralloc2_usage_for_vk_image(info.image_usage, info.swapchain_image_usage);
+        *gralloc_usage = c | p;
+        sys::VK_SUCCESS
+    }))
+    .unwrap_or(sys::VK_ERROR_INITIALIZATION_FAILED)
 }
 
 // Linux `<linux/dma-buf.h>` `DMA_BUF_IOCTL_SYNC` (`_IOW('b', 0, struct dma_buf_sync)`).
@@ -1291,7 +1342,7 @@ unsafe fn sync_native_image_dmabuf(dev: &VrooomDevice, image: sys::VkImage, end:
         return;
     }
     let mem_h = {
-        let imgs = dev.pools.images.lock().unwrap();
+        let imgs = dev.pools.images.lock().unpoisoned();
         imgs.get(img_h.slot(), img_h.generation())
             .and_then(|im| im.bound_mem.or(im.native_buffer_mem))
     };
@@ -1299,7 +1350,7 @@ unsafe fn sync_native_image_dmabuf(dev: &VrooomDevice, image: sys::VkImage, end:
         return;
     };
     let fd = {
-        let mems = dev.pools.memories.lock().unwrap();
+        let mems = dev.pools.memories.lock().unpoisoned();
         mems.get(mh.slot(), mh.generation()).and_then(|m| m.fd)
     };
     if let Some(fd) = fd {
@@ -1335,7 +1386,7 @@ pub unsafe extern "system" fn vk_acquire_image_android(
         if !semaphore.is_null() {
             let h = GenHandle::from_raw_handle(semaphore);
             if h.matches_kind(HandleKind::Semaphore) {
-                let guard = dev.pools.semaphores.lock().unwrap();
+                let guard = dev.pools.semaphores.lock().unpoisoned();
                 if let Some(sem) = guard.get(h.slot(), h.generation()) {
                     sem.signal();
                 }
@@ -1344,7 +1395,7 @@ pub unsafe extern "system" fn vk_acquire_image_android(
         if !fence.is_null() {
             let h = GenHandle::from_raw_handle(fence);
             if h.matches_kind(HandleKind::Fence) {
-                let guard = dev.pools.fences.lock().unwrap();
+                let guard = dev.pools.fences.lock().unpoisoned();
                 if let Some(f) = guard.get(h.slot(), h.generation()) {
                     f.signal();
                 }
@@ -1378,7 +1429,7 @@ pub unsafe extern "system" fn vk_queue_signal_release_image_android(
                 let h = GenHandle::from_raw_handle(sem_h);
                 if h.matches_kind(HandleKind::Semaphore) {
                     let sem = {
-                        let guard = dev.pools.semaphores.lock().unwrap();
+                        let guard = dev.pools.semaphores.lock().unpoisoned();
                         guard.get(h.slot(), h.generation()).cloned()
                     };
                     if let Some(s) = sem {
@@ -1473,7 +1524,7 @@ pub unsafe extern "system" fn vk_get_memory_android_hardware_buffer_android(
         {
             let dev = &*(device as *const VrooomDevice);
             let h = GenHandle::from_raw_handle((*p_info).memory);
-            let guard = dev.pools.memories.lock().unwrap();
+            let guard = dev.pools.memories.lock().unpoisoned();
             let Some(mem) = guard.get(h.slot(), h.generation()) else {
                 return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE;
             };
@@ -1585,7 +1636,16 @@ pub unsafe fn import_ahb_memory(
     }
     let mut desc = AHardwareBufferDesc::default();
     AHardwareBuffer_describe(ahb, &mut desc);
-    let size = alloc_size.max(estimate_ahb_allocation_size(&desc) as usize);
+    let est_size = estimate_ahb_allocation_size(&desc) as usize;
+    let size = if est_size > 0 {
+        if alloc_size == 0 {
+            est_size
+        } else {
+            alloc_size.min(est_size)
+        }
+    } else {
+        alloc_size
+    };
     const AHARDWAREBUFFER_USAGE_CPU_READ_MASK: u64 = 0x0F;
     let has_cpu_read = (desc.usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK) != 0;
     let (prefer_lock_first, lock_usage) = ahb_lock_strategy(&desc);
@@ -1597,30 +1657,9 @@ pub unsafe fn import_ahb_memory(
 
         if is_ycbcr_ahb_format(desc.format) {
             let mut planes = AHardwareBufferPlanes::default();
-            if AHardwareBuffer_lockPlanes(ahb, usage, -1, core::ptr::null(), &mut planes) == 0
-                && planes.plane_count > 0
-                && !planes.planes[0].data.is_null()
-            {
-                let cnt = (planes.plane_count as usize).min(3);
-                for i in 0..cnt {
-                    locked_planes[i] = crate::device::AhbLockedPlane {
-                        ptr: planes.planes[i].data as *mut u8,
-                        row_stride: planes.planes[i].row_stride,
-                        pixel_stride: planes.planes[i].pixel_stride,
-                    };
-                }
-                locked_plane_count = cnt as u8;
-                vaddr = planes.planes[0].data;
-            }
-        }
-        if vaddr.is_null() {
-            let rc = AHardwareBuffer_lock(ahb, usage, -1, core::ptr::null(), &mut vaddr);
-            if rc != 0 || vaddr.is_null() {
-                let mut planes = AHardwareBufferPlanes::default();
-                if AHardwareBuffer_lockPlanes(ahb, usage, -1, core::ptr::null(), &mut planes) == 0
-                    && planes.plane_count > 0
-                    && !planes.planes[0].data.is_null()
-                {
+            let rc = AHardwareBuffer_lockPlanes(ahb, usage, -1, core::ptr::null(), &mut planes);
+            if rc == 0 {
+                if planes.plane_count > 0 && !planes.planes[0].data.is_null() {
                     let cnt = (planes.plane_count as usize).min(3);
                     for i in 0..cnt {
                         locked_planes[i] = crate::device::AhbLockedPlane {
@@ -1631,6 +1670,35 @@ pub unsafe fn import_ahb_memory(
                     }
                     locked_plane_count = cnt as u8;
                     vaddr = planes.planes[0].data;
+                } else {
+                    let _ = AHardwareBuffer_unlock(ahb, core::ptr::null_mut());
+                }
+            }
+        }
+        if vaddr.is_null() {
+            let rc = AHardwareBuffer_lock(ahb, usage, -1, core::ptr::null(), &mut vaddr);
+            if rc == 0 && vaddr.is_null() {
+                let _ = AHardwareBuffer_unlock(ahb, core::ptr::null_mut());
+            }
+            if rc != 0 || vaddr.is_null() {
+                let mut planes = AHardwareBufferPlanes::default();
+                let prc =
+                    AHardwareBuffer_lockPlanes(ahb, usage, -1, core::ptr::null(), &mut planes);
+                if prc == 0 {
+                    if planes.plane_count > 0 && !planes.planes[0].data.is_null() {
+                        let cnt = (planes.plane_count as usize).min(3);
+                        for i in 0..cnt {
+                            locked_planes[i] = crate::device::AhbLockedPlane {
+                                ptr: planes.planes[i].data as *mut u8,
+                                row_stride: planes.planes[i].row_stride,
+                                pixel_stride: planes.planes[i].pixel_stride,
+                            };
+                        }
+                        locked_plane_count = cnt as u8;
+                        vaddr = planes.planes[0].data;
+                    } else {
+                        let _ = AHardwareBuffer_unlock(ahb, core::ptr::null_mut());
+                    }
                 }
             }
         }
@@ -1685,29 +1753,29 @@ pub unsafe fn import_ahb_memory(
                 lock_usage
             };
             if AHardwareBuffer_lockPlanes(ahb, probe_usage, -1, core::ptr::null(), &mut planes) == 0
-                && planes.plane_count > 0
-                && !planes.planes[0].data.is_null()
             {
-                let base0 = planes.planes[0].data as usize;
-                let cnt = (planes.plane_count as usize).min(3);
-                let mut valid = true;
-                for i in 0..cnt {
-                    let p_addr = planes.planes[i].data as usize;
-                    if p_addr < base0 || (p_addr - base0) >= mem.size {
-                        valid = false;
-                        break;
+                if planes.plane_count > 0 && !planes.planes[0].data.is_null() {
+                    let base0 = planes.planes[0].data as usize;
+                    let cnt = (planes.plane_count as usize).min(3);
+                    let mut valid = true;
+                    for i in 0..cnt {
+                        let p_addr = planes.planes[i].data as usize;
+                        if p_addr < base0 || (p_addr - base0) >= mem.size {
+                            valid = false;
+                            break;
+                        }
+                        mem.ahb_planes[i] = crate::device::AhbLockedPlane {
+                            ptr: mem.ptr.add(p_addr - base0),
+                            row_stride: planes.planes[i].row_stride,
+                            pixel_stride: planes.planes[i].pixel_stride,
+                        };
                     }
-                    mem.ahb_planes[i] = crate::device::AhbLockedPlane {
-                        ptr: mem.ptr.add(p_addr - base0),
-                        row_stride: planes.planes[i].row_stride,
-                        pixel_stride: planes.planes[i].pixel_stride,
-                    };
-                }
-                if valid {
-                    mem.ahb_plane_count = cnt as u8;
-                } else {
-                    mem.ahb_planes = [crate::device::AhbLockedPlane::default(); 3];
-                    mem.ahb_plane_count = 0;
+                    if valid {
+                        mem.ahb_plane_count = cnt as u8;
+                    } else {
+                        mem.ahb_planes = [crate::device::AhbLockedPlane::default(); 3];
+                        mem.ahb_plane_count = 0;
+                    }
                 }
                 let _ = AHardwareBuffer_unlock(ahb, core::ptr::null_mut());
             }

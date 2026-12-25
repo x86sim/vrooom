@@ -28,49 +28,149 @@
 #define LAYER_EXPORT
 #endif
 
-// Exact 41 device extensions supported by VROOOM (from vulkaninfo on vrooom_icd_release.json).
+// Device extensions supported by VROOOM (synced with crates/vrooom-icd/src/lib.rs).
 static const char* const kAllowedDeviceExtensions[] = {
-    "VK_EXT_external_memory_dma_buf",
-    "VK_EXT_host_query_reset",
-    "VK_EXT_image_drm_format_modifier",
-    "VK_EXT_provoking_vertex",
-    "VK_EXT_scalar_block_layout",
-    "VK_EXT_shader_demote_to_helper_invocation",
-    "VK_KHR_16bit_storage",
-    "VK_KHR_8bit_storage",
-    "VK_KHR_bind_memory2",
-    "VK_KHR_buffer_device_address",
-    "VK_KHR_create_renderpass2",
-    "VK_KHR_dedicated_allocation",
-    "VK_KHR_depth_stencil_resolve",
-    "VK_KHR_draw_indirect_count",
-    "VK_KHR_driver_properties",
-    "VK_KHR_dynamic_rendering",
+    "VK_KHR_swapchain",
+    "VK_KHR_incremental_present",
     "VK_KHR_external_memory",
     "VK_KHR_external_memory_fd",
+    "VK_EXT_external_memory_dma_buf",
+    "VK_EXT_image_drm_format_modifier",
     "VK_KHR_external_semaphore",
     "VK_KHR_external_semaphore_fd",
-    "VK_KHR_format_feature_flags2",
-    "VK_KHR_get_memory_requirements2",
+    "VK_EXT_provoking_vertex",
+    "VK_EXT_sample_locations",
     "VK_KHR_image_format_list",
-    "VK_KHR_incremental_present",
+    "VK_KHR_create_renderpass2",
+    "VK_KHR_depth_stencil_resolve",
+    "VK_KHR_dynamic_rendering",
+    "VK_KHR_synchronization2",
+    "VK_KHR_driver_properties",
     "VK_KHR_maintenance1",
     "VK_KHR_maintenance2",
     "VK_KHR_maintenance3",
     "VK_KHR_maintenance4",
+    "VK_KHR_maintenance5",
+    "VK_KHR_maintenance6",
+    "VK_KHR_maintenance7",
+    "VK_KHR_maintenance8",
+    "VK_KHR_maintenance9",
+    "VK_KHR_maintenance10",
+    "VK_KHR_maintenance11",
+    "VK_KHR_dedicated_allocation",
+    "VK_KHR_get_memory_requirements2",
+    "VK_KHR_bind_memory2",
+    "VK_KHR_storage_buffer_storage_class",
+    "VK_KHR_shader_draw_parameters",
+    "VK_KHR_shader_float_controls",
+    "VK_KHR_shader_float_controls2",
+    "VK_KHR_spirv_1_4",
+    "VK_KHR_buffer_device_address",
+    "VK_KHR_8bit_storage",
+    "VK_KHR_16bit_storage",
+    "VK_KHR_shader_float16_int8",
+    "VK_KHR_shader_atomic_int64",
+    "VK_KHR_shader_subgroup_extended_types",
+    "VK_KHR_shader_subgroup_rotate",
+    "VK_KHR_shader_maximal_reconvergence",
+    "VK_KHR_shader_subgroup_uniform_control_flow",
+    "VK_KHR_shader_quad_control",
+    "VK_KHR_compute_shader_derivatives",
+    "VK_KHR_shader_integer_dot_product",
+    "VK_KHR_shader_expect_assume",
+    "VK_KHR_uniform_buffer_standard_layout",
+    "VK_EXT_scalar_block_layout",
+    "VK_EXT_host_query_reset",
+    "VK_EXT_shader_demote_to_helper_invocation",
+    "VK_KHR_shader_terminate_invocation",
+    "VK_KHR_format_feature_flags2",
+    "VK_KHR_copy_commands2",
+    "VK_KHR_draw_indirect_count",
     "VK_KHR_sampler_mirror_clamp_to_edge",
     "VK_KHR_sampler_ycbcr_conversion",
-    "VK_KHR_shader_atomic_int64",
-    "VK_KHR_shader_draw_parameters",
-    "VK_KHR_shader_float16_int8",
-    "VK_KHR_shader_float_controls",
-    "VK_KHR_shader_subgroup_extended_types",
-    "VK_KHR_shader_terminate_invocation",
-    "VK_KHR_spirv_1_4",
-    "VK_KHR_storage_buffer_storage_class",
-    "VK_KHR_swapchain",
-    "VK_KHR_synchronization2",
-    "VK_KHR_uniform_buffer_standard_layout",
+    "VK_EXT_shader_stencil_export",
+    "VK_EXT_index_type_uint8",
+    "VK_KHR_index_type_uint8",
+    "VK_EXT_primitive_topology_list_restart",
+    "VK_EXT_4444_formats",
+    "VK_EXT_depth_clip_control",
+    "VK_EXT_custom_border_color",
+    "VK_EXT_border_color_swizzle",
+    "VK_EXT_extended_dynamic_state",
+    "VK_EXT_extended_dynamic_state2",
+    "VK_EXT_vertex_input_dynamic_state",
+    "VK_KHR_calibrated_timestamps",
+    "VK_EXT_calibrated_timestamps",
+    "VK_KHR_map_memory2",
+    "VK_KHR_load_store_op_none",
+    "VK_EXT_load_store_op_none",
+    "VK_KHR_descriptor_update_template",
+    "VK_EXT_separate_stencil_usage",
+    "VK_KHR_relaxed_block_layout",
+    "VK_KHR_pipeline_executable_properties",
+    "VK_KHR_device_group",
+    "VK_EXT_queue_family_foreign",
+    "VK_EXT_external_memory_acquire_unmodified",
+    "VK_EXT_image_2d_view_of_3d",
+    "VK_KHR_timeline_semaphore",
+    "VK_KHR_imageless_framebuffer",
+    "VK_KHR_separate_depth_stencil_layouts",
+    "VK_KHR_vulkan_memory_model",
+    "VK_EXT_private_data",
+    "VK_EXT_pipeline_creation_cache_control",
+    "VK_EXT_pipeline_creation_feedback",
+    "VK_KHR_global_priority",
+    "VK_EXT_global_priority",
+    "VK_EXT_global_priority_query",
+    "VK_KHR_zero_initialize_workgroup_memory",
+    "VK_KHR_push_descriptor",
+    "VK_EXT_inline_uniform_block",
+    "VK_KHR_vertex_attribute_divisor",
+    "VK_EXT_vertex_attribute_divisor",
+    "VK_KHR_line_rasterization",
+    "VK_EXT_line_rasterization",
+    "VK_IMG_relaxed_line_rasterization",
+    "VK_KHR_dynamic_rendering_local_read",
+    "VK_EXT_host_image_copy",
+    "VK_EXT_subgroup_size_control",
+    "VK_EXT_image_robustness",
+    "VK_EXT_pipeline_robustness",
+    "VK_EXT_primitives_generated_query",
+    "VK_EXT_pipeline_protected_access",
+    "VK_KHR_extended_flags",
+    "VK_KHR_pipeline_library",
+    "VK_EXT_graphics_pipeline_library",
+    "VK_KHR_pipeline_binary",
+    "VK_KHR_device_fault",
+    "VK_EXT_device_fault",
+    "VK_EXT_device_memory_report",
+    "VK_EXT_memory_budget",
+    "VK_EXT_device_address_binding_report",
+    "VK_EXT_image_compression_control",
+    "VK_EXT_image_compression_control_swapchain",
+    "VK_KHR_external_fence",
+    "VK_KHR_external_fence_fd",
+    "VK_EXT_swapchain_maintenance1",
+    "VK_KHR_swapchain_maintenance1",
+    "VK_KHR_swapchain_mutable_format",
+    "VK_EXT_hdr_metadata",
+    "VK_EXT_present_mode_fifo_latest_ready",
+    "VK_KHR_present_mode_fifo_latest_ready",
+    "VK_KHR_present_id",
+    "VK_KHR_present_id2",
+    "VK_KHR_present_wait",
+    "VK_KHR_present_wait2",
+    "VK_EXT_present_timing",
+    "VK_GOOGLE_display_timing",
+    "VK_KHR_workgroup_memory_explicit_layout",
+    "VK_KHR_variable_pointers",
+    "VK_KHR_multiview",
+    "VK_KHR_device_address_commands",
+    "VK_EXT_transform_feedback",
+    "VK_EXT_descriptor_indexing",
+    "VK_KHR_deferred_host_operations",
+    "VK_KHR_acceleration_structure",
+    "VK_KHR_ray_query",
 };
 static const size_t kAllowedDeviceExtensionsCount =
     sizeof(kAllowedDeviceExtensions) / sizeof(kAllowedDeviceExtensions[0]);
@@ -138,26 +238,9 @@ static DeviceData* find_device(const void* obj) {
 
 static void clamp_features_10(VkPhysicalDeviceFeatures* f) {
     if (!f) return;
-    // Only keep features VROOOM supports = true:
-    f->geometryShader = VK_FALSE;
+    // Clamp only Vulkan 1.0 features that VROOOM does not currently support:
     f->tessellationShader = VK_FALSE;
-    f->sampleRateShading = VK_FALSE;
-    f->dualSrcBlend = VK_FALSE;
     f->depthBounds = VK_FALSE;
-    f->alphaToOne = VK_FALSE;
-    f->multiViewport = VK_FALSE;
-    f->samplerAnisotropy = VK_FALSE;
-    f->textureCompressionETC2 = VK_FALSE;
-    f->textureCompressionASTC_LDR = VK_FALSE;
-    f->textureCompressionBC = VK_FALSE;
-    f->pipelineStatisticsQuery = VK_FALSE;
-    f->shaderTessellationAndGeometryPointSize = VK_FALSE;
-    f->shaderImageGatherExtended = VK_FALSE;
-    f->shaderStorageImageMultisample = VK_FALSE;
-    f->shaderUniformBufferArrayDynamicIndexing = VK_FALSE;
-    f->shaderSampledImageArrayDynamicIndexing = VK_FALSE;
-    f->shaderStorageBufferArrayDynamicIndexing = VK_FALSE;
-    f->shaderStorageImageArrayDynamicIndexing = VK_FALSE;
     f->shaderFloat64 = VK_FALSE;
     f->shaderResourceResidency = VK_FALSE;
     f->shaderResourceMinLod = VK_FALSE;
@@ -180,140 +263,62 @@ static void clamp_features_pnext(void* pNext) {
         switch (s->sType) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
                 VkPhysicalDeviceVulkan11Features* f = (VkPhysicalDeviceVulkan11Features*)s;
-                f->storageInputOutput16 = VK_FALSE;
-                f->multiview = VK_FALSE;
-                f->multiviewGeometryShader = VK_FALSE;
                 f->multiviewTessellationShader = VK_FALSE;
-                f->variablePointersStorageBuffer = VK_FALSE;
-                f->variablePointers = VK_FALSE;
-                f->protectedMemory = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
                 VkPhysicalDeviceVulkan12Features* f = (VkPhysicalDeviceVulkan12Features*)s;
-                f->descriptorIndexing = VK_FALSE;
-                f->shaderInputAttachmentArrayDynamicIndexing = VK_FALSE;
-                f->shaderUniformTexelBufferArrayDynamicIndexing = VK_FALSE;
-                f->shaderStorageTexelBufferArrayDynamicIndexing = VK_FALSE;
-                f->shaderUniformBufferArrayNonUniformIndexing = VK_FALSE;
-                f->shaderSampledImageArrayNonUniformIndexing = VK_FALSE;
-                f->shaderStorageBufferArrayNonUniformIndexing = VK_FALSE;
-                f->shaderStorageImageArrayNonUniformIndexing = VK_FALSE;
-                f->shaderInputAttachmentArrayNonUniformIndexing = VK_FALSE;
-                f->shaderUniformTexelBufferArrayNonUniformIndexing = VK_FALSE;
-                f->shaderStorageTexelBufferArrayNonUniformIndexing = VK_FALSE;
-                f->descriptorBindingUniformBufferUpdateAfterBind = VK_FALSE;
-                f->descriptorBindingSampledImageUpdateAfterBind = VK_FALSE;
-                f->descriptorBindingStorageImageUpdateAfterBind = VK_FALSE;
-                f->descriptorBindingStorageBufferUpdateAfterBind = VK_FALSE;
-                f->descriptorBindingUniformTexelBufferUpdateAfterBind = VK_FALSE;
-                f->descriptorBindingStorageTexelBufferUpdateAfterBind = VK_FALSE;
-                f->descriptorBindingUpdateUnusedWhilePending = VK_FALSE;
-                f->descriptorBindingPartiallyBound = VK_FALSE;
-                f->descriptorBindingVariableDescriptorCount = VK_FALSE;
-                f->runtimeDescriptorArray = VK_FALSE;
                 f->samplerFilterMinmax = VK_FALSE;
-                f->imagelessFramebuffer = VK_FALSE;
-                f->separateDepthStencilLayouts = VK_FALSE;
-                f->timelineSemaphore = VK_FALSE;
+                f->shaderOutputLayer = VK_FALSE;
                 f->bufferDeviceAddressCaptureReplay = VK_FALSE;
                 f->bufferDeviceAddressMultiDevice = VK_FALSE;
-                f->vulkanMemoryModel = VK_FALSE;
-                f->vulkanMemoryModelDeviceScope = VK_FALSE;
-                f->vulkanMemoryModelAvailabilityVisibilityChains = VK_FALSE;
-                f->shaderOutputViewportIndex = VK_FALSE;
-                f->shaderOutputLayer = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
                 VkPhysicalDeviceVulkan13Features* f = (VkPhysicalDeviceVulkan13Features*)s;
-                f->robustImageAccess = VK_FALSE;
-                f->inlineUniformBlock = VK_FALSE;
-                f->descriptorBindingInlineUniformBlockUpdateAfterBind = VK_FALSE;
-                f->pipelineCreationCacheControl = VK_FALSE;
-                f->privateData = VK_FALSE;
-                f->subgroupSizeControl = VK_FALSE;
-                f->computeFullSubgroups = VK_FALSE;
                 f->textureCompressionASTC_HDR = VK_FALSE;
-                f->shaderZeroInitializeWorkgroupMemory = VK_FALSE;
-                f->shaderIntegerDotProduct = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES: {
                 VkPhysicalDeviceVulkan14Features* f = (VkPhysicalDeviceVulkan14Features*)s;
-                f->globalPriorityQuery = VK_FALSE;
-                f->shaderSubgroupRotate = VK_FALSE;
-                f->shaderSubgroupRotateClustered = VK_FALSE;
-                f->shaderFloatControls2 = VK_FALSE;
-                f->shaderExpectAssume = VK_FALSE;
-                f->rectangularLines = VK_FALSE;
-                f->bresenhamLines = VK_FALSE;
                 f->smoothLines = VK_FALSE;
-                f->stippledRectangularLines = VK_FALSE;
-                f->stippledBresenhamLines = VK_FALSE;
                 f->stippledSmoothLines = VK_FALSE;
-                f->vertexAttributeInstanceRateDivisor = VK_FALSE;
-                f->vertexAttributeInstanceRateZeroDivisor = VK_FALSE;
-                f->indexTypeUint8 = VK_FALSE;
-                f->dynamicRenderingLocalRead = VK_FALSE;
-                f->maintenance5 = VK_FALSE;
-                f->maintenance6 = VK_FALSE;
-                f->pipelineProtectedAccess = VK_FALSE;
-                f->pipelineRobustness = VK_FALSE;
-                f->hostImageCopy = VK_FALSE;
-                f->pushDescriptor = VK_FALSE;
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES: {
-                ((VkPhysicalDeviceProtectedMemoryFeatures*)s)->protectedMemory = VK_FALSE;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES: {
+                VkPhysicalDeviceLineRasterizationFeatures* f =
+                    (VkPhysicalDeviceLineRasterizationFeatures*)s;
+                f->smoothLines = VK_FALSE;
+                f->stippledSmoothLines = VK_FALSE;
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
-                VkPhysicalDeviceMultiviewFeatures* f = (VkPhysicalDeviceMultiviewFeatures*)s;
-                f->multiview = VK_FALSE;
-                f->multiviewGeometryShader = VK_FALSE;
-                f->multiviewTessellationShader = VK_FALSE;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: {
+                VkPhysicalDeviceAccelerationStructureFeaturesKHR* f =
+                    (VkPhysicalDeviceAccelerationStructureFeaturesKHR*)s;
+                f->accelerationStructureCaptureReplay = VK_FALSE;
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: {
-                ((VkPhysicalDeviceTimelineSemaphoreFeatures*)s)->timelineSemaphore = VK_FALSE;
-                break;
-            }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES: {
-                ((VkPhysicalDeviceImagelessFramebufferFeatures*)s)->imagelessFramebuffer = VK_FALSE;
-                break;
-            }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES: {
-                ((VkPhysicalDeviceMaintenance5Features*)s)->maintenance5 = VK_FALSE;
-                break;
-            }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT: {
-                ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT*)s)->extendedDynamicState = VK_FALSE;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT: {
+                VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT* f =
+                    (VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT*)s;
+                f->primitiveTopologyPatchListRestart = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: {
                 VkPhysicalDeviceExtendedDynamicState2FeaturesEXT* f =
                     (VkPhysicalDeviceExtendedDynamicState2FeaturesEXT*)s;
-                f->extendedDynamicState2 = VK_FALSE;
-                f->extendedDynamicState2LogicOp = VK_FALSE;
                 f->extendedDynamicState2PatchControlPoints = VK_FALSE;
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT: {
-                ((VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT*)s)->vertexInputDynamicState = VK_FALSE;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT: {
+                VkPhysicalDeviceFaultFeaturesEXT* f =
+                    (VkPhysicalDeviceFaultFeaturesEXT*)s;
+                f->deviceFaultVendorBinary = VK_FALSE;
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT: {
-                ((VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT*)s)->graphicsPipelineLibrary = VK_FALSE;
-                break;
-            }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES: {
-                ((VkPhysicalDeviceHostImageCopyFeatures*)s)->hostImageCopy = VK_FALSE;
-                break;
-            }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT: {
-                VkPhysicalDeviceProvokingVertexFeaturesEXT* f = (VkPhysicalDeviceProvokingVertexFeaturesEXT*)s;
-                f->transformFeedbackPreservesProvokingVertex = VK_FALSE;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
+                VkPhysicalDeviceMultiviewFeatures* f = (VkPhysicalDeviceMultiviewFeatures*)s;
+                f->multiviewTessellationShader = VK_FALSE;
                 break;
             }
             default:
@@ -326,23 +331,24 @@ static void clamp_features_pnext(void* pNext) {
 static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
     if (!p) return;
     VkPhysicalDeviceLimits* l = &p->limits;
-    // Clamp sample counts to 1x (VROOOM does not support MSAA > 1x)
-    l->framebufferColorSampleCounts &= VK_SAMPLE_COUNT_1_BIT;
-    l->framebufferDepthSampleCounts &= VK_SAMPLE_COUNT_1_BIT;
-    l->framebufferStencilSampleCounts &= VK_SAMPLE_COUNT_1_BIT;
-    l->framebufferNoAttachmentsSampleCounts &= VK_SAMPLE_COUNT_1_BIT;
-    l->sampledImageColorSampleCounts &= VK_SAMPLE_COUNT_1_BIT;
-    l->sampledImageIntegerSampleCounts &= VK_SAMPLE_COUNT_1_BIT;
-    l->sampledImageDepthSampleCounts &= VK_SAMPLE_COUNT_1_BIT;
-    l->sampledImageStencilSampleCounts &= VK_SAMPLE_COUNT_1_BIT;
-    l->storageImageSampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+    // VROOOM supports 1x and 4x MSAA (not 2x/8x/16x/32x/64x).
+    const VkSampleCountFlags kSupportedSamples = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+    l->framebufferColorSampleCounts &= kSupportedSamples;
+    l->framebufferDepthSampleCounts &= kSupportedSamples;
+    l->framebufferStencilSampleCounts &= kSupportedSamples;
+    l->framebufferNoAttachmentsSampleCounts &= kSupportedSamples;
+    l->sampledImageColorSampleCounts &= kSupportedSamples;
+    l->sampledImageIntegerSampleCounts &= kSupportedSamples;
+    l->sampledImageDepthSampleCounts &= kSupportedSamples;
+    l->sampledImageStencilSampleCounts &= kSupportedSamples;
+    l->storageImageSampleCounts &= kSupportedSamples;
 
-    if (l->maxSamplerAnisotropy > 1.0f) l->maxSamplerAnisotropy = 1.0f;
-    if (l->maxViewports > 1) l->maxViewports = 1;
-    l->maxFragmentDualSrcAttachments = 0;
+    if (l->maxSamplerAnisotropy > 16.0f) l->maxSamplerAnisotropy = 16.0f;
+    if (l->maxViewports > 16) l->maxViewports = 16;
+    if (l->maxFramebufferWidth > 8192) l->maxFramebufferWidth = 8192;
+    if (l->maxFramebufferHeight > 8192) l->maxFramebufferHeight = 8192;
     l->maxTessellationGenerationLevel = 0;
     l->maxTessellationPatchSize = 0;
-    l->maxGeometryShaderInvocations = 0;
     if (l->maxVertexInputAttributes > 16) l->maxVertexInputAttributes = 16;
     if (l->maxVertexInputBindings > 16) l->maxVertexInputBindings = 16;
     if (l->maxBoundDescriptorSets > 8) l->maxBoundDescriptorSets = 8;
@@ -357,10 +363,17 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
 
 static void clamp_properties_pnext(void* pNext) {
     VkBaseOutStructure* s = (VkBaseOutStructure*)pNext;
+    const VkSampleCountFlags kSupportedSamples = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
     while (s) {
-        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
+            VkPhysicalDeviceVulkan11Properties* p11 = (VkPhysicalDeviceVulkan11Properties*)s;
+            p11->subgroupSize = 4;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES) {
+            VkPhysicalDeviceSubgroupProperties* sp = (VkPhysicalDeviceSubgroupProperties*)s;
+            sp->subgroupSize = 4;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
             VkPhysicalDeviceVulkan12Properties* p12 = (VkPhysicalDeviceVulkan12Properties*)s;
-            p12->framebufferIntegerColorSampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+            p12->framebufferIntegerColorSampleCounts &= kSupportedSamples;
         }
         s = s->pNext;
     }
@@ -485,7 +498,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_GetPhysicalDeviceImageFormatPropert
     VkResult res = id->GetPhysicalDeviceImageFormatProperties(
         physicalDevice, format, type, tiling, usage, flags, pImageFormatProperties);
     if (res == VK_SUCCESS && pImageFormatProperties) {
-        pImageFormatProperties->sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+        pImageFormatProperties->sampleCounts &= (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
     }
     return res;
 }
@@ -498,7 +511,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_GetPhysicalDeviceImageFormatPropert
     VkResult res = id->GetPhysicalDeviceImageFormatProperties2(
         physicalDevice, pImageFormatInfo, pImageFormatProperties);
     if (res == VK_SUCCESS && pImageFormatProperties) {
-        pImageFormatProperties->imageFormatProperties.sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+        pImageFormatProperties->imageFormatProperties.sampleCounts &=
+            (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
     }
     return res;
 }
@@ -513,7 +527,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_GetPhysicalDeviceImageFormatPropert
         : id->GetPhysicalDeviceImageFormatProperties2;
     VkResult res = fn(physicalDevice, pImageFormatInfo, pImageFormatProperties);
     if (res == VK_SUCCESS && pImageFormatProperties) {
-        pImageFormatProperties->imageFormatProperties.sampleCounts &= VK_SAMPLE_COUNT_1_BIT;
+        pImageFormatProperties->imageFormatProperties.sampleCounts &=
+            (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
     }
     return res;
 }

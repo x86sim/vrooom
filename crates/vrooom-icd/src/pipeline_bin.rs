@@ -323,27 +323,33 @@ pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> 
     w.u16(part.line_stipple_pattern);
     w.bool(part.provoking_vertex_last);
     w.u32(part.rasterization_stream);
-    match part.static_viewport {
-        None => w.bool(false),
-        Some(vp) => {
-            w.bool(true);
-            w.f32(vp.x);
-            w.f32(vp.y);
-            w.f32(vp.width);
-            w.f32(vp.height);
-            w.f32(vp.min_depth);
-            w.f32(vp.max_depth);
-            w.bool(vp.negative_one_to_one);
+    w.u8(part.static_viewport_count);
+    for vp_opt in &part.static_viewports {
+        match vp_opt {
+            None => w.bool(false),
+            Some(vp) => {
+                w.bool(true);
+                w.f32(vp.x);
+                w.f32(vp.y);
+                w.f32(vp.width);
+                w.f32(vp.height);
+                w.f32(vp.min_depth);
+                w.f32(vp.max_depth);
+                w.bool(vp.negative_one_to_one);
+            }
         }
     }
-    match part.static_scissor {
-        None => w.bool(false),
-        Some(sc) => {
-            w.bool(true);
-            w.i32(sc.min_x);
-            w.i32(sc.min_y);
-            w.i32(sc.max_x);
-            w.i32(sc.max_y);
+    w.u8(part.static_scissor_count);
+    for sc_opt in &part.static_scissors {
+        match sc_opt {
+            None => w.bool(false),
+            Some(sc) => {
+                w.bool(true);
+                w.i32(sc.min_x);
+                w.i32(sc.min_y);
+                w.i32(sc.max_x);
+                w.i32(sc.max_y);
+            }
         }
     }
     for b in &part.vertex_bindings {
@@ -469,29 +475,35 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.line_stipple_pattern = r.u16()?;
     part.provoking_vertex_last = r.bool()?;
     part.rasterization_stream = r.u32()?;
-    part.static_viewport = if r.bool()? {
-        Some(Viewport {
-            x: r.f32()?,
-            y: r.f32()?,
-            width: r.f32()?,
-            height: r.f32()?,
-            min_depth: r.f32()?,
-            max_depth: r.f32()?,
-            negative_one_to_one: r.bool()?,
-        })
-    } else {
-        None
-    };
-    part.static_scissor = if r.bool()? {
-        Some(PixelRect {
-            min_x: r.i32()?,
-            min_y: r.i32()?,
-            max_x: r.i32()?,
-            max_y: r.i32()?,
-        })
-    } else {
-        None
-    };
+    part.static_viewport_count = r.u8()?.clamp(1, crate::graphics::MAX_VIEWPORTS as u8);
+    for slot in &mut part.static_viewports {
+        *slot = if r.bool()? {
+            Some(Viewport {
+                x: r.f32()?,
+                y: r.f32()?,
+                width: r.f32()?,
+                height: r.f32()?,
+                min_depth: r.f32()?,
+                max_depth: r.f32()?,
+                negative_one_to_one: r.bool()?,
+            })
+        } else {
+            None
+        };
+    }
+    part.static_scissor_count = r.u8()?.clamp(1, crate::graphics::MAX_VIEWPORTS as u8);
+    for slot in &mut part.static_scissors {
+        *slot = if r.bool()? {
+            Some(PixelRect {
+                min_x: r.i32()?,
+                min_y: r.i32()?,
+                max_x: r.i32()?,
+                max_y: r.i32()?,
+            })
+        } else {
+            None
+        };
+    }
     for slot in &mut part.vertex_bindings {
         *slot = if r.bool()? {
             Some(VertexBindingDesc {
@@ -526,7 +538,10 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.stencil_front = r.stencil()?;
     part.stencil_back = r.stencil()?;
     part.has_fs_multisample = r.bool()?;
-    part.fs_rasterization_samples = r.u32()?;
+    part.fs_rasterization_samples = match r.u32()? {
+        4 => 4,
+        _ => 1,
+    };
     part.fs_sample_shading_enable = r.bool()?;
     part.fs_min_sample_shading = r.f32()?;
     part.fs_sample_mask = r.u32()?;
@@ -561,7 +576,10 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     } else {
         None
     };
-    part.rasterization_samples = r.u32()?;
+    part.rasterization_samples = match r.u32()? {
+        4 => 4,
+        _ => 1,
+    };
     part.sample_shading_enable = r.bool()?;
     part.min_sample_shading = r.f32()?;
     part.sample_mask = r.u32()?;

@@ -502,6 +502,47 @@ class VrooomRustGenerator(BaseGenerator):
             "    }",
             "}",
             "",
+            "/// Internal per-method forwarding helper emitted from `vk.xml`.",
+            "#[doc(hidden)]",
+            "#[macro_export]",
+            "macro_rules! __delegate_vulkan_driver_method {",
+        ])
+
+        for cmd in canonical_cmds:
+            mname = method_names[cmd.name]
+            params_sig = ", ".join(
+                f"{rust_ident(p.name)}: {c_param_type_to_rust(p.fullType, p.type, p.fixedSizeArray).replace('sys::', '$crate::sys::')}"
+                for p in cmd.params
+            )
+            param_args = ", ".join(rust_ident(p.name) for p in cmd.params)
+            ret_rs = c_return_type_to_rust(cmd.returnType).replace("sys::", "$crate::sys::")
+            ret_clause = "" if ret_rs == "()" else f" -> {ret_rs}"
+            lines.append(f"    ($ty:ty, {mname}) => {{")
+            lines.append("        #[inline(always)]")
+            lines.append(f"        unsafe fn {mname}({params_sig}){ret_clause} {{")
+            lines.append(f"            <$ty>::{mname}({param_args})")
+            lines.append("        }")
+            lines.append("    };")
+
+        lines.extend([
+            "}",
+            "",
+            "/// Generate `impl VulkanDriver for $ty` forwarding each listed canonical",
+            "/// Vulkan entrypoint to the inherent `<$ty>::<method>(...)` implementation.",
+            "/// Unlisted commands automatically retain `VulkanDriver`'s default stub.",
+            "#[macro_export]",
+            "macro_rules! delegate_vulkan_driver {",
+            "    ($ty:ty { $( $(#[$meta:meta])* $method:ident ),* $(,)? }) => {",
+            "        #[allow(clippy::too_many_arguments)]",
+            "        impl $crate::dispatch::VulkanDriver for $ty {",
+            "            $(",
+            "                $(#[$meta])*",
+            "                $crate::__delegate_vulkan_driver_method!($ty, $method);",
+            "            )*",
+            "        }",
+            "    };",
+            "}",
+            "",
             f"pub const GENERATED_CANONICAL_COMMAND_COUNT: usize = {len(canonical_cmds)};",
             f"pub const GENERATED_TOTAL_COMMAND_COUNT: usize = {len(all_cmds)};",
         ])

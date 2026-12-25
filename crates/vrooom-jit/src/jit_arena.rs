@@ -975,8 +975,8 @@ impl JitArenaPool {
 
     /// Defer dropping a [`JitCodeLease`] until two quiescent epoch advances have elapsed.
     pub fn retire_lease_deferred(&self, lease: JitCodeLease) {
-        let cur = (self.retire_epoch.load(Ordering::Acquire) & 1) as usize;
         if let Ok(mut bins) = self.retire_bins.lock() {
+            let cur = (self.retire_epoch.load(Ordering::Acquire) & 1) as usize;
             bins[cur].push(lease);
         }
     }
@@ -984,9 +984,9 @@ impl JitArenaPool {
     /// Advance the double-buffered retirement epoch (call at quiescent `wait_all_idle` points),
     /// freeing leases retired in the previous epoch and reclaiming any emptied slabs.
     pub fn advance_epoch(&self) {
-        let next = self.retire_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let drain_idx = (next & 1) as usize;
         let to_drop = if let Ok(mut bins) = self.retire_bins.lock() {
+            let next = self.retire_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let drain_idx = (next & 1) as usize;
             core::mem::take(&mut bins[drain_idx])
         } else {
             Vec::new()
@@ -1206,7 +1206,10 @@ impl JITMemoryProvider for JitArenaProvider {
                             clear_icache(run.ptr, run.len);
                             #[allow(unused_mut)]
                             let mut prot = libc::PROT_READ | libc::PROT_EXEC;
-                            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                            #[cfg(all(
+                                target_arch = "aarch64",
+                                any(target_os = "linux", target_os = "android")
+                            ))]
                             if branch_protection == BranchProtection::BTI
                                 && std::arch::is_aarch64_feature_detected!("bti")
                             {

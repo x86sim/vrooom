@@ -19,6 +19,7 @@
 //! rasterizer, and fragment workers, printing periodic summaries and immediate
 //! anomaly/error diagnostics to stderr.
 
+use vrooom_sched::PoisonExt;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -394,7 +395,7 @@ pub fn record_compute_dispatch(
     if !profile_enabled() {
         return;
     }
-    let mut g = profile_map().lock().unwrap();
+    let mut g = profile_map().lock().unpoisoned();
     let e = g.compute.entry(fn_addr).or_default();
     e.local_size = local_size;
     e.has_barrier = has_barrier;
@@ -407,7 +408,7 @@ pub fn record_compute_worker_ns(fn_addr: usize, ns: u64) {
     if !profile_enabled() {
         return;
     }
-    let mut g = profile_map().lock().unwrap();
+    let mut g = profile_map().lock().unpoisoned();
     let e = g.compute.entry(fn_addr).or_default();
     e.worker_ns += ns;
 }
@@ -425,7 +426,7 @@ pub fn record_blit_ns(
     if !profile_enabled() {
         return;
     }
-    let mut g = profile_map().lock().unwrap();
+    let mut g = profile_map().lock().unpoisoned();
     let e = g
         .blits
         .entry((src_fmt, dst_fmt, sw, sh, dw, dh, filter))
@@ -445,7 +446,7 @@ pub fn record_resolve_img_ns(
     if !profile_enabled() {
         return;
     }
-    let mut g = profile_map().lock().unwrap();
+    let mut g = profile_map().lock().unpoisoned();
     let e = g
         .resolves
         .entry((src_fmt, dst_fmt, samples, w, h))
@@ -458,7 +459,7 @@ pub fn dump_profile() {
     if !profile_enabled() {
         return;
     }
-    let g = profile_map().lock().unwrap();
+    let g = profile_map().lock().unpoisoned();
     let mut comps: Vec<_> = g.compute.iter().collect();
     comps.sort_by(|a, b| b.1.worker_ns.cmp(&a.1.worker_ns));
     let total_cs_ns: u64 = comps.iter().map(|(_, e)| e.worker_ns).sum();
@@ -897,17 +898,17 @@ fn dump_inner(pools: &crate::device::DevicePools, now: u64) {
     let s = &STATS;
     let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1_000_000.0;
     let u = |a: &AtomicU64| a.load(Ordering::Relaxed);
-    let mem = pools.memories.lock().unwrap().live_count();
-    let buf = pools.buffers.lock().unwrap().live_count();
-    let img = pools.images.lock().unwrap().live_count();
-    let iv = pools.image_views.lock().unwrap().live_count();
-    let ds = pools.desc_sets.lock().unwrap().live_count();
-    let dp = pools.desc_pools.lock().unwrap().live_count();
-    let pipe = pools.pipelines.lock().unwrap().live_count();
-    let fb = pools.framebuffers.lock().unwrap().live_count();
-    let rp = pools.render_passes.lock().unwrap().live_count();
-    let sem = pools.semaphores.lock().unwrap().live_count();
-    let fnc = pools.fences.lock().unwrap().live_count();
+    let mem = pools.memories.lock().unpoisoned().live_count();
+    let buf = pools.buffers.lock().unpoisoned().live_count();
+    let img = pools.images.lock().unpoisoned().live_count();
+    let iv = pools.image_views.lock().unpoisoned().live_count();
+    let ds = pools.desc_sets.lock().unpoisoned().live_count();
+    let dp = pools.desc_pools.lock().unpoisoned().live_count();
+    let pipe = pools.pipelines.lock().unpoisoned().live_count();
+    let fb = pools.framebuffers.lock().unpoisoned().live_count();
+    let rp = pools.render_passes.lock().unpoisoned().live_count();
+    let sem = pools.semaphores.lock().unpoisoned().live_count();
+    let fnc = pools.fences.lock().unpoisoned().live_count();
 
     eprintln!(
         "[vrooom-stats t={:.1}s] submits={} presents={} draws={} (idx={}) verts={} tris(in={} clipOut={} cullEmpty={} surv={}) waves(enq={} hizRej={} ezRej={} fsRan={} dsSurv={}) tiles={}",
@@ -935,4 +936,55 @@ fn dump_inner(pools: &crate::device::DevicePools, now: u64) {
         u(&s.pool_errors), u(&s.draws_skipped_clip), u(&s.draws_skipped_pipe),
         u(&s.draws_skipped_ib), u(&s.binding_oob), u(&s.barriers), u(&s.render_passes)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_counters_record_claims_and_idle() {
+        let before_claims = PROF.worker_gfx_claims.load(Ordering::Relaxed);
+        let before_ns = PROF.worker_gfx_ns.load(Ordering::Relaxed);
+        prof_record_gfx_claim(1234);
+        assert_eq!(
+            PROF.worker_gfx_claims.load(Ordering::Relaxed),
+            before_claims + 1
+        );
+        assert!(PROF.worker_gfx_ns.load(Ordering::Relaxed) >= before_ns + 1234);
+        assert!(PROF.worker_gfx_max_claim_ns.load(Ordering::Relaxed) >= 1234);
+
+        let before_sleeps = PROF.sched_sleeps.load(Ordering::Relaxed);
+        prof_add_sched_idle(100, 200, 3);
+        assert_eq!(PROF.sched_sleeps.load(Ordering::Relaxed), before_sleeps + 3);
+    }
+
+    #[test]
+    fn fs_prof_key_hash_and_eq() {
+        use std::collections::HashSet;
+        let k1 = FsProfKey {
+            fs_addr: 0x1000,
+            msaa4: false,
+            rt0_fmt: 37,
+            blend_en: true,
+            src_c: 6,
+            dst_c: 7,
+            src_a: 1,
+            dst_a: 0,
+            wm: 0xF,
+            dual_src: false,
+            discard: false,
+            sr: false,
+            sites: 1,
+            fast_aff: true,
+            varyings: 4,
+        };
+        let mut k2 = k1;
+        k2.msaa4 = true;
+        let mut set = HashSet::new();
+        assert!(set.insert(k1));
+        assert!(!set.insert(k1));
+        assert!(set.insert(k2));
+        assert_eq!(set.len(), 2);
+    }
 }

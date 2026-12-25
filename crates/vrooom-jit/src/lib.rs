@@ -15,22 +15,16 @@
 //! Configurable wide-wave SIMD shader JIT compiler (Cranelift) for VROOOM
 //! supporting Compute, Vertex, and Pull-Model Fragment shaders.
 
-pub mod astc;
 pub mod code_cache;
 pub mod compiler;
-pub mod etc2;
 #[cfg(target_arch = "x86_64")]
 mod f16c;
-pub mod hist;
 pub mod jit_arena;
-#[cfg(target_arch = "x86_64")]
-mod quad_avx2;
 pub mod rt;
 pub mod runtime;
 pub mod sampler_jit;
-pub mod shared_cache;
-pub mod texture;
-pub mod ycbcr;
+
+pub use vrooom_tex::{astc, bc, etc2, hist, shared_cache, texture, ycbcr};
 
 pub use code_cache::{Saved, SavedVersion};
 pub use compiler::{FragmentSource, Input};
@@ -51,13 +45,16 @@ pub use jit_arena::{
     JitCodeLease, Sha256,
 };
 pub use runtime::{
+    register_as_range, register_device_memory_range, unregister_as_range,
+    unregister_device_memory_range, validate_as_ptr, validate_device_addr_range,
     ComputeWaveContext, ComputeWaveFn, DescriptorBufferBinding, DescriptorImageBinding,
     DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, FragmentWaveContext,
     FragmentWaveFn,
     GeometryWaveContext, GeometryWaveFn, GsInVertex, GsOutVertex, TexWaveRequest, TexelReadFn,
     TexelWriteFn, VertexWaveContext, VertexWaveFn, WaveSampleFn, WaveWidth, FS_FLAG_SKIP_DEPTH,
-    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
-    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS,
+    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC,
+    IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS,
     MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES, MAX_WAVE_LANES, VIEW_TYPE_BUFFER, Z_QUAD_F32_LUT,
     Z_QUAD_XY_LUT,
 };

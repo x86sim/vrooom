@@ -1,9 +1,9 @@
 # VROOOM — Architecture & Design Document
 
 > **VROOOM**: **V**ulkan **R**ust **O**ut-**o**f-**O**rder **M**achine *(Subtitle: "No OOM in VROOOM")*
-> **Repository:** `~/gits/vrooom`
-> **Status:** Active Design v0.4 (Hardened Vulkan 1.4 Implementation)
-> **Target:** Pure-Rust (+ minimal C Wayland/XCB WSI) 64-bit Software Vulkan 1.4 Installable Client Driver (ICD) with Cranelift Wide-Wave SIMD Shader & Sampler JIT
+- **Repository:** `https://github.com/google/vrooom`
+> **Status:** Active Design v0.5 (Hardened Vulkan 1.4 Implementation, Portable `fearless_simd`)
+> **Target:** Pure-Rust (+ minimal C Wayland/XCB/Xlib WSI) 64-bit Software Vulkan 1.4 Installable Client Driver (ICD) with Cranelift Wide-Wave SIMD Shader & Sampler JIT and Portable `fearless_simd` Runtime Kernels
 
 ---
 
@@ -25,9 +25,11 @@
    - **Double-Buffered Quiescent Epoch Reclamation**: Standby slabs rotate cleanly once all referencing leases drop and CP quiescence advances the retirement epoch (plus explicit AArch64 icache flush + `membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED)`).
 5. **Direct-Threaded Command Buffer Replay**:
    - `vkCmd*` recording emits 64-byte-aligned packets in `TokenChunk` slabs paired with pre-resolved handler function pointers (`CmdFnPtr`), executing repeated command buffers via bounded direct-threaded tail dispatch (`run_threaded`) with secondary CB recursion depth bounded (`MAX_EXEC_DEPTH = 8`).
-6. **Wayland, XCB, Headless & Android WSI**:
-   - Linux desktop: Wayland (`VK_KHR_wayland_surface`, `zwp_linux_dmabuf_v1` with `DMA_BUF_IOCTL_SYNC` coherency + `wl_shm` fallback), X11/XCB (`VK_KHR_xcb_surface`, `MIT-SHM` + `xcb_put_image` fallback with FP16→BGRA8 presentation), and `VK_EXT_headless_surface`.
+6. **Wayland, XCB, Xlib, Headless & Android WSI**:
+   - Linux desktop: Wayland (`VK_KHR_wayland_surface`, `zwp_linux_dmabuf_v1` with `DMA_BUF_IOCTL_SYNC` coherency + `wl_shm` fallback), X11 (`VK_KHR_xcb_surface` & `VK_KHR_xlib_surface`, `MIT-SHM` + `xcb_put_image` fallback with FP16→BGRA8 presentation), and `VK_EXT_headless_surface`.
    - Android: `VK_ANDROID_native_buffer` (v10), `VK_ANDROID_external_memory_android_hardware_buffer` (v5), `VK_ANDROID_external_format_resolve` (v1), and kernel `sync_file` interop (`SYNC_IOC_MERGE`, `SYNC_IOC_FILE_INFO`, `SYNC_IOC_SET_DEADLINE`).
+7. **9-Crate Modular Architecture**:
+   - `vrooom-vk`, `vrooom-spirv`, `vrooom-sched`, `vrooom-cmd`, `vrooom-rast`, `vrooom-rop` (zero Cranelift/WSI/`libc`), `vrooom-tex` (zero Cranelift/WSI), `vrooom-jit` (`compiler/` submodules), and `vrooom-icd` (`entry/`, `device/`, `graphics/` submodules). See `AGENTS.md` for the full crate & module map.
 
 ---
 
@@ -67,14 +69,14 @@ vkCmd* → TokenChunk (64B-aligned slabs, direct-threaded CmdFnPtr) → vkQueueS
 ```
 
 ### 4.1 8K Super-Tile Scheduler (`crates/vrooom-sched/src/tile_sched.rs`)
-- Supports up to **8192 × 8192** render targets (`MAX_TILES = 1,048,576` 8×8 tiles; `MAX_SUPER_TILES = 16,384` at `S64` or `65,536` at `S32`, configurable via `VROOOM_SUPER_TILE=32|64`).
+- Supports up to **8192 × 8192** render targets (`MAX_TILES = 1,048,576` 8×8 tiles; `MAX_SUPER_TILES = 16,384` at `S64` or `65,536` at `S32`, configurable via `VROOOM_SUPER_TILE=32|64`, default `32`).
 - Wait-free singly-linked intrusive FIFO queues per super-tile (`128 B` `CachePadded` headers) with a self-healing lock-free 2-tier bitmask tree (`L0`/`L1`/`L2`).
 - **Exclusive Super-Tile Ownership**: At most one worker owns a super-tile at any moment (`ReleaseGuard` guarantees release even across unwind), eliminating locks/atomics inside tile caches, `HiZTable`, `MsaaPackedTable`, and `FastClearPlane`.
 - **Stall Recovery**: If `BinBlockPool` (`65,536` blocks) nears exhaustion on huge draws, the CP thread drains in-flight super-tiles mid-draw and recycles magazines cleanly.
 
-### 4.2 Tile & Shared Cache Hierarchy (`graphics.rs`, `rop.rs`, `shared_cache.rs`)
-- **`SuperTileCache` + Unified 4-Quarter Planner**: Allocates 1, 2, or 4 quarters (`256 B / 512 B / 1024 B` per 8×8 tile) across up to 8 MRTs and depth/stencil (`1×` and `4× MSAA`), persisting hot super-tiles across draws via `ScreenTileQuarterPool` (`VROOOM_SCREEN_TILE_CACHE_MB`, default `16` MiB).
-- **`SharedCachePool` (`crates/vrooom-jit/src/shared_cache.rs`)**: Global 64 KiB chunk pool (`VROOOM_SHARED_CACHE_MB`, default `16` MiB) serving both overflow render-target tiles and **uncached read-only texture caching** (e.g., ARM64/Android gralloc DMA-BUF textures). Texture cache tags are 64-byte aligned, keyed on full `(64-bit gen, base_va, tile_xy, bpp, src_stride, img_wh)`, use zero-atomic hit fast paths, and protect active pins with `TAG_EVICTING` CAS before `MADV_DONTNEED` reclamation (`discard_idle_textures`).
+### 4.2 Tile & Shared Cache Hierarchy (`graphics/tile_cache.rs`, `vrooom-rop`, `vrooom-tex/src/shared_cache.rs`)
+- **`SuperTileCache` + Unified 4-Quarter Planner**: Allocates 1, 2, or 4 quarters (`256 B / 512 B / 1024 B` per 8×8 tile) across up to 8 MRTs and depth/stencil (`1×` and `4× MSAA`), persisting hot super-tiles across draws via `ScreenTileQuarterPool` (`VROOOM_SCREEN_TILE_CACHE_MB`, default `64` MiB).
+- **`SharedCachePool` (`crates/vrooom-tex/src/shared_cache.rs`)**: Global 64 KiB chunk pool (`VROOOM_SHARED_CACHE_MB`, default `64` MiB, max `256` MiB) serving both overflow render-target tiles and **uncached read-only texture caching** (e.g., ARM64/Android gralloc DMA-BUF textures). Texture cache tags are 64-byte aligned, keyed on full `(64-bit gen, base_va, tile_xy, bpp, src_stride, img_wh)`, use zero-atomic hit fast paths, and protect active pins with `TAG_EVICTING` CAS before `MADV_DONTNEED` reclamation (`discard_idle_textures`).
 - **Fast-Clear & MSAA Packed Compression**: `FastClearPlane` defers full-tile clears until first touch or pass end; fallback direct-framebuffer writes materialize pending super-tiles immediately via `FastClearPlane::resolve_supertile` and clear `MsaaPackedTable` bits. 4× MSAA `TileMsaa4` / `TileMsaa4S8` keeps fully covered opaque pixels single-sample packed (`s0`) and resolves directly from cache.
 
 ### 4.3 Memory-Ordering Contracts & Lock Hierarchy
@@ -93,28 +95,33 @@ vkCmd* → TokenChunk (64B-aligned slabs, direct-threaded CmdFnPtr) → vkQueueS
 ### 5.1 Configurable Wide-Wave SIMD (`W ∈ {4, 16, 64}`) & Cranelift Compiler (`vrooom-jit`)
 - Logical wave width `W` (`VROOOM_WAVE_WIDTH`, default `64`) lowers to `W/4` 128-bit Cranelift `F32X4`/`I32X4` strips so every 4-lane strip is a 2×2 pixel quad and a Vulkan subgroup (`subgroupSize = 4`).
 - **SPIR-V Correctness**: Full 64-bit `OpSwitch` decoding, safe integer division (`INT_MIN / -1` and div-by-zero guarded against `SIGFPE`), true floor-modulus `OpSMod`, two-phase snapshot/commit `OpPhi` edge copies (handling cyclic swaps), `fs_killed_mask_var` preserving helper & demoted lanes across `OpFunctionCall`, `OpVectorShuffle` `undef` (`0xFFFF_FFFF`) handling, `OpControlBarrier` workgroup-only coroutine lowering (`subgroupBarrier()` stays inline without yielding), heterogeneous `OpCompositeInsert`, and `EarlyFragmentTests` execution mode tracking.
-- **Pull-Model Fragment Interpolation & Clipping**: `vrooom-rast` uses `i128` edge/determinant math (overflow-free up to ±32,000 px), safe 18-vertex clipping (`MAX_CLIP_POLY_VERTS = 18` for 6 frustum + 8 `ClipDistance` planes) preserving `Flat` provoking-vertex attributes and `NoPerspective` screen-space interpolation (`s = t * nxt.w / dst.w`), plus `TriangleSetup::is_line` gating line stipple strictly to lines.
-- **Geometry Shaders & Transform Feedback**: Full GS invocations, adjacency topologies, layered/multiview rendering, multi-stream rasterization (`rasterization_stream`), and `VK_EXT_transform_feedback`.
+- **Pull-Model Fragment Interpolation & Clipping**: `vrooom-rast` uses `i128` edge/determinant math (overflow-free up to ±32,000 px), safe 18-vertex clipping (`MAX_CLIP_POLY_VERTS = 18` for 6 frustum + 8 `ClipDistance` planes) preserving `Flat` provoking-vertex attributes and `NoPerspective` screen-space interpolation (`s = t * nxt.w / dst.w`), `PostTransformCache` + SOA vertex pretransform (`pretransform_wave_soa`), portable `fearless_simd` perspective varying pre-evaluation (`wave_interp.rs`, backing `FastPerspNoDepth`), and `TriangleSetup::is_line` gating line stipple strictly to lines.
+- **Geometry Shaders, Multi-Viewport & Transform Feedback**: Full GS invocations, adjacency topologies, layered/multiview rendering, **`multiViewport`** (up to 16 viewports/scissors + `shaderOutputViewportIndex`), multi-stream rasterization (`rasterization_stream`), and `VK_EXT_transform_feedback`.
 
-### 5.2 4× MSAA, ROP, Depth/Stencil & Hi-Z (`rop.rs`, `depth_stencil.rs`)
-- **4× MSAA**: Monomorphized `MSAA = false | true` rasterizer, 8-bit subpixel precision, programmable sample locations (`VK_EXT_sample_locations`), sample-rate shading (per-sample edge repetition + interior coalescing when safe), and `alphaToCoverage` / `alphaToOne` (strictly disabled on integer color attachments per Vulkan §27.6).
-- **ROP & Blending**: Unaligned SIMD loads (`_mm256_loadu_ps` / `_mm_loadu_ps` on x86-64, `vld1q_*` / `vld4_u8` / `vst4_u8` on AArch64 NEON), float blending disabled on integer color formats (`VK_FORMAT_*_{UINT,SINT}`), `NaN`/`Inf`-safe `is_noop_alpha_over_wave`, `VK_FORMAT_A8_UNORM` + full-format `VkLogicOp` support on both 1× and 4× MSAA, and 16,384-entry `LINEAR_TO_SRGB_LUT` (`<= 1` 8-bit ULP).
+### 5.2 4× MSAA, ROP, Depth/Stencil & Hi-Z (`crates/vrooom-rop`)
+- **4× MSAA**: Monomorphized `MSAA = false | true` rasterizer (`crates/vrooom-rast/src/edges.rs`, spill-free `fearless_simd` edge stepping + SWAR Morton coverage packing), 8-bit subpixel precision, programmable sample locations (`VK_EXT_sample_locations`), sample-rate shading (per-sample edge repetition + interior coalescing when safe), and `alphaToCoverage` / `alphaToOne` (strictly disabled on integer color attachments per Vulkan §27.6).
+- **ROP, Blending & Blits**: Portable `fearless_simd 1.4` kernels with unaligned-safe byte-slice loads/stores (`S::u8s::from_slice`/`store_slice` + `.bitcast()`), float blending disabled on integer color formats (`VK_FORMAT_*_{UINT,SINT}`), `NaN`/`Inf`-safe `is_noop_alpha_over_wave`, `VK_FORMAT_A8_UNORM` + full-format `VkLogicOp` support on both 1× and 4× MSAA, portable RGBA8↔BGRA8 & 2×2 box downsample blits (`vrooom-rop/src/blit.rs`), and 16,384-entry `LINEAR_TO_SRGB_LUT` (`<= 1` 8-bit ULP).
 - **Depth/Stencil & Conservative Hi-Z**: `f64` `D16`/`D24` quantization applied consistently across clears, fast-clear arming, depth comparisons, and Hi-Z updates; unclamped center depth + per-sample `dz_s[s]` clamped *after* offset; zero-paged `HiZTile` XOR-encoded so all-zero memory decodes to `(-inf, +inf)`; partial border 8×8 tiles and `NaN` depth writes poison Hi-Z conservatively; Hi-Z and Early-Z are gated off when `fs.has_mem_writes && !fs.early_fragment_tests`.
 
-### 5.3 Texture Sampling, Compression & Ray Tracing (`texture.rs`, `sampler_jit.rs`, `astc.rs`, `etc2.rs`, `ycbcr.rs`, `rt.rs`)
-- **Specialized Sampler JIT**: Unlocked compilation into `JitArenaPool` with entry bounds checks, 64-bit wrap math, per-shader cap (64 entries with epoch retirement), and full fallback supporting `1D`/`2D`/`3D`/`Cube`/array, mipmaps (`mipLodBias` on both implicit and explicit LOD per Vulkan §16.9.1), anisotropy, gather, `QueryLod`, `ASTC` LDR, `ETC2`/`EAC` (heap-allocated thread-local block caches), and multi-plane `YCbCr` (`BT.601`/`BT.709`/`BT.2020`).
+### 5.3 Texture Sampling, Compression & Ray Tracing (`crates/vrooom-tex`, `sampler_jit.rs`, `rt.rs`)
+- **Specialized Sampler JIT & Portable Wave Samplers**: Unlocked compilation into `JitArenaPool` with entry bounds checks, 64-bit wrap math, per-shader cap (64 entries with epoch retirement), portable `fearless_simd` wave/quad samplers (`Avx512`/`Avx2`/`Sse4_2`/`Sse2`/`Neon`), and full fallback supporting `1D`/`2D`/`3D`/`Cube`/array, mipmaps (`mipLodBias` on both implicit and explicit LOD per Vulkan §16.9.1), anisotropy, gather, `QueryLod`, **`BC1–BC7`** (`textureCompressionBC`, `bc.rs`), `ASTC` LDR, `ETC2`/`EAC` (heap-allocated thread-local block caches), and multi-plane `YCbCr` (`BT.601`/`BT.709`/`BT.2020`).
 - **Ray Tracing (`VK_KHR_acceleration_structure`, `VK_KHR_ray_query`)**: 2-wide SAH BVH (`BVH2`), fixed-stack iterative DFS construction, singular TLAS transform rejection, validated AS serialization/deserialization, watertight IEEE slab `intersect_aabb` (Ize 2013 `tmax` ULP guard + exact `±0.0` axis containment), and object-space Woop–Benthin–Wald watertight triangle intersection (Vulkan §38.4.2).
 
-### 5.4 Security & Untrusted Input Model
-- **`VK_EXT_pipeline_binary` (`pipeline_bin.rs`)**: Keys include SHA-256 + target arch/ABI version; decoder validates remaining byte length before every `Vec::with_capacity`, validates strict booleans/UTF-8, rejects trailing bytes, and preserves `rasterization_stream`.
+### 5.4 Security Posture, Untrusted Inputs & Optional Perfetto Tracing
+- **Two-Mode Security Posture**:
+  - **Default build**: Optimized for trusted local workloads (games, benchmarks, CI) while keeping pre-JIT structural SPIR-V validation (`SpirvModule::validate_for_jit`, memoized type layout depth blocking DAG hangs), `OpImageTexelPointer` runtime `bpp` bounds, `Op*DotAccSat` & `OpImage*` component bounds, and secondary-CB snapshot safety always enabled.
+  - **`--features hardened`**: Enables runtime BDA & acceleration-structure range validation (`validate_device_addr_range` / `validate_as_ptr`) across host commands, shader loads/stores/atomics, and BVH/AS builds; loop fuel (spilled across `OpControlBarrier`); pointer-leak prevention (`OpConvertPtrToU`/`OpBitcast`/`OpPtrDiff`); texture plane bounds checks (`wave_level_info` & fast paths); CP quiescence before slab removal; and `vkFreeMemory` binding invalidation.
+- **`VK_KHR_pipeline_binary` (`pipeline_bin.rs`)**: Keys include SHA-256 + target arch/ABI version; decoder validates remaining byte length before every `Vec::with_capacity`, validates strict booleans/UTF-8, rejects trailing bytes, and preserves `rasterization_stream`.
 - **External Memory / Sync FDs**: `fstat` validates shared-memory fence/timeline sizes before `mmap`; `import_fd` rejects 0-byte regular files and closes duplicated FDs on failure; `sync_file` handles `EINTR` and Android `-1` merge semantics safely.
+- **Optional Perfetto Tracing (`--features perfetto`)**: Compiled out completely by default. When enabled, provides lock-free 40B POD tracing, standalone `.pftrace` recording, pure-Rust `traced` ProducerPort + SharedMemoryABI v1 IPC (with `F_SEAL_SHRINK` verification on received `memfd`s, `MSG_NOSIGNAL` datagram wakeups, ELF `.fini_array` clean teardown safe under `dlclose`), native `GpuRenderStageEvent`, **`VK_EXT_debug_utils`** label/marker/object-name forwarding to Perfetto & ATrace, and Android ATrace bridge.
 
 ---
 
-## 6. Target CPU / SIMD Baseline
+## 6. Target CPU / SIMD Baseline (`fearless_simd 1.4`)
 
-- **x86-64**: Portable SSE2 baseline + runtime-dispatched **AVX2 + FMA** (`is_x86_feature_detected!`), no AVX-512 assumptions.
-- **AArch64 (Android / ChromeOS ARM64 / Apple Silicon)**: ARMv8.0-A 64-bit baseline (NEON unconditionally enabled, no runtime feature dispatch or optional `+fp16`/SVE extensions required). Cranelift emits portable 128-bit NEON SIMD (`F32X4`/`I32X4`), and all hot runtime kernels across `texture.rs`, `rop.rs`, `graphics.rs`, `depth_stencil.rs`, and `vrooom-rast` have full ARMv8.0-A NEON SIMD parity with `x86_64` AVX2+FMA (including hardware `fcvtl` IEEE-754 FP16 texture decode, `ld4`/`st4` 8-pixel 0.16 fx16 blending, `vrshrn` MSAA4 resolve & 2×2 blit downsampling, `fcvtns` subpixel snapping, and `pretransform_wave_soa_neon`).
+All hot runtime SIMD kernels across `vrooom-rop`, `vrooom-tex`, `vrooom-rast`, and image blits are written once in portable **`fearless_simd 1.4`** (**0 SIMD `core::arch` calls workspace-wide**, zero transitive crate bloat):
+- **x86-64**: Portable SSE2 baseline with runtime-dispatched **SSE4.2**, **AVX2 + FMA**, and **AVX-512** (`fearless_simd::Level::new()`).
+- **AArch64 (Android / ChromeOS ARM64 / Apple Silicon)**: ARMv8.0-A 64-bit baseline (NEON unconditionally enabled with direct zero-branch dispatch, using `.max_precise()`/`.min_precise()` for IEEE NaN parity). Cranelift emits portable 128-bit NEON SIMD (`F32X4`/`I32X4`) for compiled shaders.
 
 ---
 
@@ -122,33 +129,33 @@ vkCmd* → TokenChunk (64B-aligned slabs, direct-threaded CmdFnPtr) → vkQueueS
 
 | Variable | Purpose |
 |---|---|
-| `VROOOM_THREADS` | Worker thread count (`1..=255`; defaults to available parallelism). |
+| `VROOOM_THREADS` | Worker thread count (`1..=255`; default `(cores - 1).clamp(1, 32)`). |
 | `VROOOM_WAVE_WIDTH` | Logical wave width: `4`, `16`, or `64` (default `64`). |
-| `VROOOM_SUPER_TILE` | Super-tile dimension in pixels: `32` or `64` (default `64`). |
+| `VROOOM_SUPER_TILE` | Super-tile dimension in pixels: `32` or `64` (default `32`). |
 | `VROOOM_FS_VERSIONS` | `0` turns off versions of large fragment shaders with their settings built in (`crates/vrooom-icd/src/fs_versions.rs`; default on). |
-| `VROOOM_TILE_QUANTUM` | Max bin blocks drained per super-tile claim before re-checking pressure. |
-| `VROOOM_RAST_THREADS` | Parallel geometry/rasterization thread override. |
 | `VROOOM_SPIN_ITERS` | Adaptive worker spin iterations before Condvar sleep (default `1000`). |
-| `VROOOM_SCREEN_TILE_CACHE_MB` | Persistent `ScreenTileQuarterPool` size in MiB (default `16`). |
-| `VROOOM_SHARED_CACHE_MB` | Global `SharedCachePool` size in MiB for overflow RTs & uncached RO textures (default `16`). |
-| `VROOOM_SHARED_CACHE_DISCARD_ON_END` | `1` to `MADV_DONTNEED` idle texture cache pages on pass/barrier invalidation. |
-| `VROOOM_FAST_F16` | Toggle fast FP16 arithmetic lowering in Cranelift shader JIT. |
+| `VROOOM_SCREEN_TILE_CACHE_MB` | Persistent `ScreenTileQuarterPool` size in MiB (default `64`; `0` disables). |
+| `VROOOM_SHARED_CACHE_MB` | Global `SharedCachePool` size in MiB for overflow RTs & uncached RO textures (default `64`, max `256`; `0` disables). |
+| `VROOOM_SHARED_CACHE_DISCARD_ON_END` | `1`/`true`/`on` to `MADV_DONTNEED` idle texture cache pages on pass/barrier invalidation. |
+| `VROOOM_FAST_F16` | `1` to enable fast FP16 arithmetic lowering in Cranelift shader JIT. |
 | `VROOOM_VERIFY_IR` | `1` to run Cranelift IR verifier on every compiled shader. |
 | `VROOOM_PERF_MAP` | `1` to name compiled shaders for `perf` (`/tmp/perf-<pid>.map`). |
-| `VROOOM_DUMP_CLIF` / `VROOOM_DUMP_ASM` | Dump Cranelift IR / disassembled machine code for debugging. |
-| `VROOOM_STATS` / `VROOOM_PROFILE` | Enable per-stage counters or nanosecond profiler summary on device drop. |
-| `VROOOM_HIST` / `VROOOM_HIST_FILE` | Dump texture/framebuffer workload histograms (requires `--features workload-hist`). |
-| `VROOOM_KILL` | Pipeline kill stage for bottleneck attribution (`after_vs`, `after_bin`, etc.). |
-| `VROOOM_WSI_SHM` / `VROOOM_DEBUG_WSI` / `VROOOM_MAX_WSI_IMAGES` | Force `wl_shm`/SHM WSI path, enable WSI logging, or cap swapchain image count. |
-| `VROOOM_TRACE_UNIMPL` | Log calls to stubbed/optional Vulkan entry points. |
-| `VROOOM_API_VERSION` / `VROOOM_VENDOR_ID` / `VROOOM_DEVICE_ID` / `VROOOM_DRIVER_VERSION` | Override reported Vulkan properties for testing. |
-| `VROOOM_AS_COMPAT_UUID` / `VROOOM_AS_DRIVER_UUID` | Override acceleration-structure compatibility/driver UUIDs. |
-| `VROOOM_HAL_NAME_BYTES` / `VROOOM_HAL_AUTHOR_BYTES` | Override Android `hwvulkan` HAL metadata strings. |
+| `VROOOM_DUMP_CLIF` / `VROOOM_DUMP_ASM` | `1` to dump Cranelift IR / disassembled machine code for debugging. |
+| `VROOOM_STATS` / `VROOOM_PROFILE` | `1` to print per-stage counters or nanosecond profiler summary on device drop. |
+| `VROOOM_HIST` / `VROOOM_HIST_FILE` | Control texture/framebuffer workload histograms (requires `--features workload-hist`; `VROOOM_HIST=0` disables, `periodic` prints periodically). |
+| `VROOOM_KILL` | Pipeline kill stage for bottleneck attribution: `draw`, `vs`, `setup`, `bin`, `hiz`, `fs`, `ds`, or `tex` (`none`/`0`/`off` disables). |
+| `VROOOM_WSI_SHM` | `1` to force `wl_shm`/SHM WSI path instead of DMA-BUF. |
+| `VROOOM_DEBUG_WSI` / `VROOOM_TRACE_UNIMPL` | Enable WSI debug logs or unimplemented Vulkan entrypoint tracing whenever set (any value, including `=0`, enables). |
+| `VROOOM_TRACE_FILE` | Standalone `.pftrace` output path (requires `--features perfetto`). |
+| `VROOOM_TRACE_LEVEL` | Perfetto verbosity (`off\|0`, `frame\|coarse`, `tile` [default], or `all\|verbose`; requires `--features perfetto`). |
+| `VROOOM_TRACE_MAX_MB` | Ring/file size cap in MiB for standalone `.pftrace` capture (`--features perfetto`). |
+| `VROOOM_PERFETTO_SYSTEM` | Connect to system `traced` producer socket (`1` default; `0` disables; `--features perfetto`). |
+| `PERFETTO_PRODUCER_SOCK_NAME` | Override Perfetto `traced` UNIX socket path (`--features perfetto`). |
 
 ---
 
 ## 8. Milestones & Current Status
 
-- **M0–M3 (Complete)**: Spec-driven Vulkan 1.4 / SPIR-V codegen, fixed pools & scheduler, Wayland (`dma-buf` + `wl_shm`) + XCB (`MIT-SHM`) + Headless WSI, full graphics/compute pipelines, 8-MRT + 4× MSAA + `VK_EXT_sample_locations`, Geometry Shaders + Transform Feedback, ASTC/ETC2/YCbCr, `VK_KHR_ray_query` / `VK_KHR_acceleration_structure`, `VK_EXT_pipeline_binary`, Android 18 SP-HAL (`vulkan.vrooom.so`).
-- **M4 (Complete)**: Direct-threaded command buffer dispatch, persistent `ScreenTileQuarterPool` & `SharedCachePool`, shared multi-buffered `JitArenaPool` with SHA-256 shader/sampler caching and epoch reclamation, concurrency/UB/OOM/spec hardening across all crates, full ARMv8.0-A NEON ↔ x86-64 AVX2+FMA SIMD parity across texture sampling, ROP/blending/resolve, blits, depth/stencil, and rasterization, and seamless cross-face cubemap filtering with continuous 3D cube derivatives.
-- **Next**: Full Khronos CTS conformance sweep toward formal certification and further Android/ARM64 workload profiling.
+- **M0–M3 (Complete)**: Spec-driven Vulkan 1.4 / SPIR-V codegen, fixed pools & scheduler, Wayland (`dma-buf` + `wl_shm`) + XCB/Xlib (`MIT-SHM`) + Headless WSI, full graphics/compute pipelines, 8-MRT + 4× MSAA + `VK_EXT_sample_locations`, Geometry Shaders + Transform Feedback, ASTC/ETC2/YCbCr, `VK_KHR_ray_query` / `VK_KHR_acceleration_structure`, `VK_KHR_pipeline_binary`, Android 18 SP-HAL (`vulkan.vrooom.so`).
+- **M4 (Complete)**: Direct-threaded command buffer dispatch, persistent `ScreenTileQuarterPool` & `SharedCachePool`, shared multi-buffered `JitArenaPool` with SHA-256 shader/sampler caching and epoch reclamation, 9-crate modular architecture (`vrooom-rop`, `vrooom-tex`, submodule splits), full portable **`fearless_simd 1.4`** sweep (**0 SIMD `core::arch` workspace-wide**, AVX-512/AVX2/SSE4.2/SSE2/NEON), `--features hardened` security mode, `--features perfetto` tracing & `traced` IPC (with `VK_EXT_debug_utils` label/name integration), full **`textureCompressionBC` (BC1–BC7)**, **`multiViewport` (16 viewports + `shaderOutputViewportIndex`)**, and **`VK_EXT_memory_budget`** with raised pool/buffer/allocation limits.
+- **Next**: `VK_EXT_robustness2` (`nullDescriptor`), `VK_EXT_extended_dynamic_state3`, persistent shader code cache, ecosystem benchmarks, and full Khronos CTS certification.

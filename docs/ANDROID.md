@@ -61,10 +61,12 @@ symbol when built for `target_os = "android"`:
 ## Building & Standalone Smoke Testing in AOSP
 
 Place VROOOM under `external/vrooom` in an AOSP tree (providing the Cranelift crates
-referenced in `Android.bp`), then build the HAL and standalone test targets via Soong:
+and `libfearless_simd_vrooom` referenced in `Android.bp`), then build the HAL and standalone test targets via Soong:
 
 ```bash
-m vulkan.vrooom vrooom_android_smoke vrooom_rast_test vrooom_jit_test vrooom_icd_test
+m vulkan.vrooom vrooom_android_smoke \
+  vrooom_vk_test vrooom_spirv_test vrooom_sched_test vrooom_cmd_test \
+  vrooom_rast_test vrooom_rop_test vrooom_tex_test vrooom_jit_test vrooom_icd_test
 ```
 
 Push and run `vrooom_android_smoke` on any 64-bit Android device over ADB without
@@ -72,7 +74,7 @@ modifying `/vendor`:
 
 ```bash
 adb push "$ANDROID_PRODUCT_OUT/vendor/lib64/hw/vulkan.vrooom.so" /data/local/tmp/
-adb push "$ANDROID_PRODUCT_OUT/data/nativetest64/vendor/vrooom_android_smoke/vrooom_android_smoke" /data/local/tmp/
+adb push "$ANDROID_PRODUCT_OUT/system/bin/vrooom_android_smoke" /data/local/tmp/
 adb shell /data/local/tmp/vrooom_android_smoke
 ```
 
@@ -98,6 +100,6 @@ When bringing up a full Android UI on a `userdebug` device with a software Vulka
 
 ## CPU / SIMD Baseline
 
-Matches `docs/DESIGN.md`:
-- **`aarch64-linux-android`**: 64-bit ARMv8.0-A baseline (`compile_multilib: "64"`, `use_colocated_libcalls=false` for 64-bit ASLR). Cranelift emits portable 128-bit NEON SIMD for shaders, and all hot runtime kernels (`texture.rs`, `rop.rs`, `graphics.rs`, `depth_stencil.rs`, and `vrooom-rast`) have full ARMv8.0-A NEON parity with `x86_64`.
-- **`x86_64-linux-android`**: SSE2 baseline with runtime AVX2+FMA dispatch (no AVX-512).
+Matches `docs/DESIGN.md` (`fearless_simd 1.4` across `vrooom-rop`, `vrooom-tex`, and `vrooom-rast`):
+- **`aarch64-linux-android`**: 64-bit ARMv8.0-A baseline (`compile_multilib: "64"`, `use_colocated_libcalls=false` for 64-bit ASLR). Cranelift emits portable 128-bit NEON SIMD for shaders, and all hot runtime kernels (`vrooom-tex`, `vrooom-rop`, `vrooom-rast`) run native ARMv8.0-A NEON with zero runtime dispatch overhead.
+- **`x86_64-linux-android`**: SSE2 baseline with runtime SSE4.2 / AVX2+FMA / AVX-512 dispatch via `fearless_simd`.

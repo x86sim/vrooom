@@ -131,8 +131,9 @@
             prologue. Then the compiled function loops over <code>W / 4</code> strips of 128-bit
             <code>F32X4</code>/<code>I32X4</code> vectors—instantly skipping empty strips where
             <code>(exec_mask &gt;&gt; (strip * 4)) &amp; 0xF == 0</code>. For fully-covered interior
-            <code>8&times;8</code> tiles, VROOOM even emits a specialized
-            <strong><code>entry_fn_full</code></strong> with zero mask checks!
+            <code>8&times;8</code> tiles, VROOOM even emits specialized
+            <strong><code>fast_affine_nodepth_fn</code></strong> /
+            <strong><code>fast_persp_nodepth_fn</code></strong> entrypoints with zero mask checks!
           </li>
           <li>
             <strong>3. Structured CFG, Masks &amp; Two-Phase <code>OpPhi</code>:</strong> Divergent
@@ -154,7 +155,7 @@
         <div class="callout gpu">
           <strong class="callout-label">Try the Mode Toggle!</strong>
           Switch between <strong>Sparse Mask (Edge Tile)</strong>—where empty 2&times;2 strips get
-          skipped—and <strong>Full 8&times;8 Fast Entry</strong> (<code>entry_fn_full</code>) on the
+          skipped—and <strong>Full 8&times;8 Fast Entry</strong> (<code>fast_affine_nodepth_fn</code> / <code>fast_persp_nodepth_fn</code>) on the
           3D stage!
         </div>
       </article>
@@ -193,8 +194,9 @@
         </p>
         <ul>
           <li>
-            <strong>Monomorphized Texture &amp; Image Fetch Kernels:</strong> Hot wave fetchers
-            like <code>vrooom_sample_wave_cached_rgba8&lt;BGRA, SRGB, LINEAR, ADDR_MODE&gt;</code>
+            <strong>Monomorphized Texture &amp; Image Fetch Kernels:</strong> Hot portable
+            <code>fearless_simd</code> wave fetchers like
+            <code>sample_wave_cached_rgba8_impl&lt;S, BGRA, SRGB, LINEAR, ADDR&gt;</code>
             and format decoders (<code>read_texel_fmt&lt;FMT&gt;</code>, <code>RGBA8</code>,
             <code>BGRA8</code>, <code>SRGB</code>, hardware <code>fcvtl</code> FP16,
             <code>A2B10G10R10</code>, <code>R8</code>, <code>A8</code>) are <strong>const-generic
@@ -205,14 +207,14 @@
             <strong>Specialized Sampler JIT &amp; Rich Formats:</strong> Alongside monomorphized
             wave fetchers, Cranelift compiles per-site specialized sampler helpers straight into
             <code>JitArenaPool</code>, paired with <code>SharedCachePool</code> tile-cached hits,
-            seamless 3D cross-face cubemaps, ASTC, ETC2/EAC, and multi-plane YCbCr.
+            seamless 3D cross-face cubemaps, BC1&ndash;BC7, ASTC, ETC2/EAC, and multi-plane YCbCr.
           </li>
           <li>
-            <strong>Full AVX2+FMA &harr; ARMv8.0-A NEON Backend Parity:</strong> 8-pixel
-            <code>fx16</code> wave blending (<code>ld4/st4</code> on NEON, AVX2 on x86-64), a
-            16,384-entry sRGB LUT (&le; 1 ULP), <strong><code>TileMsaa4</code> single-sample
-            packing</strong> (compressing identical opaque samples to <code>s0</code> and resolving
-            directly from cache), and exact <code>f64</code>-quantized <code>D16</code>/<code>D24</code>/<code>D32F</code>+<code>S8</code>
+            <strong>Portable <code>fearless_simd</code> Backend Parity (AVX-512 / AVX2 / SSE / NEON):</strong>
+            8-pixel <code>fx16</code> wave blending, a 16,384-entry sRGB LUT (&le; 1 ULP),
+            <strong><code>TileMsaa4</code> single-sample packing</strong> (compressing identical
+            opaque samples to <code>s0</code> and resolving directly from cache), and exact
+            <code>f64</code>-quantized <code>D16</code>/<code>D24</code>/<code>D32F</code>+<code>S8</code>
             depth/stencil!
           </li>
         </ul>

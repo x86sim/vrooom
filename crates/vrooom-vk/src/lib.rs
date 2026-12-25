@@ -18,8 +18,13 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("VROOOM requires a 64-bit target (non-dispatchable Vulkan handles are 64-bit).");
 
+pub mod color_math;
 pub mod generated;
 
+pub use color_math::{
+    f16_to_f32_bits, f32_to_f16_bits, f32_to_f16_rtz_bits, linear_to_srgb_u8, srgb_u8_to_linear,
+    SRGB_TO_LINEAR_TABLE,
+};
 pub use generated::{cmd_opcodes, dispatch, extensions, formats, handles, sys};
 
 use core::ffi::{c_char, c_void};
@@ -157,7 +162,14 @@ pub fn write_vk_string(dst: &mut [c_char], src: &str) {
     dst[len] = 0;
 }
 
+/// Maximum number of `pNext` nodes walked before terminating (prevents infinite loops on
+/// cyclic `pNext` chains).
+pub const MAX_PNEXT_CHAIN_DEPTH: usize = 256;
+
 /// Walk a read-only `pNext` chain invoking `visitor` for every `VkBaseInStructure`.
+///
+/// Stops after [`MAX_PNEXT_CHAIN_DEPTH`] hops or on unaligned pointers to guard against
+/// cyclic or corrupted `pNext` chains.
 ///
 /// # Safety
 /// Every node reachable from `p_next` must be a valid Vulkan struct beginning with
@@ -166,14 +178,23 @@ pub unsafe fn walk_pnext(
     mut p_next: *const c_void,
     mut visitor: impl FnMut(*const sys::VkBaseInStructure),
 ) {
-    while !p_next.is_null() {
+    let align = core::mem::align_of::<sys::VkBaseInStructure>();
+    let mut hops = 0usize;
+    while !p_next.is_null() && hops < MAX_PNEXT_CHAIN_DEPTH {
+        if (p_next as usize) % align != 0 {
+            break;
+        }
         let node = p_next as *const sys::VkBaseInStructure;
         visitor(node);
         p_next = (*node).pNext as *const c_void;
+        hops += 1;
     }
 }
 
 /// Walk a mutable `pNext` chain invoking `visitor` for every `VkBaseOutStructure`.
+///
+/// Stops after [`MAX_PNEXT_CHAIN_DEPTH`] hops or on unaligned pointers to guard against
+/// cyclic or corrupted `pNext` chains.
 ///
 /// # Safety
 /// Every node reachable from `p_next` must be a valid writable Vulkan struct beginning
@@ -182,12 +203,58 @@ pub unsafe fn walk_pnext_mut(
     mut p_next: *mut c_void,
     mut visitor: impl FnMut(*mut sys::VkBaseOutStructure),
 ) {
-    while !p_next.is_null() {
+    let align = core::mem::align_of::<sys::VkBaseOutStructure>();
+    let mut hops = 0usize;
+    while !p_next.is_null() && hops < MAX_PNEXT_CHAIN_DEPTH {
+        if (p_next as usize) % align != 0 {
+            break;
+        }
         let node = p_next as *mut sys::VkBaseOutStructure;
         let next = (*node).pNext as *mut c_void;
         visitor(node);
         p_next = next;
+        hops += 1;
     }
+}
+
+/// Safely construct an immutable slice from raw FFI `(ptr, len)` after verifying non-null,
+/// alignment, and `len * size_of::<T>() <= isize::MAX` (preventing immediate Rust UB).
+///
+/// # Safety
+/// If `len > 0`, `ptr` must point to `len` initialized `T` values valid for `'a`.
+#[inline]
+pub unsafe fn checked_raw_slice<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() || (ptr as usize) % core::mem::align_of::<T>() != 0 {
+        return None;
+    }
+    let byte_len = len.checked_mul(core::mem::size_of::<T>())?;
+    if byte_len > isize::MAX as usize {
+        return None;
+    }
+    Some(core::slice::from_raw_parts(ptr, len))
+}
+
+/// Safely construct a mutable slice from raw FFI `(ptr, len)` after verifying non-null,
+/// alignment, and `len * size_of::<T>() <= isize::MAX` (preventing immediate Rust UB).
+///
+/// # Safety
+/// If `len > 0`, `ptr` must point to `len` uniquely accessible initialized `T` values valid for `'a`.
+#[inline]
+pub unsafe fn checked_raw_slice_mut<'a, T>(ptr: *mut T, len: usize) -> Option<&'a mut [T]> {
+    if len == 0 {
+        return Some(&mut []);
+    }
+    if ptr.is_null() || (ptr as usize) % core::mem::align_of::<T>() != 0 {
+        return None;
+    }
+    let byte_len = len.checked_mul(core::mem::size_of::<T>())?;
+    if byte_len > isize::MAX as usize {
+        return None;
+    }
+    Some(core::slice::from_raw_parts_mut(ptr, len))
 }
 
 #[cfg(test)]

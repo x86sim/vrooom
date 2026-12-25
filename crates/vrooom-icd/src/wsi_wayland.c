@@ -80,9 +80,9 @@ static void reg_global(
     const char *iface,
     uint32_t version) {
     VrooomWlSwapchain *sc = (VrooomWlSwapchain *)data;
-    if (strcmp(iface, wl_shm_interface.name) == 0) {
+    if (strcmp(iface, wl_shm_interface.name) == 0 && !sc->shm) {
         sc->shm = (struct wl_shm *)wl_registry_bind(reg, id, &wl_shm_interface, 1);
-    } else if (strcmp(iface, zwp_linux_dmabuf_v1_interface.name) == 0) {
+    } else if (strcmp(iface, zwp_linux_dmabuf_v1_interface.name) == 0 && !sc->dmabuf) {
         uint32_t bind_ver = version < 3 ? version : 3;
         sc->dmabuf = (struct zwp_linux_dmabuf_v1 *)wl_registry_bind(
             reg, id, &zwp_linux_dmabuf_v1_interface, bind_ver);

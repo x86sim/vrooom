@@ -42,6 +42,10 @@
 #   --user-cfg                      Use ~/.vkquake config instead of an isolated apples-to-apples userdir
 #   --stats                         Enable VROOOM_STATS=1 telemetry on VROOOM runs
 #   --profile                       Enable VROOOM_PROFILE=1 per-shader/stage timing on VROOOM runs
+#   --perfetto <path>               Record Perfetto .pftrace to <path> (auto-builds --features perfetto)
+#   --perfetto-level <frame|tile|all>
+#                                   Perfetto trace detail level (default: tile)
+#   --perfetto-max-mb <N>           Cap Perfetto trace file size in MiB (default: 256)
 #   --debug-icd                     Use vrooom_icd.json (debug) instead of vrooom_icd_release.json
 #   --vrooom-icd <path>             Override VROOOM ICD manifest path
 #   --lavapipe-icd <path>           Override Lavapipe ICD manifest path
@@ -100,6 +104,9 @@ VSYNC=0
 USE_USER_CFG=0
 STATS=0
 PROFILE=0
+PERFETTO_FILE=""
+PERFETTO_LEVEL=""
+PERFETTO_MAX_MB=""
 DEBUG_ICD=0
 VROOOM_ICD="${VROOOM_ICD:-}"
 # shellcheck source=scripts/common_deps.sh
@@ -116,7 +123,7 @@ DRY_RUN=0
 EXTRA_ARGS=()
 
 usage() {
-    sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,62p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -206,6 +213,21 @@ while [[ $# -gt 0 ]]; do
             STATS=1; shift ;;
         --profile)
             PROFILE=1; shift ;;
+        --perfetto)
+            [[ $# -ge 2 ]] || die "--perfetto requires an argument"
+            PERFETTO_FILE="$2"; shift 2 ;;
+        --perfetto=*)
+            PERFETTO_FILE="${1#*=}"; shift ;;
+        --perfetto-level)
+            [[ $# -ge 2 ]] || die "--perfetto-level requires an argument"
+            PERFETTO_LEVEL="$2"; shift 2 ;;
+        --perfetto-level=*)
+            PERFETTO_LEVEL="${1#*=}"; shift ;;
+        --perfetto-max-mb)
+            [[ $# -ge 2 ]] || die "--perfetto-max-mb requires an argument"
+            PERFETTO_MAX_MB="$2"; shift 2 ;;
+        --perfetto-max-mb=*)
+            PERFETTO_MAX_MB="${1#*=}"; shift ;;
         --debug-icd)
             DEBUG_ICD=1; shift ;;
         --vrooom-icd)
@@ -295,8 +317,14 @@ fi
 if [[ -z "$VROOOM_ICD" ]]; then
     if [[ "$DEBUG_ICD" -eq 1 ]]; then
         VROOOM_ICD="$ROOT/vrooom_icd.json"
+        if [[ -n "$PERFETTO_FILE" && "$DRY_RUN" -eq 0 && ( "$DRIVER" == "vrooom" || "$DRIVER" == "both" || "$DRIVER" == "all" ) ]]; then
+            cargo build --manifest-path "$ROOT/Cargo.toml" -p vrooom-icd --features perfetto
+        fi
     else
         VROOOM_ICD="$ROOT/vrooom_icd_release.json"
+        if [[ -n "$PERFETTO_FILE" && "$DRY_RUN" -eq 0 && ( "$DRIVER" == "vrooom" || "$DRIVER" == "both" || "$DRIVER" == "all" ) ]]; then
+            cargo build --manifest-path "$ROOT/Cargo.toml" --release -p vrooom-icd --features perfetto
+        fi
     fi
 fi
 
@@ -536,6 +564,9 @@ build_driver_env() {
         if [[ -n "$WAVE_WIDTH" ]]; then ENV_ARGS+=("VROOOM_WAVE_WIDTH=$WAVE_WIDTH"); fi
         if [[ "$STATS" -eq 1 ]]; then ENV_ARGS+=("VROOOM_STATS=1"); fi
         if [[ "$PROFILE" -eq 1 ]]; then ENV_ARGS+=("VROOOM_PROFILE=1"); fi
+        if [[ -n "$PERFETTO_FILE" ]]; then ENV_ARGS+=("VROOOM_TRACE_FILE=$PERFETTO_FILE"); fi
+        if [[ -n "$PERFETTO_LEVEL" ]]; then ENV_ARGS+=("VROOOM_TRACE_LEVEL=$PERFETTO_LEVEL"); fi
+        if [[ -n "$PERFETTO_MAX_MB" ]]; then ENV_ARGS+=("VROOOM_TRACE_MAX_MB=$PERFETTO_MAX_MB"); fi
     elif [[ "$drv" == "swiftshader" ]]; then
         icd="$SWIFTSHADER_ICD"
     else
@@ -609,6 +640,9 @@ run_for_driver() {
         if [[ -n "$WAVE_WIDTH" ]]; then extra_v+=" VROOOM_WAVE_WIDTH=$WAVE_WIDTH"; fi
         if [[ "$STATS" -eq 1 ]]; then extra_v+=" VROOOM_STATS=1"; fi
         if [[ "$PROFILE" -eq 1 ]]; then extra_v+=" VROOOM_PROFILE=1"; fi
+        if [[ -n "$PERFETTO_FILE" ]]; then extra_v+=" VROOOM_TRACE_FILE=$PERFETTO_FILE"; fi
+        if [[ -n "$PERFETTO_LEVEL" ]]; then extra_v+=" VROOOM_TRACE_LEVEL=$PERFETTO_LEVEL"; fi
+        if [[ -n "$PERFETTO_MAX_MB" ]]; then extra_v+=" VROOOM_TRACE_MAX_MB=$PERFETTO_MAX_MB"; fi
         if [[ -n "$extra_v" ]]; then echo "[run_vkquake] VROOOM   :${extra_v}" >&2; fi
     fi
     if [[ -n "$TIMEDEMO" ]]; then

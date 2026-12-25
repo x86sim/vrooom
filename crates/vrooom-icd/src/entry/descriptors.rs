@@ -1,0 +1,1923 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Shader modules, samplers, descriptor set layouts/pools/sets/updates, and update templates.
+
+use crate::*;
+
+impl VrooomDriver {
+    // ------------------------------------------------------------------------
+    // Shader Modules, Descriptors & Compute / Graphics Pipelines (Cranelift JIT!)
+    // ------------------------------------------------------------------------
+
+    pub(crate) unsafe fn create_shader_module(
+        device: sys::VkDevice,
+        p_create_info: *const sys::VkShaderModuleCreateInfo,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+        p_shader_module: *mut sys::VkShaderModule,
+    ) -> sys::VkResult {
+        if device.is_null() || p_create_info.is_null() || p_shader_module.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let info = &*p_create_info;
+        if info.pCode.is_null() || info.codeSize < 20 || (info.codeSize % 4) != 0 {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let Some(raw_bytes) = checked_raw_slice(info.pCode as *const u8, info.codeSize) else {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        };
+        let word_count = info.codeSize / 4;
+        let mut words = Vec::new();
+        if words.try_reserve_exact(word_count).is_err() {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for chunk in raw_bytes.chunks_exact(4) {
+            words.push(u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        if SpirvModuleView::parse(&words).is_err() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let mut guard = dev.pools.shader_modules.lock().unpoisoned();
+        let Some((slot, gen)) = guard.insert(ShaderModuleState::new(words)) else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        *p_shader_module = GenHandle::pack(HandleKind::ShaderModule, slot, gen).into_raw_handle();
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn destroy_shader_module(
+        device: sys::VkDevice,
+        shader_module: sys::VkShaderModule,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+    ) {
+        if device.is_null() || shader_module.is_null() {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(shader_module);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_SHADER_MODULE, h.0);
+        if h.matches_kind(HandleKind::ShaderModule) {
+            dev.pools
+                .shader_modules
+                .lock()
+                .unpoisoned()
+                .remove(h.slot(), h.generation());
+        }
+    }
+
+    pub(crate) unsafe fn create_sampler(
+        device: sys::VkDevice,
+        p_create_info: *const sys::VkSamplerCreateInfo,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+        p_sampler: *mut sys::VkSampler,
+    ) -> sys::VkResult {
+        if device.is_null() || p_create_info.is_null() || p_sampler.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let ci = &*p_create_info;
+        let mut custom_border = [0u32; 4];
+        let mut ycbcr_enable = 0u8;
+        let mut ycbcr_model = 0u8;
+        let mut ycbcr_range = 0u8;
+        let mut ycbcr_x_chroma_offset = 0u8;
+        let mut ycbcr_y_chroma_offset = 0u8;
+        let mut ycbcr_chroma_filter = 0u8;
+        let mut ycbcr_force_explicit = 0u8;
+        let mut ycbcr_components = [0u8; 4];
+        walk_pnext(ci.pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT {
+                let cb = &*(node as *const sys::VkSamplerCustomBorderColorCreateInfoEXT);
+                custom_border = cb.customBorderColor.uint32;
+            } else if (*node).sType == sys::VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO {
+                let yi = &*(node as *const sys::VkSamplerYcbcrConversionInfo);
+                if !yi.conversion.is_null() {
+                    let yh = GenHandle::from_raw_handle(yi.conversion);
+                    if yh.matches_kind(HandleKind::SamplerYcbcrConversion) {
+                        let yguard = dev.pools.ycbcr_conversions.lock().unpoisoned();
+                        if let Some(conv) = yguard.get(yh.slot(), yh.generation()) {
+                            ycbcr_enable = 1;
+                            ycbcr_model = conv.ycbcr_model as u8;
+                            ycbcr_range = conv.ycbcr_range as u8;
+                            ycbcr_x_chroma_offset = conv.x_chroma_offset as u8;
+                            ycbcr_y_chroma_offset = conv.y_chroma_offset as u8;
+                            ycbcr_chroma_filter = conv.chroma_filter as u8;
+                            ycbcr_force_explicit = u8::from(conv.force_explicit_reconstruction);
+                            ycbcr_components = [
+                                conv.components.r as u8,
+                                conv.components.g as u8,
+                                conv.components.b as u8,
+                                conv.components.a as u8,
+                            ];
+                        }
+                    }
+                }
+            }
+        });
+        let state = SamplerState(DescriptorSamplerBinding {
+            mag_filter: ci.magFilter as u32,
+            min_filter: ci.minFilter as u32,
+            mipmap_mode: ci.mipmapMode as u32,
+            address_u: ci.addressModeU as u32,
+            address_v: ci.addressModeV as u32,
+            address_w: ci.addressModeW as u32,
+            border_color: ci.borderColor as u32,
+            unnormalized: u32::from(ci.unnormalizedCoordinates != 0),
+            compare_enable: u32::from(ci.compareEnable != 0),
+            compare_op: ci.compareOp as u32,
+            mip_lod_bias: ci.mipLodBias,
+            min_lod: ci.minLod,
+            max_lod: ci.maxLod,
+            anisotropy_enable: u32::from(ci.anisotropyEnable != 0),
+            max_anisotropy: ci.maxAnisotropy.clamp(1.0, 16.0),
+            ycbcr_enable,
+            ycbcr_model,
+            ycbcr_range,
+            ycbcr_x_chroma_offset,
+            ycbcr_y_chroma_offset,
+            ycbcr_chroma_filter,
+            ycbcr_force_explicit,
+            _ycbcr_pad: 0,
+            ycbcr_components,
+            custom_border,
+        });
+        let mut guard = dev.pools.samplers.lock().unpoisoned();
+        let Some((slot, gen)) = guard.insert(state) else {
+            return sys::VK_ERROR_TOO_MANY_OBJECTS;
+        };
+        *p_sampler = GenHandle::pack(HandleKind::Sampler, slot, gen).into_raw_handle();
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn destroy_sampler(
+        device: sys::VkDevice,
+        sampler: sys::VkSampler,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+    ) {
+        if device.is_null() || sampler.is_null() {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(sampler);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_SAMPLER, h.0);
+        if h.matches_kind(HandleKind::Sampler) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
+            dev.pools
+                .samplers
+                .lock()
+                .unpoisoned()
+                .remove(h.slot(), h.generation());
+            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) unsafe fn create_descriptor_set_layout(
+        device: sys::VkDevice,
+        p_create_info: *const sys::VkDescriptorSetLayoutCreateInfo,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+        p_set_layout: *mut sys::VkDescriptorSetLayout,
+    ) -> sys::VkResult {
+        if device.is_null() || p_create_info.is_null() || p_set_layout.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let info = &*p_create_info;
+        let dsl_id = dev.pools.next_dsl_id.fetch_add(1, Ordering::Relaxed);
+        let mut state = DescriptorSetLayoutState {
+            id: dsl_id,
+            binding_count: info.bindingCount,
+            ..Default::default()
+        };
+        let mut binding_flags_ptr: *const sys::VkDescriptorBindingFlags = core::ptr::null();
+        let mut binding_flags_cnt: usize = 0;
+        walk_pnext(info.pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO
+            {
+                let bf = &*(node as *const sys::VkDescriptorSetLayoutBindingFlagsCreateInfo);
+                if !bf.pBindingFlags.is_null() && bf.bindingCount > 0 {
+                    binding_flags_ptr = bf.pBindingFlags;
+                    binding_flags_cnt = bf.bindingCount as usize;
+                }
+            }
+        });
+
+        let mut dyn_list: Vec<u32> = Vec::new();
+        if !info.pBindings.is_null() && info.bindingCount > 0 {
+            let Some(mut sorted_bindings) = try_vec_with_capacity::<(
+                sys::VkDescriptorSetLayoutBinding,
+                sys::VkDescriptorBindingFlags,
+            )>(info.bindingCount as usize) else {
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            for i in 0..info.bindingCount as usize {
+                let b = *info.pBindings.add(i);
+                let fl = if i < binding_flags_cnt {
+                    *binding_flags_ptr.add(i)
+                } else {
+                    0
+                };
+                sorted_bindings.push((b, fl));
+            }
+            sorted_bindings.sort_by_key(|(b, _)| b.binding);
+
+            let mut used_mask: u16 = 0;
+            let mut needs_remap = false;
+            let mut total_slots_u64: u64 = 0;
+            let mut has_var_binding = false;
+            for &(b, fl) in &sorted_bindings {
+                let is_inline = b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+                let is_var = (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
+                if is_var {
+                    has_var_binding = true;
+                }
+                let slot_count = if is_inline {
+                    if b.descriptorCount > 0 || is_var {
+                        1u32
+                    } else {
+                        0u32
+                    }
+                } else {
+                    b.descriptorCount
+                };
+                total_slots_u64 = total_slots_u64.saturating_add(slot_count as u64);
+                if slot_count == 0 {
+                    continue;
+                }
+                if !needs_remap {
+                    if (b.binding as u64).saturating_add(slot_count as u64)
+                        > MAX_BINDINGS_PER_SET as u64
+                    {
+                        needs_remap = true;
+                    } else {
+                        for e in 0..slot_count {
+                            let bit = 1u16 << (b.binding + e);
+                            if (used_mask & bit) != 0 {
+                                needs_remap = true;
+                                break;
+                            }
+                            used_mask |= bit;
+                        }
+                    }
+                }
+            }
+
+            let use_ext = total_slots_u64 > MAX_BINDINGS_PER_SET as u64
+                || sorted_bindings.len() > MAX_BINDINGS_PER_SET
+                || has_var_binding;
+            if use_ext {
+                let mut ext_bindings: Vec<(u32, u32, u32)> =
+                    Vec::with_capacity(sorted_bindings.len());
+                let mut ext_imm: Vec<(u32, DescriptorSamplerBinding)> = Vec::new();
+                let mut next_dense: usize = 0;
+                let mut next_inline_off: usize = 0;
+                let mut dense_bases: Vec<usize> = vec![0; sorted_bindings.len()];
+                // Pass 1: assign dense slots for inline uniform blocks first so they always fit
+                // inside `0..MAX_BINDINGS_PER_SET` (`inline_mask: u16`).
+                for (idx_i, &(b, fl)) in sorted_bindings.iter().enumerate() {
+                    let is_inline =
+                        b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+                    let is_var =
+                        (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
+                    if is_inline && (b.descriptorCount > 0 || is_var) {
+                        dense_bases[idx_i] = next_dense;
+                        next_dense = next_dense.saturating_add(1);
+                    }
+                }
+                // Pass 2: assign dense slots for all non-inline bindings in ascending `vk_binding` order.
+                for (idx_i, &(b, _)) in sorted_bindings.iter().enumerate() {
+                    let is_inline =
+                        b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+                    if !is_inline {
+                        dense_bases[idx_i] = next_dense;
+                        next_dense = next_dense.saturating_add(b.descriptorCount as usize);
+                    }
+                }
+                let samplers_guard = dev.pools.samplers.lock().unpoisoned();
+                for (idx_i, &(b, fl)) in sorted_bindings.iter().enumerate() {
+                    let is_inline =
+                        b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+                    let is_var =
+                        (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
+                    let slot_count = if is_inline {
+                        if b.descriptorCount > 0 || is_var {
+                            1usize
+                        } else {
+                            0usize
+                        }
+                    } else {
+                        b.descriptorCount as usize
+                    };
+                    let base_slot = dense_bases[idx_i];
+                    if is_var {
+                        state.has_variable_count = true;
+                        state.variable_binding = b.binding;
+                        state.variable_base_slot = base_slot as u32;
+                        state.variable_is_inline = is_inline;
+                    }
+                    if slot_count > 0 || is_var {
+                        ext_bindings.push((b.binding, base_slot as u32, slot_count as u32));
+                    }
+                    if is_inline {
+                        if (b.descriptorCount > 0 || is_var) && base_slot < MAX_BINDINGS_PER_SET {
+                            let sz = (b.descriptorCount as usize).min(MAX_INLINE_UBO_SLAB_BYTES);
+                            let aligned_off = (next_inline_off + 15) & !15;
+                            if aligned_off.saturating_add(sz) <= MAX_INLINE_UBO_SLAB_BYTES {
+                                state.inline_offsets[base_slot] = aligned_off as u16;
+                                state.inline_sizes[base_slot] = sz as u16;
+                                if sz > 0 {
+                                    state.inline_mask |= 1u16 << base_slot;
+                                }
+                                next_inline_off = aligned_off + sz;
+                            }
+                        }
+                        continue;
+                    }
+                    let is_dyn = b.descriptorType == sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                        || b.descriptorType == sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+                    if is_dyn {
+                        for e in 0..slot_count {
+                            dyn_list.push((base_slot.saturating_add(e)) as u32);
+                        }
+                    }
+                    if !b.pImmutableSamplers.is_null()
+                        && (b.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER
+                            || b.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    {
+                        for e in 0..slot_count {
+                            let idx = base_slot.saturating_add(e);
+                            let sh = GenHandle::from_raw_handle(*b.pImmutableSamplers.add(e));
+                            if let Some(s) = samplers_guard.get(sh.slot(), sh.generation()) {
+                                if idx < MAX_BINDINGS_PER_SET {
+                                    state.immutable_samplers[idx] = Some(s.0);
+                                    state.has_immutable_samplers = true;
+                                }
+                                ext_imm.push((idx as u32, s.0));
+                            }
+                        }
+                    }
+                }
+                state.total_slots = next_dense.min(u32::MAX as usize) as u32;
+                state.ext_bindings = Some(Arc::new(ext_bindings));
+                if !ext_imm.is_empty() {
+                    state.ext_immutable_samplers = Some(Arc::new(ext_imm));
+                }
+            } else {
+                let mut next_dense: usize = 0;
+                let mut next_inline_off: usize = 0;
+                let samplers_guard = dev.pools.samplers.lock().unpoisoned();
+                for &(b, _) in &sorted_bindings {
+                    let is_inline =
+                        b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+                    let slot_count = if is_inline {
+                        if b.descriptorCount > 0 {
+                            1usize
+                        } else {
+                            0usize
+                        }
+                    } else {
+                        b.descriptorCount as usize
+                    };
+                    let base_slot = if needs_remap {
+                        if slot_count == 0 {
+                            continue;
+                        }
+                        let base = next_dense;
+                        if (state.sparse_count as usize) < MAX_BINDINGS_PER_SET
+                            && base < MAX_BINDINGS_PER_SET
+                        {
+                            let clamped_cnt = slot_count.min(MAX_BINDINGS_PER_SET - base) as u8;
+                            state.sparse_bindings[state.sparse_count as usize] =
+                                (b.binding, base as u8, clamped_cnt);
+                            state.sparse_count += 1;
+                        }
+                        next_dense = next_dense.saturating_add(slot_count);
+                        base
+                    } else {
+                        b.binding as usize
+                    };
+
+                    if is_inline && b.descriptorCount > 0 && base_slot < MAX_BINDINGS_PER_SET {
+                        let sz = (b.descriptorCount as usize).min(MAX_INLINE_UBO_SLAB_BYTES);
+                        let aligned_off = (next_inline_off + 15) & !15;
+                        if aligned_off.saturating_add(sz) <= MAX_INLINE_UBO_SLAB_BYTES {
+                            state.inline_offsets[base_slot] = aligned_off as u16;
+                            state.inline_sizes[base_slot] = sz as u16;
+                            state.inline_mask |= 1u16 << base_slot;
+                            next_inline_off = aligned_off + sz;
+                        }
+                        continue;
+                    }
+
+                    let is_dyn = b.descriptorType == sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                        || b.descriptorType == sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+                    if is_dyn {
+                        for e in 0..slot_count {
+                            let idx = base_slot.saturating_add(e);
+                            if idx < MAX_BINDINGS_PER_SET {
+                                dyn_list.push(idx as u32);
+                            }
+                        }
+                    }
+                    if !b.pImmutableSamplers.is_null()
+                        && (b.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER
+                            || b.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+                    {
+                        for e in 0..slot_count {
+                            let idx = base_slot.saturating_add(e);
+                            if idx >= MAX_BINDINGS_PER_SET {
+                                break;
+                            }
+                            let sh = GenHandle::from_raw_handle(*b.pImmutableSamplers.add(e));
+                            if let Some(s) = samplers_guard.get(sh.slot(), sh.generation()) {
+                                state.immutable_samplers[idx] = Some(s.0);
+                                state.has_immutable_samplers = true;
+                            }
+                        }
+                    }
+                }
+                state.total_slots = MAX_BINDINGS_PER_SET as u32;
+            }
+        }
+        state.dynamic_count = dyn_list.len().min(MAX_BINDINGS_PER_SET);
+        for (i, &b) in dyn_list.iter().take(state.dynamic_count).enumerate() {
+            state.dynamic_bindings[i] = b;
+        }
+        if (info.flags & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) != 0 {
+            let mut retained = dev.pools.retained_push_layouts.lock().unpoisoned();
+            if retained.len() >= 2048 {
+                retained.clear();
+            }
+            retained.insert(dsl_id, Arc::new(state.clone()));
+        }
+
+        let mut guard = dev.pools.desc_set_layouts.lock().unpoisoned();
+        let Some((slot, gen)) = guard.insert(state) else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        *p_set_layout =
+            GenHandle::pack(HandleKind::DescriptorSetLayout, slot, gen).into_raw_handle();
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn get_descriptor_set_layout_support(
+        _device: sys::VkDevice,
+        p_create_info: *const sys::VkDescriptorSetLayoutCreateInfo,
+        p_support: *mut sys::VkDescriptorSetLayoutSupport,
+    ) {
+        if p_create_info.is_null() || p_support.is_null() {
+            return;
+        }
+        let info = &*p_create_info;
+        let is_uab = (info.flags & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)
+            != 0;
+        let mut binding_flags_ptr: *const sys::VkDescriptorBindingFlags = core::ptr::null();
+        let mut binding_flags_cnt: usize = 0;
+        walk_pnext(info.pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO
+            {
+                let bf = &*(node as *const sys::VkDescriptorSetLayoutBindingFlagsCreateInfo);
+                if !bf.pBindingFlags.is_null() && bf.bindingCount > 0 {
+                    binding_flags_ptr = bf.pBindingFlags;
+                    binding_flags_cnt = bf.bindingCount as usize;
+                }
+            }
+        });
+
+        let mut var_type: Option<sys::VkDescriptorType> = None;
+        let mut other_same_type: u64 = 0;
+        let mut other_total: u64 = 0;
+        let mut other_inline_bytes: usize = 0;
+        if !info.pBindings.is_null() && info.bindingCount > 0 {
+            let mut var_idx: Option<usize> = None;
+            for i in 0..info.bindingCount as usize {
+                let fl = if i < binding_flags_cnt {
+                    *binding_flags_ptr.add(i)
+                } else {
+                    0
+                };
+                if (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0 {
+                    var_idx = Some(i);
+                    var_type = Some((*info.pBindings.add(i)).descriptorType);
+                }
+            }
+            for i in 0..info.bindingCount as usize {
+                if var_idx == Some(i) {
+                    continue;
+                }
+                let b = &*info.pBindings.add(i);
+                if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK {
+                    let aligned_off = (other_inline_bytes + 15) & !15;
+                    other_inline_bytes = aligned_off.saturating_add(b.descriptorCount as usize);
+                    other_total = other_total.saturating_add(1);
+                } else {
+                    other_total = other_total.saturating_add(b.descriptorCount as u64);
+                    if var_type == Some(b.descriptorType) {
+                        other_same_type = other_same_type.saturating_add(b.descriptorCount as u64);
+                    }
+                }
+            }
+        }
+
+        let max_var_count: u32 = match var_type {
+            None => 0,
+            Some(sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) => {
+                let aligned_off = (other_inline_bytes + 15) & !15;
+                let rem = MAX_INLINE_UBO_SLAB_BYTES.saturating_sub(aligned_off);
+                (rem.min(256) & !3) as u32
+            }
+            Some(dt) => {
+                let set_cap: u64 = if is_uab { 500_000 } else { 1024 };
+                let type_cap: u64 = match dt {
+                    sys::VK_DESCRIPTOR_TYPE_SAMPLER
+                    | sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                    | sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                    | sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER => {
+                        if is_uab {
+                            500_000
+                        } else {
+                            512
+                        }
+                    }
+                    sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                        if is_uab {
+                            500_000
+                        } else {
+                            256
+                        }
+                    }
+                    sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER => 256,
+                    sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => 16,
+                    sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT => 8,
+                    _ => {
+                        if is_uab {
+                            500_000
+                        } else {
+                            256
+                        }
+                    }
+                };
+                let by_set = set_cap.saturating_sub(other_total);
+                let by_type = type_cap.saturating_sub(other_same_type);
+                by_set.min(by_type).min(u32::MAX as u64) as u32
+            }
+        };
+
+        (*p_support).supported = sys::VK_TRUE;
+        walk_pnext_mut((*p_support).pNext, |node| {
+            if (*node).sType
+                == sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT
+            {
+                let vs = &mut *(node
+                    as *mut sys::VkDescriptorSetVariableDescriptorCountLayoutSupport);
+                vs.maxVariableDescriptorCount = max_var_count;
+            }
+        });
+    }
+
+    pub(crate) unsafe fn destroy_descriptor_set_layout(
+        device: sys::VkDevice,
+        descriptor_set_layout: sys::VkDescriptorSetLayout,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+    ) {
+        if device.is_null() || descriptor_set_layout.is_null() {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(descriptor_set_layout);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, h.0);
+        if h.matches_kind(HandleKind::DescriptorSetLayout) {
+            dev.pools
+                .desc_set_layouts
+                .lock()
+                .unpoisoned()
+                .remove(h.slot(), h.generation());
+        }
+    }
+
+    pub(crate) unsafe fn create_pipeline_layout(
+        device: sys::VkDevice,
+        p_create_info: *const sys::VkPipelineLayoutCreateInfo,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+        p_pipeline_layout: *mut sys::VkPipelineLayout,
+    ) -> sys::VkResult {
+        if device.is_null() || p_create_info.is_null() || p_pipeline_layout.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let info = &*p_create_info;
+        let mut binding_remap: Vec<(u32, u32, u32)> = Vec::new();
+        let mut set_layouts: [Option<Arc<DescriptorSetLayoutState>>; MAX_DESCRIPTOR_SETS] =
+            core::array::from_fn(|_| None);
+        if !info.pSetLayouts.is_null() && info.setLayoutCount > 0 {
+            let dsls = dev.pools.desc_set_layouts.lock().unpoisoned();
+            for set_idx in 0..info.setLayoutCount as usize {
+                let lh = GenHandle::from_raw_handle(*info.pSetLayouts.add(set_idx));
+                if let Some(dsl) = dsls.get(lh.slot(), lh.generation()) {
+                    if set_idx < MAX_DESCRIPTOR_SETS {
+                        set_layouts[set_idx] = Some(Arc::new(dsl.clone()));
+                    }
+                    if let Some(ref ext_b) = dsl.ext_bindings {
+                        for &(vk_b, dense_b, _) in ext_b.iter() {
+                            if vk_b != dense_b {
+                                binding_remap.push((set_idx as u32, vk_b, dense_b));
+                            }
+                        }
+                    } else if dsl.sparse_count > 0 {
+                        for k in 0..dsl.sparse_count as usize {
+                            let (vk_b, dense_b, _) = dsl.sparse_bindings[k];
+                            binding_remap.push((set_idx as u32, vk_b, dense_b as u32));
+                        }
+                    }
+                }
+            }
+        }
+        let mut guard = dev.pools.pipeline_layouts.lock().unpoisoned();
+        let Some((slot, gen)) = guard.insert(PipelineLayoutState {
+            set_layout_count: info.setLayoutCount,
+            set_layouts,
+            binding_remap,
+        }) else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        *p_pipeline_layout =
+            GenHandle::pack(HandleKind::PipelineLayout, slot, gen).into_raw_handle();
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn destroy_pipeline_layout(
+        device: sys::VkDevice,
+        pipeline_layout: sys::VkPipelineLayout,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+    ) {
+        if device.is_null() || pipeline_layout.is_null() {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(pipeline_layout);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_PIPELINE_LAYOUT, h.0);
+        if h.matches_kind(HandleKind::PipelineLayout) {
+            dev.pools
+                .pipeline_layouts
+                .lock()
+                .unpoisoned()
+                .remove(h.slot(), h.generation());
+        }
+    }
+
+    pub(crate) unsafe fn create_descriptor_pool(
+        device: sys::VkDevice,
+        p_create_info: *const sys::VkDescriptorPoolCreateInfo,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+        p_descriptor_pool: *mut sys::VkDescriptorPool,
+    ) -> sys::VkResult {
+        if device.is_null() || p_create_info.is_null() || p_descriptor_pool.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let info = &*p_create_info;
+        let mut guard = dev.pools.desc_pools.lock().unpoisoned();
+        let Some((slot, gen)) = guard.insert(DescriptorPoolState {
+            max_sets: info.maxSets,
+            allocated_sets: Vec::new(),
+        }) else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        *p_descriptor_pool =
+            GenHandle::pack(HandleKind::DescriptorPool, slot, gen).into_raw_handle();
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn destroy_descriptor_pool(
+        device: sys::VkDevice,
+        descriptor_pool: sys::VkDescriptorPool,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+    ) {
+        if device.is_null() || descriptor_pool.is_null() {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(descriptor_pool);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_POOL, h.0);
+        if h.matches_kind(HandleKind::DescriptorPool) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
+            let removed = dev
+                .pools
+                .desc_pools
+                .lock()
+                .unpoisoned()
+                .remove(h.slot(), h.generation());
+            if let Some(pool) = removed {
+                if !pool.allocated_sets.is_empty() {
+                    let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                    for sh in pool.allocated_sets {
+                        sets.remove_recycle(
+                            sh.slot(),
+                            sh.generation(),
+                            DescriptorSetSlot::reset_for_reuse,
+                        );
+                    }
+                    dev.pools.bump_desc_sets_epoch_locked();
+                }
+            }
+        }
+    }
+
+    pub(crate) unsafe fn reset_descriptor_pool(
+        device: sys::VkDevice,
+        descriptor_pool: sys::VkDescriptorPool,
+        _flags: sys::VkDescriptorPoolResetFlags,
+    ) -> sys::VkResult {
+        if device.is_null() || descriptor_pool.is_null() {
+            return sys::VK_SUCCESS;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(descriptor_pool);
+        if h.matches_kind(HandleKind::DescriptorPool) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
+            let mut pools = dev.pools.desc_pools.lock().unpoisoned();
+            if let Some(pool) = pools.get_mut(h.slot(), h.generation()) {
+                if !pool.allocated_sets.is_empty() {
+                    let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                    for sh in pool.allocated_sets.drain(..) {
+                        sets.remove_recycle(
+                            sh.slot(),
+                            sh.generation(),
+                            DescriptorSetSlot::reset_for_reuse,
+                        );
+                    }
+                    dev.pools.bump_desc_sets_epoch_locked();
+                }
+            }
+        }
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn allocate_descriptor_sets(
+        device: sys::VkDevice,
+        p_allocate_info: *const sys::VkDescriptorSetAllocateInfo,
+        p_descriptor_sets: *mut sys::VkDescriptorSet,
+    ) -> sys::VkResult {
+        if device.is_null() || p_allocate_info.is_null() || p_descriptor_sets.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let info = &*p_allocate_info;
+        let count = info.descriptorSetCount as usize;
+        if count == 0 {
+            return sys::VK_SUCCESS;
+        }
+        let pool_h = GenHandle::from_raw_handle(info.descriptorPool);
+        let layouts = dev.pools.desc_set_layouts.lock().unpoisoned();
+        let mut pools = dev.pools.desc_pools.lock().unpoisoned();
+        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+        let mut var_counts_ptr: *const u32 = core::ptr::null();
+        let mut var_counts_len: usize = 0;
+        if !info.pNext.is_null() {
+            walk_pnext(info.pNext, |node| {
+                if (*node).sType
+                    == sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO
+                {
+                    let vi =
+                        &*(node as *const sys::VkDescriptorSetVariableDescriptorCountAllocateInfo);
+                    if !vi.pDescriptorCounts.is_null() && vi.descriptorSetCount > 0 {
+                        var_counts_ptr = vi.pDescriptorCounts;
+                        var_counts_len = vi.descriptorSetCount as usize;
+                    }
+                }
+            });
+        }
+
+        let mut pool_opt = if pool_h.matches_kind(HandleKind::DescriptorPool) {
+            pools.get_mut(pool_h.slot(), pool_h.generation())
+        } else {
+            None
+        };
+        let prev_pool_len = pool_opt.as_ref().map_or(0, |p| p.allocated_sets.len());
+        let mut fallback_handles: Vec<GenHandle> = if pool_opt.is_none() && count > 1 {
+            Vec::with_capacity(count)
+        } else {
+            Vec::new()
+        };
+
+        for i in 0..count {
+            let lh = if !info.pSetLayouts.is_null() {
+                GenHandle::from_raw_handle(*info.pSetLayouts.add(i))
+            } else {
+                GenHandle::NULL
+            };
+            let layout_opt = if !lh.is_null() {
+                layouts.get(lh.slot(), lh.generation())
+            } else {
+                None
+            };
+            let var_count_opt = if let Some(layout) = layout_opt {
+                if layout.has_variable_count && i < var_counts_len {
+                    Some(*var_counts_ptr.add(i))
+                } else if layout.has_variable_count {
+                    Some(0)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let Some((slot, gen)) = sets.alloc_reused(DescriptorSetSlot::default, |ds_slot| {
+                let ds = ds_slot.inner.get_mut().unpoisoned();
+                ds.layout = lh;
+                if let Some(layout) = layout_opt {
+                    ds.dynamic_count = layout.dynamic_count as u8;
+                    if layout.dynamic_count > 0 {
+                        ds.dynamic_bindings = layout.dynamic_bindings;
+                    }
+                    ds.sparse_count = layout.sparse_count;
+                    if layout.sparse_count > 0 {
+                        ds.sparse_bindings = layout.sparse_bindings;
+                    }
+                    ds.inline_mask = layout.inline_mask;
+                    if layout.inline_mask != 0 {
+                        ds.inline_offsets = layout.inline_offsets;
+                        ds.inline_sizes = layout.inline_sizes;
+                    }
+
+                    let actual_total_slots: u32 = if let Some(var_cnt) = var_count_opt {
+                        if layout.variable_is_inline {
+                            let b_slot = layout.variable_base_slot as usize;
+                            if b_slot < MAX_BINDINGS_PER_SET {
+                                let off = ds.inline_offsets[b_slot] as usize;
+                                let max_rem = MAX_INLINE_UBO_SLAB_BYTES.saturating_sub(off);
+                                let sz = (var_cnt as usize).min(max_rem);
+                                ds.inline_sizes[b_slot] = sz as u16;
+                                if sz > 0 {
+                                    ds.inline_mask |= 1u16 << b_slot;
+                                } else {
+                                    ds.inline_mask &= !(1u16 << b_slot);
+                                }
+                            }
+                            ds.ext_bindings = layout.ext_bindings.clone();
+                            layout.total_slots
+                        } else {
+                            if let Some(ref ext_b) = layout.ext_bindings {
+                                let mut adj = (**ext_b).clone();
+                                for entry in &mut adj {
+                                    if entry.0 == layout.variable_binding {
+                                        entry.2 = var_cnt;
+                                    }
+                                }
+                                ds.ext_bindings = Some(Arc::new(adj));
+                            }
+                            layout.variable_base_slot.saturating_add(var_cnt)
+                        }
+                    } else {
+                        if layout.ext_bindings.is_some() {
+                            ds.ext_bindings = layout.ext_bindings.clone();
+                        }
+                        layout.total_slots
+                    };
+
+                    ds.total_slots = actual_total_slots;
+                    if (actual_total_slots as usize) > MAX_BINDINGS_PER_SET {
+                        ds.ext = Some(Arc::new(DescriptorSetExtStorage::new(actual_total_slots as usize)));
+                    }
+                    if let Some(ref ext_imm) = layout.ext_immutable_samplers {
+                        for &(s_idx, imm) in ext_imm.iter() {
+                            if (s_idx as usize) < ds.slot_capacity() {
+                                ds.write_immutable_sampler(s_idx as usize, imm);
+                            }
+                        }
+                    } else if layout.has_immutable_samplers {
+                        for b in 0..MAX_BINDINGS_PER_SET {
+                            if let Some(imm) = layout.immutable_samplers[b] {
+                                ds.write_immutable_sampler(b, imm);
+                            }
+                        }
+                    }
+                    if ds.inline_mask != 0 {
+                        ds.init_inline_ubo();
+                    }
+                }
+            }) else {
+                // Roll back any sets allocated earlier in this call per Vulkan spec.
+                if let Some(ref mut pool) = pool_opt {
+                    for prev in pool.allocated_sets.drain(prev_pool_len..) {
+                        sets.remove_recycle(
+                            prev.slot(),
+                            prev.generation(),
+                            DescriptorSetSlot::reset_for_reuse,
+                        );
+                    }
+                } else {
+                    for prev in fallback_handles {
+                        sets.remove_recycle(
+                            prev.slot(),
+                            prev.generation(),
+                            DescriptorSetSlot::reset_for_reuse,
+                        );
+                    }
+                }
+                stats::STATS.desc_sets_fail.fetch_add(1, Ordering::Relaxed);
+                stats::STATS.pool_errors.fetch_add(1, Ordering::Relaxed);
+                stats::log_anomaly("pool", "desc_sets pool exhausted!");
+                return sys::VK_ERROR_OUT_OF_POOL_MEMORY;
+            };
+            let sh = GenHandle::pack(HandleKind::DescriptorSet, slot, gen);
+            if let Some(ref mut pool) = pool_opt {
+                pool.allocated_sets.push(sh);
+            } else if count > 1 {
+                fallback_handles.push(sh);
+            }
+            stats::STATS.desc_sets_alloc.fetch_add(1, Ordering::Relaxed);
+            *p_descriptor_sets.add(i) = sh.into_raw_handle();
+        }
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn free_descriptor_sets(
+        device: sys::VkDevice,
+        descriptor_pool: sys::VkDescriptorPool,
+        descriptor_set_count: u32,
+        p_descriptor_sets: *const sys::VkDescriptorSet,
+    ) -> sys::VkResult {
+        if device.is_null() || p_descriptor_sets.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        dev.cp_shared.wait_cp_idle();
+        let pool_h = GenHandle::from_raw_handle(descriptor_pool);
+        let mut pools = dev.pools.desc_pools.lock().unpoisoned();
+        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+        let mut pool_opt = if pool_h.matches_kind(HandleKind::DescriptorPool) {
+            pools.get_mut(pool_h.slot(), pool_h.generation())
+        } else {
+            None
+        };
+        for i in 0..descriptor_set_count as usize {
+            let h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
+            if h.matches_kind(HandleKind::DescriptorSet) {
+                sets.remove_recycle(
+                    h.slot(),
+                    h.generation(),
+                    DescriptorSetSlot::reset_for_reuse,
+                );
+                if let Some(ref mut pool) = pool_opt {
+                    if let Some(pos) = pool.allocated_sets.iter().position(|&x| x == h) {
+                        pool.allocated_sets.swap_remove(pos);
+                    }
+                }
+            }
+        }
+        if descriptor_set_count > 0 {
+            dev.pools.bump_desc_sets_epoch_locked();
+        }
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn update_descriptor_sets(
+        device: sys::VkDevice,
+        descriptor_write_count: u32,
+        p_descriptor_writes: *const sys::VkWriteDescriptorSet,
+        descriptor_copy_count: u32,
+        p_descriptor_copies: *const sys::VkCopyDescriptorSet,
+    ) {
+        if device.is_null() {
+            return;
+        }
+        let write_n = if p_descriptor_writes.is_null() {
+            0
+        } else {
+            descriptor_write_count as usize
+        };
+        let copy_n = if p_descriptor_copies.is_null() {
+            0
+        } else {
+            descriptor_copy_count as usize
+        };
+        if write_n == 0 && copy_n == 0 {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let pools = &dev.pools;
+
+        // Lock-free updates using ConcurrentSlab: per Vulkan §14.2.5, host access to
+        // `pDescriptorWrites[i].dstSet` and `pDescriptorCopies[i].dstSet` is externally
+        // synchronized, and referenced buffers/views/samplers remain valid and immutable
+        // for the duration of the call.
+        for i in 0..write_n {
+            let w = &*p_descriptor_writes.add(i);
+            let set_h = GenHandle::from_raw_handle(w.dstSet);
+            let Some(ds_slot) = pools
+                .desc_sets
+                .get_ref_lockfree(set_h.slot(), set_h.generation())
+            else {
+                continue;
+            };
+            let mut ds = ds_slot.inner.write().unpoisoned();
+            let fast_linear =
+                ds.ext.is_none() && ds.ext_bindings.is_none() && ds.sparse_count == 0;
+            let cnt = w.descriptorCount as usize;
+            match w.descriptorType {
+                sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => {
+                    if w.pBufferInfo.is_null() {
+                        continue;
+                    }
+                    if fast_linear {
+                        let base = (w.dstBinding as usize).saturating_add(w.dstArrayElement as usize);
+                        let end = base.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
+                        for idx in base..end {
+                            let bi = &*w.pBufferInfo.add(idx - base);
+                            if bi.buffer.is_null() {
+                                ds.buffers[idx] = DescriptorBufferBinding::default();
+                                ds.buffer_avail_sizes[idx] = 0;
+                                ds.buffer_whole_size[idx] = false;
+                                ds.buffers_mask &= !(1u16 << idx);
+                                continue;
+                            }
+                            let buf_h = GenHandle::from_raw_handle(bi.buffer);
+                            if let Some(buf) =
+                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                            {
+                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                    let avail = buf.bound_size - bi.offset;
+                                    let whole = bi.range == u64::MAX;
+                                    let range = if whole { avail } else { bi.range.min(avail) };
+                                    ds.buffers[idx] = DescriptorBufferBinding {
+                                        ptr: buf.bound_ptr.add(bi.offset as usize),
+                                        size: range,
+                                    };
+                                    ds.buffer_avail_sizes[idx] = avail;
+                                    ds.buffer_whole_size[idx] = whole;
+                                    ds.buffers_mask |= 1u16 << idx;
+                                }
+                            }
+                        }
+                    } else {
+                        let cap = ds.slot_capacity();
+                        for d in 0..cnt {
+                            let binding_idx = ds.map_binding(
+                                w.dstBinding,
+                                w.dstArrayElement.saturating_add(d as u32),
+                            );
+                            if binding_idx >= cap {
+                                stats::STATS.binding_oob.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                            let bi = &*w.pBufferInfo.add(d);
+                            if bi.buffer.is_null() {
+                                ds.write_buffer(
+                                    binding_idx,
+                                    DescriptorBufferBinding::default(),
+                                    0,
+                                    false,
+                                );
+                                continue;
+                            }
+                            let buf_h = GenHandle::from_raw_handle(bi.buffer);
+                            if let Some(buf) =
+                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                            {
+                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                    let avail = buf.bound_size - bi.offset;
+                                    let whole = bi.range == u64::MAX;
+                                    let range = if whole { avail } else { bi.range.min(avail) };
+                                    ds.write_buffer(
+                                        binding_idx,
+                                        DescriptorBufferBinding {
+                                            ptr: buf.bound_ptr.add(bi.offset as usize),
+                                            size: range,
+                                        },
+                                        avail,
+                                        whole,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                | sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+                | sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
+                    if w.pImageInfo.is_null() {
+                        continue;
+                    }
+                    let wants_img = w.descriptorType != sys::VK_DESCRIPTOR_TYPE_SAMPLER;
+                    let wants_samp = w.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER
+                        || w.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    if fast_linear {
+                        let base = (w.dstBinding as usize).saturating_add(w.dstArrayElement as usize);
+                        let end = base.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
+                        for idx in base..end {
+                            let ii = &*w.pImageInfo.add(idx - base);
+                            if wants_img {
+                                if ii.imageView.is_null() {
+                                    ds.images[idx] = DescriptorImageBinding::default();
+                                    ds.images_mask &= !(1u16 << idx);
+                                } else {
+                                    let vh = GenHandle::from_raw_handle(ii.imageView);
+                                    if let Some(view) = pools
+                                        .image_views
+                                        .get_ref_lockfree(vh.slot(), vh.generation())
+                                    {
+                                        if let Some(ref binding) = view.cached_desc_binding {
+                                            ds.images[idx] = *binding;
+                                            if !binding.ptr.is_null() {
+                                                ds.images_mask |= 1u16 << idx;
+                                            } else {
+                                                ds.images_mask &= !(1u16 << idx);
+                                            }
+                                        } else {
+                                            let imgs = pools.images.lock().unpoisoned();
+                                            if let Some(img) = imgs
+                                                .get(view.image.slot(), view.image.generation())
+                                            {
+                                                let b = img.to_descriptor_binding(view);
+                                                ds.images[idx] = b;
+                                                if !b.ptr.is_null() {
+                                                    ds.images_mask |= 1u16 << idx;
+                                                } else {
+                                                    ds.images_mask &= !(1u16 << idx);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if wants_samp && !ii.sampler.is_null() && !ds.has_immutable_sampler[idx]
+                            {
+                                let sh = GenHandle::from_raw_handle(ii.sampler);
+                                if let Some(samp) = pools
+                                    .samplers
+                                    .get_ref_lockfree(sh.slot(), sh.generation())
+                                {
+                                    ds.samplers[idx] = samp.0;
+                                    ds.samplers_mask |= 1u16 << idx;
+                                }
+                            }
+                        }
+                    } else {
+                        let cap = ds.slot_capacity();
+                        for d in 0..cnt {
+                            let binding_idx = ds.map_binding(
+                                w.dstBinding,
+                                w.dstArrayElement.saturating_add(d as u32),
+                            );
+                            if binding_idx >= cap {
+                                stats::STATS.binding_oob.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                            let ii = &*w.pImageInfo.add(d);
+                            if wants_img {
+                                if ii.imageView.is_null() {
+                                    ds.write_image_ref(
+                                        binding_idx,
+                                        &DescriptorImageBinding::default(),
+                                    );
+                                } else {
+                                    let vh = GenHandle::from_raw_handle(ii.imageView);
+                                    if let Some(view) = pools
+                                        .image_views
+                                        .get_ref_lockfree(vh.slot(), vh.generation())
+                                    {
+                                        if let Some(ref binding) = view.cached_desc_binding {
+                                            ds.write_image_ref(binding_idx, binding);
+                                        } else {
+                                            let imgs = pools.images.lock().unpoisoned();
+                                            if let Some(img) = imgs
+                                                .get(view.image.slot(), view.image.generation())
+                                            {
+                                                let b = img.to_descriptor_binding(view);
+                                                ds.write_image_ref(binding_idx, &b);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if wants_samp && !ii.sampler.is_null() {
+                                let sh = GenHandle::from_raw_handle(ii.sampler);
+                                if let Some(samp) = pools
+                                    .samplers
+                                    .get_ref_lockfree(sh.slot(), sh.generation())
+                                {
+                                    ds.write_sampler_ref(binding_idx, &samp.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                    if w.pTexelBufferView.is_null() {
+                        continue;
+                    }
+                    let cap = ds.slot_capacity();
+                    for d in 0..cnt {
+                        let binding_idx = if fast_linear {
+                            (w.dstBinding as usize)
+                                .saturating_add(w.dstArrayElement as usize)
+                                .saturating_add(d)
+                        } else {
+                            ds.map_binding(
+                                w.dstBinding,
+                                w.dstArrayElement.saturating_add(d as u32),
+                            )
+                        };
+                        if binding_idx >= cap {
+                            break;
+                        }
+                        let bv_raw = *w.pTexelBufferView.add(d);
+                        if bv_raw.is_null() {
+                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
+                            continue;
+                        }
+                        let bvh = GenHandle::from_raw_handle(bv_raw);
+                        if let Some(bv) = pools
+                            .buffer_views
+                            .get_ref_lockfree(bvh.slot(), bvh.generation())
+                        {
+                            if let Some(ref binding) = bv.cached_desc_binding {
+                                ds.write_image_ref(binding_idx, binding);
+                            } else if let Some(buf) = pools
+                                .buffers
+                                .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                            {
+                                let b = bv.to_descriptor_binding(buf);
+                                ds.write_image_ref(binding_idx, &b);
+                            }
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
+                    let mut inline_ptr: *const u8 = core::ptr::null();
+                    let mut inline_size: usize = 0;
+                    walk_pnext(w.pNext, |node| {
+                        if (*node).sType
+                            == sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK
+                        {
+                            let ib = &*(node
+                                as *const sys::VkWriteDescriptorSetInlineUniformBlock);
+                            inline_ptr = ib.pData as *const u8;
+                            inline_size = ib.dataSize as usize;
+                        }
+                    });
+                    if !inline_ptr.is_null() && inline_size > 0 {
+                        let binding_idx = ds.map_binding(w.dstBinding, 0);
+                        let copy_len = inline_size.min(cnt);
+                        if copy_len > 0 {
+                            let src = core::slice::from_raw_parts(inline_ptr, copy_len);
+                            ds.write_inline_ubo(binding_idx, w.dstArrayElement as usize, src);
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
+                    let mut as_ptr_arr: *const sys::VkAccelerationStructureKHR =
+                        core::ptr::null();
+                    let mut as_count: usize = 0;
+                    walk_pnext(w.pNext, |node| {
+                        if (*node).sType
+                            == sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
+                        {
+                            let aw = &*(node
+                                as *const sys::VkWriteDescriptorSetAccelerationStructureKHR);
+                            as_ptr_arr = aw.pAccelerationStructures;
+                            as_count = aw.accelerationStructureCount as usize;
+                        }
+                    });
+                    if !as_ptr_arr.is_null() {
+                        let accel_structs = pools.accel_structs.lock().unpoisoned();
+                        let cap = ds.slot_capacity();
+                        let n = as_count.min(cnt);
+                        for d in 0..n {
+                            let binding_idx = ds.map_binding(
+                                w.dstBinding,
+                                w.dstArrayElement.saturating_add(d as u32),
+                            );
+                            if binding_idx >= cap {
+                                break;
+                            }
+                            let raw_as = *as_ptr_arr.add(d);
+                            if raw_as.is_null() {
+                                ds.write_buffer(
+                                    binding_idx,
+                                    DescriptorBufferBinding::default(),
+                                    0,
+                                    false,
+                                );
+                            } else {
+                                let ash = GenHandle::from_raw_handle(raw_as);
+                                if let Some(a) = accel_structs.get(ash.slot(), ash.generation()) {
+                                    let (a_ptr, a_size) = resolve_as_ptr_size_lockfree(pools, a);
+                                    ds.write_buffer(
+                                        binding_idx,
+                                        DescriptorBufferBinding {
+                                            ptr: a_ptr,
+                                            size: a_size,
+                                        },
+                                        a_size,
+                                        false,
+                                    );
+                                } else {
+                                    ds.write_buffer(
+                                        binding_idx,
+                                        DescriptorBufferBinding::default(),
+                                        0,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            drop(ds);
+            ds_slot.bump_version();
+        }
+
+        #[inline]
+        fn apply_desc_copy(
+            src_ref: &DescriptorSetState,
+            dst: &mut DescriptorSetState,
+            c: &sys::VkCopyDescriptorSet,
+        ) {
+            let fast_linear = src_ref.ext.is_none()
+                && dst.ext.is_none()
+                && src_ref.ext_bindings.is_none()
+                && dst.ext_bindings.is_none()
+                && src_ref.sparse_count == 0
+                && dst.sparse_count == 0
+                && src_ref.inline_mask == 0
+                && dst.inline_mask == 0;
+            if fast_linear {
+                let s_base = (c.srcBinding as usize).saturating_add(c.srcArrayElement as usize);
+                let d_base = (c.dstBinding as usize).saturating_add(c.dstArrayElement as usize);
+                let n = (c.descriptorCount as usize)
+                    .min(MAX_BINDINGS_PER_SET.saturating_sub(s_base))
+                    .min(MAX_BINDINGS_PER_SET.saturating_sub(d_base));
+                for d in 0..n {
+                    dst.copy_slot_from(d_base + d, src_ref, s_base + d);
+                }
+                return;
+            }
+            let s0 = src_ref.map_binding(c.srcBinding, 0);
+            let d0 = dst.map_binding(c.dstBinding, 0);
+            if s0 < MAX_BINDINGS_PER_SET
+                && d0 < MAX_BINDINGS_PER_SET
+                && (src_ref.inline_mask & (1u16 << s0)) != 0
+                && (dst.inline_mask & (1u16 << d0)) != 0
+            {
+                if let Some(ref src_slab) = src_ref.inline_ubo {
+                    let s_base = src_ref.inline_offsets[s0] as usize;
+                    let s_off = c.srcArrayElement as usize;
+                    let d_off = c.dstArrayElement as usize;
+                    let s_sz = src_ref.inline_sizes[s0] as usize;
+                    let d_sz = dst.inline_sizes[d0] as usize;
+                    if s_off < s_sz && d_off < d_sz {
+                        let copy_len = (c.descriptorCount as usize)
+                            .min(s_sz - s_off)
+                            .min(d_sz - d_off);
+                        if copy_len > 0
+                            && s_base.saturating_add(s_off).saturating_add(copy_len)
+                                <= MAX_INLINE_UBO_SLAB_BYTES
+                        {
+                            dst.write_inline_ubo(
+                                d0,
+                                d_off,
+                                &src_slab[s_base + s_off..s_base + s_off + copy_len],
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            let src_cap = src_ref.slot_capacity();
+            let dst_cap = dst.slot_capacity();
+            for d in 0..c.descriptorCount as usize {
+                let s_idx = src_ref
+                    .map_binding(c.srcBinding, c.srcArrayElement.saturating_add(d as u32));
+                let d_idx =
+                    dst.map_binding(c.dstBinding, c.dstArrayElement.saturating_add(d as u32));
+                if s_idx >= src_cap || d_idx >= dst_cap {
+                    break;
+                }
+                dst.copy_slot_from(d_idx, src_ref, s_idx);
+            }
+        }
+
+        for i in 0..copy_n {
+            let c = &*p_descriptor_copies.add(i);
+            let src_h = GenHandle::from_raw_handle(c.srcSet);
+            let dst_h = GenHandle::from_raw_handle(c.dstSet);
+            if src_h.slot() != dst_h.slot() {
+                if let (Some(src_slot), Some(dst_slot)) = (
+                    pools
+                        .desc_sets
+                        .get_ref_lockfree(src_h.slot(), src_h.generation()),
+                    pools
+                        .desc_sets
+                        .get_ref_lockfree(dst_h.slot(), dst_h.generation()),
+                ) {
+                    // Deterministic slot-index lock order prevents AB-BA deadlocks.
+                    if src_h.slot() < dst_h.slot() {
+                        let src_ref = src_slot.inner.read().unpoisoned();
+                        let mut dst_mut = dst_slot.inner.write().unpoisoned();
+                        apply_desc_copy(&src_ref, &mut dst_mut, c);
+                    } else {
+                        let mut dst_mut = dst_slot.inner.write().unpoisoned();
+                        let src_ref = src_slot.inner.read().unpoisoned();
+                        apply_desc_copy(&src_ref, &mut dst_mut, c);
+                    }
+                    dst_slot.bump_version();
+                }
+            } else if let Some(dst_slot) = pools
+                .desc_sets
+                .get_ref_lockfree(dst_h.slot(), dst_h.generation())
+            {
+                let mut dst_mut = dst_slot.inner.write().unpoisoned();
+                let src_copy = dst_mut.clone();
+                apply_desc_copy(&src_copy, &mut dst_mut, c);
+                drop(dst_mut);
+                dst_slot.bump_version();
+            }
+        }
+    }
+
+    pub(crate) unsafe fn create_descriptor_update_template(
+        device: sys::VkDevice,
+        p_create_info: *const sys::VkDescriptorUpdateTemplateCreateInfo,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+        p_descriptor_update_template: *mut sys::VkDescriptorUpdateTemplate,
+    ) -> sys::VkResult {
+        if device.is_null() || p_create_info.is_null() || p_descriptor_update_template.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let ci = &*p_create_info;
+        let Some(mut entries_vec) =
+            try_vec_with_capacity(ci.descriptorUpdateEntryCount as usize)
+        else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if !ci.pDescriptorUpdateEntries.is_null() {
+            for i in 0..ci.descriptorUpdateEntryCount as usize {
+                entries_vec.push(*ci.pDescriptorUpdateEntries.add(i));
+            }
+        }
+        let pipeline_layout = GenHandle::from_raw_handle(ci.pipelineLayout);
+        let push_dsl_id = if pipeline_layout.matches_kind(HandleKind::PipelineLayout)
+            && (ci.set as usize) < MAX_DESCRIPTOR_SETS
+        {
+            let dsl_opt = {
+                let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
+                pls.get(pipeline_layout.slot(), pipeline_layout.generation())
+                    .and_then(|pl| pl.set_layouts[ci.set as usize].clone())
+            };
+            if let Some(dsl_arc) = dsl_opt {
+                let id = dsl_arc.id;
+                dev.pools
+                    .retained_push_layouts
+                    .lock()
+                    .unpoisoned()
+                    .entry(id)
+                    .or_insert(dsl_arc);
+                id
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let mut guard = dev.pools.desc_update_templates.lock().unpoisoned();
+        let Some((slot, gen)) = guard.insert(DescriptorUpdateTemplateState {
+            entries: Arc::from(entries_vec),
+            template_type: ci.templateType,
+            pipeline_bind_point: ci.pipelineBindPoint,
+            pipeline_layout,
+            set: ci.set,
+            push_dsl_id,
+        }) else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        *p_descriptor_update_template =
+            GenHandle::pack(HandleKind::DescriptorUpdateTemplate, slot, gen).into_raw_handle();
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn destroy_descriptor_update_template(
+        device: sys::VkDevice,
+        descriptor_update_template: sys::VkDescriptorUpdateTemplate,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+    ) {
+        if device.is_null() || descriptor_update_template.is_null() {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(descriptor_update_template);
+        if h.matches_kind(HandleKind::DescriptorUpdateTemplate) {
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
+            dev.pools
+                .desc_update_templates
+                .lock()
+                .unpoisoned()
+                .remove(h.slot(), h.generation());
+        }
+    }
+
+    pub(crate) unsafe fn update_descriptor_set_with_template(
+        device: sys::VkDevice,
+        descriptor_set: sys::VkDescriptorSet,
+        descriptor_update_template: sys::VkDescriptorUpdateTemplate,
+        p_data: *const c_void,
+    ) {
+        if device.is_null()
+            || descriptor_set.is_null()
+            || descriptor_update_template.is_null()
+            || p_data.is_null()
+        {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let pools = &dev.pools;
+        let Some(tpl_h) = typed_handle(
+            descriptor_update_template,
+            HandleKind::DescriptorUpdateTemplate,
+        ) else {
+            return;
+        };
+        let Some(tpl) = pools
+            .desc_update_templates
+            .get_ref_lockfree(tpl_h.slot(), tpl_h.generation())
+        else {
+            return;
+        };
+        let entries = &*tpl.entries;
+        if entries.is_empty() {
+            return;
+        }
+        let Some(set_h) = typed_handle(descriptor_set, HandleKind::DescriptorSet) else {
+            return;
+        };
+        let Some(ds_slot) = pools
+            .desc_sets
+            .get_ref_lockfree(set_h.slot(), set_h.generation())
+        else {
+            return;
+        };
+        let mut ds = ds_slot.inner.write().unpoisoned();
+        let data_bytes = p_data as *const u8;
+        let fast_linear = ds.ext.is_none() && ds.ext_bindings.is_none() && ds.sparse_count == 0;
+        let cap = ds.slot_capacity();
+        for entry in entries {
+            let base = data_bytes.add(entry.offset);
+            let cnt = entry.descriptorCount as usize;
+            match entry.descriptorType {
+                sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => {
+                    if fast_linear {
+                        let base_idx = (entry.dstBinding as usize)
+                            .saturating_add(entry.dstArrayElement as usize);
+                        let end = base_idx.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
+                        for idx in base_idx..end {
+                            let d = idx - base_idx;
+                            let Some(step) = d.checked_mul(entry.stride) else {
+                                break;
+                            };
+                            let bi = &*(base.add(step)
+                                as *const sys::VkDescriptorBufferInfo);
+                            if bi.buffer.is_null() {
+                                ds.buffers[idx] = DescriptorBufferBinding::default();
+                                ds.buffer_avail_sizes[idx] = 0;
+                                ds.buffer_whole_size[idx] = false;
+                                ds.buffers_mask &= !(1u16 << idx);
+                                continue;
+                            }
+                            let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) else {
+                                continue;
+                            };
+                            if let Some(buf) =
+                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                            {
+                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                    let avail = buf.bound_size - bi.offset;
+                                    let whole = bi.range == u64::MAX;
+                                    let range = if whole { avail } else { bi.range.min(avail) };
+                                    ds.buffers[idx] = DescriptorBufferBinding {
+                                        ptr: buf.bound_ptr.add(bi.offset as usize),
+                                        size: range,
+                                    };
+                                    ds.buffer_avail_sizes[idx] = avail;
+                                    ds.buffer_whole_size[idx] = whole;
+                                    ds.buffers_mask |= 1u16 << idx;
+                                }
+                            }
+                        }
+                    } else {
+                        for d in 0..cnt {
+                            let binding_idx = ds.map_binding(
+                                entry.dstBinding,
+                                entry.dstArrayElement.saturating_add(d as u32),
+                            );
+                            if binding_idx >= cap {
+                                break;
+                            }
+                            let Some(step) = d.checked_mul(entry.stride) else {
+                                break;
+                            };
+                            let bi = &*(base.add(step)
+                                as *const sys::VkDescriptorBufferInfo);
+                            if bi.buffer.is_null() {
+                                ds.write_buffer(
+                                    binding_idx,
+                                    DescriptorBufferBinding::default(),
+                                    0,
+                                    false,
+                                );
+                                continue;
+                            }
+                            let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) else {
+                                continue;
+                            };
+                            if let Some(buf) =
+                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                            {
+                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                    let avail = buf.bound_size - bi.offset;
+                                    let whole = bi.range == u64::MAX;
+                                    let range = if whole { avail } else { bi.range.min(avail) };
+                                    ds.write_buffer(
+                                        binding_idx,
+                                        DescriptorBufferBinding {
+                                            ptr: buf.bound_ptr.add(bi.offset as usize),
+                                            size: range,
+                                        },
+                                        avail,
+                                        whole,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                | sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+                | sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
+                    let wants_img = entry.descriptorType != sys::VK_DESCRIPTOR_TYPE_SAMPLER;
+                    let wants_samp = entry.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER
+                        || entry.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    if fast_linear {
+                        let base_idx = (entry.dstBinding as usize)
+                            .saturating_add(entry.dstArrayElement as usize);
+                        let end = base_idx.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
+                        for idx in base_idx..end {
+                            let d = idx - base_idx;
+                            let Some(step) = d.checked_mul(entry.stride) else {
+                                break;
+                            };
+                            let ii = &*(base.add(step)
+                                as *const sys::VkDescriptorImageInfo);
+                            if wants_img {
+                                if ii.imageView.is_null() {
+                                    ds.images[idx] = DescriptorImageBinding::default();
+                                    ds.images_mask &= !(1u16 << idx);
+                                } else if let Some(vh) =
+                                    typed_handle(ii.imageView, HandleKind::ImageView)
+                                {
+                                    if let Some(view) = pools
+                                        .image_views
+                                        .get_ref_lockfree(vh.slot(), vh.generation())
+                                    {
+                                        if let Some(ref binding) = view.cached_desc_binding {
+                                            ds.images[idx] = *binding;
+                                            if !binding.ptr.is_null() {
+                                                ds.images_mask |= 1u16 << idx;
+                                            } else {
+                                                ds.images_mask &= !(1u16 << idx);
+                                            }
+                                        } else {
+                                            let imgs = pools.images.lock().unpoisoned();
+                                            if let Some(img) = imgs
+                                                .get(view.image.slot(), view.image.generation())
+                                            {
+                                                let b = img.to_descriptor_binding(view);
+                                                ds.images[idx] = b;
+                                                if !b.ptr.is_null() {
+                                                    ds.images_mask |= 1u16 << idx;
+                                                } else {
+                                                    ds.images_mask &= !(1u16 << idx);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if wants_samp && !ii.sampler.is_null() && !ds.has_immutable_sampler[idx]
+                            {
+                                if let Some(sh) = typed_handle(ii.sampler, HandleKind::Sampler) {
+                                    if let Some(samp) = pools
+                                        .samplers
+                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                                    {
+                                        ds.samplers[idx] = samp.0;
+                                        ds.samplers_mask |= 1u16 << idx;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for d in 0..cnt {
+                            let binding_idx = ds.map_binding(
+                                entry.dstBinding,
+                                entry.dstArrayElement.saturating_add(d as u32),
+                            );
+                            if binding_idx >= cap {
+                                break;
+                            }
+                            let Some(step) = d.checked_mul(entry.stride) else {
+                                break;
+                            };
+                            let ii = &*(base.add(step)
+                                as *const sys::VkDescriptorImageInfo);
+                            if wants_img {
+                                if ii.imageView.is_null() {
+                                    ds.write_image_ref(
+                                        binding_idx,
+                                        &DescriptorImageBinding::default(),
+                                    );
+                                } else if let Some(vh) =
+                                    typed_handle(ii.imageView, HandleKind::ImageView)
+                                {
+                                    if let Some(view) = pools
+                                        .image_views
+                                        .get_ref_lockfree(vh.slot(), vh.generation())
+                                    {
+                                        if let Some(ref binding) = view.cached_desc_binding {
+                                            ds.write_image_ref(binding_idx, binding);
+                                        } else {
+                                            let imgs = pools.images.lock().unpoisoned();
+                                            if let Some(img) = imgs
+                                                .get(view.image.slot(), view.image.generation())
+                                            {
+                                                let b = img.to_descriptor_binding(view);
+                                                ds.write_image_ref(binding_idx, &b);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if wants_samp && !ii.sampler.is_null() {
+                                if let Some(sh) = typed_handle(ii.sampler, HandleKind::Sampler) {
+                                    if let Some(samp) = pools
+                                        .samplers
+                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                                    {
+                                        ds.write_sampler_ref(binding_idx, &samp.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                    for d in 0..cnt {
+                        let binding_idx = if fast_linear {
+                            (entry.dstBinding as usize)
+                                .saturating_add(entry.dstArrayElement as usize)
+                                .saturating_add(d)
+                        } else {
+                            ds.map_binding(
+                                entry.dstBinding,
+                                entry.dstArrayElement.saturating_add(d as u32),
+                            )
+                        };
+                        if binding_idx >= cap {
+                            break;
+                        }
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
+                        let bv_raw = *(base.add(step) as *const sys::VkBufferView);
+                        if bv_raw.is_null() {
+                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
+                            continue;
+                        }
+                        let Some(bvh) = typed_handle(bv_raw, HandleKind::BufferView) else {
+                            continue;
+                        };
+                        if let Some(bv) = pools
+                            .buffer_views
+                            .get_ref_lockfree(bvh.slot(), bvh.generation())
+                        {
+                            if let Some(ref binding) = bv.cached_desc_binding {
+                                ds.write_image_ref(binding_idx, binding);
+                            } else if let Some(buf) = pools
+                                .buffers
+                                .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                            {
+                                let b = bv.to_descriptor_binding(buf);
+                                ds.write_image_ref(binding_idx, &b);
+                            }
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
+                    let binding_idx = ds.map_binding(entry.dstBinding, 0);
+                    if cnt > 0 {
+                        let src = core::slice::from_raw_parts(base, cnt);
+                        ds.write_inline_ubo(binding_idx, entry.dstArrayElement as usize, src);
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
+                    let accel_structs = pools.accel_structs.lock().unpoisoned();
+                    for d in 0..cnt {
+                        let binding_idx = ds.map_binding(
+                            entry.dstBinding,
+                            entry.dstArrayElement.saturating_add(d as u32),
+                        );
+                        if binding_idx >= cap {
+                            break;
+                        }
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
+                        let raw_as =
+                            *(base.add(step) as *const sys::VkAccelerationStructureKHR);
+                        if raw_as.is_null() {
+                            ds.write_buffer(
+                                binding_idx,
+                                DescriptorBufferBinding::default(),
+                                0,
+                                false,
+                            );
+                        } else if let Some(ash) =
+                            typed_handle(raw_as, HandleKind::AccelerationStructureKHR)
+                        {
+                            if let Some(a) = accel_structs.get(ash.slot(), ash.generation()) {
+                                let (a_ptr, a_size) = resolve_as_ptr_size_lockfree(pools, a);
+                                ds.write_buffer(
+                                    binding_idx,
+                                    DescriptorBufferBinding {
+                                        ptr: a_ptr,
+                                        size: a_size,
+                                    },
+                                    a_size,
+                                    false,
+                                );
+                            } else {
+                                ds.write_buffer(
+                                    binding_idx,
+                                    DescriptorBufferBinding::default(),
+                                    0,
+                                    false,
+                                );
+                            }
+                        } else {
+                            ds.write_buffer(
+                                binding_idx,
+                                DescriptorBufferBinding::default(),
+                                0,
+                                false,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(ds);
+        ds_slot.bump_version();
+    }
+
+}

@@ -1,0 +1,876 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Unit tests for `vrooom_tex::texture` (cross-arch SIMD parity, sRGB LUT/poly accuracy,
+//! seamless cubemaps, and 64 KiB tile-cached external texture sampling).
+
+use super::formats::*;
+use super::quad_fast::*;
+use super::scalar_ops::*;
+use super::wave_simd::*;
+use super::*;
+use crate::abi::{
+    DescriptorImageBinding, DescriptorSamplerBinding, TexWaveRequest, IMG_CHROMA_UNCACHED_RO,
+};
+
+#[test]
+fn simd_srgb_ch_accuracy_and_roundtrip() {
+    let mut out = [0.0f32; 256];
+    test_srgb_ch_all_256(&mut out);
+    assert_eq!(out[0], 0.0, "sRGB 0 must decode to exact 0.0");
+    assert_eq!(out[255], 1.0, "sRGB 255 must decode to exact 1.0");
+    let mut max_lin_err = 0.0f32;
+    let mut max_srgb_lsb = 0.0f32;
+    for i in 0..256usize {
+        let v = out[i];
+        let exact = SRGB_TO_LINEAR_TABLE[i];
+        max_lin_err = max_lin_err.max((v - exact).abs());
+        let l = v.clamp(0.0, 1.0);
+        let srgb_f = if l <= 0.0031308 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        } * 255.0;
+        max_srgb_lsb = max_srgb_lsb.max((srgb_f - i as f32).abs());
+        assert_eq!(
+            srgb_f.round() as usize,
+            i,
+            "sRGB roundtrip mismatch at {i}: decoded={v}, exact={exact}, reencoded={srgb_f}"
+        );
+    }
+    assert!(max_lin_err < 3.5e-4, "max_lin_err={max_lin_err}");
+    assert!(max_srgb_lsb < 0.2, "max_srgb_lsb={max_srgb_lsb}");
+}
+
+#[test]
+fn simd_a2b10g10r10_wave_matches_scalar_reference() {
+    let w = 8u32;
+    let h = 8u32;
+    let mut texels = vec![0u32; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let r = (x * 137 + y * 53) & 0x3FF;
+            let g = (x * 71 + y * 199) & 0x3FF;
+            let b = (x * 211 + y * 97) & 0x3FF;
+            let a = (x + y) & 0x3;
+            texels[(y * w + x) as usize] = r | (g << 10) | (b << 20) | (a << 30);
+        }
+    }
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = texels.as_ptr() as *mut u8;
+    img.size = (w * h * 4) as u64;
+    img.width = w;
+    img.height = h;
+    img.depth = 1;
+    img.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    img.bpp = 4;
+    img.mip_count = 1;
+    img.layer_count = 1;
+    img.view_type = 1;
+    img.mip_strides[0] = w * 4;
+    img.layer_stride = (w * h * 4) as u64;
+
+    for linear in [false, true] {
+        for addr in [VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE] {
+            let mut samp = DescriptorSamplerBinding::default();
+            samp.mag_filter = u32::from(linear);
+            samp.min_filter = u32::from(linear);
+            samp.address_u = addr;
+            samp.address_v = addr;
+            samp.max_lod = 0.0;
+
+            let mut req_simd = TexWaveRequest {
+                img: &img,
+                samp: &samp,
+                flags: 0,
+                lane_count: 16,
+                active_quad_mask: 0x000F,
+                lod_offset: 0.0,
+                _pad0: 0,
+                _pad: [0; 8],
+                data: [[0.0; 64]; 4],
+            };
+            for lane in 0..16usize {
+                req_simd.data[0][lane] = (lane as f32) * 0.137 - 0.25;
+                req_simd.data[1][lane] = (lane as f32) * 0.193 - 0.15;
+            }
+            let mut req_ref = TexWaveRequest {
+                img: req_simd.img,
+                samp: req_simd.samp,
+                flags: req_simd.flags,
+                lane_count: req_simd.lane_count,
+                active_quad_mask: req_simd.active_quad_mask,
+                lod_offset: req_simd.lod_offset,
+                _pad0: 0,
+                _pad: [0; 8],
+                data: req_simd.data,
+            };
+            let addr_mode = if addr == VK_SAMPLER_ADDRESS_MODE_REPEAT { 0 } else { 1 };
+            let f = select_wave_2d_single_a2b10g10r10(linear, addr_mode);
+            unsafe {
+                f(&mut req_simd);
+                vrooom_sample_wave_fallback(&mut req_ref);
+            }
+            for lane in 0..16usize {
+                for c in 0..4usize {
+                    let diff = (req_simd.data[c][lane] - req_ref.data[c][lane]).abs();
+                    assert!(
+                        diff <= 1e-5,
+                        "A2B10G10R10 mismatch linear={linear} addr={addr} lane={lane} c={c}: simd={} ref={}",
+                        req_simd.data[c][lane],
+                        req_ref.data[c][lane]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn simd_r8_and_a8_wave_matches_scalar_reference() {
+    let w = 13u32;
+    let h = 9u32;
+    let mut texels = vec![0u8; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            texels[(y * w + x) as usize] = ((x * 29 + y * 53 + 7) & 0xFF) as u8;
+        }
+    }
+    for (fmt, is_alpha) in [(VK_FORMAT_R8_UNORM, false), (VK_FORMAT_A8_UNORM, true)] {
+        let mut img = DescriptorImageBinding::default();
+        img.ptr = texels.as_mut_ptr();
+        img.size = (w * h) as u64;
+        img.width = w;
+        img.height = h;
+        img.depth = 1;
+        img.format = fmt;
+        img.bpp = 1;
+        img.view_type = 1;
+        img.mip_count = 1;
+        img.layer_count = 1;
+        img.mip_strides[0] = w;
+        img.layer_stride = (w * h) as u64;
+        for linear in [false, true] {
+            for (addr, addr_mode) in [
+                (VK_SAMPLER_ADDRESS_MODE_REPEAT, 0u8),
+                (VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1u8),
+                (VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, 2u8),
+            ] {
+                let mut samp = DescriptorSamplerBinding::default();
+                samp.mag_filter = u32::from(linear);
+                samp.min_filter = u32::from(linear);
+                samp.address_u = addr;
+                samp.address_v = addr;
+                samp.max_lod = 0.0;
+                let mut req_simd = TexWaveRequest {
+                    img: &img,
+                    samp: &samp,
+                    flags: 0,
+                    lane_count: 64,
+                    active_quad_mask: 0xFFFF,
+                    lod_offset: 0.0,
+                    _pad0: 0,
+                    _pad: [0; 8],
+                    data: [[0.0; 64]; 4],
+                };
+                for lane in 0..64usize {
+                    req_simd.data[0][lane] = (lane as f32) * 0.041 - 0.35;
+                    req_simd.data[1][lane] = (lane as f32) * 0.037 - 0.25;
+                }
+                req_simd.data[0][0] = 0.0;
+                req_simd.data[1][0] = 0.0;
+                req_simd.data[0][1] = 1.0;
+                req_simd.data[1][1] = 1.0;
+                req_simd.data[0][2] = 0.99999;
+                req_simd.data[1][2] = 0.99999;
+                let mut req_ref = TexWaveRequest {
+                    img: req_simd.img,
+                    samp: req_simd.samp,
+                    flags: req_simd.flags,
+                    lane_count: req_simd.lane_count,
+                    active_quad_mask: req_simd.active_quad_mask,
+                    lod_offset: req_simd.lod_offset,
+                    _pad0: 0,
+                    _pad: [0; 8],
+                    data: req_simd.data,
+                };
+                let f = select_wave_2d_single_r8(is_alpha, linear, addr_mode);
+                unsafe {
+                    f(&mut req_simd);
+                    vrooom_sample_wave_fallback(&mut req_ref);
+                }
+                for lane in 0..64usize {
+                    for c in 0..4usize {
+                        let diff = (req_simd.data[c][lane] - req_ref.data[c][lane]).abs();
+                        assert!(
+                            diff <= 1e-5,
+                            "R8/A8 mismatch fmt={fmt} linear={linear} addr={addr} lane={lane} c={c}: simd={} ref={}",
+                            req_simd.data[c][lane],
+                            req_ref.data[c][lane]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn linear_to_srgb_lut_half_ulp_and_d16s8_exact_stencil_bound() {
+    let mut max_err = 0i32;
+    for i in 0..=4096 {
+        let x = (i as f32) / 4096.0;
+        let exact = if x <= 0.0031308 {
+            x * 12.92
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        };
+        let expected_u8 = (exact.clamp(0.0, 1.0) * 255.0 + 0.5) as i32;
+        let got_u8 = linear_to_srgb_u8(x) as i32;
+        max_err = max_err.max((got_u8 - expected_u8).abs());
+    }
+    assert!(max_err <= 1, "sRGB LUT max 8-bit rounding error too high: {max_err}");
+
+    let buf = [0x11u8, 0x22, 0xA7];
+    let out = unsafe { read_texel_stencil_d16s8(buf.as_ptr()) };
+    assert_eq!(out[0].to_bits(), 0xA7);
+}
+
+#[test]
+fn simd_rgba8_bgra8_srgb_and_cube_match_scalar() {
+    let w = 8u32;
+    let h = 8u32;
+    let mut texels = vec![0u32; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let r = ((x * 37 + y * 19 + 11) & 0xFF) as u32;
+            let g = ((x * 73 + y * 41 + 23) & 0xFF) as u32;
+            let b = ((x * 13 + y * 97 + 5) & 0xFF) as u32;
+            let a = ((x * 59 + y * 29 + 128) & 0xFF) as u32;
+            texels[(y * w + x) as usize] = r | (g << 8) | (b << 16) | (a << 24);
+        }
+    }
+    for (fmt, bgra, srgb) in [
+        (VK_FORMAT_R8G8B8A8_UNORM, false, false),
+        (VK_FORMAT_B8G8R8A8_UNORM, true, false),
+        (VK_FORMAT_R8G8B8A8_SRGB, false, true),
+        (VK_FORMAT_B8G8R8A8_SRGB, true, true),
+    ] {
+        let mut img = DescriptorImageBinding::default();
+        img.ptr = texels.as_ptr() as *mut u8;
+        img.size = (w * h * 4) as u64;
+        img.width = w;
+        img.height = h;
+        img.depth = 1;
+        img.format = fmt;
+        img.bpp = 4;
+        img.mip_count = 1;
+        img.layer_count = 1;
+        img.view_type = 1;
+        img.mip_strides[0] = w * 4;
+        img.layer_stride = (w * h * 4) as u64;
+        for linear in [false, true] {
+            for (addr, addr_mode) in [
+                (VK_SAMPLER_ADDRESS_MODE_REPEAT, 0u8),
+                (VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1u8),
+                (VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, 2u8),
+            ] {
+                let mut samp = DescriptorSamplerBinding::default();
+                samp.mag_filter = u32::from(linear);
+                samp.min_filter = u32::from(linear);
+                samp.address_u = addr;
+                samp.address_v = addr;
+                samp.max_lod = 0.0;
+                let mut req_neon = crate::abi::TexWaveRequest {
+                    img: &img,
+                    samp: &samp,
+                    flags: 0,
+                    lane_count: 64,
+                    active_quad_mask: 0xFFFF,
+                    lod_offset: 0.0,
+                    _pad0: 0,
+                    _pad: [0; 8],
+                    data: [[0.0; 64]; 4],
+                };
+                for lane in 0..64usize {
+                    req_neon.data[0][lane] = (lane as f32) * 0.043 - 0.31;
+                    req_neon.data[1][lane] = (lane as f32) * 0.039 - 0.27;
+                }
+                let mut req_ref = crate::abi::TexWaveRequest {
+                    img: req_neon.img,
+                    samp: req_neon.samp,
+                    flags: req_neon.flags,
+                    lane_count: req_neon.lane_count,
+                    active_quad_mask: req_neon.active_quad_mask,
+                    lod_offset: req_neon.lod_offset,
+                    _pad0: 0,
+                    _pad: [0; 8],
+                    data: req_neon.data,
+                };
+                let f = select_wave_2d_single(bgra, srgb, linear, addr_mode);
+                unsafe {
+                    f(&mut req_neon);
+                    vrooom_sample_wave_fallback(&mut req_ref);
+                }
+                let tol = if srgb { 4e-4 } else { 2e-4 };
+                for lane in 0..64usize {
+                    for c in 0..4usize {
+                        let diff = (req_neon.data[c][lane] - req_ref.data[c][lane]).abs();
+                        assert!(
+                            diff <= tol,
+                            "NEON RGBA8 mismatch fmt={fmt} linear={linear} addr={addr} lane={lane} c={c}: neon={} ref={}",
+                            req_neon.data[c][lane],
+                            req_ref.data[c][lane]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn simd_r8_a8_a2b10_and_f16_wave_match_scalar() {
+    // R8 / A8 on non-power-of-two texture
+    let w = 13u32;
+    let h = 9u32;
+    let mut r8 = vec![0u8; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            r8[(y * w + x) as usize] = ((x * 29 + y * 53 + 7) & 0xFF) as u8;
+        }
+    }
+    for (fmt, is_alpha) in [(VK_FORMAT_R8_UNORM, false), (VK_FORMAT_A8_UNORM, true)] {
+        let mut img = DescriptorImageBinding::default();
+        img.ptr = r8.as_mut_ptr();
+        img.size = (w * h) as u64;
+        img.width = w;
+        img.height = h;
+        img.depth = 1;
+        img.format = fmt;
+        img.bpp = 1;
+        img.view_type = 1;
+        img.mip_count = 1;
+        img.layer_count = 1;
+        img.mip_strides[0] = w;
+        img.layer_stride = (w * h) as u64;
+        for linear in [false, true] {
+            let mut samp = DescriptorSamplerBinding::default();
+            samp.mag_filter = u32::from(linear);
+            samp.min_filter = u32::from(linear);
+            samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            samp.max_lod = 0.0;
+            let mut req_neon = crate::abi::TexWaveRequest {
+                img: &img,
+                samp: &samp,
+                flags: 0,
+                lane_count: 16,
+                active_quad_mask: 0x000F,
+                lod_offset: 0.0,
+                _pad0: 0,
+                _pad: [0; 8],
+                data: [[0.0; 64]; 4],
+            };
+            for lane in 0..16usize {
+                req_neon.data[0][lane] = (lane as f32) * 0.071 - 0.1;
+                req_neon.data[1][lane] = (lane as f32) * 0.067 - 0.05;
+            }
+            let mut req_ref = crate::abi::TexWaveRequest {
+                img: req_neon.img,
+                samp: req_neon.samp,
+                flags: req_neon.flags,
+                lane_count: req_neon.lane_count,
+                active_quad_mask: req_neon.active_quad_mask,
+                lod_offset: req_neon.lod_offset,
+                _pad0: 0,
+                _pad: [0; 8],
+                data: req_neon.data,
+            };
+            let f = select_wave_2d_single_r8(is_alpha, linear, 1);
+            unsafe {
+                f(&mut req_neon);
+                vrooom_sample_wave_fallback(&mut req_ref);
+            }
+            for lane in 0..16usize {
+                for c in 0..4usize {
+                    let diff = (req_neon.data[c][lane] - req_ref.data[c][lane]).abs();
+                    assert!(
+                        diff <= 1e-5,
+                        "NEON R8/A8 mismatch fmt={fmt} linear={linear} lane={lane} c={c}: neon={} ref={}",
+                        req_neon.data[c][lane],
+                        req_ref.data[c][lane]
+                    );
+                }
+            }
+        }
+    }
+
+    // RGBA16F (exercises hardware ARMv8.0-A `fcvtl` instruction!)
+    let mut f16_tex = vec![0u16; (8 * 8 * 4) as usize];
+    for i in 0..f16_tex.len() {
+        // Mix positive, negative, subnormal, zero, and normal half-floats
+        let v = match i % 7 {
+            0 => 0x0000u16,        // +0.0
+            1 => 0x3C00u16,        // 1.0
+            2 => 0xBC00u16,        // -1.0
+            3 => 0x3800u16,        // 0.5
+            4 => 0x0001u16,        // smallest positive subnormal
+            5 => 0x4200u16,        // 3.0
+            _ => 0x3555u16,        // ~0.33325
+        };
+        f16_tex[i] = v;
+    }
+    let mut img_f16 = DescriptorImageBinding::default();
+    img_f16.ptr = f16_tex.as_mut_ptr() as *mut u8;
+    img_f16.size = (8 * 8 * 8) as u64;
+    img_f16.width = 8;
+    img_f16.height = 8;
+    img_f16.depth = 1;
+    img_f16.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    img_f16.bpp = 8;
+    img_f16.view_type = 1;
+    img_f16.mip_count = 1;
+    img_f16.layer_count = 1;
+    img_f16.mip_strides[0] = 8 * 8;
+    img_f16.layer_stride = (8 * 8 * 8) as u64;
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.mag_filter = VK_FILTER_LINEAR;
+    samp.min_filter = VK_FILTER_LINEAR;
+    samp.address_u = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samp.address_v = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samp.max_lod = 0.0;
+    let mut req_neon = crate::abi::TexWaveRequest {
+        img: &img_f16,
+        samp: &samp,
+        flags: 0,
+        lane_count: 16,
+        active_quad_mask: 0x000F,
+        lod_offset: 0.0,
+        _pad0: 0,
+        _pad: [0; 8],
+        data: [[0.0; 64]; 4],
+    };
+    for lane in 0..16usize {
+        req_neon.data[0][lane] = (lane as f32) * 0.113 + 0.03;
+        req_neon.data[1][lane] = (lane as f32) * 0.097 + 0.07;
+    }
+    let mut req_ref = crate::abi::TexWaveRequest {
+        img: req_neon.img,
+        samp: req_neon.samp,
+        flags: req_neon.flags,
+        lane_count: req_neon.lane_count,
+        active_quad_mask: req_neon.active_quad_mask,
+        lod_offset: req_neon.lod_offset,
+        _pad0: 0,
+        _pad: [0; 8],
+        data: req_neon.data,
+    };
+    let f = select_wave_2d_generic_fmt(VK_FORMAT_R16G16B16A16_SFLOAT, false).unwrap();
+    unsafe {
+        f(&mut req_neon);
+        vrooom_sample_wave_fallback(&mut req_ref);
+    }
+    for lane in 0..16usize {
+        for c in 0..4usize {
+            let diff = (req_neon.data[c][lane] - req_ref.data[c][lane]).abs();
+            assert!(
+                diff <= 1e-5,
+                "NEON RGBA16F mismatch lane={lane} c={c}: neon={} ref={}",
+                req_neon.data[c][lane],
+                req_ref.data[c][lane]
+            );
+        }
+    }
+}
+
+
+#[test]
+fn cube_edge_remap_symmetry_and_corners() {
+    for size in [1i32, 4, 8] {
+        for face in 0..6u32 {
+            // Corners return None
+            assert_eq!(remap_cube_edge_coords(face, -1, -1, size), None);
+            assert_eq!(remap_cube_edge_coords(face, size, -1, size), None);
+            assert_eq!(remap_cube_edge_coords(face, -1, size, size), None);
+            assert_eq!(remap_cube_edge_coords(face, size, size, size), None);
+
+            // Every edge step maps strictly onto a DIFFERENT face with valid in-bounds coords.
+            for k in 0..size {
+                for (x, y) in [(-1, k), (size, k), (k, -1), (k, size)] {
+                    let (rf, rx, ry) =
+                        remap_cube_edge_coords(face, x, y, size).expect("edge must remap");
+                    assert_ne!(rf, face, "edge must leave face {face} for ({x},{y})");
+                    assert!(rx >= 0 && rx < size && ry >= 0 && ry < size);
+                }
+            }
+        }
+    }
+    // Check known Vulkan §16.5.4 seam: +X (0) left edge x=-1 meets +Z (4) right edge x=size-1
+    assert_eq!(remap_cube_edge_coords(0, -1, 3, 8), Some((4, 7, 3)));
+    // +X (0) right edge x=8 meets -Z (5) left edge x=0
+    assert_eq!(remap_cube_edge_coords(0, 8, 3, 8), Some((5, 0, 3)));
+    // +X (0) top edge y=-1 meets +Y (2) right edge x=7, y=7-cx
+    assert_eq!(remap_cube_edge_coords(0, 2, -1, 8), Some((2, 7, 5)));
+}
+
+#[test]
+fn cube_seamless_linear_edge_corner_and_continuous_3d_derivs() {
+    // 6 faces × 4×4 RGBA8: each face filled with a distinct constant color
+    let size = 4u32;
+    let face_colors: [[u8; 4]; 6] = [
+        [255, 0, 0, 255],     // +X red
+        [0, 255, 0, 255],     // -X green
+        [0, 0, 255, 255],     // +Y blue
+        [255, 255, 0, 255],   // -Y yellow
+        [0, 255, 255, 255],   // +Z cyan
+        [255, 0, 255, 255],   // -Z magenta
+    ];
+    let layer_bytes = (size * size * 4) as usize;
+    let mut buf = vec![0u8; layer_bytes * 6];
+    for f in 0..6usize {
+        for px in 0..(size * size) as usize {
+            let off = f * layer_bytes + px * 4;
+            buf[off..off + 4].copy_from_slice(&face_colors[f]);
+        }
+    }
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = buf.as_mut_ptr();
+    img.size = buf.len() as u64;
+    img.width = size;
+    img.height = size;
+    img.depth = 1;
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.bpp = 4;
+    img.mip_count = 1;
+    img.layer_count = 6;
+    img.view_type = VK_IMAGE_VIEW_TYPE_CUBE;
+    img.mip_strides[0] = size * 4;
+    img.layer_stride = layer_bytes as u64;
+
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.mag_filter = VK_FILTER_LINEAR;
+    samp.min_filter = VK_FILTER_LINEAR;
+    // Even with REPEAT / CLAMP_TO_BORDER, cubemap MUST ignore address mode and blend seamlessly!
+    samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    samp.address_v = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+
+    // 1. Mid-edge between +X (red) and +Z (cyan): exact 50/50 blend -> (0.5, 0.5, 0.5, 1.0)
+    let edge_px = unsafe { sample_level_cube_seamless(&img, &samp, 0, 0, 0.0, 0.5, true, None) };
+    assert!((edge_px[0] - 0.5).abs() < 1e-4, "edge_px={edge_px:?}");
+    assert!((edge_px[1] - 0.5).abs() < 1e-4, "edge_px={edge_px:?}");
+    assert!((edge_px[2] - 0.5).abs() < 1e-4, "edge_px={edge_px:?}");
+
+    // 2. Corner (+X red, +Y blue, +Z cyan) at (u=0, v=0) on +X:
+    // 3 valid taps = (+X, +Z, +Y), 4th corner tap = avg(+X,+Z,+Y) -> overall average = (1/3, 1/3, 2/3, 1.0)
+    let corner_px = unsafe { sample_level_cube_seamless(&img, &samp, 0, 0, 0.0, 0.0, true, None) };
+    assert!((corner_px[0] - 1.0 / 3.0).abs() < 1e-4, "corner_px={corner_px:?}");
+    assert!((corner_px[1] - 1.0 / 3.0).abs() < 1e-4, "corner_px={corner_px:?}");
+    assert!((corner_px[2] - 2.0 / 3.0).abs() < 1e-4, "corner_px={corner_px:?}");
+
+    // 3. Continuous 3D derivatives across +X / +Z seam: no LOD spike!
+    let (du0, dv0) = cube_uv_derivs_from_3d(0, 1.0, 0.0, 0.99, -0.02, 0.0, 0.02, 64.0);
+    let (du1, dv1) = cube_uv_derivs_from_3d(4, 0.98, 0.0, 1.01, -0.02, 0.0, 0.02, 64.0);
+    assert!(du0.abs() < 2.0 && du1.abs() < 2.0, "du0={du0} du1={du1}");
+    assert!((du0.abs() - du1.abs()).abs() < 0.1, "seam deriv mismatch: du0={du0} du1={du1}");
+    assert_eq!(dv0, 0.0);
+    assert_eq!(dv1, 0.0);
+
+    // 4. Single-mip (maxLevel = 0) minification must still select minFilter (LINEAR),
+    //    not magFilter (NEAREST), so edge pixels blend seamlessly across cube faces.
+    samp.mag_filter = 0; // VK_FILTER_NEAREST
+    samp.min_filter = VK_FILTER_LINEAR;
+    samp.min_lod = 0.0;
+    samp.max_lod = 1000.0;
+    // Large screen-space delta on +X right at the +X/+Z edge (u = 0, v = 0.5) => lambda' > 0.
+    let u4 = [1.0f32, 1.0, 1.0, 1.0];
+    let v4 = [0.0f32, 0.0, 0.5, 0.5];
+    let mut out = [0.0f32; 16];
+    out[0..4].copy_from_slice(&[1.0, 0.0, 1.0, 0.0]); // rz: lane0 at (+1,0,+1) seam, lane1 at (+1,0,0) => |du/dx| = 2 texels
+    let extra4 = [0.0f32; 4];
+    sample_2d_quad_resolved::<false>(
+        &img,
+        &samp,
+        u4.as_ptr(),
+        v4.as_ptr(),
+        extra4.as_ptr(),
+        SAMPLE_FLAG_DIM_CUBE,
+        out.as_mut_ptr(),
+    );
+    // Lane 0 is on the +X (red) / +Z (cyan) seam with minFilter=LINEAR => (0.5, 0.5, 0.5, 1.0).
+    assert!((out[0] - 0.5).abs() < 1e-4 && (out[4] - 0.5).abs() < 1e-4, "minFilter not selected on maxLevel=0: r={} g={}", out[0], out[4]);
+
+    // 5. Cube-array out-of-range array layer must clamp cube index to (layer_count/6 - 1)
+    //    WITHOUT corrupting the face index to face 5 (-Z).
+    let mut arr_buf = vec![0u8; layer_bytes * 12]; // 2 cubes
+    for c_idx in 0..2usize {
+        for f in 0..6usize {
+            let col = if c_idx == 1 && f == 0 {
+                [10, 20, 30, 255] // cube 1, +X face
+            } else {
+                [200, 200, 200, 255]
+            };
+            for px in 0..(size * size) as usize {
+                let off = (c_idx * 6 + f) * layer_bytes + px * 4;
+                arr_buf[off..off + 4].copy_from_slice(&col);
+            }
+        }
+    }
+    let mut arr_img = img;
+    arr_img.ptr = arr_buf.as_mut_ptr();
+    arr_img.size = arr_buf.len() as u64;
+    arr_img.layer_count = 12;
+    arr_img.view_type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    samp.mag_filter = 0; // VK_FILTER_NEAREST
+    samp.min_filter = 0; // VK_FILTER_NEAREST
+    let u4 = [1.0f32; 4];
+    let v4 = [0.0f32; 4];
+    let mut out_arr = [0.0f32; 16];
+    out_arr[0..4].copy_from_slice(&[0.0; 4]); // +X center
+    out_arr[4..8].copy_from_slice(&[9.0; 4]); // way past max cube (1) -> must clamp to cube 1, face 0 (+X)
+    sample_2d_quad_resolved::<false>(
+        &arr_img,
+        &samp,
+        u4.as_ptr(),
+        v4.as_ptr(),
+        extra4.as_ptr(),
+        SAMPLE_FLAG_DIM_CUBE | SAMPLE_FLAG_ARRAYED,
+        out_arr.as_mut_ptr(),
+    );
+    assert!((out_arr[0] - 10.0 / 255.0).abs() < 1e-3, "cube_array clamp corrupted face: r={}", out_arr[0]);
+    assert!((out_arr[4] - 20.0 / 255.0).abs() < 1e-3, "cube_array clamp corrupted face: g={}", out_arr[4]);
+    assert!((out_arr[8] - 30.0 / 255.0).abs() < 1e-3, "cube_array clamp corrupted face: b={}", out_arr[8]);
+}
+
+#[test]
+fn wave_cached_rgba8_simd_matches_scalar_single_and_straddling_tiles() {
+    let w = 256u32;
+    let h = 256u32;
+    let stride = (w as usize) * 4;
+    let mut tex = vec![0u8; stride * (h as usize)];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let off = y * stride + x * 4;
+            tex[off] = ((x * 7 + y * 3) & 0xFF) as u8;
+            tex[off + 1] = ((x * 5 + y * 11 + 40) & 0xFF) as u8;
+            tex[off + 2] = ((x * 13 + y * 17 + 90) & 0xFF) as u8;
+            tex[off + 3] = ((x * 3 + y * 19 + 128) & 0xFF) as u8;
+        }
+    }
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = tex.as_mut_ptr();
+    img.size = tex.len() as u64;
+    img.width = w;
+    img.height = h;
+    img.depth = 1;
+    img.bpp = 4;
+    img.mip_count = 1;
+    img.layer_count = 1;
+    img.view_type = 1; // VK_IMAGE_VIEW_TYPE_2D
+    img.mip_strides[0] = stride as u32;
+    img.chroma_flags = IMG_CHROMA_UNCACHED_RO;
+
+    // 3 UV scenarios:
+    // 0: strictly inside tile (0,0) (adjacent + interior)
+    // 1: clamped at right/bottom edge (lx0 == lx1)
+    // 2: straddling 128x128 tile boundary around (128, 128)
+    let scenarios: [([f32; 64], [f32; 64], u16); 3] = [
+        (
+            core::array::from_fn(|i| (10.25 + (i % 8) as f32 * 1.37) / (w as f32)),
+            core::array::from_fn(|i| (14.60 + (i / 8) as f32 * 1.19) / (h as f32)),
+            0xFFFF,
+        ),
+        (
+            core::array::from_fn(|i| (254.2 + (i % 8) as f32 * 0.45) / (w as f32)),
+            core::array::from_fn(|i| (254.1 + (i / 8) as f32 * 0.45) / (h as f32)),
+            0b0101_0010_1001_0110,
+        ),
+        (
+            core::array::from_fn(|i| (124.3 + (i % 8) as f32 * 1.25) / (w as f32)),
+            core::array::from_fn(|i| (124.7 + (i / 8) as f32 * 1.25) / (h as f32)),
+            0b1011_1101_0110_1001,
+        ),
+    ];
+
+    for &(addr_u, addr_v, addr_mode) in &[
+        (VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT, 0u8),
+        (VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1u8),
+        (VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 2u8),
+    ] {
+        for bgra in [false, true] {
+            for srgb in [false, true] {
+                for linear in [false, true] {
+                    let mut samp = DescriptorSamplerBinding::default();
+                    samp.mag_filter = if linear { VK_FILTER_LINEAR } else { 0 };
+                    samp.min_filter = samp.mag_filter;
+                    samp.address_u = addr_u;
+                    samp.address_v = addr_v;
+                    let simd_fn = select_wave_cached_rgba8(bgra, srgb, linear, addr_mode);
+                    let scalar_fn: crate::abi::WaveSampleFn = match (bgra, srgb, linear) {
+                        (false, false, false) => vrooom_sample_wave_cached_rgba8::<false, false, false>,
+                        (false, false, true) => vrooom_sample_wave_cached_rgba8::<false, false, true>,
+                        (true, false, false) => vrooom_sample_wave_cached_rgba8::<true, false, false>,
+                        (true, false, true) => vrooom_sample_wave_cached_rgba8::<true, false, true>,
+                        (false, true, false) => vrooom_sample_wave_cached_rgba8::<false, true, false>,
+                        (false, true, true) => vrooom_sample_wave_cached_rgba8::<false, true, true>,
+                        (true, true, false) => vrooom_sample_wave_cached_rgba8::<true, true, false>,
+                        (true, true, true) => vrooom_sample_wave_cached_rgba8::<true, true, true>,
+                    };
+                    let tol = if srgb { 4e-4 } else { 3.5e-5 };
+
+                    for (sc_idx, (us, vs, qmask)) in scenarios.iter().enumerate() {
+                        let mut req_simd = TexWaveRequest {
+                            img: &img,
+                            samp: &samp,
+                            flags: 0,
+                            lane_count: 64,
+                            active_quad_mask: *qmask,
+                            lod_offset: 0.0,
+                            _pad0: 0,
+                            _pad: [0; 8],
+                            data: [*us, *vs, [7.5; 64], [-3.25; 64]],
+                        };
+                        let mut req_ref = TexWaveRequest {
+                            img: req_simd.img,
+                            samp: req_simd.samp,
+                            flags: req_simd.flags,
+                            lane_count: req_simd.lane_count,
+                            active_quad_mask: req_simd.active_quad_mask,
+                            lod_offset: req_simd.lod_offset,
+                            _pad0: 0,
+                            _pad: [0; 8],
+                            data: req_simd.data,
+                        };
+
+                        unsafe {
+                            simd_fn(&mut req_simd);
+                            scalar_fn(&mut req_ref);
+                        }
+
+                        for q in 0..16usize {
+                            let active = ((*qmask >> q) & 1) != 0;
+                            for l in (q * 4)..(q * 4 + 4) {
+                                if active {
+                                    for c in 0..4 {
+                                        let got = req_simd.data[c][l];
+                                        let exp = req_ref.data[c][l];
+                                        assert!(
+                                            (got - exp).abs() <= tol,
+                                            "cached rgba8 mismatch sc={sc_idx} addr={addr_mode} bgra={bgra} srgb={srgb} lin={linear} lane={l} ch={c}: got={got} exp={exp}"
+                                        );
+                                    }
+                                } else {
+                                    // Inactive quads must never be clobbered.
+                                    assert_eq!(req_simd.data[2][l], 7.5, "inactive lane clobbered");
+                                    assert_eq!(req_simd.data[3][l], -3.25, "inactive lane clobbered");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every format, addressing mode, filter and swizzle of the vector path against the general one.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn level_2d_vector_path_matches_general() {
+    if !has_avx2_fma_f16c() {
+        return;
+    }
+    let mut seed = 0x1234_5678u32;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let (w, h) = (13u32, 7u32);
+    let mut taken = 0;
+    for (format, bpp) in [
+        (VK_FORMAT_R8_UNORM, 1u32),
+        (VK_FORMAT_R8G8_UNORM, 2),
+        (VK_FORMAT_R16_SFLOAT, 2),
+        (VK_FORMAT_B8G8R8A8_UNORM, 4),
+        (VK_FORMAT_R8G8B8A8_UNORM, 4),
+        (VK_FORMAT_R16G16_SFLOAT, 4),
+        (VK_FORMAT_R16G16B16A16_SFLOAT, 8),
+    ] {
+        // Two levels; halves stay below the infinities (bit 14 clear).
+        let stride = w * bpp + 5;
+        let mut data: Vec<u8> = (0..stride * h * 2).map(|_| rnd() as u8).collect();
+        if matches!(
+            format,
+            VK_FORMAT_R16_SFLOAT | VK_FORMAT_R16G16_SFLOAT | VK_FORMAT_R16G16B16A16_SFLOAT
+        ) {
+            for row in data.chunks_mut(stride as usize) {
+                for half in row.chunks_mut(2).filter(|c| c.len() == 2) {
+                    half[1] &= 0xBF;
+                }
+            }
+        }
+        let mut img = DescriptorImageBinding {
+            ptr: data.as_mut_ptr(),
+            size: data.len() as u64,
+            width: w,
+            height: h,
+            depth: 1,
+            format,
+            bpp,
+            mip_count: 2,
+            layer_count: 1,
+            view_type: 1,
+            samples: 1,
+            ..Default::default()
+        };
+        img.mip_strides[0] = stride;
+        img.mip_strides[1] = stride;
+        img.mip_offsets[1] = (stride * h) as u64;
+        for case in 0..40_000u32 {
+            img.swizzle = if case % 3 == 0 { [1, 2, 4, 3] } else { [0; 4] };
+            let samp = DescriptorSamplerBinding {
+                address_u: rnd() % 5,
+                address_v: rnd() % 5,
+                border_color: [0, 2, 4][(rnd() % 3) as usize],
+                unnormalized: u32::from(rnd() % 8 == 0),
+                ..Default::default()
+            };
+            let scale = if samp.unnormalized != 0 { 20.0 } else { 3.0 };
+            let mut coord = || (rnd() as f32 / u32::MAX as f32 - 0.4) * scale;
+            let (u, v) = (coord(), coord());
+            let (mip, linear) = (case & 1, case & 2 != 0);
+            let (ox, oy) = ((case % 5) as i32 - 2, (case % 7) as i32 - 3);
+            let (fast, slow) = unsafe {
+                (
+                    sample_level_2d_f16c(&img, &samp, mip, 0, u, v, ox, oy, linear),
+                    sample_level_2d_general(
+                        &img, &samp, mip, 0, u, v, ox, oy, linear, None, false,
+                    ),
+                )
+            };
+            let Some(fast) = fast else { continue };
+            taken += 1;
+            for c in 0..4 {
+                let tol = 1e-5 * slow[c].abs().max(1.0);
+                assert!(
+                    (fast[c] - slow[c]).abs() <= tol,
+                    "format {format} case {case} channel {c}: {fast:?} against {slow:?}"
+                );
+            }
+        }
+    }
+    assert!(taken > 200_000, "the vector path took {taken} cases only");
+}

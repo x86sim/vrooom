@@ -37,7 +37,7 @@ rust_defaults {
             // ARMv8.0-A NEON 128-bit baseline per docs/DESIGN.md.
         },
         x86_64: {
-            // Baseline SSE2 with runtime AVX2+FMA dispatch (no AVX-512) per docs/DESIGN.md.
+            // Baseline SSE2 with runtime SSE4.2/AVX2/AVX-512 dispatch via fearless_simd.
         },
     },
 }
@@ -79,7 +79,20 @@ rust_library_rlib {
     crate_name: "vrooom_rast",
     srcs: ["crates/vrooom-rast/src/lib.rs"],
     rustlibs: [
+        "libfearless_simd_vrooom",
         "libvrooom_sched",
+    ],
+}
+
+rust_library_rlib {
+    name: "libvrooom_tex",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_tex",
+    srcs: ["crates/vrooom-tex/src/lib.rs"],
+    rustlibs: [
+        "libfearless_simd_vrooom",
+        "liblibc",
+        "libvrooom_vk",
     ],
 }
 
@@ -98,6 +111,20 @@ rust_library_rlib {
         "libvrooom_rast",
         "libvrooom_sched",
         "libvrooom_spirv",
+        "libvrooom_tex",
+    ],
+}
+
+rust_library_rlib {
+    name: "libvrooom_rop",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_rop",
+    srcs: ["crates/vrooom-rop/src/lib.rs"],
+    rustlibs: [
+        "libfearless_simd_vrooom",
+        "libvrooom_rast",
+        "libvrooom_sched",
+        "libvrooom_vk",
     ],
 }
 
@@ -112,6 +139,7 @@ rust_ffi_static {
         "libvrooom_cmd",
         "libvrooom_jit",
         "libvrooom_rast",
+        "libvrooom_rop",
         "libvrooom_sched",
         "libvrooom_spirv",
         "libvrooom_vk",
@@ -124,6 +152,7 @@ rust_ffi_static {
 
 cc_library_shared {
     name: "vulkan.vrooom",
+    compile_multilib: "64",
     vendor: true,
     relative_install_path: "hw",
     stl: "none",
@@ -139,6 +168,7 @@ cc_library_shared {
 
 cc_binary {
     name: "vrooom_android_smoke",
+    compile_multilib: "64",
     srcs: ["android/smoke/vrooom_android_smoke.c"],
     stl: "none",
     cflags: [
@@ -157,12 +187,56 @@ cc_binary {
 }
 
 rust_test {
+    name: "vrooom_vk_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_vk",
+    srcs: ["crates/vrooom-vk/src/lib.rs"],
+}
+
+rust_test {
+    name: "vrooom_spirv_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_spirv",
+    srcs: ["crates/vrooom-spirv/src/lib.rs"],
+}
+
+rust_test {
+    name: "vrooom_sched_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_sched",
+    srcs: ["crates/vrooom-sched/src/lib.rs"],
+}
+
+rust_test {
+    name: "vrooom_cmd_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_cmd",
+    srcs: ["crates/vrooom-cmd/src/lib.rs"],
+    rustlibs: [
+        "libvrooom_vk",
+    ],
+}
+
+rust_test {
     name: "vrooom_rast_test",
     defaults: ["vrooom_rust_defaults"],
     crate_name: "vrooom_rast",
     srcs: ["crates/vrooom-rast/src/lib.rs"],
     rustlibs: [
+        "libfearless_simd_vrooom",
         "libvrooom_sched",
+    ],
+}
+
+rust_test {
+    name: "vrooom_tex_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_tex",
+    srcs: ["crates/vrooom-tex/src/lib.rs"],
+    rustlibs: [
+        "libfearless_simd_vrooom",
+        "liblibc",
+        "libvrooom_vk",
     ],
 }
 
@@ -181,6 +255,20 @@ rust_test {
         "libvrooom_rast",
         "libvrooom_sched",
         "libvrooom_spirv",
+        "libvrooom_tex",
+    ],
+}
+
+rust_test {
+    name: "vrooom_rop_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "vrooom_rop",
+    srcs: ["crates/vrooom-rop/src/lib.rs"],
+    rustlibs: [
+        "libfearless_simd_vrooom",
+        "libvrooom_rast",
+        "libvrooom_sched",
+        "libvrooom_vk",
     ],
 }
 
@@ -194,6 +282,7 @@ rust_test {
         "libvrooom_cmd",
         "libvrooom_jit",
         "libvrooom_rast",
+        "libvrooom_rop",
         "libvrooom_sched",
         "libvrooom_spirv",
         "libvrooom_vk",

@@ -19,8 +19,10 @@ members = [
     "crates/vrooom-spirv",
     "crates/vrooom-sched",
     "crates/vrooom-cmd",
+    "crates/vrooom-tex",
     "crates/vrooom-jit",
     "crates/vrooom-rast",
+    "crates/vrooom-rop",
     "crates/vrooom-icd",
 ]
 
@@ -30,6 +32,12 @@ edition = "2021"
 license = "Apache-2.0"
 authors = ["Google LLC"]
 description = "VROOOM — Vulkan Rust Out-of-Order Machine (software Vulkan ICD with Cranelift JIT)"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

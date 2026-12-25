@@ -66,8 +66,8 @@
           (<code>8192&times;8192</code>) render target into a neat two-level grid:
         </p>
         <ul>
-          <li><strong>Level 1 — Super-Tiles:</strong> Tunable <code>64&times;64</code> or <code>32&times;32</code> pixel squares (<code>VROOOM_SUPER_TILE</code>) indexed in cache-friendly <strong>Morton Z-order</strong>.</li>
-          <li><strong>Level 2 — 8&times;8 Tiles:</strong> Inside each <code>64&times;64</code> Super-Tile sit 64 classic <code>8&times;8</code> pixel tiles—each one matching a single <code>W = 64</code> fragment wave!</li>
+          <li><strong>Level 1 — Super-Tiles:</strong> Tunable <code>32&times;32</code> (default) or <code>64&times;64</code> pixel squares (<code>VROOOM_SUPER_TILE</code>) indexed in cache-friendly <strong>Morton Z-order</strong>.</li>
+          <li><strong>Level 2 — 8&times;8 Tiles:</strong> Inside each Super-Tile sit 16 (at <code>S32</code>) or 64 (at <code>S64</code>) classic <code>8&times;8</code> pixel tiles—each one matching a single <code>W = 64</code> fragment wave!</li>
         </ul>
         <p>
           How does a hungry worker find a Super-Tile that has triangles waiting without scanning
@@ -121,8 +121,8 @@
         </p>
         <ul>
           <li><strong>L1 <code>SuperTileCache</code>:</strong> Per-worker quad-linear <code>8&times;8</code> blocks (256 B each = 4 cache lines) so every 2&times;2 quad is 16 contiguous bytes.</li>
-          <li><strong><code>ScreenTileQuarterPool</code> (16 MiB):</strong> A unified 4-quarter planner persists hot Super-Tiles across multiple draw calls (supporting up to 8 MRTs + Depth/Stencil).</li>
-          <li><strong><code>SharedCachePool</code> (16 MiB, 64 KiB chunks):</strong> Handles overflow render targets <em>and</em> caches uncached read-only textures (like Android DMA-BUF gralloc buffers) with <strong>zero-atomic hit fast paths</strong> and <code>MADV_DONTNEED</code> reclamation.</li>
+          <li><strong><code>ScreenTileQuarterPool</code> (64 MiB default):</strong> A unified 4-quarter planner persists hot Super-Tiles across multiple draw calls (supporting up to 8 MRTs + Depth/Stencil).</li>
+          <li><strong><code>SharedCachePool</code> (64 MiB default, 64 KiB chunks):</strong> Handles overflow render targets <em>and</em> caches uncached read-only textures (like Android DMA-BUF gralloc buffers) with <strong>zero-atomic hit fast paths</strong> and <code>MADV_DONTNEED</code> reclamation.</li>
         </ul>
       </article>
 
