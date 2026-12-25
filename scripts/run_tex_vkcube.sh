@@ -70,6 +70,5 @@ export VK_DRIVER_FILES="$ICD_JSON"
 export VK_LOADER_DEBUG="${VK_LOADER_DEBUG:-warn,error}"
 export VROOOM_DEBUG_WSI="${VROOOM_DEBUG_WSI:-1}"
 export VROOOM_WAVE_WIDTH="${VROOOM_WAVE_WIDTH:-64}"
-export VROOOM_RAST_THREADS="${VROOOM_RAST_THREADS:-4}"
 
 exec "$TMPDIR/tex_vkcube" "$TMPDIR/tex_cube.vert.spv" "$TMPDIR/tex_cube.frag.spv" "${APP_ARGS[@]}"

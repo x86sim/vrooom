@@ -1,0 +1,3164 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Pointer resolution, access chains, descriptor buffer address loading, low-level
+//! masked/raw memory element accessors, FS pull-varying interpolation, and GS inputs.
+
+use super::*;
+
+impl<'a> WaveLowerer<'a> {
+    pub(super) fn resolve_ptr(&mut self, id: u32) -> Result<PtrVal, CompileError> {
+        if let Some(p) = self.ptrs.get(&id).cloned() {
+            self.record_ptr_use(&p);
+            return Ok(p);
+        }
+        if let Some(&(storage, total_elems, pointee_ty)) = self.ray_query_vars.get(&id) {
+            return Ok(PtrVal::RayQuery {
+                storage,
+                elem_offset: 0,
+                dyn_elem_offset: None,
+                total_elems,
+                pointee_ty,
+            });
+        }
+        if let Some(vars) = self.local_vars.get(&id).cloned() {
+            let pointee_ty = self
+                .local_var_tys
+                .get(&id)
+                .copied()
+                .or_else(|| self.spv.global_vars.get(&id).map(|gv| gv.pointee_ty))
+                .unwrap_or(0);
+            return Ok(PtrVal::Local {
+                vars,
+                comp_offset: 0,
+                dyn_comp_offset: None,
+                dyn_stride: 0,
+                dyn_max_offset: 0,
+                pointee_ty,
+            });
+        }
+        if let Some(gv) = self.spv.global_vars.get(&id) {
+            let arr_len = match self.spv.types.get(&gv.pointee_ty) {
+                Some(SpirvType::Array { len_const_id, .. }) => {
+                    self.const_u32(*len_const_id).unwrap_or(1) as usize
+                }
+                _ => 1,
+            };
+            if let Some(bi) = gv.decorations.builtin {
+                if self.stage == CompileStage::Geometry
+                    && gv.storage_class == StorageClass::Input
+                    && matches!(
+                        bi,
+                        BuiltIn::Position
+                            | BuiltIn::PointSize
+                            | BuiltIn::ClipDistance
+                            | BuiltIn::CullDistance
+                    )
+                {
+                    if let Some(SpirvType::Array { elem_ty, .. }) =
+                        self.spv.types.get(&gv.pointee_ty)
+                    {
+                        return Ok(PtrVal::GsInputArray {
+                            builtin: Some(bi),
+                            base_slot: 0,
+                            array_ty: gv.pointee_ty,
+                            vert_ty: *elem_ty,
+                        });
+                    }
+                }
+                return Ok(PtrVal::Builtin {
+                    builtin: bi,
+                    is_output: gv.storage_class == StorageClass::Output,
+                    comp: None,
+                    dyn_comp: None,
+                    arr_len,
+                    pointee_ty: gv.pointee_ty,
+                });
+            }
+            let base_slot = (gv.decorations.location.unwrap_or(0) as usize) * 4
+                + (gv.decorations.component.unwrap_or(0) as usize);
+            match (self.stage, gv.storage_class) {
+                (CompileStage::Vertex, StorageClass::Input) => {
+                    if let Some(SpirvType::Struct { is_block: true, .. }) =
+                        self.spv.types.get(&gv.pointee_ty)
+                    {
+                        return Ok(PtrVal::StageBlock {
+                            struct_ty: gv.pointee_ty,
+                            base_slot,
+                            is_output: false,
+                            flat: false,
+                            no_perspective: false,
+                            centroid: false,
+                        });
+                    }
+                    return Ok(PtrVal::VsInput {
+                        scalar_slot: base_slot,
+                        dyn_slot: None,
+                        pointee_ty: gv.pointee_ty,
+                    });
+                }
+                (CompileStage::Vertex, StorageClass::Output) => {
+                    let max_slot = stage_io_max_scalar_slot(self.spv, gv.pointee_ty, base_slot);
+                    self.max_varying_scalars = self.max_varying_scalars.max(max_slot);
+                    if let Some(SpirvType::Struct { is_block: true, .. }) =
+                        self.spv.types.get(&gv.pointee_ty)
+                    {
+                        return Ok(PtrVal::StageBlock {
+                            struct_ty: gv.pointee_ty,
+                            base_slot,
+                            is_output: true,
+                            flat: gv.decorations.flat,
+                            no_perspective: gv.decorations.no_perspective,
+                            centroid: false,
+                        });
+                    }
+                    return Ok(PtrVal::VsOutput {
+                        scalar_slot: base_slot,
+                        dyn_slot: None,
+                        pointee_ty: gv.pointee_ty,
+                    });
+                }
+                (CompileStage::Geometry, StorageClass::Input) => {
+                    if let Some(SpirvType::Array { elem_ty, .. }) =
+                        self.spv.types.get(&gv.pointee_ty)
+                    {
+                        return Ok(PtrVal::GsInputArray {
+                            builtin: None,
+                            base_slot,
+                            array_ty: gv.pointee_ty,
+                            vert_ty: *elem_ty,
+                        });
+                    }
+                    let vp = self.new_tracked_var(self.ptr_ty, self.gs_in_verts_ptr);
+                    return Ok(PtrVal::GsInputVarying {
+                        vert_ptr: vp,
+                        scalar_slot: base_slot,
+                        dyn_slot: None,
+                        pointee_ty: gv.pointee_ty,
+                    });
+                }
+                (CompileStage::Geometry, StorageClass::Output) => {
+                    let max_slot = stage_io_max_scalar_slot(self.spv, gv.pointee_ty, base_slot);
+                    self.max_varying_scalars = self.max_varying_scalars.max(max_slot);
+                    if let Some(SpirvType::Struct { is_block: true, .. }) =
+                        self.spv.types.get(&gv.pointee_ty)
+                    {
+                        return Ok(PtrVal::StageBlock {
+                            struct_ty: gv.pointee_ty,
+                            base_slot,
+                            is_output: true,
+                            flat: gv.decorations.flat,
+                            no_perspective: gv.decorations.no_perspective,
+                            centroid: false,
+                        });
+                    }
+                    return Ok(PtrVal::GsOutput {
+                        scalar_slot: base_slot,
+                        dyn_slot: None,
+                        pointee_ty: gv.pointee_ty,
+                    });
+                }
+                (CompileStage::Fragment, StorageClass::Input) => {
+                    let max_slot = stage_io_max_scalar_slot(self.spv, gv.pointee_ty, base_slot);
+                    self.max_varying_scalars = self.max_varying_scalars.max(max_slot);
+                    if let Some(SpirvType::Struct { is_block: true, .. }) =
+                        self.spv.types.get(&gv.pointee_ty)
+                    {
+                        return Ok(PtrVal::StageBlock {
+                            struct_ty: gv.pointee_ty,
+                            base_slot,
+                            is_output: false,
+                            flat: gv.decorations.flat,
+                            no_perspective: gv.decorations.no_perspective,
+                            centroid: gv.decorations.centroid,
+                        });
+                    }
+                    return Ok(PtrVal::FsInput {
+                        scalar_slot: base_slot,
+                        dyn_slot: None,
+                        flat: gv.decorations.flat,
+                        no_perspective: gv.decorations.no_perspective,
+                        centroid: gv.decorations.centroid,
+                        pointee_ty: gv.pointee_ty,
+                    });
+                }
+                (CompileStage::Fragment, StorageClass::Output) => {
+                    let loc = if gv.decorations.index == Some(1) {
+                        8
+                    } else {
+                        gv.decorations.location.unwrap_or(0) as usize
+                    };
+                    let comp = gv.decorations.component.unwrap_or(0) as usize;
+                    return Ok(PtrVal::FsOutput {
+                        location: loc,
+                        comp_offset: comp,
+                        dyn_loc: None,
+                        dyn_comp: None,
+                        pointee_ty: gv.pointee_ty,
+                    });
+                }
+                (_, StorageClass::StorageBuffer | StorageClass::Uniform) => {
+                    let set = gv.decorations.descriptor_set.unwrap_or(0);
+                    let binding = gv.decorations.binding.unwrap_or(0);
+                    let pointee_ty = gv.pointee_ty;
+                    let (is_desc_array, root_struct_ty) = match self.spv.types.get(&pointee_ty) {
+                        Some(
+                            SpirvType::Array { elem_ty, .. }
+                            | SpirvType::RuntimeArray { elem_ty, .. },
+                        ) => (true, *elem_ty),
+                        _ => (false, pointee_ty),
+                    };
+                    let is_readonly_ubo = gv.storage_class == StorageClass::Uniform
+                        && !self
+                            .spv
+                            .decorations
+                            .get(&root_struct_ty)
+                            .is_some_and(|d| d.buffer_block)
+                        && !matches!(
+                            self.spv.types.get(&root_struct_ty),
+                            Some(SpirvType::Struct {
+                                is_buffer_block: true,
+                                ..
+                            })
+                        );
+                    let zero = self.splat_i32(0);
+                    let bo = self.new_opt_tracked_var(types::I32X4, zero);
+                    return Ok(PtrVal::Buffer {
+                        set,
+                        binding,
+                        dyn_binding: None,
+                        is_desc_array,
+                        is_readonly_ubo,
+                        const_offset: Some(0),
+                        byte_offset: bo,
+                        pointee_ty,
+                        matrix_stride: 0,
+                        row_major: false,
+                    });
+                }
+                (_, StorageClass::PushConstant) => {
+                    let pointee_ty = gv.pointee_ty;
+                    let zero = self.splat_i32(0);
+                    let bo = self.new_opt_tracked_var(types::I32X4, zero);
+                    return Ok(PtrVal::PushConstant {
+                        const_offset: Some(0),
+                        byte_offset: bo,
+                        pointee_ty,
+                        matrix_stride: 0,
+                        row_major: false,
+                    });
+                }
+                (_, StorageClass::Workgroup) => {
+                    let pointee_ty = gv.pointee_ty;
+                    let base_off = self.lds_var_offsets.get(&id).copied().unwrap_or(0) as i32;
+                    let off_v = self.splat_i32(base_off);
+                    let bo = self.new_opt_tracked_var(types::I32X4, off_v);
+                    return Ok(PtrVal::Workgroup {
+                        byte_offset: bo,
+                        pointee_ty,
+                        matrix_stride: 0,
+                        row_major: false,
+                    });
+                }
+                (_, StorageClass::UniformConstant) => {
+                    let set = gv.decorations.descriptor_set.unwrap_or(0);
+                    let binding = gv.decorations.binding.unwrap_or(0);
+                    return Ok(PtrVal::UniformConstant {
+                        set,
+                        binding,
+                        dyn_binding: None,
+                        pointee_ty: gv.pointee_ty,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if let Some(ty_id) = self.ssa_types.get(&id).copied() {
+            if let Some(SpirvType::Pointer {
+                storage_class,
+                pointee_ty,
+            }) = self.spv.types.get(&ty_id)
+            {
+                if is_first_class_ptr_sc(*storage_class) {
+                    let pointee_ty = *pointee_ty;
+                    let comps = self.eval_val(id)?.as_components();
+                    if comps.len() >= 4 {
+                        let addrs = [
+                            self.new_opt_tracked_var(types::I64, comps[0]),
+                            self.new_opt_tracked_var(types::I64, comps[1]),
+                            self.new_opt_tracked_var(types::I64, comps[2]),
+                            self.new_opt_tracked_var(types::I64, comps[3]),
+                        ];
+                        let bounds = self.phi_ptr_bounds.get(&id).copied();
+                        return Ok(PtrVal::RawAddr {
+                            addrs,
+                            bounds,
+                            pointee_ty,
+                            matrix_stride: 0,
+                            row_major: false,
+                            is_image: *storage_class == StorageClass::Image,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(c) = self.spv.consts.get(&id).cloned() {
+            if let Some(ty_id) = c.ty_id(None) {
+                if let Some(SpirvType::Pointer {
+                    storage_class,
+                    pointee_ty,
+                }) = self.spv.types.get(&ty_id)
+                {
+                    if is_first_class_ptr_sc(*storage_class) {
+                        let pointee_ty = *pointee_ty;
+                        let comps = self.eval_const(&c)?.as_components();
+                        if comps.len() >= 4 {
+                            let addrs = [
+                                self.new_opt_tracked_var(types::I64, comps[0]),
+                                self.new_opt_tracked_var(types::I64, comps[1]),
+                                self.new_opt_tracked_var(types::I64, comps[2]),
+                                self.new_opt_tracked_var(types::I64, comps[3]),
+                            ];
+                            return Ok(PtrVal::RawAddr {
+                                addrs,
+                                bounds: None,
+                                pointee_ty,
+                                matrix_stride: 0,
+                                row_major: false,
+                                is_image: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Err(CompileError::Unsupported(format!(
+            "unsupported pointer id %{id}"
+        )))
+    }
+
+    pub(super) fn const_u32(&self, id: u32) -> Option<u32> {
+        match self.spv.consts.get(&id) {
+            Some(SpirvConst::Scalar { bits, .. }) => Some(*bits as u32),
+            _ => None,
+        }
+    }
+
+    pub(super) fn eval_index_i32x4(&mut self, idx_id: u32) -> Result<Value, CompileError> {
+        let comps = self.eval_val(idx_id)?.as_components();
+        if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
+            let mut v = self.splat_i32(0);
+            for lane in 0..4u8 {
+                let r = self.fb.ins().ireduce(types::I32, comps[lane as usize]);
+                v = self.fb.ins().insertlane(v, r, lane);
+            }
+            Ok(v)
+        } else {
+            Ok(comps[0])
+        }
+    }
+
+    pub(super) fn eval_index_i64x4(&mut self, idx_id: u32) -> Result<[Value; 4], CompileError> {
+        let comps = self.eval_val(idx_id)?.as_components();
+        if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
+            return Ok([comps[0], comps[1], comps[2], comps[3]]);
+        }
+        let is_signed = self
+            .ssa_types
+            .get(&idx_id)
+            .and_then(|t| self.spv.types.get(t))
+            .or_else(|| {
+                self.spv
+                    .consts
+                    .get(&idx_id)
+                    .and_then(|c| c.ty_id(None))
+                    .and_then(|t| self.spv.types.get(&t))
+            })
+            .map(|t| matches!(t, SpirvType::Int { signed: true, .. }))
+            .unwrap_or(false);
+        let mut out = [Value::from_u32(0); 4];
+        for lane in 0..4u8 {
+            let s = self.fb.ins().extractlane(comps[0], lane);
+            out[lane as usize] = if is_signed {
+                self.fb.ins().sextend(types::I64, s)
+            } else {
+                self.fb.ins().uextend(types::I64, s)
+            };
+        }
+        Ok(out)
+    }
+
+    pub(super) fn clone_ptr_fresh(&mut self, ptr: PtrVal) -> PtrVal {
+        match ptr {
+            PtrVal::Local {
+                vars,
+                comp_offset,
+                dyn_comp_offset,
+                dyn_stride,
+                dyn_max_offset,
+                pointee_ty,
+            } => {
+                let d = dyn_comp_offset.map(|v| {
+                    let val = self.fb.use_var(v);
+                    self.new_opt_tracked_var(types::I32X4, val)
+                });
+                PtrVal::Local {
+                    vars,
+                    comp_offset,
+                    dyn_comp_offset: d,
+                    dyn_stride,
+                    dyn_max_offset,
+                    pointee_ty,
+                }
+            }
+            PtrVal::Buffer {
+                set,
+                binding,
+                dyn_binding,
+                is_desc_array,
+                is_readonly_ubo,
+                const_offset,
+                byte_offset,
+                pointee_ty,
+                matrix_stride,
+                row_major,
+            } => {
+                let val = self.fb.use_var(byte_offset);
+                let bo = self.new_opt_tracked_var(types::I32X4, val);
+                let db = dyn_binding.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_opt_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::Buffer {
+                    set,
+                    binding,
+                    dyn_binding: db,
+                    is_desc_array,
+                    is_readonly_ubo,
+                    const_offset,
+                    byte_offset: bo,
+                    pointee_ty,
+                    matrix_stride,
+                    row_major,
+                }
+            }
+            PtrVal::PushConstant {
+                const_offset,
+                byte_offset,
+                pointee_ty,
+                matrix_stride,
+                row_major,
+            } => {
+                let val = self.fb.use_var(byte_offset);
+                let bo = self.new_opt_tracked_var(types::I32X4, val);
+                PtrVal::PushConstant {
+                    const_offset,
+                    byte_offset: bo,
+                    pointee_ty,
+                    matrix_stride,
+                    row_major,
+                }
+            }
+            PtrVal::Workgroup {
+                byte_offset,
+                pointee_ty,
+                matrix_stride,
+                row_major,
+            } => {
+                let val = self.fb.use_var(byte_offset);
+                let bo = self.new_opt_tracked_var(types::I32X4, val);
+                PtrVal::Workgroup {
+                    byte_offset: bo,
+                    pointee_ty,
+                    matrix_stride,
+                    row_major,
+                }
+            }
+            PtrVal::RawAddr {
+                addrs,
+                bounds,
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                is_image,
+            } => {
+                let mut new_addrs = addrs;
+                for lane in 0..4 {
+                    let v = self.fb.use_var(addrs[lane]);
+                    new_addrs[lane] = self.new_opt_tracked_var(types::I64, v);
+                }
+                let new_bounds = bounds.map(|(bv, ev)| {
+                    let mut nb = bv;
+                    let mut ne = ev;
+                    for lane in 0..4 {
+                        let b = self.fb.use_var(bv[lane]);
+                        let e = self.fb.use_var(ev[lane]);
+                        nb[lane] = self.new_opt_tracked_var(types::I64, b);
+                        ne[lane] = self.new_opt_tracked_var(types::I64, e);
+                    }
+                    (nb, ne)
+                });
+                PtrVal::RawAddr {
+                    addrs: new_addrs,
+                    bounds: new_bounds,
+                    pointee_ty,
+                    matrix_stride,
+                    row_major,
+                    is_image,
+                }
+            }
+            PtrVal::Builtin {
+                builtin,
+                is_output,
+                comp,
+                dyn_comp,
+                arr_len,
+                pointee_ty,
+            } => {
+                let dc = dyn_comp.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::Builtin {
+                    builtin,
+                    is_output,
+                    comp,
+                    dyn_comp: dc,
+                    arr_len,
+                    pointee_ty,
+                }
+            }
+            PtrVal::VsInput {
+                scalar_slot,
+                dyn_slot,
+                pointee_ty,
+            } => {
+                let ds = dyn_slot.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::VsInput {
+                    scalar_slot,
+                    dyn_slot: ds,
+                    pointee_ty,
+                }
+            }
+            PtrVal::VsOutput {
+                scalar_slot,
+                dyn_slot,
+                pointee_ty,
+            } => {
+                let ds = dyn_slot.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::VsOutput {
+                    scalar_slot,
+                    dyn_slot: ds,
+                    pointee_ty,
+                }
+            }
+            PtrVal::FsInput {
+                scalar_slot,
+                dyn_slot,
+                flat,
+                no_perspective,
+                centroid,
+                pointee_ty,
+            } => {
+                let ds = dyn_slot.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::FsInput {
+                    scalar_slot,
+                    dyn_slot: ds,
+                    flat,
+                    no_perspective,
+                    centroid,
+                    pointee_ty,
+                }
+            }
+            PtrVal::GsInputBlock {
+                vert_ptr,
+                struct_ty,
+                base_slot,
+            } => {
+                let vp = self.fb.use_var(vert_ptr);
+                PtrVal::GsInputBlock {
+                    vert_ptr: self.new_tracked_var(self.ptr_ty, vp),
+                    struct_ty,
+                    base_slot,
+                }
+            }
+            PtrVal::GsInputBuiltin {
+                vert_ptr,
+                builtin,
+                comp,
+                dyn_comp,
+                pointee_ty,
+            } => {
+                let vp = self.fb.use_var(vert_ptr);
+                let dc = dyn_comp.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::GsInputBuiltin {
+                    vert_ptr: self.new_tracked_var(self.ptr_ty, vp),
+                    builtin,
+                    comp,
+                    dyn_comp: dc,
+                    pointee_ty,
+                }
+            }
+            PtrVal::GsInputVarying {
+                vert_ptr,
+                scalar_slot,
+                dyn_slot,
+                pointee_ty,
+            } => {
+                let vp = self.fb.use_var(vert_ptr);
+                let ds = dyn_slot.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::GsInputVarying {
+                    vert_ptr: self.new_tracked_var(self.ptr_ty, vp),
+                    scalar_slot,
+                    dyn_slot: ds,
+                    pointee_ty,
+                }
+            }
+            PtrVal::GsOutput {
+                scalar_slot,
+                dyn_slot,
+                pointee_ty,
+            } => {
+                let ds = dyn_slot.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::GsOutput {
+                    scalar_slot,
+                    dyn_slot: ds,
+                    pointee_ty,
+                }
+            }
+            PtrVal::UniformConstant {
+                set,
+                binding,
+                dyn_binding,
+                pointee_ty,
+            } => {
+                let db = dyn_binding.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::UniformConstant {
+                    set,
+                    binding,
+                    dyn_binding: db,
+                    pointee_ty,
+                }
+            }
+            PtrVal::RayQuery {
+                storage,
+                elem_offset,
+                dyn_elem_offset,
+                total_elems,
+                pointee_ty,
+            } => {
+                let de = dyn_elem_offset.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::RayQuery {
+                    storage,
+                    elem_offset,
+                    dyn_elem_offset: de,
+                    total_elems,
+                    pointee_ty,
+                }
+            }
+            PtrVal::FsOutput {
+                location,
+                comp_offset,
+                dyn_loc,
+                dyn_comp,
+                pointee_ty,
+            } => {
+                let dl = dyn_loc.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                let dc = dyn_comp.map(|v| {
+                    let cur = self.fb.use_var(v);
+                    self.new_tracked_var(types::I32X4, cur)
+                });
+                PtrVal::FsOutput {
+                    location,
+                    comp_offset,
+                    dyn_loc: dl,
+                    dyn_comp: dc,
+                    pointee_ty,
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub(super) fn emit_ptr_access_chain(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
+        let (res_ty, res_id) = self.inst_result_pair(inst)?;
+        let base_id = inst.operands[2];
+        let elem_idx_id = inst.operands[3];
+        let indices = &inst.operands[4..];
+        self.verify_ptr_storage_class(res_ty, base_id, "OpPtrAccessChain")?;
+        let base_ptr = self.resolve_ptr(base_id)?;
+        let mut ptr = self.clone_ptr_fresh(base_ptr);
+
+        // First advance base pointer by `Element * array_stride`.
+        let base_ptr_ty = self.ssa_types.get(&base_id).copied().unwrap_or(0);
+        let dec_stride = self
+            .spv
+            .decorations
+            .get(&base_ptr_ty)
+            .and_then(|d| d.array_stride)
+            .or_else(|| {
+                self.spv
+                    .decorations
+                    .get(&res_ty)
+                    .and_then(|d| d.array_stride)
+            })
+            .unwrap_or(0);
+
+        match &mut ptr {
+            PtrVal::RawAddr {
+                addrs,
+                bounds,
+                pointee_ty,
+                is_image,
+                ..
+            } => {
+                // Vulkan §16.1 forbids OpPtrAccessChain on Image texel pointers (which carry
+                // single-texel bounds). Check both the provenance flag and SPIR-V type so
+                // OpCopyObject / OpSelect cannot launder an image texel pointer.
+                if *is_image
+                    || matches!(
+                        self.spv.types.get(&base_ptr_ty),
+                        Some(SpirvType::Pointer {
+                            storage_class: StorageClass::Image,
+                            ..
+                        })
+                    )
+                {
+                    return Err(CompileError::Unsupported(
+                        "OpPtrAccessChain is not allowed on StorageClass::Image pointers".into(),
+                    ));
+                }
+                let _ = bounds;
+                let stride = if dec_stride != 0 {
+                    dec_stride
+                } else {
+                    self.spv.type_byte_size(*pointee_ty).max(1)
+                };
+                let idx64 = self.eval_index_i64x4(elem_idx_id)?;
+                for lane in 0..4 {
+                    let cur = self.fb.use_var(addrs[lane]);
+                    let delta = self.fb.ins().imul_imm_u(idx64[lane], stride as i64);
+                    let next = self.fb.ins().iadd(cur, delta);
+                    self.fb.def_var(addrs[lane], next);
+                }
+            }
+            PtrVal::Buffer {
+                const_offset,
+                byte_offset,
+                pointee_ty,
+                ..
+            }
+            | PtrVal::PushConstant {
+                const_offset,
+                byte_offset,
+                pointee_ty,
+                ..
+            } => {
+                let stride = if dec_stride != 0 {
+                    dec_stride
+                } else {
+                    self.spv.type_byte_size(*pointee_ty).max(1)
+                };
+                if let Some(c) = self.const_u32(elem_idx_id) {
+                    *const_offset = const_offset
+                        .and_then(|base| c.checked_mul(stride).and_then(|d| base.checked_add(d)));
+                } else {
+                    *const_offset = None;
+                }
+                let idx_v = self.eval_index_i32x4(elem_idx_id)?;
+                let stride_v = self.splat_i32(stride as i32);
+                let delta = self.fb.ins().imul(idx_v, stride_v);
+                let cur = self.fb.use_var(*byte_offset);
+                let next = self.fb.ins().iadd(cur, delta);
+                self.fb.def_var(*byte_offset, next);
+            }
+            PtrVal::Workgroup {
+                byte_offset,
+                pointee_ty,
+                ..
+            } => {
+                let stride = if dec_stride != 0 {
+                    dec_stride
+                } else {
+                    self.spv.type_byte_size(*pointee_ty).max(1)
+                };
+                let idx_v = self.eval_index_i32x4(elem_idx_id)?;
+                let stride_v = self.splat_i32(stride as i32);
+                let delta = self.fb.ins().imul(idx_v, stride_v);
+                let cur = self.fb.use_var(*byte_offset);
+                let next = self.fb.ins().iadd(cur, delta);
+                self.fb.def_var(*byte_offset, next);
+            }
+            _ => {
+                return Err(CompileError::Unsupported(
+                    "OpPtrAccessChain on unsupported pointer storage class".into(),
+                ));
+            }
+        }
+        self.apply_access_chain_indices(res_ty, res_id, ptr, indices)
+    }
+
+    pub(super) fn emit_access_chain(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
+        let (res_ty, res_id) = self.inst_result_pair(inst)?;
+        let base_id = inst.operands[2];
+        let indices = &inst.operands[3..];
+        self.verify_ptr_storage_class(res_ty, base_id, "OpAccessChain")?;
+        let base_ptr = self.resolve_ptr(base_id)?;
+        let ptr = self.clone_ptr_fresh(base_ptr);
+        self.apply_access_chain_indices(res_ty, res_id, ptr, indices)
+    }
+
+    pub(super) fn apply_access_chain_indices(
+        &mut self,
+        res_ty: u32,
+        res_id: u32,
+        mut ptr: PtrVal,
+        indices: &[u32],
+    ) -> Result<(), CompileError> {
+
+        for &idx_id in indices {
+            match &mut ptr {
+                PtrVal::StageBlock {
+                    struct_ty,
+                    base_slot,
+                    is_output,
+                    flat,
+                    no_perspective,
+                    centroid,
+                } => {
+                    let m = self.const_u32(idx_id).ok_or_else(|| {
+                        CompileError::Unsupported("non-constant index into interface block".into())
+                    })?;
+                    let sty = *struct_ty;
+                    let bslot = *base_slot;
+                    let is_out = *is_output;
+                    let blk_flat = *flat;
+                    let blk_nopersp = *no_perspective;
+                    let blk_centroid = *centroid;
+                    let mty = match self.spv.types.get(&sty) {
+                        Some(SpirvType::Struct { member_tys, .. }) => {
+                            *member_tys.get(m as usize).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "interface block member index out of bounds".into(),
+                                )
+                            })?
+                        }
+                        _ => 0,
+                    };
+                    if let Some(&bi) = self.spv.member_builtins.get(&(sty, m)) {
+                        let arr_len = match self.spv.types.get(&mty) {
+                            Some(SpirvType::Array { len_const_id, .. }) => {
+                                self.const_u32(*len_const_id).unwrap_or(1) as usize
+                            }
+                            _ => 1,
+                        };
+                        ptr = PtrVal::Builtin {
+                            builtin: bi,
+                            is_output: is_out,
+                            comp: None,
+                            dyn_comp: None,
+                            arr_len,
+                            pointee_ty: mty,
+                        };
+                    } else {
+                        let slot = stage_io_member_slot(self.spv, sty, m as usize, bslot);
+                        let max_slot = stage_io_max_scalar_slot(self.spv, mty, slot);
+                        self.max_varying_scalars = self.max_varying_scalars.max(max_slot);
+                        let m_flat = blk_flat || self.spv.member_flat.contains(&(sty, m));
+                        let m_nopersp =
+                            blk_nopersp || self.spv.member_no_perspective.contains(&(sty, m));
+                        let m_centroid =
+                            blk_centroid || self.spv.member_centroid.contains(&(sty, m));
+                        ptr = match (self.stage, is_out) {
+                            (CompileStage::Vertex, true) => PtrVal::VsOutput {
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                pointee_ty: mty,
+                            },
+                            (CompileStage::Vertex, false) => PtrVal::VsInput {
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                pointee_ty: mty,
+                            },
+                            (CompileStage::Geometry, true) => PtrVal::GsOutput {
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                pointee_ty: mty,
+                            },
+                            _ => PtrVal::FsInput {
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                flat: m_flat,
+                                no_perspective: m_nopersp,
+                                centroid: m_centroid,
+                                pointee_ty: mty,
+                            },
+                        };
+                    }
+                }
+                PtrVal::GsInputArray {
+                    builtin,
+                    base_slot,
+                    vert_ty,
+                    ..
+                } => {
+                    let bi_opt = *builtin;
+                    let bslot = *base_slot;
+                    let vty = *vert_ty;
+                    let vp = self.compute_gs_in_vert_ptr(idx_id)?;
+                    let vp_var = self.new_tracked_var(self.ptr_ty, vp);
+                    if let Some(bi) = bi_opt {
+                        ptr = PtrVal::GsInputBuiltin {
+                            vert_ptr: vp_var,
+                            builtin: bi,
+                            comp: None,
+                            dyn_comp: None,
+                            pointee_ty: vty,
+                        };
+                    } else if matches!(
+                        self.spv.types.get(&vty),
+                        Some(SpirvType::Struct { is_block: true, .. })
+                    ) {
+                        ptr = PtrVal::GsInputBlock {
+                            vert_ptr: vp_var,
+                            struct_ty: vty,
+                            base_slot: bslot,
+                        };
+                    } else {
+                        ptr = PtrVal::GsInputVarying {
+                            vert_ptr: vp_var,
+                            scalar_slot: bslot,
+                            dyn_slot: None,
+                            pointee_ty: vty,
+                        };
+                    }
+                }
+                PtrVal::GsInputBlock {
+                    vert_ptr,
+                    struct_ty,
+                    base_slot,
+                } => {
+                    let m = self.const_u32(idx_id).ok_or_else(|| {
+                        CompileError::Unsupported("non-constant index into GS input block".into())
+                    })?;
+                    let vp = *vert_ptr;
+                    let sty = *struct_ty;
+                    let bslot = *base_slot;
+                    let mty = match self.spv.types.get(&sty) {
+                        Some(SpirvType::Struct { member_tys, .. }) => {
+                            *member_tys.get(m as usize).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "interface block member index out of bounds".into(),
+                                )
+                            })?
+                        }
+                        _ => 0,
+                    };
+                    if let Some(&bi) = self.spv.member_builtins.get(&(sty, m)) {
+                        ptr = PtrVal::GsInputBuiltin {
+                            vert_ptr: vp,
+                            builtin: bi,
+                            comp: None,
+                            dyn_comp: None,
+                            pointee_ty: mty,
+                        };
+                    } else {
+                        let slot = stage_io_member_slot(self.spv, sty, m as usize, bslot);
+                        ptr = PtrVal::GsInputVarying {
+                            vert_ptr: vp,
+                            scalar_slot: slot,
+                            dyn_slot: None,
+                            pointee_ty: mty,
+                        };
+                    }
+                }
+                PtrVal::GsInputBuiltin {
+                    comp,
+                    dyn_comp,
+                    pointee_ty,
+                    ..
+                } => {
+                    if let Some(c) = self.const_u32(idx_id) {
+                        *comp = Some(comp.unwrap_or(0) + c as usize);
+                    } else {
+                        let idx_v = self.eval_index_i32x4(idx_id)?;
+                        *dyn_comp = Some(match *dyn_comp {
+                            Some(prev) => {
+                                let p = self.fb.use_var(prev);
+                                let next = self.fb.ins().iadd(p, idx_v);
+                                self.fb.def_var(prev, next);
+                                prev
+                            }
+                            None => self.new_tracked_var(types::I32X4, idx_v),
+                        });
+                    }
+                    match self.spv.types.get(pointee_ty) {
+                        Some(SpirvType::Vector { elem_ty, .. })
+                        | Some(SpirvType::Array { elem_ty, .. }) => {
+                            *pointee_ty = *elem_ty;
+                        }
+                        _ => {}
+                    }
+                }
+                PtrVal::Builtin {
+                    comp,
+                    dyn_comp,
+                    pointee_ty,
+                    ..
+                } => {
+                    if let Some(c) = self.const_u32(idx_id) {
+                        *comp = Some(comp.unwrap_or(0) + c as usize);
+                    } else {
+                        let idx_v = self.eval_index_i32x4(idx_id)?;
+                        *dyn_comp = Some(match *dyn_comp {
+                            Some(prev) => {
+                                let p = self.fb.use_var(prev);
+                                let next = self.fb.ins().iadd(p, idx_v);
+                                self.fb.def_var(prev, next);
+                                prev
+                            }
+                            None => self.new_tracked_var(types::I32X4, idx_v),
+                        });
+                    }
+                    match self.spv.types.get(pointee_ty) {
+                        Some(SpirvType::Vector { elem_ty, .. })
+                        | Some(SpirvType::Array { elem_ty, .. }) => {
+                            *pointee_ty = *elem_ty;
+                        }
+                        _ => {}
+                    }
+                }
+                PtrVal::VsInput {
+                    scalar_slot,
+                    dyn_slot,
+                    pointee_ty,
+                }
+                | PtrVal::VsOutput {
+                    scalar_slot,
+                    dyn_slot,
+                    pointee_ty,
+                }
+                | PtrVal::GsInputVarying {
+                    scalar_slot,
+                    dyn_slot,
+                    pointee_ty,
+                    ..
+                }
+                | PtrVal::GsOutput {
+                    scalar_slot,
+                    dyn_slot,
+                    pointee_ty,
+                }
+                | PtrVal::FsInput {
+                    scalar_slot,
+                    dyn_slot,
+                    pointee_ty,
+                    ..
+                } => {
+                    let cur_ty = *pointee_ty;
+                    match self.spv.types.get(&cur_ty).cloned() {
+                        Some(SpirvType::Struct { member_tys, .. }) => {
+                            let m = self.const_u32(idx_id).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "non-constant struct index on stage IO varying".into(),
+                                )
+                            })? as usize;
+                            *scalar_slot = stage_io_member_slot(self.spv, cur_ty, m, *scalar_slot);
+                            *pointee_ty = *member_tys.get(m).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "stage IO struct member index out of bounds".into(),
+                                )
+                            })?;
+                        }
+                        Some(SpirvType::Vector { elem_ty, .. }) => {
+                            if let Some(c) = self.const_u32(idx_id) {
+                                *scalar_slot += c as usize;
+                            } else {
+                                let idx_v = self.eval_index_i32x4(idx_id)?;
+                                *dyn_slot = Some(match *dyn_slot {
+                                    Some(prev) => {
+                                        let p = self.fb.use_var(prev);
+                                        let next = self.fb.ins().iadd(p, idx_v);
+                                        self.fb.def_var(prev, next);
+                                        prev
+                                    }
+                                    None => self.new_tracked_var(types::I32X4, idx_v),
+                                });
+                            }
+                            *pointee_ty = elem_ty;
+                        }
+                        Some(SpirvType::Matrix { col_ty, .. }) => {
+                            let stride = stage_io_type_locations(self.spv, col_ty).max(1) * 4;
+                            if let Some(c) = self.const_u32(idx_id) {
+                                *scalar_slot += (c as usize) * stride;
+                            } else {
+                                let idx_v = self.eval_index_i32x4(idx_id)?;
+                                let s = self.splat_i32(stride as i32);
+                                let delta = self.fb.ins().imul(idx_v, s);
+                                *dyn_slot = Some(match *dyn_slot {
+                                    Some(prev) => {
+                                        let p = self.fb.use_var(prev);
+                                        let next = self.fb.ins().iadd(p, delta);
+                                        self.fb.def_var(prev, next);
+                                        prev
+                                    }
+                                    None => self.new_tracked_var(types::I32X4, delta),
+                                });
+                            }
+                            *pointee_ty = col_ty;
+                        }
+                        Some(SpirvType::Array { elem_ty, .. }) => {
+                            let stride = stage_io_type_locations(self.spv, elem_ty).max(1) * 4;
+                            if let Some(c) = self.const_u32(idx_id) {
+                                *scalar_slot += (c as usize) * stride;
+                            } else {
+                                let idx_v = self.eval_index_i32x4(idx_id)?;
+                                let s = self.splat_i32(stride as i32);
+                                let delta = self.fb.ins().imul(idx_v, s);
+                                *dyn_slot = Some(match *dyn_slot {
+                                    Some(prev) => {
+                                        let p = self.fb.use_var(prev);
+                                        let next = self.fb.ins().iadd(p, delta);
+                                        self.fb.def_var(prev, next);
+                                        prev
+                                    }
+                                    None => self.new_tracked_var(types::I32X4, delta),
+                                });
+                            }
+                            *pointee_ty = elem_ty;
+                        }
+                        _ => {
+                            let c = self.const_u32(idx_id).ok_or_else(|| {
+                                CompileError::Unsupported("dynamic index on scalar stage IO".into())
+                            })? as usize;
+                            *scalar_slot += c;
+                        }
+                    }
+                }
+                PtrVal::FsOutput {
+                    location,
+                    comp_offset,
+                    dyn_loc,
+                    dyn_comp,
+                    pointee_ty,
+                } => {
+                    let cur_ty = *pointee_ty;
+                    if let Some(c) = self.const_u32(idx_id) {
+                        let c = c as usize;
+                        match self.spv.types.get(&cur_ty).cloned() {
+                            Some(SpirvType::Array { elem_ty, .. }) => {
+                                *location += c;
+                                *pointee_ty = elem_ty;
+                            }
+                            Some(SpirvType::Vector { elem_ty, .. }) => {
+                                *comp_offset += c;
+                                *pointee_ty = elem_ty;
+                            }
+                            _ => {
+                                *comp_offset += c;
+                            }
+                        }
+                    } else {
+                        let idx_v = self.eval_index_i32x4(idx_id)?;
+                        match self.spv.types.get(&cur_ty).cloned() {
+                            Some(SpirvType::Array { elem_ty, .. }) => {
+                                *dyn_loc = Some(match *dyn_loc {
+                                    Some(prev) => {
+                                        let p = self.fb.use_var(prev);
+                                        let next = self.fb.ins().iadd(p, idx_v);
+                                        self.fb.def_var(prev, next);
+                                        prev
+                                    }
+                                    None => self.new_tracked_var(types::I32X4, idx_v),
+                                });
+                                *pointee_ty = elem_ty;
+                            }
+                            Some(SpirvType::Vector { elem_ty, .. }) => {
+                                *dyn_comp = Some(match *dyn_comp {
+                                    Some(prev) => {
+                                        let p = self.fb.use_var(prev);
+                                        let next = self.fb.ins().iadd(p, idx_v);
+                                        self.fb.def_var(prev, next);
+                                        prev
+                                    }
+                                    None => self.new_tracked_var(types::I32X4, idx_v),
+                                });
+                                *pointee_ty = elem_ty;
+                            }
+                            _ => {
+                                *dyn_comp = Some(match *dyn_comp {
+                                    Some(prev) => {
+                                        let p = self.fb.use_var(prev);
+                                        let next = self.fb.ins().iadd(p, idx_v);
+                                        self.fb.def_var(prev, next);
+                                        prev
+                                    }
+                                    None => self.new_tracked_var(types::I32X4, idx_v),
+                                });
+                            }
+                        }
+                    }
+                }
+                PtrVal::Local {
+                    comp_offset,
+                    dyn_comp_offset,
+                    dyn_stride,
+                    dyn_max_offset,
+                    pointee_ty,
+                    ..
+                } => {
+                    let cur_ty = *pointee_ty;
+                    if let Some(c) = self.const_u32(idx_id) {
+                        let c = c as usize;
+                        match self.spv.types.get(&cur_ty).cloned() {
+                            Some(SpirvType::Vector { elem_ty, .. }) => {
+                                *comp_offset += c;
+                                *pointee_ty = elem_ty;
+                            }
+                            Some(SpirvType::Matrix { col_ty, .. }) => {
+                                let col_len = self.type_component_types(col_ty).len();
+                                *comp_offset += c * col_len;
+                                *pointee_ty = col_ty;
+                            }
+                            Some(SpirvType::Array { elem_ty, .. }) => {
+                                let elem_len = self.type_component_types(elem_ty).len();
+                                *comp_offset += c * elem_len;
+                                *pointee_ty = elem_ty;
+                            }
+                            Some(SpirvType::Struct { member_tys, .. }) => {
+                                let &mty = member_tys.get(c).ok_or_else(|| {
+                                    CompileError::Unsupported(
+                                        "local struct member index out of bounds".into(),
+                                    )
+                                })?;
+                                for &m in &member_tys[..c] {
+                                    *comp_offset += self.type_component_types(m).len();
+                                }
+                                *pointee_ty = mty;
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        let idx_v = self.eval_val(idx_id)?.as_scalar()?;
+                        let (elem_stride, dim_len, next_ty) =
+                            match self.spv.types.get(&cur_ty).cloned() {
+                                Some(SpirvType::Vector { elem_ty, count }) => {
+                                    (1usize, count as usize, elem_ty)
+                                }
+                                Some(SpirvType::Matrix { col_ty, col_count }) => (
+                                    self.type_component_types(col_ty).len(),
+                                    col_count as usize,
+                                    col_ty,
+                                ),
+                                Some(SpirvType::Array {
+                                    elem_ty,
+                                    len_const_id,
+                                    ..
+                                }) => (
+                                    self.type_component_types(elem_ty).len(),
+                                    self.const_u32(len_const_id).unwrap_or(1) as usize,
+                                    elem_ty,
+                                ),
+                                other => {
+                                    return Err(CompileError::Unsupported(format!(
+                                        "dynamic index on local var of type {other:?}"
+                                    )));
+                                }
+                            };
+                        let delta = if elem_stride == 1 {
+                            idx_v
+                        } else {
+                            let s = self.splat_i32(elem_stride as i32);
+                            self.fb.ins().imul(idx_v, s)
+                        };
+                        *dyn_comp_offset = Some(match *dyn_comp_offset {
+                            Some(prev_var) => {
+                                let prev = self.fb.use_var(prev_var);
+                                let next = self.fb.ins().iadd(prev, delta);
+                                self.fb.def_var(prev_var, next);
+                                prev_var
+                            }
+                            None => self.new_opt_tracked_var(types::I32X4, delta),
+                        });
+                        if elem_stride > 0 {
+                            *dyn_stride = if *dyn_stride == 0 {
+                                elem_stride
+                            } else {
+                                let (mut a, mut b) = (*dyn_stride, elem_stride);
+                                while b != 0 {
+                                    let t = a % b;
+                                    a = b;
+                                    b = t;
+                                }
+                                a.max(1)
+                            };
+                            *dyn_max_offset = dyn_max_offset
+                                .saturating_add(dim_len.saturating_sub(1).saturating_mul(elem_stride));
+                        }
+                        *pointee_ty = next_ty;
+                    }
+                }
+                PtrVal::Buffer {
+                    binding,
+                    dyn_binding,
+                    is_desc_array,
+                    pointee_ty,
+                    ..
+                } if *is_desc_array => {
+                    let cur_ty = *pointee_ty;
+                    match self.spv.types.get(&cur_ty).cloned() {
+                        Some(SpirvType::Array { elem_ty, .. })
+                        | Some(SpirvType::RuntimeArray { elem_ty, .. }) => {
+                            if let Some(idx) = self.const_u32(idx_id) {
+                                *binding += idx;
+                            } else {
+                                let idx_v = self.eval_index_i32x4(idx_id)?;
+                                let base_v = self.splat_i32(*binding as i32);
+                                let sum = self.fb.ins().iadd(base_v, idx_v);
+                                *dyn_binding = Some(self.new_tracked_var(types::I32X4, sum));
+                            }
+                            *is_desc_array = false;
+                            *pointee_ty = elem_ty;
+                        }
+                        _ => {
+                            *is_desc_array = false;
+                        }
+                    }
+                }
+                PtrVal::Buffer {
+                    const_offset,
+                    byte_offset,
+                    pointee_ty,
+                    matrix_stride,
+                    row_major,
+                    ..
+                }
+                | PtrVal::PushConstant {
+                    const_offset,
+                    byte_offset,
+                    pointee_ty,
+                    matrix_stride,
+                    row_major,
+                } => {
+                    let cur_ty = *pointee_ty;
+                    match self.spv.types.get(&cur_ty).cloned() {
+                        Some(SpirvType::Struct {
+                            member_tys,
+                            member_offsets,
+                            ..
+                        }) => {
+                            let m = self.const_u32(idx_id).ok_or_else(|| {
+                                CompileError::Unsupported("non-constant struct member index".into())
+                            })? as usize;
+                            let off_u32 = member_offsets.get(m).copied().unwrap_or(0);
+                            *const_offset = const_offset.and_then(|c| c.checked_add(off_u32));
+                            let off = off_u32 as i32;
+                            if off != 0 {
+                                let off_v = self.splat_i32(off);
+                                let cur = self.fb.use_var(*byte_offset);
+                                let next = self.fb.ins().iadd(cur, off_v);
+                                self.fb.def_var(*byte_offset, next);
+                            }
+                            *matrix_stride = self
+                                .spv
+                                .member_matrix_strides
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(0);
+                            *row_major = self
+                                .spv
+                                .member_row_major
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(false);
+                            *pointee_ty = *member_tys.get(m).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "struct member index out of bounds".into(),
+                                )
+                            })?;
+                        }
+                        Some(SpirvType::Matrix { col_ty, col_count }) => {
+                            let elem_sz = match self.spv.types.get(&col_ty) {
+                                Some(SpirvType::Vector { elem_ty, .. }) => {
+                                    self.spv.type_byte_size(*elem_ty).max(1)
+                                }
+                                _ => self.spv.type_byte_size(col_ty).max(1),
+                            };
+                            let actual_stride = if *row_major {
+                                if *matrix_stride == 0 {
+                                    *matrix_stride = col_count * elem_sz;
+                                }
+                                elem_sz
+                            } else {
+                                let s = if *matrix_stride != 0 {
+                                    *matrix_stride
+                                } else {
+                                    self.spv.type_byte_size(col_ty)
+                                };
+                                *matrix_stride = 0;
+                                s
+                            };
+                            if let Some(c) = self.const_u32(idx_id) {
+                                *const_offset = const_offset.and_then(|base| {
+                                    c.checked_mul(actual_stride).and_then(|d| base.checked_add(d))
+                                });
+                            } else {
+                                *const_offset = None;
+                            }
+                            let idx_v = self.eval_index_i32x4(idx_id)?;
+                            let stride_v = self.splat_i32(actual_stride as i32);
+                            let delta = self.fb.ins().imul(idx_v, stride_v);
+                            let cur = self.fb.use_var(*byte_offset);
+                            let next = self.fb.ins().iadd(cur, delta);
+                            self.fb.def_var(*byte_offset, next);
+                            *pointee_ty = col_ty;
+                        }
+                        Some(SpirvType::RuntimeArray { elem_ty, stride })
+                        | Some(SpirvType::Array {
+                            elem_ty, stride, ..
+                        }) => {
+                            let actual_stride = if stride != 0 {
+                                stride
+                            } else {
+                                self.spv.type_byte_size(elem_ty)
+                            };
+                            if let Some(c) = self.const_u32(idx_id) {
+                                *const_offset = const_offset.and_then(|base| {
+                                    c.checked_mul(actual_stride).and_then(|d| base.checked_add(d))
+                                });
+                            } else {
+                                *const_offset = None;
+                            }
+                            let idx_v = self.eval_index_i32x4(idx_id)?;
+                            let stride_v = self.splat_i32(actual_stride as i32);
+                            let delta = self.fb.ins().imul(idx_v, stride_v);
+                            let cur = self.fb.use_var(*byte_offset);
+                            let next = self.fb.ins().iadd(cur, delta);
+                            self.fb.def_var(*byte_offset, next);
+                            *pointee_ty = elem_ty;
+                        }
+                        Some(SpirvType::Vector { elem_ty, .. }) => {
+                            let elem_sz = if *row_major && *matrix_stride != 0 {
+                                *matrix_stride
+                            } else {
+                                self.spv.type_byte_size(elem_ty).max(1)
+                            };
+                            if let Some(c) = self.const_u32(idx_id) {
+                                *const_offset = const_offset.and_then(|base| {
+                                    c.checked_mul(elem_sz).and_then(|d| base.checked_add(d))
+                                });
+                            } else {
+                                *const_offset = None;
+                            }
+                            let idx_v = self.eval_index_i32x4(idx_id)?;
+                            let stride_v = self.splat_i32(elem_sz as i32);
+                            let delta = self.fb.ins().imul(idx_v, stride_v);
+                            let cur = self.fb.use_var(*byte_offset);
+                            let next = self.fb.ins().iadd(cur, delta);
+                            self.fb.def_var(*byte_offset, next);
+                            *pointee_ty = elem_ty;
+                            *row_major = false;
+                            *matrix_stride = 0;
+                        }
+                        other => {
+                            return Err(CompileError::Unsupported(format!(
+                                "OpAccessChain through unsupported type {other:?}"
+                            )));
+                        }
+                    }
+                }
+                PtrVal::Workgroup {
+                    byte_offset,
+                    pointee_ty,
+                    matrix_stride,
+                    row_major,
+                } => {
+                    let cur_ty = *pointee_ty;
+                    match self.spv.types.get(&cur_ty).cloned() {
+                        Some(SpirvType::Struct {
+                            member_tys,
+                            member_offsets,
+                            ..
+                        }) => {
+                            let m = self.const_u32(idx_id).ok_or_else(|| {
+                                CompileError::Unsupported("non-constant struct member index".into())
+                            })? as usize;
+                            let off = member_offsets.get(m).copied().unwrap_or(0) as i32;
+                            if off != 0 {
+                                let off_v = self.splat_i32(off);
+                                let cur = self.fb.use_var(*byte_offset);
+                                let next = self.fb.ins().iadd(cur, off_v);
+                                self.fb.def_var(*byte_offset, next);
+                            }
+                            *matrix_stride = self
+                                .spv
+                                .member_matrix_strides
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(0);
+                            *row_major = self
+                                .spv
+                                .member_row_major
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(false);
+                            *pointee_ty = *member_tys.get(m).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "struct member index out of bounds".into(),
+                                )
+                            })?;
+                        }
+                        Some(SpirvType::Matrix { col_ty, col_count }) => {
+                            let elem_sz = match self.spv.types.get(&col_ty) {
+                                Some(SpirvType::Vector { elem_ty, .. }) => {
+                                    self.spv.type_byte_size(*elem_ty).max(1)
+                                }
+                                _ => self.spv.type_byte_size(col_ty).max(1),
+                            };
+                            let actual_stride = if *row_major {
+                                if *matrix_stride == 0 {
+                                    *matrix_stride = col_count * elem_sz;
+                                }
+                                elem_sz
+                            } else {
+                                let s = if *matrix_stride != 0 {
+                                    *matrix_stride
+                                } else {
+                                    self.spv.type_byte_size(col_ty)
+                                };
+                                *matrix_stride = 0;
+                                s
+                            };
+                            let idx_v = self.eval_index_i32x4(idx_id)?;
+                            let stride_v = self.splat_i32(actual_stride as i32);
+                            let delta = self.fb.ins().imul(idx_v, stride_v);
+                            let cur = self.fb.use_var(*byte_offset);
+                            let next = self.fb.ins().iadd(cur, delta);
+                            self.fb.def_var(*byte_offset, next);
+                            *pointee_ty = col_ty;
+                        }
+                        Some(SpirvType::RuntimeArray { elem_ty, stride })
+                        | Some(SpirvType::Array {
+                            elem_ty, stride, ..
+                        }) => {
+                            let actual_stride = if stride != 0 {
+                                stride
+                            } else {
+                                self.spv.type_byte_size(elem_ty)
+                            };
+                            let idx_v = self.eval_index_i32x4(idx_id)?;
+                            let stride_v = self.splat_i32(actual_stride as i32);
+                            let delta = self.fb.ins().imul(idx_v, stride_v);
+                            let cur = self.fb.use_var(*byte_offset);
+                            let next = self.fb.ins().iadd(cur, delta);
+                            self.fb.def_var(*byte_offset, next);
+                            *pointee_ty = elem_ty;
+                        }
+                        Some(SpirvType::Vector { elem_ty, .. }) => {
+                            let elem_sz = if *row_major && *matrix_stride != 0 {
+                                *matrix_stride
+                            } else {
+                                self.spv.type_byte_size(elem_ty).max(1)
+                            };
+                            let idx_v = self.eval_index_i32x4(idx_id)?;
+                            let stride_v = self.splat_i32(elem_sz as i32);
+                            let delta = self.fb.ins().imul(idx_v, stride_v);
+                            let cur = self.fb.use_var(*byte_offset);
+                            let next = self.fb.ins().iadd(cur, delta);
+                            self.fb.def_var(*byte_offset, next);
+                            *pointee_ty = elem_ty;
+                            *row_major = false;
+                            *matrix_stride = 0;
+                        }
+                        other => {
+                            return Err(CompileError::Unsupported(format!(
+                                "OpAccessChain through unsupported type {other:?}"
+                            )));
+                        }
+                    }
+                }
+                PtrVal::RawAddr {
+                    addrs,
+                    pointee_ty,
+                    matrix_stride,
+                    row_major,
+                    ..
+                } => {
+                    let cur_ty = *pointee_ty;
+                    match self.spv.types.get(&cur_ty).cloned() {
+                        Some(SpirvType::Struct {
+                            member_tys,
+                            member_offsets,
+                            ..
+                        }) => {
+                            let m = self.const_u32(idx_id).ok_or_else(|| {
+                                CompileError::Unsupported("non-constant struct member index".into())
+                            })? as usize;
+                            let off = member_offsets.get(m).copied().unwrap_or(0) as i64;
+                            if off != 0 {
+                                for lane in 0..4 {
+                                    let cur = self.fb.use_var(addrs[lane]);
+                                    let next = self.fb.ins().iadd_imm_u(cur, off);
+                                    self.fb.def_var(addrs[lane], next);
+                                }
+                            }
+                            *matrix_stride = self
+                                .spv
+                                .member_matrix_strides
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(0);
+                            *row_major = self
+                                .spv
+                                .member_row_major
+                                .get(&(cur_ty, m as u32))
+                                .copied()
+                                .unwrap_or(false);
+                            *pointee_ty = *member_tys.get(m).ok_or_else(|| {
+                                CompileError::Unsupported(
+                                    "struct member index out of bounds".into(),
+                                )
+                            })?;
+                        }
+                        Some(SpirvType::Matrix { col_ty, col_count }) => {
+                            let elem_sz = match self.spv.types.get(&col_ty) {
+                                Some(SpirvType::Vector { elem_ty, .. }) => {
+                                    self.spv.type_byte_size(*elem_ty).max(1)
+                                }
+                                _ => self.spv.type_byte_size(col_ty).max(1),
+                            };
+                            let actual_stride = if *row_major {
+                                if *matrix_stride == 0 {
+                                    *matrix_stride = col_count * elem_sz;
+                                }
+                                elem_sz
+                            } else {
+                                let s = if *matrix_stride != 0 {
+                                    *matrix_stride
+                                } else {
+                                    self.spv.type_byte_size(col_ty)
+                                };
+                                *matrix_stride = 0;
+                                s
+                            };
+                            let idx64 = self.eval_index_i64x4(idx_id)?;
+                            for lane in 0..4 {
+                                let cur = self.fb.use_var(addrs[lane]);
+                                let delta =
+                                    self.fb.ins().imul_imm_u(idx64[lane], actual_stride as i64);
+                                let next = self.fb.ins().iadd(cur, delta);
+                                self.fb.def_var(addrs[lane], next);
+                            }
+                            *pointee_ty = col_ty;
+                        }
+                        Some(SpirvType::RuntimeArray { elem_ty, stride })
+                        | Some(SpirvType::Array {
+                            elem_ty, stride, ..
+                        }) => {
+                            let actual_stride = if stride != 0 {
+                                stride
+                            } else {
+                                self.spv.type_byte_size(elem_ty)
+                            };
+                            let idx64 = self.eval_index_i64x4(idx_id)?;
+                            for lane in 0..4 {
+                                let cur = self.fb.use_var(addrs[lane]);
+                                let delta =
+                                    self.fb.ins().imul_imm_u(idx64[lane], actual_stride as i64);
+                                let next = self.fb.ins().iadd(cur, delta);
+                                self.fb.def_var(addrs[lane], next);
+                            }
+                            *pointee_ty = elem_ty;
+                        }
+                        Some(SpirvType::Vector { elem_ty, .. }) => {
+                            let elem_sz = if *row_major && *matrix_stride != 0 {
+                                *matrix_stride
+                            } else {
+                                self.spv.type_byte_size(elem_ty).max(1)
+                            };
+                            let idx64 = self.eval_index_i64x4(idx_id)?;
+                            for lane in 0..4 {
+                                let cur = self.fb.use_var(addrs[lane]);
+                                let delta = self.fb.ins().imul_imm_u(idx64[lane], elem_sz as i64);
+                                let next = self.fb.ins().iadd(cur, delta);
+                                self.fb.def_var(addrs[lane], next);
+                            }
+                            *pointee_ty = elem_ty;
+                            *row_major = false;
+                            *matrix_stride = 0;
+                        }
+                        other => {
+                            return Err(CompileError::Unsupported(format!(
+                                "OpAccessChain on RawAddr through unsupported type {other:?}"
+                            )));
+                        }
+                    }
+                }
+                PtrVal::UniformConstant {
+                    binding,
+                    dyn_binding,
+                    pointee_ty,
+                    ..
+                } => {
+                    let cur_ty = *pointee_ty;
+                    match self.spv.types.get(&cur_ty).cloned() {
+                        Some(SpirvType::Array { elem_ty, .. })
+                        | Some(SpirvType::RuntimeArray { elem_ty, .. }) => {
+                            if let Some(idx) = self.const_u32(idx_id) {
+                                if let Some(dv) = *dyn_binding {
+                                    let cur = self.fb.use_var(dv);
+                                    let idx_v = self.splat_i32(idx as i32);
+                                    let next = self.fb.ins().iadd(cur, idx_v);
+                                    self.fb.def_var(dv, next);
+                                } else {
+                                    *binding += idx;
+                                }
+                            } else {
+                                let idx_v = self.eval_index_i32x4(idx_id)?;
+                                if let Some(dv) = *dyn_binding {
+                                    let cur = self.fb.use_var(dv);
+                                    let next = self.fb.ins().iadd(cur, idx_v);
+                                    self.fb.def_var(dv, next);
+                                } else {
+                                    let base_v = self.splat_i32(*binding as i32);
+                                    let sum = self.fb.ins().iadd(base_v, idx_v);
+                                    *dyn_binding = Some(self.new_tracked_var(types::I32X4, sum));
+                                }
+                            }
+                            *pointee_ty = elem_ty;
+                        }
+                        _ => {}
+                    }
+                }
+                PtrVal::RayQuery {
+                    elem_offset,
+                    dyn_elem_offset,
+                    pointee_ty,
+                    ..
+                } => {
+                    let cur_ty = *pointee_ty;
+                    if let Some(SpirvType::Array { elem_ty, .. }) =
+                        self.spv.types.get(&cur_ty).cloned()
+                    {
+                        let stride = self.ray_query_elem_count(elem_ty).unwrap_or(1);
+                        if let Some(idx) = self.const_u32(idx_id) {
+                            *elem_offset = elem_offset.saturating_add((idx as usize) * stride);
+                        } else {
+                            let idx_v = self.eval_index_i32x4(idx_id)?;
+                            let scaled = if stride == 1 {
+                                idx_v
+                            } else {
+                                let sv = self.splat_i32(stride as i32);
+                                self.fb.ins().imul(idx_v, sv)
+                            };
+                            if let Some(dv) = *dyn_elem_offset {
+                                let cur = self.fb.use_var(dv);
+                                let next = self.fb.ins().iadd(cur, scaled);
+                                self.fb.def_var(dv, next);
+                            } else {
+                                *dyn_elem_offset =
+                                    Some(self.new_tracked_var(types::I32X4, scaled));
+                            }
+                        }
+                        *pointee_ty = elem_ty;
+                    }
+                }
+            }
+        }
+        if let PtrVal::RawAddr { addrs, .. } = &ptr {
+            let vals: Vec<Value> = addrs.iter().map(|&v| self.fb.use_var(v)).collect();
+            self.define_ssa(res_id, res_ty, SimdVal::Vector(vals));
+        } else {
+            self.ssa_types.insert(res_id, res_ty);
+        }
+        self.ptrs.insert(res_id, ptr);
+        Ok(())
+    }
+
+    pub(super) fn load_buffer_base_and_size_for_idx(
+        &mut self,
+        set: u32,
+        b_idx_i32: Value,
+    ) -> (Value, Value) {
+        let flags = MemFlagsData::trusted().with_readonly().with_can_move();
+        let set_clamped = (set as usize).min(MAX_DESCRIPTOR_SETS - 1);
+        let ext_base_off = (offset_of!(DescriptorTable, set_ext)
+            + set_clamped * core::mem::size_of::<DescriptorSetExt>()) as i32;
+        let ext_ptr = self.fb.ins().load(
+            self.ptr_ty,
+            flags,
+            self.desc_table_ptr,
+            ext_base_off + offset_of!(DescriptorSetExt, buffers_ptr) as i32,
+        );
+        let ext_len = self.fb.ins().load(
+            types::I32,
+            flags,
+            self.desc_table_ptr,
+            ext_base_off + offset_of!(DescriptorSetExt, buffers_len) as i32,
+        );
+        let ext_ptr_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_ptr, 0);
+        let ext_len_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_len, 0);
+        let has_ext = self.fb.ins().band(ext_ptr_nz, ext_len_nz);
+        let inline_off = (set_clamped
+            * MAX_BINDINGS_PER_SET
+            * core::mem::size_of::<DescriptorBufferBinding>()) as i64;
+        let inline_base = self.fb.ins().iadd_imm_u(self.desc_table_ptr, inline_off);
+        let inline_len = self.fb.ins().iconst(types::I32, MAX_BINDINGS_PER_SET as i64);
+        let arr_base = self.fb.ins().select(has_ext, ext_ptr, inline_base);
+        let arr_len = self.fb.ins().select(has_ext, ext_len, inline_len);
+        let in_bounds = self.fb.ins().icmp(IntCC::UnsignedLessThan, b_idx_i32, arr_len);
+        let zero_i = self.fb.ins().iconst(types::I32, 0);
+        let safe_idx = self.fb.ins().select(in_bounds, b_idx_i32, zero_i);
+        let idx64 = self.fb.ins().uextend(types::I64, safe_idx);
+        let stride = core::mem::size_of::<DescriptorBufferBinding>() as i64;
+        let entry_off = self.fb.ins().imul_imm_u(idx64, stride);
+        let entry_ptr = self.fb.ins().iadd(arr_base, entry_off);
+        let raw_ptr = self.fb.ins().load(
+            self.ptr_ty,
+            flags,
+            entry_ptr,
+            offset_of!(DescriptorBufferBinding, ptr) as i32,
+        );
+        let raw_size = self.fb.ins().load(
+            types::I64,
+            flags,
+            entry_ptr,
+            offset_of!(DescriptorBufferBinding, size) as i32,
+        );
+        let zero_ptr = self.fb.ins().iconst(self.ptr_ty, 0);
+        let zero_64 = self.fb.ins().iconst(types::I64, 0);
+        let base_ptr = self.fb.ins().select(in_bounds, raw_ptr, zero_ptr);
+        let size_u64 = self.fb.ins().select(in_bounds, raw_size, zero_64);
+        (base_ptr, size_u64)
+    }
+
+    pub(super) fn resolve_dyn_buffer_lane_addrs(
+        &mut self,
+        set: u32,
+        dv: Variable,
+        byte_offset: Variable,
+        access_bytes: u64,
+    ) -> [Value; 4] {
+        let b_v = self.fb.use_var(dv);
+        let bo_v = self.fb.use_var(byte_offset);
+        let zero64 = self.fb.ins().iconst(types::I64, 0);
+        let mut out = [zero64; 4];
+        for lane in 0..4u8 {
+            let b_lane = self.fb.ins().extractlane(b_v, lane);
+            let (base_ptr, size_u64) = self.load_buffer_base_and_size_for_idx(set, b_lane);
+            let off_i32 = self.fb.ins().extractlane(bo_v, lane);
+            let non_neg = self.fb.ins().icmp_imm_u(IntCC::SignedGreaterThanOrEqual, off_i32, 0);
+            let off_u64 = self.fb.ins().uextend(types::I64, off_i32);
+            let end_u64 = self.fb.ins().iadd_imm_u(off_u64, access_bytes as i64);
+            let in_range = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_u64, size_u64);
+            let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
+            let ok0 = self.fb.ins().band(non_neg, in_range);
+            let ok = self.fb.ins().band(ok0, non_null);
+            let addr = self.fb.ins().iadd(base_ptr, off_u64);
+            out[lane as usize] = self.fb.ins().select(ok, addr, zero64);
+        }
+        out
+    }
+
+    pub(super) fn load_buffer_base_and_size(
+        &mut self,
+        set: u32,
+        binding: u32,
+        dyn_binding: Option<Variable>,
+    ) -> (Value, Value) {
+        let flags = MemFlagsData::trusted().with_readonly().with_can_move();
+        if let Some(dv) = dyn_binding {
+            let b_v = self.fb.use_var(dv);
+            let b_lane0 = self.fb.ins().extractlane(b_v, 0);
+            return self.load_buffer_base_and_size_for_idx(set, b_lane0);
+        }
+        if (binding as usize) >= MAX_BINDINGS_PER_SET {
+            let b_c = self.fb.ins().iconst(types::I32, binding as i64);
+            return self.load_buffer_base_and_size_for_idx(set, b_c);
+        }
+        let idx = (set as usize).min(MAX_DESCRIPTOR_SETS - 1) * MAX_BINDINGS_PER_SET
+            + (binding as usize);
+        let entry_off = (idx * core::mem::size_of::<DescriptorBufferBinding>()) as i32;
+        let ptr_off = entry_off + (offset_of!(DescriptorBufferBinding, ptr) as i32);
+        let size_off = entry_off + (offset_of!(DescriptorBufferBinding, size) as i32);
+        let base_ptr = self
+            .fb
+            .ins()
+            .load(self.ptr_ty, flags, self.desc_table_ptr, ptr_off);
+        let size_u64 = self
+            .fb
+            .ins()
+            .load(types::I64, flags, self.desc_table_ptr, size_off);
+        (base_ptr, size_u64)
+    }
+
+    pub(super) fn emit_sb_i32(&mut self, set: u32, binding: u32, dyn_binding: Option<Variable>) -> Value {
+        if let Some(dv) = dyn_binding {
+            let b_v = self.fb.use_var(dv);
+            let b_raw = self.fb.ins().extractlane(b_v, 0);
+            let b_masked = self.fb.ins().band_imm_u(b_raw, 0x00FF_FFFF);
+            let set_hi = self
+                .fb
+                .ins()
+                .iconst(types::I32, (((set & 0xFF) << 24) as u32) as i64);
+            self.fb.ins().bor(set_hi, b_masked)
+        } else {
+            let sb = (((set & 0xFF) << 24) | (binding & 0x00FF_FFFF)) as i64;
+            self.fb.ins().iconst(types::I32, sb)
+        }
+    }
+
+    pub(super) fn emit_sb_i32x4(&mut self, set: u32, binding: u32, dyn_binding: Option<Variable>) -> Value {
+        if let Some(dv) = dyn_binding {
+            let b_v = self.fb.use_var(dv);
+            let mask_v = self.splat_i32(0x00FF_FFFF);
+            let b_masked = self.fb.ins().band(b_v, mask_v);
+            let set_hi = self.splat_i32(((set & 0xFF) << 24) as i32);
+            self.fb.ins().bor(set_hi, b_masked)
+        } else {
+            let sb = (((set & 0xFF) << 24) | (binding & 0x00FF_FFFF)) as i32;
+            self.splat_i32(sb)
+        }
+    }
+
+    pub(super) fn mem_elem_kind(&self, ty_id: u32) -> (MemElemKind, u32) {
+        match self.spv.types.get(&ty_id) {
+            Some(SpirvType::Int {
+                width: 8,
+                signed: false,
+            }) => (MemElemKind::U8, 1),
+            Some(SpirvType::Int {
+                width: 8,
+                signed: true,
+            }) => (MemElemKind::I8, 1),
+            Some(SpirvType::Int {
+                width: 16,
+                signed: false,
+            }) => (MemElemKind::U16, 2),
+            Some(SpirvType::Int {
+                width: 16,
+                signed: true,
+            }) => (MemElemKind::I16, 2),
+            Some(SpirvType::Float { width: 16 }) => (MemElemKind::F16, 2),
+            Some(SpirvType::Float { .. }) => (MemElemKind::F32, 4),
+            Some(SpirvType::Int { width: 64, .. }) => (MemElemKind::I64, 8),
+            Some(SpirvType::Pointer { storage_class, .. })
+                if is_first_class_ptr_sc(*storage_class) =>
+            {
+                (MemElemKind::I64, 8)
+            }
+            _ => (MemElemKind::I32, 4),
+        }
+    }
+
+    /// An input's value as the four lanes a load of it gives, if it is to be built in. Else the input
+    /// is noted.
+    pub(super) fn built_in(&mut self, input: Input, kind: MemElemKind) -> Option<Vec<Value>> {
+        let inputs = self.inputs?;
+        let Some((all, values)) = inputs.known else {
+            let mut found = inputs.found.borrow_mut();
+            if !found.contains(&input) {
+                found.push(input);
+            }
+            return None;
+        };
+        let i = all.iter().position(|&x| x == input)?;
+        let bits = values[i]?;
+        inputs.taken.borrow_mut().entry(i).or_default();
+        let lanes = match kind {
+            MemElemKind::I64 => vec![self.fb.ins().iconst(types::I64, bits as i64); 4],
+            MemElemKind::F32 => vec![self.splat_f32(f32::from_bits(bits as u32))],
+            MemElemKind::F16 => vec![self.splat_f32(crate::texture::f16_to_f32_bits(bits as u16))],
+            MemElemKind::I8 => vec![self.splat_i32(bits as i8 as i32)],
+            MemElemKind::I16 => vec![self.splat_i32(bits as i16 as i32)],
+            MemElemKind::U8 | MemElemKind::U16 | MemElemKind::I32 => {
+                vec![self.splat_i32(bits as u32 as i32)]
+            }
+        };
+        self.from_input.extend(lanes.iter().map(|&v| (v, i)));
+        Some(lanes)
+    }
+
+    /// Four `insertlane`s, one per lane, of the same scalar.
+    pub(super) fn is_uniform_gather(&mut self, v: Value) -> bool {
+        let mut lanes = [None; 4];
+        let mut v = v;
+        while lanes.contains(&None) {
+            let dfg = &self.fb.func.dfg;
+            v = dfg.resolve_aliases(v);
+            let ValueDef::Result(inst, 0) = dfg.value_def(v) else {
+                return false;
+            };
+            let InstructionData::TernaryImm8 { opcode: Opcode::Insertlane, args, imm } = dfg.insts[inst]
+            else {
+                return false;
+            };
+            lanes[imm as usize & 3].get_or_insert(args[1]);
+            v = args[0];
+        }
+        let lanes = lanes.map(Option::unwrap);
+        lanes[1..].iter().all(|&lane| self.same_scalar(lanes[0], lane, 0))
+    }
+
+    /// Load at `addr` where `ok`, else 0, without a branch: the other case reads the zero page. Three
+    /// blocks per lane and load made large shaders many times slower to compile.
+    pub(super) fn emit_mem_load_or_zero(
+        &mut self,
+        ok: Value,
+        addr: Value,
+        kind: MemElemKind,
+        flags: MemFlagsData,
+    ) -> Value {
+        let zeros = self
+            .fb
+            .ins()
+            .symbol_value(self.ptr_ty, self.math.zero_page);
+        let safe = self.fb.ins().select(ok, addr, zeros);
+        self.emit_mem_load_at(safe, kind, flags)
+    }
+
+    /// Read a function variable or phi. Outside loops all definitions that reach here are lowered
+    /// already; if each is uniform, and merged where lanes went together (a divergent merge defines
+    /// a `bitselect`, which is not), so is the value.
+    pub(super) fn use_noted(&mut self, var: Variable) -> Value {
+        let val = self.fb.use_var(var);
+        if self.loop_depth == 0
+            && !self.mixed_vars.contains(&var.as_u32())
+            && self.fb.func.dfg.value_type(val).is_vector()
+        {
+            let val = self.fb.func.dfg.resolve_aliases(val);
+            self.uniform.insert(val, true);
+        }
+        val
+    }
+
+    /// Remember whether every definition of a function variable or phi is uniform.
+    pub(super) fn note_def(&mut self, var: Variable, val: Value) {
+        if !self.fb.func.dfg.value_type(val).is_vector() || !self.is_uniform(val) {
+            self.mixed_vars.insert(var.as_u32());
+        }
+    }
+
+    /// The condition and flags of a load all lanes share, `ok` being that its address is good. Where
+    /// it can't be hoisted, some lane must be running: without one the address can be anything.
+    pub(super) fn shared_load_guard(&mut self, mask: Value, ok: Value) -> (Value, MemFlagsData) {
+        if self.may_hoist_loads() {
+            let flags = MemFlagsData::new().with_notrap().with_readonly().with_can_move();
+            return (ok, flags);
+        }
+        if self.is_full_mask(mask) {
+            return (ok, MemFlagsData::new());
+        }
+        let any = self.fb.ins().vany_true(mask);
+        (self.fb.ins().band(any, ok), MemFlagsData::new())
+    }
+
+    /// The inputs `v` is computed from decide the way through the shader.
+    pub(super) fn note_deciding(&self, v: Value) {
+        let Some(inputs) = self.inputs else { return };
+        let mut taken = inputs.taken.borrow_mut();
+        let (mut todo, mut seen) = (vec![v], std::collections::HashSet::new());
+        while let Some(v) = todo.pop() {
+            let dfg = &self.fb.func.dfg;
+            let v = dfg.resolve_aliases(v);
+            if let Some(&i) = self.from_input.get(&v) {
+                taken.insert(i, true);
+            } else if let (true, ValueDef::Result(inst, _)) = (seen.insert(v), dfg.value_def(v)) {
+                todo.extend(dfg.inst_args(inst));
+            }
+        }
+    }
+
+    /// The lanes still running after a construct that `saved` lanes entered.
+    pub(super) fn mask_after(
+        &mut self,
+        saved: Value,
+        loop_ctx: Option<LoopCtx>,
+        switch_ctx: Option<&SwitchCtx>,
+    ) -> Value {
+        let alive = self.fb.use_var(self.alive_mask_var);
+        let mut mask = self.and_mask(saved, alive);
+        if let Some(lc) = loop_ctx {
+            let active = self.fb.use_var(lc.loop_active_var);
+            let cont = self.fb.use_var(lc.loop_cont_var);
+            mask = self.and_mask(mask, active);
+            if !self.is_mask_const(cont, 0, 0) {
+                let not_cont = self.fb.ins().bnot(cont);
+                mask = self.and_mask(mask, not_cont);
+            }
+        }
+        if let Some(sc) = switch_ctx {
+            let active = self.fb.use_var(sc.active_var);
+            mask = self.and_mask(mask, active);
+        }
+        mask
+    }
+
+    /// The value of a lane of `v` (of a scalar: lane 0) if constants decide it, with `pointer` for
+    /// every 64-bit push constant; and that push constant's offset, if one went into it.
+    pub(super) fn evaluate(&self, v: Value, lane: u8, pointer: [u8; 8], depth: u32) -> Option<(u64, Option<u32>)> {
+        const MAX_DEPTH: u32 = 64;
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let dfg = &self.fb.func.dfg;
+        let v = dfg.resolve_aliases(v);
+        if let Some(&(offset, len)) = self.pushed.get(&v) {
+            // Half of an address, or a whole one.
+            let (at, half) = (offset & !7, (offset & 7) as usize);
+            let mut b = [0u8; 8];
+            let n = (len as usize).min(8 - half);
+            b[..n].copy_from_slice(&pointer[half..half + n]);
+            return Some((u64::from_le_bytes(b), Some(at)));
+        }
+        let bits = dfg.value_type(v).lane_type().bits();
+        let ValueDef::Result(inst, 0) = dfg.value_def(v) else { return None };
+        let args = dfg.inst_args(inst);
+        let width = |i: usize| dfg.value_type(args[i]).lane_type().bits();
+        let get = |i: usize| {
+            let lane = if dfg.value_type(args[i]).is_vector() { lane } else { 0 };
+            self.evaluate(args[i], lane, pointer, depth + 1)
+        };
+        // Two push constants in one value: neither's.
+        let join = |a: Option<u32>, b: Option<u32>| match (a, b) {
+            (Some(a), Some(b)) if a != b => None,
+            _ => Some(a.or(b)),
+        };
+        let two = |f: &dyn Fn(u64, u64) -> u64| {
+            let ((a, from_a), (b, from_b)) = (get(0)?, get(1)?);
+            Some((f(a, b), join(from_a, from_b)?))
+        };
+        let signed = |x: u64, bits: u32| ((x << (64 - bits)) as i64) >> (64 - bits);
+        let truth = |t: bool| match t {
+            false => 0,
+            true if dfg.value_type(v).is_vector() => u64::MAX,
+            true => 1,
+        };
+        let shift = |n: u64| (n & (bits as u64 - 1)) as u32;
+        let data = dfg.insts[inst];
+        let (value, from) = match data {
+            InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => (imm.bits() as u64, None),
+            InstructionData::UnaryIeee32 { imm, .. } => (imm.bits() as u64, None),
+            InstructionData::UnaryConst { opcode: Opcode::Vconst, constant_handle } => {
+                let n = (bits / 8) as usize;
+                let bytes = dfg.constants.get(constant_handle).as_slice();
+                let lane = bytes.chunks_exact(n).nth(lane as usize)?;
+                (lane.iter().rev().fold(0, |a, &b| a << 8 | b as u64), None)
+            }
+            InstructionData::BinaryImm8 { opcode: Opcode::Extractlane, arg, imm } => {
+                self.evaluate(arg, imm, pointer, depth + 1)?
+            }
+            InstructionData::TernaryImm8 { opcode: Opcode::Insertlane, args, imm } => {
+                let (v, lane) = if imm == lane { (args[1], 0) } else { (args[0], lane) };
+                self.evaluate(v, lane, pointer, depth + 1)?
+            }
+            InstructionData::IntCompare { cond, .. } => {
+                let w = width(0);
+                two(&|a, b| {
+                    let (sa, sb) = (signed(a, w), signed(b, w));
+                    truth(match cond {
+                        IntCC::Equal => a == b,
+                        IntCC::NotEqual => a != b,
+                        IntCC::UnsignedLessThan => a < b,
+                        IntCC::UnsignedLessThanOrEqual => a <= b,
+                        IntCC::UnsignedGreaterThan => a > b,
+                        IntCC::UnsignedGreaterThanOrEqual => a >= b,
+                        IntCC::SignedLessThan => sa < sb,
+                        IntCC::SignedLessThanOrEqual => sa <= sb,
+                        IntCC::SignedGreaterThan => sa > sb,
+                        IntCC::SignedGreaterThanOrEqual => sa >= sb,
+                    })
+                })?
+            }
+            InstructionData::FloatCompare { cond, .. } if width(0) == 32 => {
+                let ((a, from_a), (b, from_b)) = (get(0)?, get(1)?);
+                let (a, b) = (f32::from_bits(a as u32), f32::from_bits(b as u32));
+                let t = match cond {
+                    FloatCC::Equal => a == b,
+                    FloatCC::NotEqual => a != b,
+                    FloatCC::LessThan => a < b,
+                    FloatCC::LessThanOrEqual => a <= b,
+                    FloatCC::GreaterThan => a > b,
+                    FloatCC::GreaterThanOrEqual => a >= b,
+                    _ => return None,
+                };
+                (truth(t), join(from_a, from_b)?)
+            }
+            _ => match data.opcode() {
+                Opcode::Splat | Opcode::Uextend | Opcode::Ireduce => get(0)?,
+                Opcode::Sextend => {
+                    let (a, from) = get(0)?;
+                    (signed(a, width(0)) as u64, from)
+                }
+                Opcode::Bitcast if width(0) == bits => get(0)?,
+                Opcode::Bnot => {
+                    let (a, from) = get(0)?;
+                    (!a, from)
+                }
+                Opcode::Iadd => two(&|a, b| a.wrapping_add(b))?,
+                Opcode::Isub => two(&|a, b| a.wrapping_sub(b))?,
+                Opcode::Imul => two(&|a, b| a.wrapping_mul(b))?,
+                // A constant 0 decides it, whatever the other is.
+                Opcode::Band => match (get(0), get(1)) {
+                    (Some((0, None)), _) | (_, Some((0, None))) => (0, None),
+                    (Some((a, from_a)), Some((b, from_b))) => (a & b, join(from_a, from_b)?),
+                    _ => return None,
+                },
+                Opcode::Bor => two(&|a, b| a | b)?,
+                Opcode::Bxor => two(&|a, b| a ^ b)?,
+                Opcode::Ishl => two(&|a, b| a << shift(b))?,
+                Opcode::Ushr => two(&|a, b| a >> shift(b))?,
+                Opcode::Sshr => two(&|a, b| (signed(a, bits) >> shift(b)) as u64)?,
+                Opcode::Select | Opcode::Bitselect => match get(0) {
+                    Some((c, None)) if data.opcode() == Opcode::Bitselect => {
+                        let ((a, from_a), (b, from_b)) = (get(1)?, get(2)?);
+                        (a & c | b & !c, join(from_a, from_b)?)
+                    }
+                    Some((c, None)) => get(if c != 0 { 1 } else { 2 })?,
+                    // The search doesn't know the condition (is this buffer bound?): of a constant
+                    // and an address, the address. With the values known it is looked up again, and
+                    // has to be there.
+                    _ if self.inputs.is_some_and(|i| i.known.is_none()) => {
+                        match (get(1)?, get(2)?) {
+                            (a @ (_, Some(_)), (_, None)) | ((_, None), a @ (_, Some(_))) => a,
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            },
+        };
+        Some((if bits >= 64 { value } else { value & ((1 << bits) - 1) }, from))
+    }
+
+    /// The value of a uniform vector's lanes where built-in values alone decide it.
+    pub(super) fn decided(&self, v: Value) -> Option<u64> {
+        let inputs = self.inputs?;
+        inputs.known?;
+        let (value, None) = self.evaluate(v, 0, [0; 8], 0)? else { return None };
+        self.note_deciding(v);
+        Some(value)
+    }
+
+    /// Where an address points that is a push constant's plus a constant: its offset in the push
+    /// constants, and that constant. Found by computing the address for two made-up values of the
+    /// push constant: only a sum moves with both alike.
+    pub(super) fn pushed_address(&self, address: Value) -> Option<(u32, u64)> {
+        self.inputs?;
+        // (the second carries from its low half with nearly any constant)
+        let tries = [0x0000_1234_0000_0000u64, 0x0000_4321_FFFF_FFF0];
+        let [a, b] = tries.map(|p| {
+            let (value, from) = self.evaluate(address, 0, p.to_le_bytes(), 0)?;
+            Some((from?, value.wrapping_sub(p)))
+        });
+        let found = a.filter(|_| a == b)?;
+        self.note_deciding(address);
+        Some(found)
+    }
+
+    /// Whether a load of one address for all lanes may run once for the whole wave, before the strip
+    /// loop: the shader writes no memory, and every strip gets here (outside a branch, with no lane
+    /// ended), so the address is one the shader does read.
+    pub(super) fn may_hoist_loads(&self) -> bool {
+        self.reads_only
+            && self.cf_depth == 0
+            && self.call_depth == 0
+            && !self.any_lane_killed_or_returned
+            && !self.callee_early_returned
+            && self.early_exit_events == 0
+    }
+
+    /// Whether a mask is the constant of all lanes. A fragment quad starts with it, and keeps it
+    /// through branches its lanes take together, so what they compute needs no merging.
+    pub(super) fn is_full_mask(&self, mask: Value) -> bool {
+        self.is_mask_const(mask, 0xFF, -1)
+    }
+
+    /// Whether a vector's four lanes are sure to hold one value: a splat, or lane-wise operations on
+    /// such vectors only.
+    pub(super) fn is_uniform(&mut self, v: Value) -> bool {
+        let v = self.fb.func.dfg.resolve_aliases(v);
+        if let Some(&known) = self.uniform.get(&v) {
+            return known;
+        }
+        let ValueDef::Result(inst, 0) = self.fb.func.dfg.value_def(v) else {
+            // A block parameter may still turn into an alias of another value: not remembered.
+            return false;
+        };
+        let dfg = &self.fb.func.dfg;
+        let data = dfg.insts[inst];
+        let args: Vec<Value> = dfg.inst_args(inst).to_vec();
+        let uniform = match data.opcode() {
+            Opcode::Splat => true,
+            Opcode::Vconst => match data {
+                InstructionData::UnaryConst { constant_handle, .. } => {
+                    let bytes = dfg.constants.get(constant_handle).as_slice();
+                    bytes.len() == 16 && bytes.chunks_exact(4).all(|lane| lane == &bytes[..4])
+                }
+                _ => false,
+            },
+            Opcode::Insertlane => self.is_uniform_gather(v),
+            // Between vectors of four lanes only, where it keeps the lanes.
+            Opcode::Bitcast => {
+                dfg.value_type(args[0]).lane_count() == 4
+                    && dfg.value_type(v).lane_count() == 4
+                    && self.is_uniform(args[0])
+            }
+            Opcode::Iadd
+            | Opcode::Isub
+            | Opcode::Imul
+            | Opcode::Band
+            | Opcode::Bor
+            | Opcode::Bxor
+            | Opcode::Bnot
+            | Opcode::Ishl
+            | Opcode::Ushr
+            | Opcode::Sshr
+            | Opcode::Icmp
+            | Opcode::Fcmp
+            | Opcode::Fadd
+            | Opcode::Fsub
+            | Opcode::Fmul
+            | Opcode::Fdiv
+            | Opcode::Fma
+            | Opcode::Fneg
+            | Opcode::Fabs
+            | Opcode::Smin
+            | Opcode::Smax
+            | Opcode::Umin
+            | Opcode::Umax
+            | Opcode::Select
+            | Opcode::Bitselect => args.iter().all(|&a| {
+                !self.fb.func.dfg.value_type(a).is_vector() || self.is_uniform(a)
+            }),
+            _ => false,
+        };
+        self.uniform.insert(v, uniform);
+        uniform
+    }
+
+    /// Whether two scalars are sure to be equal: the same operations on the same values, or on
+    /// different lanes of a uniform vector.
+    pub(super) fn same_scalar(&mut self, a: Value, b: Value, depth: u32) -> bool {
+        let dfg = &self.fb.func.dfg;
+        let (a, b) = (dfg.resolve_aliases(a), dfg.resolve_aliases(b));
+        if a == b {
+            return true;
+        }
+        let (ValueDef::Result(ia, 0), ValueDef::Result(ib, 0)) = (dfg.value_def(a), dfg.value_def(b))
+        else {
+            return false;
+        };
+        if depth > 12 || dfg.value_type(a) != dfg.value_type(b) {
+            return false;
+        }
+        match (dfg.insts[ia], dfg.insts[ib]) {
+            (
+                InstructionData::BinaryImm8 { opcode: Opcode::Extractlane, arg: va, imm: la },
+                InstructionData::BinaryImm8 { opcode: Opcode::Extractlane, arg: vb, imm: lb },
+            ) => {
+                let (va, vb) = (dfg.resolve_aliases(va), dfg.resolve_aliases(vb));
+                va == vb && (la == lb || self.is_uniform(va))
+            }
+            (
+                InstructionData::UnaryImm { opcode: oa, imm: ca },
+                InstructionData::UnaryImm { opcode: ob, imm: cb },
+            ) => oa == ob && ca == cb,
+            (
+                InstructionData::Unary { opcode: oa, arg: xa },
+                InstructionData::Unary { opcode: ob, arg: xb },
+            ) => {
+                oa == ob
+                    && matches!(oa, Opcode::Uextend | Opcode::Sextend | Opcode::Ireduce)
+                    && self.same_scalar(xa, xb, depth + 1)
+            }
+            (
+                InstructionData::Binary { opcode: oa, args: xa },
+                InstructionData::Binary { opcode: ob, args: xb },
+            ) => {
+                let pure = matches!(
+                    oa,
+                    Opcode::Iadd
+                        | Opcode::Isub
+                        | Opcode::Imul
+                        | Opcode::Band
+                        | Opcode::Bor
+                        | Opcode::Bxor
+                        | Opcode::Ishl
+                        | Opcode::Ushr
+                        | Opcode::Sshr
+                        | Opcode::Iconcat
+                );
+                oa == ob
+                    && pure
+                    && self.same_scalar(xa[0], xb[0], depth + 1)
+                    && self.same_scalar(xa[1], xb[1], depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// `a & b`, staying the constant of all lanes where both are.
+    pub(super) fn and_mask(&mut self, a: Value, b: Value) -> Value {
+        if self.is_full_mask(a) {
+            b
+        } else if self.is_full_mask(b) {
+            a
+        } else {
+            self.fb.ins().band(a, b)
+        }
+    }
+
+    pub(super) fn is_mask_const(&self, mask: Value, byte: u8, word: i64) -> bool {
+        let dfg = &self.fb.func.dfg;
+        let ValueDef::Result(inst, 0) = dfg.value_def(dfg.resolve_aliases(mask)) else {
+            return false;
+        };
+        match dfg.insts[inst] {
+            InstructionData::UnaryConst { opcode: Opcode::Vconst, constant_handle } => {
+                let bytes = dfg.constants.get(constant_handle).as_slice();
+                bytes.iter().all(|&b| b == byte)
+            }
+            InstructionData::Unary { opcode: Opcode::Splat, arg } => {
+                let ValueDef::Result(inst, 0) = dfg.value_def(dfg.resolve_aliases(arg)) else {
+                    return false;
+                };
+                matches!(dfg.insts[inst], InstructionData::UnaryImm { opcode: Opcode::Iconst, imm }
+                    if imm.bits() as i32 as i64 == word)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn emit_mem_load_at(&mut self, addr: Value, kind: MemElemKind, mf: MemFlagsData) -> Value {
+        match kind {
+            MemElemKind::U8 => {
+                let b = self.fb.ins().load(types::I8, mf, addr, 0);
+                self.fb.ins().uextend(types::I32, b)
+            }
+            MemElemKind::I8 => {
+                let b = self.fb.ins().load(types::I8, mf, addr, 0);
+                self.fb.ins().sextend(types::I32, b)
+            }
+            MemElemKind::U16 => {
+                let h = self.fb.ins().load(types::I16, mf, addr, 0);
+                self.fb.ins().uextend(types::I32, h)
+            }
+            MemElemKind::I16 => {
+                let h = self.fb.ins().load(types::I16, mf, addr, 0);
+                self.fb.ins().sextend(types::I32, h)
+            }
+            MemElemKind::F16 => {
+                let h = self.fb.ins().load(types::I16, mf, addr, 0);
+                self.emit_f16_to_f32(h)
+            }
+            MemElemKind::I32 => self.fb.ins().load(types::I32, mf, addr, 0),
+            MemElemKind::F32 => self.fb.ins().load(types::F32, mf, addr, 0),
+            MemElemKind::I64 => self.fb.ins().load(types::I64, mf, addr, 0),
+        }
+    }
+
+    pub(super) fn emit_mem_store_at(&mut self, addr: Value, kind: MemElemKind, val: Value) {
+        let mf = MemFlagsData::new();
+        match kind {
+            MemElemKind::U8 | MemElemKind::I8 => {
+                let b = self.fb.ins().ireduce(types::I8, val);
+                self.fb.ins().store(mf, b, addr, 0);
+            }
+            MemElemKind::U16 | MemElemKind::I16 => {
+                let h = self.fb.ins().ireduce(types::I16, val);
+                self.fb.ins().store(mf, h, addr, 0);
+            }
+            MemElemKind::F16 => {
+                let fv = self.fb.ins().splat(types::F32X4, val);
+                let hv = self.emit_f32x4_to_f16x4_rte(fv);
+                let hu = self.fb.ins().extractlane(hv, 0);
+                let h = self.fb.ins().ireduce(types::I16, hu);
+                self.fb.ins().store(mf, h, addr, 0);
+            }
+            MemElemKind::I32 | MemElemKind::F32 | MemElemKind::I64 => {
+                self.fb.ins().store(mf, val, addr, 0);
+            }
+        }
+    }
+
+    pub(super) fn emit_masked_load_elem(
+        &mut self,
+        base_ptr: Value,
+        buf_size_u64: Value,
+        byte_offset_v: Value,
+        kind: MemElemKind,
+        byte_width: u32,
+        out: &mut Vec<Value>,
+    ) {
+        if kind == MemElemKind::F16 {
+            // Load 4 raw u16 lanes first, then convert all 4 lanes in one inline SIMD pass (0 FFI!).
+            let start = out.len();
+            self.emit_masked_load_elem(
+                base_ptr,
+                buf_size_u64,
+                byte_offset_v,
+                MemElemKind::U16,
+                2,
+                out,
+            );
+            let h_v = out[start];
+            out[start] = self.emit_f16x4_to_f32x4(h_v);
+            return;
+        }
+        let mask = self.fb.use_var(self.exec_mask_var);
+        let scalar_ty = match kind {
+            MemElemKind::F16 | MemElemKind::F32 => types::F32,
+            MemElemKind::I64 => types::I64,
+            _ => types::I32,
+        };
+        let zero_scalar = match scalar_ty {
+            types::F32 => self.fb.ins().f32const(0.0),
+            types::I64 => self.fb.ins().iconst(types::I64, 0),
+            _ => self.fb.ins().iconst(types::I32, 0),
+        };
+        let mut vec_res = if scalar_ty == types::F32 {
+            self.zero_vec(types::F32X4)
+        } else {
+            self.zero_vec(types::I32X4)
+        };
+        let mut i64_lanes = [zero_scalar; 4];
+
+        // One offset for the four lanes: one load.
+        if self.is_uniform(byte_offset_v) {
+            let off_i32 = self.fb.ins().extractlane(byte_offset_v, 0);
+            let off_u64 = self.fb.ins().uextend(types::I64, off_i32);
+            let end_u64 = self.fb.ins().iadd_imm_u(off_u64, byte_width as i64);
+            let in_bounds = self
+                .fb
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, end_u64, buf_size_u64);
+            let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
+            let ok = self.fb.ins().band(in_bounds, non_null);
+            let (ok, flags) = self.shared_load_guard(mask, ok);
+            let addr = self.fb.ins().iadd(base_ptr, off_u64);
+            let loaded = self.emit_mem_load_or_zero(ok, addr, kind, flags);
+            if kind == MemElemKind::I64 {
+                out.extend_from_slice(&[loaded; 4]);
+            } else {
+                let vec_ty = scalar_ty.by(4).unwrap();
+                out.push(self.fb.ins().splat(vec_ty, loaded));
+            }
+            return;
+        }
+
+        for lane in 0..4u8 {
+            let m_lane = self.fb.ins().extractlane(mask, lane);
+            let off_i32 = self.fb.ins().extractlane(byte_offset_v, lane);
+            let off_u64 = self.fb.ins().uextend(types::I64, off_i32);
+            let end_u64 = self.fb.ins().iadd_imm_u(off_u64, byte_width as i64);
+            let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
+            let in_bounds = self
+                .fb
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, end_u64, buf_size_u64);
+            let ptr_non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
+            let ok0 = self.fb.ins().band(active, in_bounds);
+            let ok = self.fb.ins().band(ok0, ptr_non_null);
+
+            let addr = self.fb.ins().iadd(base_ptr, off_u64);
+            let loaded = self.emit_mem_load_or_zero(ok, addr, kind, MemFlagsData::new());
+            if kind == MemElemKind::I64 {
+                i64_lanes[lane as usize] = loaded;
+            } else {
+                vec_res = self.fb.ins().insertlane(vec_res, loaded, lane);
+            }
+        }
+        if kind == MemElemKind::I64 {
+            out.extend_from_slice(&i64_lanes);
+        } else {
+            out.push(vec_res);
+        }
+    }
+
+    pub(super) fn emit_masked_store_elem(
+        &mut self,
+        base_ptr: Value,
+        buf_size_u64: Value,
+        byte_offset_v: Value,
+        kind: MemElemKind,
+        byte_width: u32,
+        vals: &[Value],
+    ) {
+        if kind == MemElemKind::F16 {
+            // Convert all 4 f32 lanes -> f16 bits in one inline SIMD pass, then store as u16 (0 FFI!).
+            let h_v = self.emit_f32x4_to_f16x4_rte(vals[0]);
+            self.emit_masked_store_elem(
+                base_ptr,
+                buf_size_u64,
+                byte_offset_v,
+                MemElemKind::U16,
+                2,
+                &[h_v],
+            );
+            return;
+        }
+        let exec = self.fb.use_var(self.exec_mask_var);
+        let mask = if self.stage == CompileStage::Fragment {
+            let live = self.fb.use_var(self.fs_live_mask_var);
+            self.fb.ins().band(exec, live)
+        } else {
+            exec
+        };
+        for lane in 0..4u8 {
+            let m_lane = self.fb.ins().extractlane(mask, lane);
+            let off_i32 = self.fb.ins().extractlane(byte_offset_v, lane);
+            let off_u64 = self.fb.ins().uextend(types::I64, off_i32);
+            let end_u64 = self.fb.ins().iadd_imm_u(off_u64, byte_width as i64);
+            let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
+            let in_bounds = self
+                .fb
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, end_u64, buf_size_u64);
+            let ptr_non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
+            let ok0 = self.fb.ins().band(active, in_bounds);
+            let ok = self.fb.ins().band(ok0, ptr_non_null);
+
+            let store_blk = self.fb.create_block();
+            let join_blk = self.fb.create_block();
+            self.fb.ins().brif(ok, store_blk, &[], join_blk, &[]);
+
+            self.fb.switch_to_block(store_blk);
+            self.fb.seal_block(store_blk);
+            let addr = self.fb.ins().iadd(base_ptr, off_u64);
+            let lane_val = if kind == MemElemKind::I64 {
+                vals[lane as usize]
+            } else {
+                self.fb.ins().extractlane(vals[0], lane)
+            };
+            self.emit_mem_store_at(addr, kind, lane_val);
+            self.fb.ins().jump(join_blk, &[]);
+
+            self.fb.switch_to_block(join_blk);
+            self.fb.seal_block(join_blk);
+        }
+    }
+
+    pub(super) fn emit_raw_load_elem(
+        &mut self,
+        addrs: [Value; 4],
+        bounds: Option<([Value; 4], [Value; 4])>,
+        byte_delta: u32,
+        kind: MemElemKind,
+        out: &mut Vec<Value>,
+    ) {
+        let mask = self.fb.use_var(self.exec_mask_var);
+        let elem_bytes = kind.byte_size();
+        let scalar_ty = match kind {
+            MemElemKind::F16 | MemElemKind::F32 => types::F32,
+            MemElemKind::I64 => types::I64,
+            _ => types::I32,
+        };
+        let zero_scalar = match scalar_ty {
+            types::F32 => self.fb.ins().f32const(0.0),
+            types::I64 => self.fb.ins().iconst(types::I64, 0),
+            _ => self.fb.ins().iconst(types::I32, 0),
+        };
+        let mut vec_res = if scalar_ty == types::F32 {
+            self.zero_vec(types::F32X4)
+        } else {
+            self.zero_vec(types::I32X4)
+        };
+        let mut i64_lanes = [zero_scalar; 4];
+
+        // One address for the four lanes (uniforms, argument buffers): one load.
+        let shared = addrs[1..].iter().all(|&a| self.same_scalar(addrs[0], a, 0));
+        if shared {
+            if let Some((pointer, delta)) = self.pushed_address(addrs[0]) {
+                let delta = delta.wrapping_add(byte_delta as u64);
+                let input = Input::Memory { pointer, delta, len: kind.bytes() };
+                if let Some(v) = self.built_in(input, kind) {
+                    out.extend(v);
+                    return;
+                }
+            }
+            let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, addrs[0], 0);
+            let (ok, flags) = self.shared_load_guard(mask, non_null);
+            let addr = if byte_delta == 0 {
+                addrs[0]
+            } else {
+                self.fb.ins().iadd_imm_u(addrs[0], byte_delta as i64)
+            };
+            let loaded = self.emit_mem_load_or_zero(ok, addr, kind, flags);
+            if kind == MemElemKind::I64 {
+                out.extend_from_slice(&[loaded; 4]);
+            } else {
+                let vec_ty = scalar_ty.by(4).unwrap();
+                out.push(self.fb.ins().splat(vec_ty, loaded));
+            }
+            return;
+        }
+
+        for lane in 0..4u8 {
+            let m_lane = self.fb.ins().extractlane(mask, lane);
+            let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
+            let base = addrs[lane as usize];
+            let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base, 0);
+            let addr = if byte_delta == 0 {
+                base
+            } else {
+                self.fb.ins().iadd_imm_u(base, byte_delta as i64)
+            };
+            let mut ok = self.fb.ins().band(active, non_null);
+            if let Some((b_bases, b_ends)) = bounds {
+                let lo = b_bases[lane as usize];
+                let hi = b_ends[lane as usize];
+                let ge_lo = self.fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, addr, lo);
+                let le_hi = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, addr, hi);
+                let rem = self.fb.ins().isub(hi, addr);
+                let fits = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, rem, elem_bytes);
+                let b0 = self.fb.ins().band(ge_lo, le_hi);
+                let b1 = self.fb.ins().band(b0, fits);
+                ok = self.fb.ins().band(ok, b1);
+            }
+            #[cfg(feature = "hardened")]
+            if bounds.is_none() {
+                let sz_v = self.fb.ins().iconst(types::I64, elem_bytes);
+                let call = self.fb.ins().call(self.math.hardened_check_bda, &[addr, sz_v]);
+                let checked = self.fb.inst_results(call)[0];
+                let valid = self.fb.ins().icmp_imm_u(IntCC::NotEqual, checked, 0);
+                ok = self.fb.ins().band(ok, valid);
+            }
+
+            let addr = if byte_delta == 0 {
+                base
+            } else {
+                self.fb.ins().iadd_imm_u(base, byte_delta as i64)
+            };
+            let loaded = self.emit_mem_load_or_zero(ok, addr, kind, MemFlagsData::new());
+            if kind == MemElemKind::I64 {
+                i64_lanes[lane as usize] = loaded;
+            } else {
+                vec_res = self.fb.ins().insertlane(vec_res, loaded, lane);
+            }
+        }
+        if kind == MemElemKind::I64 {
+            out.extend_from_slice(&i64_lanes);
+        } else {
+            out.push(vec_res);
+        }
+    }
+
+    pub(super) fn emit_raw_store_elem(
+        &mut self,
+        addrs: [Value; 4],
+        bounds: Option<([Value; 4], [Value; 4])>,
+        byte_delta: u32,
+        kind: MemElemKind,
+        vals: &[Value],
+    ) {
+        let exec = self.fb.use_var(self.exec_mask_var);
+        let elem_bytes = kind.byte_size();
+        let mask = if self.stage == CompileStage::Fragment {
+            let live = self.fb.use_var(self.fs_live_mask_var);
+            self.fb.ins().band(exec, live)
+        } else {
+            exec
+        };
+        for lane in 0..4u8 {
+            let m_lane = self.fb.ins().extractlane(mask, lane);
+            let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
+            let base = addrs[lane as usize];
+            let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base, 0);
+            let addr = if byte_delta == 0 {
+                base
+            } else {
+                self.fb.ins().iadd_imm_u(base, byte_delta as i64)
+            };
+            let mut ok = self.fb.ins().band(active, non_null);
+            if let Some((b_bases, b_ends)) = bounds {
+                let lo = b_bases[lane as usize];
+                let hi = b_ends[lane as usize];
+                let ge_lo = self.fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, addr, lo);
+                let le_hi = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, addr, hi);
+                let rem = self.fb.ins().isub(hi, addr);
+                let fits = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, rem, elem_bytes);
+                let b0 = self.fb.ins().band(ge_lo, le_hi);
+                let b1 = self.fb.ins().band(b0, fits);
+                ok = self.fb.ins().band(ok, b1);
+            }
+            #[cfg(feature = "hardened")]
+            if bounds.is_none() {
+                let sz_v = self.fb.ins().iconst(types::I64, elem_bytes);
+                let call = self.fb.ins().call(self.math.hardened_check_bda, &[addr, sz_v]);
+                let checked = self.fb.inst_results(call)[0];
+                let valid = self.fb.ins().icmp_imm_u(IntCC::NotEqual, checked, 0);
+                ok = self.fb.ins().band(ok, valid);
+            }
+
+            let store_blk = self.fb.create_block();
+            let join_blk = self.fb.create_block();
+            self.fb.ins().brif(ok, store_blk, &[], join_blk, &[]);
+
+            self.fb.switch_to_block(store_blk);
+            self.fb.seal_block(store_blk);
+            let lane_val = if kind == MemElemKind::I64 {
+                vals[lane as usize]
+            } else {
+                self.fb.ins().extractlane(vals[0], lane)
+            };
+            self.emit_mem_store_at(addr, kind, lane_val);
+            self.fb.ins().jump(join_blk, &[]);
+
+            self.fb.switch_to_block(join_blk);
+            self.fb.seal_block(join_blk);
+        }
+    }
+
+    /// Pull-model fragment attribute interpolation directly from `TriangleSetup.varyings[slot]`.
+    pub(super) fn emit_fs_pull_varying(&mut self, slot: usize, flat: bool, no_perspective: bool) -> Value {
+        let cache_key = (slot, flat, no_perspective);
+        if let Some(&cached) = self.fs_strip_varying_cache.get(&cache_key) {
+            return cached;
+        }
+        if !flat && !no_perspective {
+            if let Some(&preeval_slot) = self.fs_preeval_varyings.get(&slot) {
+                let base = self.fb.ins().stack_addr(self.ptr_ty, preeval_slot, 0);
+                let addr = self.fb.ins().iadd(base, self.strip_byte_off);
+                let val = self
+                    .fb
+                    .ins()
+                    .load(types::F32X4, MemFlagsData::trusted(), addr, 0);
+                if self.cf_depth == 0 && self.call_depth == 0 {
+                    self.fs_strip_varying_cache.insert(cache_key, val);
+                }
+                return val;
+            }
+        }
+        let val = match (flat, self.fs_hoisted_varyings.get(&slot).copied()) {
+            (true, Some(HoistedVarying::Flat(p0_v))) => p0_v,
+            _ => {
+                let base_off = (offset_of!(TriangleSetup, varyings) + slot * 12) as i32;
+                let flags = MemFlagsData::trusted().with_readonly().with_can_move();
+                let p0 = self.fb.ins().load(types::F32, flags, self.fs_tri_ptr, base_off);
+                let p0_v = self.fb.ins().splat(types::F32X4, p0);
+                if flat {
+                    p0_v
+                } else {
+                    let (w1, w2) = if no_perspective {
+                        (self.fs_b1_v, self.fs_b2_v)
+                    } else {
+                        (self.fs_persp_i_v, self.fs_persp_j_v)
+                    };
+                    // Defensive guard: if SIMD pre-eval skipped initializing `fs_persp_i_v`
+                    // (e.g. an out-of-bounds constant AccessChain into an FS input), avoid
+                    // feeding the dummy I64 placeholder into `fma` (which would ICE Cranelift).
+                    if self.fb.func.dfg.value_type(w1) != types::F32X4
+                        || self.fb.func.dfg.value_type(w2) != types::F32X4
+                    {
+                        p0_v
+                    } else {
+                        let p10 = self
+                            .fb
+                            .ins()
+                            .load(types::F32, flags, self.fs_tri_ptr, base_off + 4);
+                        let p20 = self
+                            .fb
+                            .ins()
+                            .load(types::F32, flags, self.fs_tri_ptr, base_off + 8);
+                        let p10_v = self.fb.ins().splat(types::F32X4, p10);
+                        let p20_v = self.fb.ins().splat(types::F32X4, p20);
+                        let t = self.fb.ins().fma(w1, p10_v, p0_v);
+                        self.fb.ins().fma(w2, p20_v, t)
+                    }
+                }
+            }
+        };
+        if self.cf_depth == 0 && self.call_depth == 0 {
+            self.fs_strip_varying_cache.insert(cache_key, val);
+        }
+        val
+    }
+
+    /// Compute centroid barycentric weights `(w1, w2)` for the current strip.
+    /// Fast-paths `centroid_dx == NULL` (1× MSAA and full-coverage 4× MSAA) directly to the
+    /// strip's already-computed `(fs_persp_i_v, fs_persp_j_v)` / `(fs_b1_v, fs_b2_v)` with
+    /// zero extra divisions or triangle loads, and caches the result per strip when unconditional.
+    pub(super) fn emit_fs_centroid_bary(&mut self, no_perspective: bool) -> (Value, Value) {
+        let idx = usize::from(no_perspective);
+        if self.cf_depth == 0 && self.call_depth == 0 {
+            if let Some(cached) = self.fs_strip_centroid_bary[idx] {
+                return cached;
+            }
+        }
+        let (def_w1, def_w2) = if no_perspective {
+            (self.fs_b1_v, self.fs_b2_v)
+        } else {
+            (self.fs_persp_i_v, self.fs_persp_j_v)
+        };
+        let non_null = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::NotEqual, self.fs_centroid_dx_ptr, 0);
+        let slow_blk = self.fb.create_block();
+        let join_blk = self.fb.create_block();
+        self.fb.append_block_param(join_blk, types::F32X4);
+        self.fb.append_block_param(join_blk, types::F32X4);
+        self.fb.ins().brif(
+            non_null,
+            slow_blk,
+            &[],
+            join_blk,
+            &[def_w1.into(), def_w2.into()],
+        );
+        self.fb.switch_to_block(slow_blk);
+        self.maybe_seal(slow_blk);
+        let dx_addr = self.fb.ins().iadd(self.fs_centroid_dx_ptr, self.strip_byte_off);
+        let dy_addr = self.fb.ins().iadd(self.fs_centroid_dy_ptr, self.strip_byte_off);
+        let dx_v = self.fb.ins().load(types::F32X4, MemFlagsData::trusted(), dx_addr, 0);
+        let dy_v = self.fb.ins().load(types::F32X4, MemFlagsData::trusted(), dy_addr, 0);
+        let (cw1, cw2) = self.emit_fs_bary_at_delta(no_perspective, dx_v, dy_v);
+        self.fb.ins().jump(join_blk, &[cw1.into(), cw2.into()]);
+        self.fb.switch_to_block(join_blk);
+        self.maybe_seal(join_blk);
+        let p = self.fb.block_params(join_blk);
+        let res = (p[0], p[1]);
+        if self.cf_depth == 0 && self.call_depth == 0 {
+            self.fs_strip_centroid_bary[idx] = Some(res);
+        }
+        res
+    }
+
+    /// Load per-lane `(dx, dy)` centroid delta relative to `(sample_pos_x, sample_pos_y)`
+    /// from `ctx.centroid_dx/dy` (null-safe -> `(0.0, 0.0)`).
+    pub(super) fn emit_fs_load_centroid_delta(&mut self) -> (Value, Value) {
+        let non_null = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::NotEqual, self.fs_centroid_dx_ptr, 0);
+        let load_blk = self.fb.create_block();
+        let zero_blk = self.fb.create_block();
+        let join_blk = self.fb.create_block();
+        self.fb.append_block_param(join_blk, types::F32X4);
+        self.fb.append_block_param(join_blk, types::F32X4);
+        self.fb.ins().brif(non_null, load_blk, &[], zero_blk, &[]);
+        self.fb.switch_to_block(load_blk);
+        self.maybe_seal(load_blk);
+        let dx_addr = self.fb.ins().iadd(self.fs_centroid_dx_ptr, self.strip_byte_off);
+        let dy_addr = self.fb.ins().iadd(self.fs_centroid_dy_ptr, self.strip_byte_off);
+        let dx_v = self.fb.ins().load(types::F32X4, MemFlagsData::trusted(), dx_addr, 0);
+        let dy_v = self.fb.ins().load(types::F32X4, MemFlagsData::trusted(), dy_addr, 0);
+        self.fb.ins().jump(join_blk, &[dx_v.into(), dy_v.into()]);
+        self.fb.switch_to_block(zero_blk);
+        self.maybe_seal(zero_blk);
+        let zf = self.splat_f32(0.0);
+        self.fb.ins().jump(join_blk, &[zf.into(), zf.into()]);
+        self.fb.switch_to_block(join_blk);
+        self.maybe_seal(join_blk);
+        let p = self.fb.block_params(join_blk);
+        (p[0], p[1])
+    }
+
+    /// Compute `(w1, w2)` barycentric weights at `(px + dx_v, py + dy_v)` (linear if `no_perspective`,
+    /// perspective-correct otherwise).
+    pub(super) fn emit_fs_bary_at_delta(&mut self, no_perspective: bool, dx_v: Value, dy_v: Value) -> (Value, Value) {
+        let ro_flags = MemFlagsData::trusted().with_readonly().with_can_move();
+        let db1_dx = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, db1_dx) as i32);
+        let db1_dy = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, db1_dy) as i32);
+        let db2_dx = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, db2_dx) as i32);
+        let db2_dy = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, db2_dy) as i32);
+        let db1_dx_v = self.fb.ins().splat(types::F32X4, db1_dx);
+        let db1_dy_v = self.fb.ins().splat(types::F32X4, db1_dy);
+        let db2_dx_v = self.fb.ins().splat(types::F32X4, db2_dx);
+        let db2_dy_v = self.fb.ins().splat(types::F32X4, db2_dy);
+        let b1_t = self.fb.ins().fma(dx_v, db1_dx_v, self.fs_b1_v);
+        let b1 = self.fb.ins().fma(dy_v, db1_dy_v, b1_t);
+        let b2_t = self.fb.ins().fma(dx_v, db2_dx_v, self.fs_b2_v);
+        let b2 = self.fb.ins().fma(dy_v, db2_dy_v, b2_t);
+        if no_perspective {
+            return (b1, b2);
+        }
+        let q0_s = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, q0) as i32);
+        let q1_s = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, q1) as i32);
+        let q2_s = self.fb.ins().load(types::F32, ro_flags, self.fs_tri_ptr, offset_of!(TriangleSetup, q2) as i32);
+        let q0_v = self.fb.ins().splat(types::F32X4, q0_s);
+        let q1_v = self.fb.ins().splat(types::F32X4, q1_s);
+        let q2_v = self.fb.ins().splat(types::F32X4, q2_s);
+        let dq10_v = self.fb.ins().fsub(q1_v, q0_v);
+        let dq20_v = self.fb.ins().fsub(q2_v, q0_v);
+        let q_t = self.fb.ins().fma(b1, dq10_v, q0_v);
+        let q = self.fb.ins().fma(b2, dq20_v, q_t);
+        let abs_q = self.fb.ins().fabs(q);
+        let eps = self.splat_f32(1e-20);
+        let one_v = self.splat_f32(1.0);
+        let tiny = self.fb.ins().fcmp(FloatCC::LessThan, abs_q, eps);
+        let safe_q = self.masked_select(tiny, one_v, q);
+        let inv_q = self.fb.ins().fdiv(one_v, safe_q);
+        let u1 = self.fb.ins().fmul(b1, q1_v);
+        let u2 = self.fb.ins().fmul(b2, q2_v);
+        let pi = self.fb.ins().fmul(u1, inv_q);
+        let pj = self.fb.ins().fmul(u2, inv_q);
+        (pi, pj)
+    }
+
+    /// Pull varying `slot` using explicit barycentric weights `(w1, w2)`.
+    pub(super) fn emit_fs_pull_varying_with_bary(&mut self, slot: usize, flat: bool, w1: Value, w2: Value) -> Value {
+        let base_off = (offset_of!(TriangleSetup, varyings) + slot * 12) as i32;
+        let flags = MemFlagsData::trusted().with_readonly().with_can_move();
+        let p0 = self.fb.ins().load(types::F32, flags, self.fs_tri_ptr, base_off);
+        let p0_v = self.fb.ins().splat(types::F32X4, p0);
+        if flat {
+            return p0_v;
+        }
+        let p10 = self.fb.ins().load(types::F32, flags, self.fs_tri_ptr, base_off + 4);
+        let p20 = self.fb.ins().load(types::F32, flags, self.fs_tri_ptr, base_off + 8);
+        let p10_v = self.fb.ins().splat(types::F32X4, p10);
+        let p20_v = self.fb.ins().splat(types::F32X4, p20);
+        let t = self.fb.ins().fma(w1, p10_v, p0_v);
+        self.fb.ins().fma(w2, p20_v, t)
+    }
+
+    pub(super) fn compute_gs_in_vert_ptr(&mut self, idx_id: u32) -> Result<Value, CompileError> {
+        let idx_s = if let Some(c) = self.const_u32(idx_id) {
+            self.fb.ins().iconst(types::I32, c as i64)
+        } else {
+            let idx_v = self.eval_index_i32x4(idx_id)?;
+            self.fb.ins().extractlane(idx_v, 0)
+        };
+        let zero_i = self.fb.ins().iconst(types::I32, 0);
+        let one_i = self.fb.ins().iconst(types::I32, 1);
+        let max_idx_raw = self.fb.ins().isub(self.gs_in_vert_count, one_i);
+        let max_idx = self.fb.ins().smax(max_idx_raw, zero_i);
+        let clamped0 = self.fb.ins().smax(idx_s, zero_i);
+        let clamped = self.fb.ins().smin(clamped0, max_idx);
+        let idx64 = self.fb.ins().uextend(types::I64, clamped);
+        let stride = core::mem::size_of::<GsInVertex>() as i64;
+        let byte_off = self.fb.ins().imul_imm_u(idx64, stride);
+        Ok(self.fb.ins().iadd(self.gs_in_verts_ptr, byte_off))
+    }
+
+    pub(super) fn emit_gs_lane0_guarded(&mut self, body: impl FnOnce(&mut Self)) {
+        if self.is_uncond_local_lane() {
+            body(self);
+        } else {
+            let em = self.fb.use_var(self.exec_mask_var);
+            let m0 = self.fb.ins().extractlane(em, 0);
+            let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m0, 0);
+            let exec_blk = self.fb.create_block();
+            let join_blk = self.fb.create_block();
+            self.fb.ins().brif(active, exec_blk, &[], join_blk, &[]);
+            self.fb.switch_to_block(exec_blk);
+            self.fb.seal_block(exec_blk);
+            body(self);
+            self.fb.ins().jump(join_blk, &[]);
+            self.fb.switch_to_block(join_blk);
+            self.fb.seal_block(join_blk);
+        }
+    }
+
+    pub(super) fn emit_fs_pull_varying_dyn(
+        &mut self,
+        slot_base: usize,
+        dyn_v: Value,
+        flat: bool,
+        no_perspective: bool,
+    ) -> Value {
+        let (w1_v, w2_v) = if no_perspective {
+            (self.fs_b1_v, self.fs_b2_v)
+        } else {
+            (self.fs_persp_i_v, self.fs_persp_j_v)
+        };
+        self.emit_fs_pull_varying_dyn_with_bary(slot_base, dyn_v, flat, w1_v, w2_v)
+    }
+
+    pub(super) fn emit_fs_pull_varying_dyn_with_bary(
+        &mut self,
+        slot_base: usize,
+        dyn_v: Value,
+        flat: bool,
+        w1_v: Value,
+        w2_v: Value,
+    ) -> Value {
+        let ro_flags = MemFlagsData::trusted().with_readonly();
+        let zero_i = self.fb.ins().iconst(types::I32, 0);
+        let max_s = self
+            .fb
+            .ins()
+            .iconst(types::I32, (MAX_VARYING_SCALARS - 1) as i64);
+        let base_v_off = offset_of!(TriangleSetup, varyings) as i32;
+        let mut res = self.zero_vec(types::F32X4);
+        for lane in 0..4u8 {
+            let d = self.fb.ins().extractlane(dyn_v, lane);
+            let s_raw = if slot_base == 0 {
+                d
+            } else {
+                self.fb.ins().iadd_imm_u(d, slot_base as i64)
+            };
+            let s0 = self.fb.ins().smax(s_raw, zero_i);
+            let s = self.fb.ins().smin(s0, max_s);
+            let s64 = self.fb.ins().uextend(types::I64, s);
+            let off = self.fb.ins().imul_imm_u(s64, 12);
+            let addr = self.fb.ins().iadd(self.fs_tri_ptr, off);
+            let p0 = self.fb.ins().load(types::F32, ro_flags, addr, base_v_off);
+            let val = if flat {
+                p0
+            } else {
+                let p10 = self
+                    .fb
+                    .ins()
+                    .load(types::F32, ro_flags, addr, base_v_off + 4);
+                let p20 = self
+                    .fb
+                    .ins()
+                    .load(types::F32, ro_flags, addr, base_v_off + 8);
+                let w1 = self.fb.ins().extractlane(w1_v, lane);
+                let w2 = self.fb.ins().extractlane(w2_v, lane);
+                let t = self.fb.ins().fma(w1, p10, p0);
+                self.fb.ins().fma(w2, p20, t)
+            };
+            res = self.fb.ins().insertlane(res, val, lane);
+        }
+        res
+    }
+
+}

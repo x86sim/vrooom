@@ -25,12 +25,15 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 workload-hist = ["vrooom-jit/workload-hist"]
+perfetto = []
+hardened = ["vrooom-jit/hardened"]
 
 [dependencies]
 libc = "0.2"
 vrooom-cmd = { path = "../vrooom-cmd" }
 vrooom-jit = { path = "../vrooom-jit" }
 vrooom-rast = { path = "../vrooom-rast" }
+vrooom-rop = { path = "../vrooom-rop" }
 vrooom-sched = { path = "../vrooom-sched" }
 vrooom-spirv = { path = "../vrooom-spirv" }
 vrooom-vk = { path = "../vrooom-vk" }

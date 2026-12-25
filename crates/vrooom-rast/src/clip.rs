@@ -1,0 +1,706 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Zero-allocation Sutherland–Hodgman clip-space triangle clipper (6 frustum planes +
+//! up to 8 user `ClipDistance` planes) and Vulkan point/line quad expanders.
+
+use crate::{
+    clip_outcode_opts, ClipVertex, Viewport, CLIP_DIST_VARYING_BASE, CULL_DIST_VARYING_BASE,
+    MAX_CLIP_DISTANCES, MAX_CULL_DISTANCES, MAX_VARYING_SCALARS,
+};
+
+/// Maximum vertices produced when clipping a triangle against 6 frustum planes + 8 user
+/// `ClipDistance` planes (`3 + 14 = 17`; padded to `18`).
+pub const MAX_CLIP_POLY_VERTS: usize = 18;
+
+/// 6 Vulkan clip planes (`-w <= x <= w`, `-w <= y <= w`, `0 <= z <= w`).
+pub fn clip_triangle_vulkan(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    v2: &ClipVertex,
+    active_varyings: usize,
+    out_poly: &mut [ClipVertex; 12],
+) -> usize {
+    let mut poly = [ClipVertex::default(); MAX_CLIP_POLY_VERTS];
+    let n = clip_triangle_vulkan_with_interp(
+        v0,
+        v1,
+        v2,
+        active_varyings,
+        false,
+        false,
+        0,
+        0,
+        0,
+        0,
+        &mut poly,
+    );
+    let m = n.min(12);
+    out_poly[..m].copy_from_slice(&poly[..m]);
+    m
+}
+
+/// Full Vulkan clip-space triangle clipper supporting `depth_clamp`, `ClipDistance[0..clip_count]`,
+/// and `CullDistance[0..cull_count]`.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_triangle_vulkan_opts(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    v2: &ClipVertex,
+    active_varyings: usize,
+    depth_clamp: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+    out_poly: &mut [ClipVertex],
+) -> usize {
+    clip_triangle_vulkan_with_interp(
+        v0,
+        v1,
+        v2,
+        active_varyings,
+        depth_clamp,
+        false,
+        clip_dist_count,
+        cull_dist_count,
+        0,
+        0,
+        out_poly,
+    )
+}
+
+/// Full Vulkan clip-space triangle clipper also supporting `VK_EXT_depth_clip_control`
+/// (`negative_one_to_one`: near plane `z >= -w` instead of `z >= 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn clip_triangle_vulkan_full(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    v2: &ClipVertex,
+    active_varyings: usize,
+    depth_clamp: bool,
+    negative_one_to_one: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+    out_poly: &mut [ClipVertex],
+) -> usize {
+    clip_triangle_vulkan_with_interp(
+        v0,
+        v1,
+        v2,
+        active_varyings,
+        depth_clamp,
+        negative_one_to_one,
+        clip_dist_count,
+        cull_dist_count,
+        0,
+        0,
+        out_poly,
+    )
+}
+
+#[inline(always)]
+fn sync_clip_cull_varyings(
+    v: &mut ClipVertex,
+    active_varyings: usize,
+    n_clip: usize,
+    n_cull: usize,
+) {
+    if active_varyings > CLIP_DIST_VARYING_BASE {
+        for k in 0..n_clip {
+            let s = CLIP_DIST_VARYING_BASE + k;
+            if s < active_varyings {
+                v.varyings[s] = v.clip_dist[k];
+            }
+        }
+        if active_varyings > CULL_DIST_VARYING_BASE {
+            for k in 0..n_cull {
+                let s = CULL_DIST_VARYING_BASE + k;
+                if s < active_varyings {
+                    v.varyings[s] = v.cull_dist[k];
+                }
+            }
+        }
+    }
+}
+
+/// Guard-band triangle clipper: passes triangles strictly inside Z/W clip planes and user
+/// clip/cull distances through unsplit whenever all 3 vertices lie within an 8× XY guard band
+/// (`|x| <= 8*w`, `|y| <= 8*w`). Because the rasterizer always intersects `clip_rect` with
+/// `viewport.pixel_rect()`, skipping XY frustum splitting avoids synthetic internal diagonal edges
+/// on oversized/fullscreen triangles (preserving exact MSAA single-coverage feedback loops).
+#[allow(clippy::too_many_arguments)]
+pub fn clip_triangle_vulkan_guard_band(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    v2: &ClipVertex,
+    active_varyings: usize,
+    depth_clamp: bool,
+    negative_one_to_one: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+    flat_mask: u64,
+    nopersp_mask: u64,
+    out_poly: &mut [ClipVertex],
+) -> usize {
+    if out_poly.len() < 3 {
+        return 0;
+    }
+    let n_cull = cull_dist_count.min(MAX_CULL_DISTANCES);
+    for k in 0..n_cull {
+        if v0.cull_dist[k] < 0.0 && v1.cull_dist[k] < 0.0 && v2.cull_dist[k] < 0.0 {
+            return 0;
+        }
+    }
+    let oc0 = clip_outcode_opts(v0.pos, depth_clamp, negative_one_to_one);
+    let oc1 = clip_outcode_opts(v1.pos, depth_clamp, negative_one_to_one);
+    let oc2 = clip_outcode_opts(v2.pos, depth_clamp, negative_one_to_one);
+    if (oc0 & oc1 & oc2) != 0 {
+        return 0;
+    }
+    let oc_or = oc0 | oc1 | oc2;
+    if (oc_or & !0x0F) == 0 {
+        let in_gb = |v: &ClipVertex| -> bool {
+            let lim = 8.0 * v.pos[3];
+            v.pos[0].abs() <= lim && v.pos[1].abs() <= lim
+        };
+        if in_gb(v0) && in_gb(v1) && in_gb(v2) {
+            let n_clip = clip_dist_count.min(MAX_CLIP_DISTANCES);
+            let mut all_clip_in = true;
+            for k in 0..n_clip {
+                if !(v0.clip_dist[k] >= 0.0 && v1.clip_dist[k] >= 0.0 && v2.clip_dist[k] >= 0.0) {
+                    all_clip_in = false;
+                    break;
+                }
+            }
+            if all_clip_in {
+                out_poly[0] = *v0;
+                out_poly[1] = *v1;
+                out_poly[2] = *v2;
+                if active_varyings > CLIP_DIST_VARYING_BASE {
+                    for v in &mut out_poly[..3] {
+                        sync_clip_cull_varyings(v, active_varyings, n_clip, n_cull);
+                    }
+                }
+                return 3;
+            }
+        }
+    }
+    clip_triangle_vulkan_with_interp(
+        v0,
+        v1,
+        v2,
+        active_varyings,
+        depth_clamp,
+        negative_one_to_one,
+        clip_dist_count,
+        cull_dist_count,
+        flat_mask,
+        nopersp_mask,
+        out_poly,
+    )
+}
+
+/// Full Vulkan clip-space triangle clipper preserving `flat` provoking-vertex bit patterns
+/// (`flat_mask`) and screen-space `noperspective` interpolation (`nopersp_mask`).
+#[allow(clippy::too_many_arguments)]
+pub fn clip_triangle_vulkan_with_interp(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    v2: &ClipVertex,
+    active_varyings: usize,
+    depth_clamp: bool,
+    negative_one_to_one: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+    flat_mask: u64,
+    nopersp_mask: u64,
+    out_poly: &mut [ClipVertex],
+) -> usize {
+    if out_poly.len() < 3 {
+        return 0;
+    }
+    let n_cull = cull_dist_count.min(MAX_CULL_DISTANCES);
+    for k in 0..n_cull {
+        if v0.cull_dist[k] < 0.0 && v1.cull_dist[k] < 0.0 && v2.cull_dist[k] < 0.0 {
+            return 0;
+        }
+    }
+
+    let oc0 = clip_outcode_opts(v0.pos, depth_clamp, negative_one_to_one);
+    let oc1 = clip_outcode_opts(v1.pos, depth_clamp, negative_one_to_one);
+    let oc2 = clip_outcode_opts(v2.pos, depth_clamp, negative_one_to_one);
+    // Reject non-finite / behind-eye triangles or triangles trivially outside any single frustum plane.
+    if (oc0 & oc1 & oc2) != 0 {
+        return 0;
+    }
+    if ((oc0 | oc1 | oc2) & 0x40) != 0 {
+        let finite_pos = |v: &ClipVertex| -> bool {
+            v.pos[0].is_finite()
+                && v.pos[1].is_finite()
+                && v.pos[2].is_finite()
+                && v.pos[3].is_finite()
+        };
+        if !finite_pos(v0) || !finite_pos(v1) || !finite_pos(v2) {
+            return 0;
+        }
+    }
+
+    let n_clip = clip_dist_count.min(MAX_CLIP_DISTANCES);
+    // Fast path: 99% of surviving triangles are strictly inside all clip planes.
+    if (oc0 | oc1 | oc2) == 0 {
+        let mut all_clip_in = true;
+        for k in 0..n_clip {
+            if !(v0.clip_dist[k] >= 0.0 && v1.clip_dist[k] >= 0.0 && v2.clip_dist[k] >= 0.0) {
+                all_clip_in = false;
+                break;
+            }
+        }
+        if all_clip_in {
+            out_poly[0] = *v0;
+            out_poly[1] = *v1;
+            out_poly[2] = *v2;
+            if active_varyings > CLIP_DIST_VARYING_BASE {
+                for v in &mut out_poly[..3] {
+                    sync_clip_cull_varyings(v, active_varyings, n_clip, n_cull);
+                }
+            }
+            return 3;
+        }
+    }
+    for k in 0..n_clip {
+        if v0.clip_dist[k] < 0.0 && v1.clip_dist[k] < 0.0 && v2.clip_dist[k] < 0.0 {
+            return 0;
+        }
+    }
+
+    let n_var = active_varyings.min(MAX_VARYING_SCALARS);
+    let mut buf_a = [ClipVertex::default(); MAX_CLIP_POLY_VERTS];
+    let mut buf_b = [ClipVertex::default(); MAX_CLIP_POLY_VERTS];
+
+    #[inline(always)]
+    fn copy_compact(dst: &mut ClipVertex, src: &ClipVertex, n_var: usize, n_clip: usize) {
+        dst.pos = src.pos;
+        dst.point_size = src.point_size;
+        dst.varyings[..n_var].copy_from_slice(&src.varyings[..n_var]);
+        if n_clip > 0 {
+            dst.clip_dist[..n_clip].copy_from_slice(&src.clip_dist[..n_clip]);
+        }
+    }
+
+    copy_compact(&mut buf_a[0], v0, n_var, n_clip);
+    copy_compact(&mut buf_a[1], v1, n_var, n_clip);
+    copy_compact(&mut buf_a[2], v2, n_var, n_clip);
+    if n_var > CLIP_DIST_VARYING_BASE {
+        for (dst, src) in buf_a[..3].iter_mut().zip([v0, v1, v2]) {
+            dst.cull_dist[..n_cull].copy_from_slice(&src.cull_dist[..n_cull]);
+            sync_clip_cull_varyings(dst, n_var, n_clip, n_cull);
+        }
+    }
+    let mut count = 3usize;
+
+    // 0..4: x/y frustum; 4..6: z frustum (if !depth_clamp) or w>=1e-6 (if depth_clamp); 6..: user clip planes
+    let base_planes = if depth_clamp { 5usize } else { 6usize };
+    let total_planes = base_planes + n_clip;
+
+    let plane_dist = |v: &ClipVertex, plane: usize| -> f32 {
+        match plane {
+            0 => v.pos[0] + v.pos[3], // x >= -w
+            1 => v.pos[3] - v.pos[0], // x <=  w
+            2 => v.pos[1] + v.pos[3], // y >= -w
+            3 => v.pos[3] - v.pos[1], // y <=  w
+            4 if depth_clamp => v.pos[3] - 1e-6, // w > 0 when depth clamping
+            4 if negative_one_to_one => v.pos[2] + v.pos[3], // z >= -w
+            4 => v.pos[2],            // z >=  0
+            5 if !depth_clamp => v.pos[3] - v.pos[2], // z <=  w
+            p => v.clip_dist[p - base_planes],
+        }
+    };
+
+    for plane in 0..total_planes {
+        if count < 3 {
+            return 0;
+        }
+        let mut out_n = 0usize;
+        for i in 0..count {
+            let cur = &buf_a[i];
+            let nxt = &buf_a[(i + 1) % count];
+            let dc = plane_dist(cur, plane);
+            let dn = plane_dist(nxt, plane);
+            let cur_in = dc >= 0.0;
+            let nxt_in = dn >= 0.0;
+
+            if cur_in && out_n < MAX_CLIP_POLY_VERTS {
+                copy_compact(&mut buf_b[out_n], cur, n_var, n_clip);
+                out_n += 1;
+            }
+            if cur_in != nxt_in && out_n < MAX_CLIP_POLY_VERTS {
+                let denom = dc - dn;
+                let t = if denom != 0.0 {
+                    (dc / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                let dst = &mut buf_b[out_n];
+                for k in 0..4 {
+                    dst.pos[k] = cur.pos[k] + t * (nxt.pos[k] - cur.pos[k]);
+                }
+                if flat_mask == 0 && nopersp_mask == 0 {
+                    for c in 0..n_var {
+                        dst.varyings[c] = cur.varyings[c] + t * (nxt.varyings[c] - cur.varyings[c]);
+                    }
+                } else {
+                    let s_nopersp = if nopersp_mask != 0 && dst.pos[3] != 0.0 {
+                        ((t * nxt.pos[3]) / dst.pos[3]).clamp(0.0, 1.0)
+                    } else {
+                        t
+                    };
+                    for c in 0..n_var {
+                        let bit = if c < 64 { 1u64 << c } else { 0 };
+                        if (flat_mask & bit) != 0 {
+                            // Preserve provoking vertex bit pattern verbatim (safe for integer/NaN flat varyings).
+                            dst.varyings[c] = v0.varyings[c];
+                        } else if (nopersp_mask & bit) != 0 {
+                            dst.varyings[c] =
+                                cur.varyings[c] + s_nopersp * (nxt.varyings[c] - cur.varyings[c]);
+                        } else {
+                            dst.varyings[c] =
+                                cur.varyings[c] + t * (nxt.varyings[c] - cur.varyings[c]);
+                        }
+                    }
+                }
+                for c in 0..n_clip {
+                    dst.clip_dist[c] = cur.clip_dist[c] + t * (nxt.clip_dist[c] - cur.clip_dist[c]);
+                }
+                dst.point_size = cur.point_size + t * (nxt.point_size - cur.point_size);
+                out_n += 1;
+            }
+        }
+        for i in 0..out_n {
+            copy_compact(&mut buf_a[i], &buf_b[i], n_var, n_clip);
+        }
+        count = out_n;
+    }
+
+    if count < 3 {
+        return 0;
+    }
+    let out_cnt = count.min(out_poly.len());
+    for i in 0..out_cnt {
+        copy_compact(&mut out_poly[i], &buf_a[i], n_var, n_clip);
+    }
+    // Guarantee every vertex in `out_poly[0..out_cnt]` carries exact provoking-vertex bits for
+    // flat varyings even if `v0` itself was clipped away or vertices are swapped during setup.
+    if flat_mask != 0 {
+        let mut fm = flat_mask;
+        while fm != 0 {
+            let c = fm.trailing_zeros() as usize;
+            fm &= fm - 1;
+            if c < n_var {
+                let pv = v0.varyings[c];
+                for v in &mut out_poly[..out_cnt] {
+                    v.varyings[c] = pv;
+                }
+            }
+        }
+    }
+    out_cnt
+}
+
+/// Screen-space expanded quad (2 triangles) for a clipped point sprite or thick line segment.
+#[derive(Copy, Clone, Debug)]
+pub struct ExpandedQuadVerts {
+    /// 4 screen corners `[sx, sy, sz, q]` in quad order `(c0, c1, c2, c3)` -> tris `(0,1,2)` & `(0,2,3)`.
+    pub corners: [[f32; 4]; 4],
+    /// Varying set index per corner (`0` or `1`, indexing `endpoint_varyings`).
+    pub var_idx: [usize; 4],
+    pub endpoint_varyings: [[f32; MAX_VARYING_SCALARS]; 2],
+    pub is_point: bool,
+    pub point_min_x: f32,
+    pub point_min_y: f32,
+    pub point_inv_size: f32,
+}
+
+/// Clip a single point against frustum + user clip/cull planes and expand into a square sprite quad.
+pub fn expand_point_vulkan(
+    v: &ClipVertex,
+    viewport: &Viewport,
+    depth_clamp: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+) -> Option<ExpandedQuadVerts> {
+    let w = v.pos[3];
+    let z_min = if viewport.negative_one_to_one { -w } else { 0.0 };
+    if w <= 0.0
+        || v.pos[0] < -w
+        || v.pos[0] > w
+        || v.pos[1] < -w
+        || v.pos[1] > w
+        || (!depth_clamp && (v.pos[2] < z_min || v.pos[2] > w))
+    {
+        return None;
+    }
+    for k in 0..cull_dist_count.min(MAX_CULL_DISTANCES) {
+        if v.cull_dist[k] < 0.0 {
+            return None;
+        }
+    }
+    for k in 0..clip_dist_count.min(MAX_CLIP_DISTANCES) {
+        if v.clip_dist[k] < 0.0 {
+            return None;
+        }
+    }
+    let q = 1.0 / w;
+    let cx = viewport.x + (v.pos[0] * q * 0.5 + 0.5) * viewport.width;
+    let cy = viewport.y + (v.pos[1] * q * 0.5 + 0.5) * viewport.height;
+    let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
+    let mut cz = z_bias + (v.pos[2] * q) * z_scale;
+    if depth_clamp {
+        cz = cz.clamp(
+            viewport.min_depth.min(viewport.max_depth),
+            viewport.min_depth.max(viewport.max_depth),
+        );
+    }
+    let size = v.point_size.clamp(1.0, 512.0);
+    let half = 0.5 * size;
+    let min_x = cx - half;
+    let max_x = cx + half;
+    let min_y = cy - half;
+    let max_y = cy + half;
+    let mut pt_vars = v.varyings;
+    for k in 0..clip_dist_count.min(MAX_CLIP_DISTANCES) {
+        pt_vars[CLIP_DIST_VARYING_BASE + k] = v.clip_dist[k];
+    }
+    for k in 0..cull_dist_count.min(MAX_CULL_DISTANCES) {
+        pt_vars[CULL_DIST_VARYING_BASE + k] = v.cull_dist[k];
+    }
+    Some(ExpandedQuadVerts {
+        corners: [
+            [min_x, min_y, cz, q],
+            [min_x, max_y, cz, q],
+            [max_x, max_y, cz, q],
+            [max_x, min_y, cz, q],
+        ],
+        var_idx: [0, 0, 0, 0],
+        endpoint_varyings: [pt_vars, pt_vars],
+        is_point: true,
+        point_min_x: min_x,
+        point_min_y: min_y,
+        point_inv_size: 1.0 / size,
+    })
+}
+
+/// Clip a line segment against frustum + user clip/cull planes and expand into a thick-line quad
+/// using the specified Vulkan `VkLineRasterizationMode` (`0=DEFAULT`, `1=RECTANGULAR`, `2=BRESENHAM`),
+/// returning `(quad, next_stipple_counter)`.
+///
+/// The linear stipple distance equation `s(px, py) = ax * px + ay * py + c` is packed into
+/// `point_min_x = ax`, `point_min_y = ay`, `point_inv_size = c` while keeping `is_point = false`.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_and_expand_line_vulkan_mode(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    active_varyings: usize,
+    viewport: &Viewport,
+    line_width: f32,
+    depth_clamp: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+    line_mode: u32,
+    stipple_base: f32,
+) -> Option<(ExpandedQuadVerts, f32)> {
+    let n_cull = cull_dist_count.min(MAX_CULL_DISTANCES);
+    for k in 0..n_cull {
+        if v0.cull_dist[k] < 0.0 && v1.cull_dist[k] < 0.0 {
+            return None;
+        }
+    }
+    let n_clip = clip_dist_count.min(MAX_CLIP_DISTANCES);
+    let base_planes = if depth_clamp { 5usize } else { 6usize };
+    let total_planes = base_planes + n_clip;
+
+    let neg1 = viewport.negative_one_to_one;
+    let plane_dist = |v: &ClipVertex, plane: usize| -> f32 {
+        match plane {
+            0 => v.pos[0] + v.pos[3],
+            1 => v.pos[3] - v.pos[0],
+            2 => v.pos[1] + v.pos[3],
+            3 => v.pos[3] - v.pos[1],
+            4 if depth_clamp => v.pos[3] - 1e-6,
+            4 if neg1 => v.pos[2] + v.pos[3],
+            4 => v.pos[2],
+            5 if !depth_clamp => v.pos[3] - v.pos[2],
+            p => v.clip_dist[p - base_planes],
+        }
+    };
+
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for plane in 0..total_planes {
+        let d0 = plane_dist(v0, plane);
+        let d1 = plane_dist(v1, plane);
+        if d0 < 0.0 && d1 < 0.0 {
+            return None;
+        }
+        if d0 < 0.0 || d1 < 0.0 {
+            let denom = d0 - d1;
+            if denom.abs() < 1e-20 {
+                return None;
+            }
+            let t = d0 / denom;
+            if d0 < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+
+    let n_var = active_varyings.min(MAX_VARYING_SCALARS);
+    let interp_vert = |t: f32| -> ([f32; 4], [f32; MAX_VARYING_SCALARS]) {
+        let mut pos = [0.0f32; 4];
+        for k in 0..4 {
+            pos[k] = v0.pos[k] + t * (v1.pos[k] - v0.pos[k]);
+        }
+        let mut vars = [0.0f32; MAX_VARYING_SCALARS];
+        let n_user = n_var.min(CLIP_DIST_VARYING_BASE);
+        for c in 0..n_user {
+            vars[c] = v0.varyings[c] + t * (v1.varyings[c] - v0.varyings[c]);
+        }
+        if n_var > CLIP_DIST_VARYING_BASE {
+            for k in 0..n_clip {
+                let s = CLIP_DIST_VARYING_BASE + k;
+                if s < n_var {
+                    vars[s] = v0.clip_dist[k] + t * (v1.clip_dist[k] - v0.clip_dist[k]);
+                }
+            }
+            for k in 0..n_cull {
+                let s = CULL_DIST_VARYING_BASE + k;
+                if s < n_var {
+                    vars[s] = v0.cull_dist[k] + t * (v1.cull_dist[k] - v0.cull_dist[k]);
+                }
+            }
+        }
+        (pos, vars)
+    };
+    let (p0c, var0) = interp_vert(t0);
+    let (p1c, var1) = interp_vert(t1);
+    if p0c[3] <= 0.0 || p1c[3] <= 0.0 {
+        return None;
+    }
+    let q0 = 1.0 / p0c[3];
+    let q1 = 1.0 / p1c[3];
+    let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
+    let sx0 = viewport.x + (p0c[0] * q0 * 0.5 + 0.5) * viewport.width;
+    let sy0 = viewport.y + (p0c[1] * q0 * 0.5 + 0.5) * viewport.height;
+    let sz0 = z_bias + (p0c[2] * q0) * z_scale;
+    let sx1 = viewport.x + (p1c[0] * q1 * 0.5 + 0.5) * viewport.width;
+    let sy1 = viewport.y + (p1c[1] * q1 * 0.5 + 0.5) * viewport.height;
+    let sz1 = z_bias + (p1c[2] * q1) * z_scale;
+
+    let dx = sx1 - sx0;
+    let dy = sy1 - sy0;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-6 {
+        return None;
+    }
+    let eff_w = if line_mode == 2 {
+        line_width.round().clamp(1.0, 64.0)
+    } else {
+        line_width.clamp(1.0, 64.0)
+    };
+    let half_w = 0.5 * eff_w;
+    let (nx, ny, stip_ax, stip_ay, stip_c, next_stipple) = if line_mode == 1 {
+        // VK_LINE_RASTERIZATION_MODE_RECTANGULAR: perpendicular rectangle + Euclidean stipple distance.
+        let inv_len = 1.0 / len;
+        let ux = dx * inv_len;
+        let uy = dy * inv_len;
+        (
+            -uy * half_w,
+            ux * half_w,
+            ux,
+            uy,
+            stipple_base - ux * sx0 - uy * sy0,
+            stipple_base + len,
+        )
+    } else if dx.abs() >= dy.abs() {
+        // X-major parallelogram / Bresenham line: offset along Y, stipple steps along X.
+        let step = if dx >= 0.0 { 1.0f32 } else { -1.0f32 };
+        (
+            0.0f32,
+            half_w,
+            step,
+            0.0f32,
+            stipple_base - step * sx0,
+            stipple_base + dx.abs(),
+        )
+    } else {
+        // Y-major parallelogram / Bresenham line: offset along X, stipple steps along Y.
+        let step = if dy >= 0.0 { 1.0f32 } else { -1.0f32 };
+        (
+            half_w,
+            0.0f32,
+            0.0f32,
+            step,
+            stipple_base - step * sy0,
+            stipple_base + dy.abs(),
+        )
+    };
+
+    Some((
+        ExpandedQuadVerts {
+            corners: [
+                [sx0 - nx, sy0 - ny, sz0, q0],
+                [sx1 - nx, sy1 - ny, sz1, q1],
+                [sx1 + nx, sy1 + ny, sz1, q1],
+                [sx0 + nx, sy0 + ny, sz0, q0],
+            ],
+            var_idx: [0, 1, 1, 0],
+            endpoint_varyings: [var0, var1],
+            is_point: false,
+            point_min_x: stip_ax,
+            point_min_y: stip_ay,
+            point_inv_size: stip_c,
+        },
+        next_stipple,
+    ))
+}
+
+/// Clip a line segment against frustum + user clip/cull planes and expand into a thick-line quad.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_and_expand_line_vulkan(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    active_varyings: usize,
+    viewport: &Viewport,
+    line_width: f32,
+    depth_clamp: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+) -> Option<ExpandedQuadVerts> {
+    clip_and_expand_line_vulkan_mode(
+        v0,
+        v1,
+        active_varyings,
+        viewport,
+        line_width,
+        depth_clamp,
+        clip_dist_count,
+        cull_dist_count,
+        0,
+        0.0,
+    )
+    .map(|(q, _)| q)
+}

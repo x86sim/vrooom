@@ -17,6 +17,7 @@
 //!   automatic `wl_shm` fallback, or forced `wl_shm` via `VROOOM_WSI_SHM=1`).
 //! - Priority 2: Headless (`VK_EXT_headless_surface`) backed by page-aligned `mmap`.
 
+use vrooom_sched::PoisonExt;
 use core::ffi::c_void;
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
@@ -481,13 +482,15 @@ impl SwapchainState {
             return None;
         }
         let ahb_fmt = crate::android::vk_format_to_ahb_format(format) as i32;
-        let _ = crate::android::ANativeWindow_setBuffersGeometry(
+        if crate::android::ANativeWindow_setBuffersGeometry(
             window,
             width as i32,
             height as i32,
             ahb_fmt,
-        );
-        crate::android::ANativeWindow_acquire(window);
+        ) != 0
+        {
+            return None;
+        }
         let count = (requested_count.clamp(2, MAX_SWAPCHAIN_IMAGES as u32)) as usize;
         let bpp = vrooom_vk::formats::format_info(format)
             .map(|fi| fi.block_size.max(1) as u32)
@@ -495,6 +498,9 @@ impl SwapchainState {
         let stride = (width.checked_mul(bpp)?.checked_add(63)? & !63).max(64);
         let raw_bytes = (stride as usize).checked_mul(height as usize)?;
         let alloc_size = crate::device::try_align_up_page(raw_bytes)?;
+        // Acquire window reference only after fallible geometry/size checks succeed, so
+        // `AndroidWindowSwapchain`'s `Drop` impl always balances `ANativeWindow_acquire`.
+        crate::android::ANativeWindow_acquire(window);
         let mut aw = AndroidWindowSwapchain {
             window,
             ptrs: [core::ptr::null_mut(); MAX_SWAPCHAIN_IMAGES],
@@ -602,7 +608,7 @@ impl SwapchainState {
     }
 
     pub fn acquire_next_image(&self, timeout_ns: u64) -> Result<u32, sys::VkResult> {
-        let mut guard = self.backend.lock().unwrap();
+        let mut guard = self.backend.lock().unpoisoned();
         let _ = timeout_ns;
         match &mut *guard {
             #[cfg(not(target_os = "android"))]
@@ -642,7 +648,7 @@ impl SwapchainState {
         if (image_index as usize) >= self.image_count {
             return sys::VK_ERROR_OUT_OF_DATE_KHR;
         }
-        let mut guard = self.backend.lock().unwrap();
+        let mut guard = self.backend.lock().unpoisoned();
         match &mut *guard {
             #[cfg(not(target_os = "android"))]
             SwapchainBackend::Wayland(raw) => {
@@ -679,16 +685,25 @@ impl SwapchainState {
                                 let copy_w = (aw.width as usize).min(buf.width as usize);
                                 let copy_h = (aw.height as usize).min(buf.height as usize);
                                 let bpp = aw.bpp.max(1);
-                                let dst_stride = (buf.stride.max(buf.width) as usize) * bpp;
-                                let src_stride = aw.stride as usize;
-                                let row_bytes = (copy_w * bpp).min(src_stride).min(dst_stride);
-                                let dst_base = buf.bits as *mut u8;
-                                for y in 0..copy_h {
-                                    core::ptr::copy_nonoverlapping(
-                                        src.add(y * src_stride),
-                                        dst_base.add(y * dst_stride),
-                                        row_bytes,
-                                    );
+                                let buf_vk_fmt =
+                                    crate::android::ahb_format_to_vk_format(buf.format as u32);
+                                let buf_bpp = vrooom_vk::format_info(buf_vk_fmt)
+                                    .map(|f| f.block_size as usize)
+                                    .unwrap_or(0);
+                                if buf_bpp == bpp {
+                                    let dst_stride =
+                                        (buf.stride.max(buf.width) as usize).saturating_mul(buf_bpp);
+                                    let src_stride = aw.stride as usize;
+                                    let row_bytes =
+                                        (copy_w.saturating_mul(bpp)).min(src_stride).min(dst_stride);
+                                    let dst_base = buf.bits as *mut u8;
+                                    for y in 0..copy_h {
+                                        core::ptr::copy_nonoverlapping(
+                                            src.add(y * src_stride),
+                                            dst_base.add(y * dst_stride),
+                                            row_bytes,
+                                        );
+                                    }
                                 }
                             }
                             let _ = crate::android::ANativeWindow_unlockAndPost(aw.window);
@@ -702,7 +717,7 @@ impl SwapchainState {
     }
 
     pub fn is_ext_timing_queue_full(&self) -> bool {
-        let t = self.timing.lock().unwrap();
+        let t = self.timing.lock().unpoisoned();
         t.timing_queue_size == 0 || t.past_ext.len() >= t.timing_queue_size
     }
 
@@ -718,7 +733,7 @@ impl SwapchainState {
         )>,
         now_ns: u64,
     ) {
-        let mut t = self.timing.lock().unwrap();
+        let mut t = self.timing.lock().unpoisoned();
         if let Some(id) = present_id {
             if id > t.last_present_id {
                 t.last_present_id = id;
@@ -777,7 +792,7 @@ impl SwapchainState {
         if present_id == 0 {
             return sys::VK_SUCCESS;
         }
-        let mut g = self.timing.lock().unwrap();
+        let mut g = self.timing.lock().unpoisoned();
         if g.last_present_id >= present_id {
             return sys::VK_SUCCESS;
         }
@@ -786,7 +801,7 @@ impl SwapchainState {
         }
         if timeout_ns == u64::MAX {
             while g.last_present_id < present_id && !g.destroyed {
-                g = self.present_cv.wait(g).unwrap();
+                g = self.present_cv.wait(g).unpoisoned();
             }
             return if g.last_present_id >= present_id {
                 sys::VK_SUCCESS
@@ -798,7 +813,7 @@ impl SwapchainState {
         let (guard, _) = self
             .present_cv
             .wait_timeout_while(g, dur, |st| st.last_present_id < present_id && !st.destroyed)
-            .unwrap();
+            .unpoisoned();
         if guard.last_present_id >= present_id {
             sys::VK_SUCCESS
         } else if guard.destroyed {

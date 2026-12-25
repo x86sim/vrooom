@@ -1,0 +1,790 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Unit tests for `vrooom-rast`: Morton tile layout, clipping, triangle setup,
+//! SOA vertex pretransform, and bit-exact portable SIMD 1×/4× MSAA edge evaluation.
+
+use crate::edges::{
+    apply_clip_rows, evaluate_tile_8x8_i64_scalar, evaluate_tile_8x8_msaa4_i64_scalar,
+    rows_to_zorder_masks,
+};
+use crate::*;
+
+mod tests {
+    use super::*;
+
+    #[test]
+    fn z_order_covers_entire_8x8_tile_once() {
+        let mut seen = [[false; 8]; 8];
+        for &(qx, qy) in &Z_ORDER_QUAD_OFFSETS {
+            for dy in 0..2u8 {
+                for dx in 0..2u8 {
+                    let x = (qx + dx) as usize;
+                    let y = (qy + dy) as usize;
+                    assert!(!seen[y][x], "duplicate pixel ({x},{y})");
+                    seen[y][x] = true;
+                }
+            }
+        }
+        assert!(seen.iter().flatten().all(|&b| b));
+    }
+
+    #[test]
+    fn quad_coverage_inside_triangle() {
+        let v0 = (Fixed28_4::from_f32(0.0), Fixed28_4::from_f32(0.0));
+        let v1 = (Fixed28_4::from_f32(0.0), Fixed28_4::from_f32(16.0));
+        let v2 = (Fixed28_4::from_f32(16.0), Fixed28_4::from_f32(0.0));
+        let edges = [
+            EdgeEquation::from_points(v0.0, v0.1, v1.0, v1.1),
+            EdgeEquation::from_points(v1.0, v1.1, v2.0, v2.1),
+            EdgeEquation::from_points(v2.0, v2.1, v0.0, v0.1),
+        ];
+        assert_eq!(evaluate_quad_coverage(&edges, 2, 2), 0b1111);
+        assert_eq!(evaluate_quad_coverage(&edges, 12, 12), 0b0000);
+    }
+
+    #[test]
+    fn triangle_setup_perspective_barycentrics_exact() {
+        let mut v0 = ClipVertex { pos: [0.0, -0.5, 0.5, 1.0], ..Default::default() };
+        let mut v1 = ClipVertex { pos: [-0.5, 0.5, 0.5, 1.0], ..Default::default() };
+        let mut v2 = ClipVertex { pos: [0.5, 0.5, 0.5, 1.0], ..Default::default() };
+        // Red, Green, Blue at corners
+        v0.varyings[0] = 1.0;
+        v1.varyings[1] = 1.0;
+        v2.varyings[2] = 1.0;
+
+        let vp = Viewport::new(64, 64);
+        let scissor = vp.pixel_rect();
+        let mut setup = TriangleSetup::default();
+        assert!(setup.build(
+            &v0,
+            &v1,
+            &v2,
+            &vp,
+            scissor,
+            CullMode::None,
+            FrontFace::CounterClockwise,
+            3
+        ));
+
+        // Centroid at (32.0, 37.333...) should have ~1/3 R, G, B.
+        let cx = 32.0f32;
+        let cy = (16.0 + 48.0 + 48.0) / 3.0;
+        let dx = cx - setup.x0;
+        let dy = cy - setup.y0;
+        let b1 = dx * setup.db1_dx + dy * setup.db1_dy;
+        let b2 = dx * setup.db2_dx + dy * setup.db2_dy;
+        let q = setup.q0 + b1 * (setup.q1 - setup.q0) + b2 * (setup.q2 - setup.q0);
+        let ii = (b1 * setup.q1) / q;
+        let jj = (b2 * setup.q2) / q;
+        let r = setup.varyings[0][0] + ii * setup.varyings[0][1] + jj * setup.varyings[0][2];
+        let g = setup.varyings[1][0] + ii * setup.varyings[1][1] + jj * setup.varyings[1][2];
+        let b = setup.varyings[2][0] + ii * setup.varyings[2][1] + jj * setup.varyings[2][2];
+        assert!((r - 1.0 / 3.0).abs() < 1e-3);
+        assert!((g - 1.0 / 3.0).abs() < 1e-3);
+        assert!((b - 1.0 / 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn clip_triangle_near_plane() {
+        // Triangle partially behind z < 0 plane produces a clipped quad (4 verts -> 2 tris).
+        let v0 = ClipVertex { pos: [0.0, 0.0, -0.5, 1.0], ..Default::default() };
+        let v1 = ClipVertex { pos: [-0.5, 0.5, 0.5, 1.0], ..Default::default() };
+        let v2 = ClipVertex { pos: [0.5, 0.5, 0.5, 1.0], ..Default::default() };
+        let mut poly = [ClipVertex::default(); 12];
+        let n = clip_triangle_vulkan(&v0, &v1, &v2, 0, &mut poly);
+        assert_eq!(n, 4);
+        for v in &poly[..n] {
+            assert!(v.pos[2] >= -1e-5);
+        }
+    }
+
+    #[test]
+    fn clip_and_cull_distances_clip_and_discard() {
+        let mut v0 = ClipVertex { pos: [-0.5, -0.5, 0.5, 1.0], ..Default::default() };
+        let mut v1 = ClipVertex { pos: [0.5, -0.5, 0.5, 1.0], ..Default::default() };
+        let mut v2 = ClipVertex { pos: [0.5, 0.5, 0.5, 1.0], ..Default::default() };
+        v0.clip_dist[0] = -0.5;
+        v1.clip_dist[0] = 0.5;
+        v2.clip_dist[0] = 0.5;
+        v0.varyings[0] = 0.0;
+        v1.varyings[0] = 1.0;
+        v2.varyings[0] = 1.0;
+
+        let mut poly = [ClipVertex::default(); 16];
+        let n = clip_triangle_vulkan_opts(&v0, &v1, &v2, 1, false, 1, 0, &mut poly);
+        assert_eq!(n, 4);
+        for v in &poly[..n] {
+            assert!(v.clip_dist[0] >= -1e-5);
+            assert!(v.varyings[0] >= 0.49);
+        }
+
+        // CullDistance < 0 on all 3 vertices culls the entire primitive.
+        v0.cull_dist[0] = -0.1;
+        v1.cull_dist[0] = -0.2;
+        v2.cull_dist[0] = -0.3;
+        let n_culled = clip_triangle_vulkan_opts(&v0, &v1, &v2, 1, false, 0, 1, &mut poly);
+        assert_eq!(n_culled, 0);
+
+        // If at least one vertex has cull_dist >= 0, primitive survives.
+        v1.cull_dist[0] = 0.1;
+        let n_kept = clip_triangle_vulkan_opts(&v0, &v1, &v2, 1, false, 0, 1, &mut poly);
+        assert_eq!(n_kept, 3);
+    }
+
+    #[test]
+    fn depth_clamp_preserves_beyond_far_plane() {
+        let v0 = ClipVertex { pos: [0.0, -0.5, 2.0, 1.0], ..Default::default() };
+        let v1 = ClipVertex { pos: [-0.5, 0.5, 2.0, 1.0], ..Default::default() };
+        let v2 = ClipVertex { pos: [0.5, 0.5, 2.0, 1.0], ..Default::default() };
+        let mut poly = [ClipVertex::default(); 16];
+        assert_eq!(
+            clip_triangle_vulkan_opts(&v0, &v1, &v2, 0, false, 0, 0, &mut poly),
+            0
+        );
+        assert_eq!(
+            clip_triangle_vulkan_opts(&v0, &v1, &v2, 0, true, 0, 0, &mut poly),
+            3
+        );
+    }
+
+    #[test]
+    fn point_sprite_expansion_and_point_coord() {
+        let v = ClipVertex {
+            pos: [0.0, 0.0, 0.5, 1.0],
+            point_size: 5.0,
+            ..Default::default()
+        };
+        let vp = Viewport::new(64, 64);
+        let quad = expand_point_vulkan(&v, &vp, false, 0, 0).expect("point should expand");
+        assert!(quad.is_point);
+        assert!((quad.point_inv_size - 0.2).abs() < 1e-5);
+        // Center of viewport is (32.0, 32.0) -> point_min is (29.5, 29.5), so (32.0 - 29.5) * 0.2 == 0.5
+        let u = (32.0 - quad.point_min_x) * quad.point_inv_size;
+        let w = (32.0 - quad.point_min_y) * quad.point_inv_size;
+        assert!((u - 0.5).abs() < 1e-4);
+        assert!((w - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn line_clipping_and_wide_line_expansion() {
+        let v0 = ClipVertex { pos: [-0.5, 0.0, -0.5, 1.0], ..Default::default() };
+        let v1 = ClipVertex { pos: [0.5, 0.0, 0.5, 1.0], ..Default::default() };
+        let vp = Viewport::new(64, 64);
+        let quad = clip_and_expand_line_vulkan(&v0, &v1, 0, &vp, 3.0, false, 0, 0)
+            .expect("partially visible line should expand");
+        assert!(!quad.is_point);
+        // Clipped segment spans x in [32..48], y centered at 32 with width 3 -> y in [30.5..33.5]
+        let min_y = quad.corners.iter().map(|c| c[1]).fold(f32::INFINITY, f32::min);
+        let max_y = quad.corners.iter().map(|c| c[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_y - 30.5).abs() < 1e-3 && (max_y - 33.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn line_parallelogram_x_and_y_major() {
+        let vp = Viewport::new(64, 64);
+        // X-major diagonal: dx=32, dy=16 -> expands strictly in Y by +/- 1.5 (width 3.0)
+        let x0 = ClipVertex { pos: [-0.5, -0.25, 0.5, 1.0], ..Default::default() };
+        let x1 = ClipVertex { pos: [0.5, 0.25, 0.5, 1.0], ..Default::default() };
+        let qx = clip_and_expand_line_vulkan(&x0, &x1, 0, &vp, 3.0, false, 0, 0).unwrap();
+        assert!((qx.corners[0][0] - 16.0).abs() < 1e-3);
+        assert!((qx.corners[3][0] - 16.0).abs() < 1e-3);
+        assert!(((qx.corners[3][1] - qx.corners[0][1]) - 3.0).abs() < 1e-3);
+
+        // Y-major diagonal: dx=16, dy=32 -> expands strictly in X by +/- 1.5 (width 3.0)
+        let y0 = ClipVertex { pos: [-0.25, -0.5, 0.5, 1.0], ..Default::default() };
+        let y1 = ClipVertex { pos: [0.25, 0.5, 0.5, 1.0], ..Default::default() };
+        let qy = clip_and_expand_line_vulkan(&y0, &y1, 0, &vp, 3.0, false, 0, 0).unwrap();
+        assert!((qy.corners[0][1] - 16.0).abs() < 1e-3);
+        assert!((qy.corners[3][1] - 16.0).abs() < 1e-3);
+        assert!(((qy.corners[3][0] - qy.corners[0][0]) - 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn depth_bias_constant_slope_and_clamp() {
+        let v0 = ClipVertex { pos: [-0.5, -0.5, 0.5, 1.0], ..Default::default() };
+        let v1 = ClipVertex { pos: [-0.5, 0.5, 0.5, 1.0], ..Default::default() };
+        let v2 = ClipVertex { pos: [0.5, 0.5, 0.5, 1.0], ..Default::default() };
+        let vp = Viewport::new(64, 64);
+        let scissor = vp.pixel_rect();
+        let mut s_plain = TriangleSetup::default();
+        assert!(s_plain.build_with_opts(
+            &v0,
+            &v1,
+            &v2,
+            &vp,
+            scissor,
+            CullMode::None,
+            FrontFace::CounterClockwise,
+            0,
+            &RasterOptions::default(),
+        ));
+        let mut s_biased = TriangleSetup::default();
+        let opts = RasterOptions {
+            depth_bias_enable: true,
+            depth_bias_constant: 100.0,
+            depth_bias_slope: 0.0,
+            depth_bias_clamp: 0.001,
+            depth_res_r: 1.0 / 65536.0,
+            ..Default::default()
+        };
+        assert!(s_biased.build_with_opts(
+            &v0,
+            &v1,
+            &v2,
+            &vp,
+            scissor,
+            CullMode::None,
+            FrontFace::CounterClockwise,
+            0,
+            &opts,
+        ));
+        let z_plain = s_plain.eval_depth_at(24.5, 36.5);
+        let z_biased = s_biased.eval_depth_at(24.5, 36.5);
+        // 100 / 65536 = 0.001525 clamped to 0.001
+        assert!(((z_biased - z_plain) - 0.001).abs() < 1e-5);
+    }
+
+    #[test]
+    fn nan_vertex_rejected_and_copy_compact_preserves_active_varyings() {
+        let vp = Viewport::new(64, 64);
+        let scissor = vp.pixel_rect();
+        // NaN clip coordinates must be rejected cleanly (outcode != 0 and precheck None).
+        let nan_p = [f32::NAN, 0.0, 0.5, 1.0];
+        assert_ne!(clip_outcode(nan_p, false), 0);
+        assert!(precheck_triangle(
+            nan_p,
+            [-0.5, 0.5, 0.5, 1.0],
+            [0.5, 0.5, 0.5, 1.0],
+            &vp,
+            scissor,
+            CullMode::None,
+            FrontFace::CounterClockwise,
+        )
+        .is_none());
+
+        // Verify copy_compact_from copies all active varyings and leaves refcount untouched.
+        let mut src = TriangleSetup::default();
+        let mut v0 = ClipVertex { pos: [-0.5, -0.5, 0.25, 1.0], ..Default::default() };
+        let mut v1 = ClipVertex { pos: [-0.5, 0.5, 0.5, 1.0], ..Default::default() };
+        let mut v2 = ClipVertex { pos: [0.5, 0.5, 0.75, 1.0], ..Default::default() };
+        for i in 0..8 {
+            v0.varyings[i] = i as f32 + 0.1;
+            v1.varyings[i] = i as f32 + 10.2;
+            v2.varyings[i] = i as f32 + 20.3;
+        }
+        assert!(src.build_with_opts(
+            &v0,
+            &v1,
+            &v2,
+            &vp,
+            scissor,
+            CullMode::None,
+            FrontFace::CounterClockwise,
+            8,
+            &RasterOptions::default(),
+        ));
+        src.refcount.store(99, core::sync::atomic::Ordering::Relaxed);
+
+        let mut dst = TriangleSetup::default();
+        dst.refcount.store(7, core::sync::atomic::Ordering::Relaxed);
+        dst.copy_compact_from(&src);
+        assert_eq!(dst.refcount.load(core::sync::atomic::Ordering::Relaxed), 7);
+        assert_eq!(dst.active_varying_count, 8);
+        assert_eq!(dst.bbox, src.bbox);
+        assert_eq!(dst.varyings[..8], src.varyings[..8]);
+    }
+
+    #[test]
+    fn simd_evaluate_tile_8x8_bit_exact_vs_i64_scalar() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u32 = || -> u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        };
+        let next_coord = |rng: &mut dyn FnMut() -> u32| -> f32 {
+            ((rng() % 512) as f32) * 0.0625 - 8.0
+        };
+        for iter in 0..2000usize {
+            let x0 = next_coord(&mut next_u32);
+            let y0 = next_coord(&mut next_u32);
+            let x1 = next_coord(&mut next_u32);
+            let y1 = next_coord(&mut next_u32);
+            let x2 = next_coord(&mut next_u32);
+            let y2 = next_coord(&mut next_u32);
+            let f0 = (Fixed28_4::from_f32(x0), Fixed28_4::from_f32(y0));
+            let f1 = (Fixed28_4::from_f32(x1), Fixed28_4::from_f32(y1));
+            let f2 = (Fixed28_4::from_f32(x2), Fixed28_4::from_f32(y2));
+            let edges = [
+                EdgeEquation::from_points(f0.0, f0.1, f1.0, f1.1),
+                EdgeEquation::from_points(f1.0, f1.1, f2.0, f2.1),
+                EdgeEquation::from_points(f2.0, f2.1, f0.0, f0.1),
+            ];
+            let clip = if (iter & 1) == 0 {
+                PixelRect { min_x: 0, min_y: 0, max_x: 16, max_y: 16 }
+            } else {
+                let cx0 = (next_u32() % 9) as i32;
+                let cy0 = (next_u32() % 9) as i32;
+                let cx1 = cx0 + 1 + (next_u32() % 8) as i32;
+                let cy1 = cy0 + 1 + (next_u32() % 8) as i32;
+                PixelRect { min_x: cx0, min_y: cy0, max_x: cx1, max_y: cy1 }
+            };
+            let tile_x = 0;
+            let tile_y = 0;
+            let simd_res = evaluate_tile_8x8(&edges, clip, tile_x, tile_y);
+            let e0 = edges[0].eval_pixel_center(tile_x, tile_y);
+            let dx0 = edges[0].a << Fixed28_4::SUBPIXEL_BITS;
+            let dy0 = edges[0].b << Fixed28_4::SUBPIXEL_BITS;
+            let e1 = edges[1].eval_pixel_center(tile_x, tile_y);
+            let dx1 = edges[1].a << Fixed28_4::SUBPIXEL_BITS;
+            let dy1 = edges[1].b << Fixed28_4::SUBPIXEL_BITS;
+            let e2 = edges[2].eval_pixel_center(tile_x, tile_y);
+            let dx2 = edges[2].a << Fixed28_4::SUBPIXEL_BITS;
+            let dy2 = edges[2].b << Fixed28_4::SUBPIXEL_BITS;
+            let fully = tile_x >= clip.min_x && tile_x + 8 <= clip.max_x
+                && tile_y >= clip.min_y && tile_y + 8 <= clip.max_y;
+            let ref_res = evaluate_tile_8x8_i64_scalar(
+                e0, dx0, dy0, e1, dx1, dy1, e2, dx2, dy2, clip, tile_x, tile_y, fully,
+            );
+            assert_eq!(simd_res, ref_res, "SIMD mismatch at iter={iter}, clip={clip:?}");
+            {
+                let mut rows = fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    crate::edges::eval_rows_8x8_simd(
+                        simd,
+                        e0 as i32, dx0 as i32, dy0 as i32,
+                        e1 as i32, dx1 as i32, dy1 as i32,
+                        e2 as i32, dx2 as i32, dy2 as i32,
+                    )
+                });
+                if !fully {
+                    apply_clip_rows(&mut rows, clip, tile_x, tile_y);
+                }
+                assert_eq!(rows_to_zorder_masks(rows), ref_res, "Baseline SIMD mismatch at iter={iter}");
+            }
+        }
+    }
+
+    #[test]
+    fn msaa4_8bit_subpixel_and_custom_locations_simd_bit_exact() {
+        // 1. Verify 8-bit subpixel precision distinguishes 1/256th pixel shifts.
+        let a = Fixed24_8::from_f32(1.0 + 3.0 / 256.0);
+        let b = Fixed24_8::from_f32(1.0 + 4.0 / 256.0);
+        assert_eq!(b.0 - a.0, 1);
+        assert_eq!(Fixed24_8::SUBPIXEL_BITS, 8);
+
+        // 2. Verify custom 8-bit sample location quantization & centroid selection.
+        let custom = SampleLocations::from_f32(
+            4,
+            &[(0.0, 0.0), (255.0 / 256.0, 0.25), (0.5, 0.75), (0.125, 0.875)],
+        );
+        assert_eq!(custom.offsets_q8, [(0, 0), (255, 64), (128, 192), (32, 224)]);
+        assert_eq!(SampleLocations::STANDARD_4X.centroid_offset_f32(0xF), (0.5, 0.5));
+        assert_eq!(
+            custom.centroid_offset_f32(0xF),
+            (
+                0.25 * (0.0 + 255.0 / 256.0 + 0.5 + 0.125),
+                0.25 * (0.0 + 0.25 + 0.75 + 0.875)
+            )
+        );
+        assert_eq!(custom.centroid_offset_f32(0b0100), (0.5, 0.75));
+        assert_eq!(custom.centroid_offset_f32(0b1010), (255.0 / 256.0, 0.25));
+
+        // 3. Fuzz 2,000 random triangles (standard 4× + custom 8-bit sample locations + clipped tiles)
+        //    verifying SIMD `evaluate_tile_8x8_msaa4` is bit-exact against `evaluate_tile_8x8_msaa4_i64_scalar`.
+        let mut seed: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next_u32 = || -> u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        };
+        let next_coord = |rng: &mut dyn FnMut() -> u32| -> f32 {
+            ((rng() % 8192) as f32) * (1.0 / 256.0) - 8.0
+        };
+        for iter in 0..2000usize {
+            let f0 = (
+                Fixed24_8::from_f32(next_coord(&mut next_u32)),
+                Fixed24_8::from_f32(next_coord(&mut next_u32)),
+            );
+            let f1 = (
+                Fixed24_8::from_f32(next_coord(&mut next_u32)),
+                Fixed24_8::from_f32(next_coord(&mut next_u32)),
+            );
+            let f2 = (
+                Fixed24_8::from_f32(next_coord(&mut next_u32)),
+                Fixed24_8::from_f32(next_coord(&mut next_u32)),
+            );
+            let edges = [
+                EdgeEquation::from_points(f0.0, f0.1, f1.0, f1.1),
+                EdgeEquation::from_points(f1.0, f1.1, f2.0, f2.1),
+                EdgeEquation::from_points(f2.0, f2.1, f0.0, f0.1),
+            ];
+            let samples = if (iter & 1) == 0 {
+                SampleLocations::STANDARD_4X
+            } else {
+                let mut coords = [(0.0f32, 0.0f32); 4];
+                for c in &mut coords {
+                    c.0 = (next_u32() % 256) as f32 / 256.0;
+                    c.1 = (next_u32() % 256) as f32 / 256.0;
+                }
+                SampleLocations::from_f32(4, &coords)
+            };
+            let clip = if (iter % 3) != 0 {
+                PixelRect { min_x: 0, min_y: 0, max_x: 16, max_y: 16 }
+            } else {
+                let cx0 = (next_u32() % 9) as i32;
+                let cy0 = (next_u32() % 9) as i32;
+                let cx1 = cx0 + 1 + (next_u32() % 8) as i32;
+                let cy1 = cy0 + 1 + (next_u32() % 8) as i32;
+                PixelRect { min_x: cx0, min_y: cy0, max_x: cx1, max_y: cy1 }
+            };
+            let tile_x = 0;
+            let tile_y = 0;
+            let got = evaluate_tile_8x8_msaa4(&edges, clip, tile_x, tile_y, &samples);
+
+            let mut e_orig = [0i64; 3];
+            let mut dx = [0i64; 3];
+            let mut dy = [0i64; 3];
+            let mut s_off = [[0i64; 4]; 3];
+            for k in 0..3 {
+                e_orig[k] = edges[k].eval_pixel_origin(tile_x, tile_y);
+                dx[k] = edges[k].a << Fixed24_8::SUBPIXEL_BITS;
+                dy[k] = edges[k].b << Fixed24_8::SUBPIXEL_BITS;
+                for s in 0..4 {
+                    let (sx, sy) = samples.offsets_q8[s];
+                    s_off[k][s] = edges[k].a * (sx as i64) + edges[k].b * (sy as i64);
+                }
+            }
+            let fully = tile_x >= clip.min_x && tile_x + 8 <= clip.max_x
+                && tile_y >= clip.min_y && tile_y + 8 <= clip.max_y;
+            let expected = evaluate_tile_8x8_msaa4_i64_scalar(
+                e_orig, dx, dy, s_off, clip, tile_x, tile_y, fully,
+            );
+            assert_eq!(got, expected, "MSAA4 SIMD mismatch at iter={iter}");
+
+            // Check supertile consistency: if Reject, tile (0,0) must be empty; if Full, must be Full.
+            let st_clip = if (iter % 3) != 0 {
+                PixelRect { min_x: 0, min_y: 0, max_x: 64, max_y: 64 }
+            } else {
+                clip
+            };
+            let st_cov = evaluate_supertile_64x64_generic::<true>(&edges, st_clip, 0, 0, &samples);
+            match st_cov {
+                SuperTileCover::Reject => assert_eq!(got.live_mask, 0, "False Reject at iter={iter}"),
+                SuperTileCover::Full => assert_eq!(got, TileEvalMsaa4::FULL, "False Full at iter={iter}"),
+                SuperTileCover::Partial => {}
+            }
+        }
+    }
+
+    #[test]
+    fn pretransform_wave_matches_precheck_bit_for_bit() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s as u32
+        };
+        let next_f32 = |s: &mut u64, lo: f32, hi: f32| -> f32 {
+            let t = (next_u32(s) as f32) * (1.0 / (u32::MAX as f32));
+            lo + t * (hi - lo)
+        };
+
+        let culls = [CullMode::None, CullMode::Front, CullMode::Back, CullMode::FrontAndBack];
+        let faces = [FrontFace::CounterClockwise, FrontFace::Clockwise];
+
+        for case in 0..40usize {
+            let depth_clamp = (case & 1) != 0;
+            let neg1_to_1 = (case & 2) != 0;
+            let lanes = if case < 8 {
+                64
+            } else {
+                3 + (case % 61)
+            };
+            let vp = Viewport {
+                x: if (case & 4) != 0 { -17.25 } else { 0.0 },
+                y: if (case & 8) != 0 { 13.5 } else { 0.0 },
+                width: 900.0,
+                height: if (case & 16) != 0 { -600.0 } else { 600.0 },
+                min_depth: 0.0,
+                max_depth: 1.0,
+                negative_one_to_one: neg1_to_1,
+            };
+            let clip_rect = PixelRect {
+                min_x: 10,
+                min_y: 20,
+                max_x: 880,
+                max_y: 580,
+            };
+
+            let mut out_pos = [0.0f32; 256];
+            for l in 0..lanes {
+                let kind = next_u32(&mut seed) % 12;
+                let (x, y, z, w) = match kind {
+                    0 => (next_f32(&mut seed, -2.0, 2.0), next_f32(&mut seed, -2.0, 2.0), next_f32(&mut seed, -1.5, 1.5), 0.0),
+                    1 => (next_f32(&mut seed, -2.0, 2.0), next_f32(&mut seed, -2.0, 2.0), next_f32(&mut seed, -1.5, 1.5), -1.0),
+                    2 => (f32::NAN, 0.0, 0.5, 1.0),
+                    3 => (f32::INFINITY, 0.0, 0.5, 1.0),
+                    4 => (next_f32(&mut seed, -1.4, 1.4), next_f32(&mut seed, -1.4, 1.4), next_f32(&mut seed, -0.5, 1.4), next_f32(&mut seed, 0.5, 2.0)),
+                    _ => {
+                        let w = next_f32(&mut seed, 0.25, 4.0);
+                        let x = next_f32(&mut seed, -0.99, 0.99) * w;
+                        let y = next_f32(&mut seed, -0.99, 0.99) * w;
+                        let z = next_f32(&mut seed, if neg1_to_1 { -0.99 } else { 0.01 }, 0.99) * w;
+                        (x, y, z, w)
+                    }
+                };
+                out_pos[l] = x;
+                out_pos[64 + l] = y;
+                out_pos[128 + l] = z;
+                out_pos[192 + l] = w;
+            }
+            // Poison inactive tail lanes with NaN to ensure inactive lanes never corrupt active ones.
+            for l in lanes..64 {
+                out_pos[l] = f32::NAN;
+                out_pos[64 + l] = f32::NAN;
+                out_pos[128 + l] = f32::NAN;
+                out_pos[192 + l] = 0.0;
+            }
+
+            let mut pw = PretransformedWave::default();
+            pretransform_wave_soa(&out_pos, lanes, &vp, depth_clamp, neg1_to_1, &mut pw);
+
+            for l in 0..lanes {
+                let p = [out_pos[l], out_pos[64 + l], out_pos[128 + l], out_pos[192 + l]];
+                let expected_oc = clip_outcode_opts(p, depth_clamp, neg1_to_1);
+                assert_eq!(pw.oc[l], expected_oc, "outcode mismatch case={case} lane={l}");
+            }
+
+            for t in 0..lanes.saturating_sub(2) {
+                let (l0, l1, l2) = (t, t + 1, t + 2);
+                if (pw.oc[l0] | pw.oc[l1] | pw.oc[l2]) != 0 {
+                    continue;
+                }
+                let p0 = [out_pos[l0], out_pos[64 + l0], out_pos[128 + l0], out_pos[192 + l0]];
+                let p1 = [out_pos[l1], out_pos[64 + l1], out_pos[128 + l1], out_pos[192 + l1]];
+                let p2 = [out_pos[l2], out_pos[64 + l2], out_pos[128 + l2], out_pos[192 + l2]];
+                for &cull in &culls {
+                    for &face in &faces {
+                        let ref_pre = precheck_triangle(p0, p1, p2, &vp, clip_rect, cull, face);
+                        let got_pre = precheck_triangle_from_wave(&pw, l0, l1, l2, clip_rect, cull, face);
+                        match (ref_pre, got_pre) {
+                            (None, None) => {}
+                            (Some(a), Some(b)) => {
+                                assert_eq!(a.fx0, b.fx0);
+                                assert_eq!(a.fy0, b.fy0);
+                                assert_eq!(a.fx1, b.fx1);
+                                assert_eq!(a.fy1, b.fy1);
+                                assert_eq!(a.fx2, b.fx2);
+                                assert_eq!(a.fy2, b.fy2);
+                                assert_eq!(a.x0.to_bits(), b.x0.to_bits());
+                                assert_eq!(a.y0.to_bits(), b.y0.to_bits());
+                                assert_eq!(a.z0.to_bits(), b.z0.to_bits());
+                                assert_eq!(a.x1.to_bits(), b.x1.to_bits());
+                                assert_eq!(a.y1.to_bits(), b.y1.to_bits());
+                                assert_eq!(a.z1.to_bits(), b.z1.to_bits());
+                                assert_eq!(a.x2.to_bits(), b.x2.to_bits());
+                                assert_eq!(a.y2.to_bits(), b.y2.to_bits());
+                                assert_eq!(a.z2.to_bits(), b.z2.to_bits());
+                                assert_eq!(a.q0.to_bits(), b.q0.to_bits());
+                                assert_eq!(a.q1.to_bits(), b.q1.to_bits());
+                                assert_eq!(a.q2.to_bits(), b.q2.to_bits());
+                                assert_eq!(a.det.to_bits(), b.det.to_bits());
+                                assert_eq!(a.bbox, b.bbox);
+                                assert_eq!(a.is_front, b.is_front);
+                                assert_eq!(a.swapped_12, b.swapped_12);
+                            }
+                            _ => panic!("PrecheckedTri Some/None mismatch case={case} t={t} cull={cull:?} face={face:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_coords_i128_edge_and_det_no_overflow() {
+        let vp = Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: 32000.0,
+            height: 32000.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+            negative_one_to_one: false,
+        };
+        let clip_rect = PixelRect {
+            min_x: 0,
+            min_y: 0,
+            max_x: 32000,
+            max_y: 32000,
+        };
+        let mut v0 = ClipVertex::default();
+        let mut v1 = ClipVertex::default();
+        let mut v2 = ClipVertex::default();
+        v0.pos = [-1.0, -1.0, 0.5, 1.0];
+        v1.pos = [1.0, -1.0, 0.5, 1.0];
+        v2.pos = [-1.0, 1.0, 0.5, 1.0];
+        let mut setup = TriangleSetup::default();
+        assert!(setup.build(
+            &v0,
+            &v1,
+            &v2,
+            &vp,
+            clip_rect,
+            CullMode::None,
+            FrontFace::CounterClockwise,
+            0,
+        ));
+        assert!(setup.db1_dx.is_finite() && setup.db2_dy.is_finite());
+        assert_eq!(setup.is_line, 0);
+    }
+
+    #[test]
+    fn clip_triangle_flat_nopersp_and_many_clip_planes() {
+        let mut v0 = ClipVertex::default();
+        let mut v1 = ClipVertex::default();
+        let mut v2 = ClipVertex::default();
+        v0.pos = [0.0, 0.0, 0.5, 1.0];
+        v1.pos = [6.0, 0.0, 1.5, 3.0];
+        v2.pos = [0.0, 0.5, 0.5, 1.0];
+        v0.varyings[0] = 0.0;
+        v1.varyings[0] = 10.0;
+        v2.varyings[0] = 0.0;
+        v0.varyings[1] = 42.0;
+        v1.varyings[1] = 99.0;
+        v2.varyings[1] = 77.0;
+        v0.varyings[2] = 0.0;
+        v1.varyings[2] = 10.0;
+        v2.varyings[2] = 0.0;
+        for k in 0..8 {
+            v0.clip_dist[k] = 0.5;
+            v1.clip_dist[k] = 0.5;
+            v2.clip_dist[k] = 0.5;
+        }
+        v0.clip_dist[0] = -0.1;
+        v1.clip_dist[0] = 0.4;
+        v2.clip_dist[0] = 0.4;
+
+        let mut poly = [ClipVertex::default(); MAX_CLIP_POLY_VERTS];
+        let n = clip_triangle_vulkan_with_interp(
+            &v0,
+            &v1,
+            &v2,
+            3,
+            false,
+            false,
+            8,
+            0,
+            1u64 << 1,
+            1u64 << 2,
+            &mut poly,
+        );
+        assert!(n >= 4 && n <= MAX_CLIP_POLY_VERTS, "got {n} clipped vertices");
+        for i in 0..n {
+            assert_eq!(poly[i].varyings[1], 42.0, "flat varying corrupted at vertex {i}");
+        }
+        let clipped_v = poly[..n]
+            .iter()
+            .find(|v| (v.pos[0] - v.pos[3]).abs() < 1e-4 && v.pos[1].abs() < 1e-4)
+            .expect("expected clipped edge vertex on +X plane");
+        assert!((clipped_v.varyings[0] - 2.5).abs() < 1e-3, "smooth={}", clipped_v.varyings[0]);
+        assert!((clipped_v.varyings[2] - 5.0).abs() < 1e-3, "nopersp={}", clipped_v.varyings[2]);
+    }
+
+    #[test]
+    fn portable_pretransform_wave_soa_matches_scalar_bit_exact() {
+        let vp = Viewport {
+            x: 10.0,
+            y: 20.0,
+            width: 1280.0,
+            height: 720.0,
+            min_depth: 0.0,
+            max_depth: 1.0,
+            negative_one_to_one: false,
+        };
+        let mut pos = [0.0f32; 256];
+        for i in 0..64usize {
+            let t = (i as f32) * 0.031 - 0.9;
+            pos[i] = t * 1.1;
+            pos[64 + i] = -t * 0.85;
+            pos[128 + i] = (i as f32) * 0.015;
+            pos[192 + i] = 1.0 + (i as f32) * 0.05;
+        }
+        // Inject clipped, w <= 0, subnormal positive w, NaN, and Inf vertices
+        pos[192 + 5] = 0.0;
+        pos[192 + 6] = -1.0;
+        pos[7] = f32::NAN;
+        pos[64 + 8] = f32::INFINITY;
+        pos[9] = 2.5; // outside +X
+        pos[128 + 10] = -0.1; // outside z < 0
+        pos[11] = 0.0;
+        pos[64 + 11] = 0.0;
+        pos[128 + 11] = 0.0;
+        pos[192 + 11] = 1e-40_f32; // subnormal positive w (1/w = +inf)
+
+        for depth_clamp in [false, true] {
+            for neg1 in [false, true] {
+                let mut wave = PretransformedWave::default();
+                pretransform_wave_soa(&pos, 64, &vp, depth_clamp, neg1, &mut wave);
+                assert_ne!(wave.oc[11], 0, "subnormal w must set clip outcode");
+                let half_w = 0.5 * vp.width;
+                let half_h = 0.5 * vp.height;
+                let cx = vp.x + half_w;
+                let cy = vp.y + half_h;
+                let (z_bias, z_scale) = vp.ndc_z_bias_scale();
+                for i in 0..64usize {
+                    let p = [pos[i], pos[64 + i], pos[128 + i], pos[192 + i]];
+                    let oc = clip_outcode_opts(p, depth_clamp, neg1);
+                    assert_eq!(wave.oc[i], oc, "oc mismatch at i={i} dc={depth_clamp} n1={neg1}");
+                    if oc == 0 {
+                        let q = 1.0 / p[3];
+                        let fx = Fixed24_8::from_f32(cx + p[0] * q * half_w);
+                        let fy = Fixed24_8::from_f32(cy + p[1] * q * half_h);
+                        let z = z_bias + p[2] * q * z_scale;
+                        assert_eq!(wave.fx[i], fx, "fx mismatch at i={i}");
+                        assert_eq!(wave.fy[i], fy, "fy mismatch at i={i}");
+                        assert_eq!(wave.z[i].to_bits(), z.to_bits(), "z mismatch at i={i}");
+                        assert_eq!(wave.q[i].to_bits(), q.to_bits(), "q mismatch at i={i}");
+                    }
+                }
+            }
+        }
+        // Also verify precheck_triangle_pretransformed rejects non-finite q directly.
+        assert!(
+            precheck_triangle_pretransformed(
+                Fixed24_8::from_f32(100.0),
+                Fixed24_8::from_f32(100.0),
+                0.5,
+                f32::INFINITY,
+                Fixed24_8::from_f32(200.0),
+                Fixed24_8::from_f32(100.0),
+                0.5,
+                1.0,
+                Fixed24_8::from_f32(150.0),
+                Fixed24_8::from_f32(200.0),
+                0.5,
+                1.0,
+                vp.pixel_rect(),
+                CullMode::None,
+                FrontFace::CounterClockwise,
+            )
+            .is_none(),
+            "infinite q must be rejected by precheck_triangle_pretransformed"
+        );
+    }
+}

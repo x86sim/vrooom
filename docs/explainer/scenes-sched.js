@@ -26,15 +26,15 @@
     "two-level-tiles": {
       kicker: "SCENE 2.1 · SUPER-TILE SCHEDULER",
       title: "2-Level Bitmask Tree & Exclusive Super-Tiles",
-      subtitle: "L2 → L1 → Super-Tile (64×64) → 8×8 sub-tiles, one worker per super-tile",
+      subtitle: "L2 → L1 → Super-Tile (32×32 default / 64×64) → 8×8 sub-tiles, one worker per super-tile",
       camera: { theta: 0.78, phi: 0.96, radius: 14.2, target: [0, 1.8, 0] },
       controls: [
         {
           id: "stSize",
           type: "segment",
           options: [
-            { label: "S64 (64×64 = 8×8 tiles)", value: 64, active: true },
-            { label: "S32 (32×32 = 4×4 tiles)", value: 32 },
+            { label: "S32 (32×32 = 4×4 tiles)", value: 32, active: true },
+            { label: "S64 (64×64 = 8×8 tiles)", value: 64 },
           ],
         },
       ],
@@ -143,7 +143,7 @@
           drones.push({ group: d, ring, tileIdx: w * 5 });
         }
 
-        let mode = 64;
+        let mode = 32;
         let modeLbl = null;
         function setModeLabel(m) {
           if (modeLbl) root.remove(modeLbl);
@@ -156,7 +156,7 @@
           modeLbl.position.set(0, 0.55, 4.2);
           root.add(modeLbl);
         }
-        setModeLabel(64);
+        setModeLabel(32);
 
         return {
           onControl(id, val) {
@@ -367,7 +367,7 @@
       camera: { theta: 0.72, phi: 1.0, radius: 13.5, target: [0, 2.2, 0] },
       legend: [
         { color: HEX_STR.mint, label: "L1 SuperTileCache (Quad-Linear 8×8)" },
-        { color: HEX_STR.sky, label: "ScreenTileQuarterPool (16 MiB, 4 Quarters)" },
+        { color: HEX_STR.sky, label: "ScreenTileQuarterPool (64 MiB, 4 Quarters)" },
         { color: HEX_STR.lavender, label: "SharedCachePool (64 KiB RT + RO Tex)" },
         { color: HEX_STR.slate, label: "Main Memory / DMA-BUF" },
       ],
@@ -375,7 +375,7 @@
         const tiers = [
           { y: 0.25, w: 7.4, h: 0.38, d: 7.4, color: PALETTE.slateLight, label: "Main RAM / Uncached DMA-BUF" },
           { y: 1.45, w: 5.5, h: 0.5, d: 5.5, color: PALETTE.lavender, label: "SharedCachePool (64 KiB chunks)" },
-          { y: 2.75, w: 3.8, h: 0.55, d: 3.8, color: PALETTE.sky, label: "ScreenTileQuarterPool (16 MiB)" },
+          { y: 2.75, w: 3.8, h: 0.55, d: 3.8, color: PALETTE.sky, label: "ScreenTileQuarterPool (64 MiB)" },
           { y: 4.05, w: 2.2, h: 0.65, d: 2.2, color: PALETTE.mint, label: "L1 SuperTileCache (Hot 8×8)" },
         ];
 

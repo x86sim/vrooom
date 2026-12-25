@@ -1,0 +1,2860 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Command pools, command buffers, and primary `vkCmd*` binary token recording.
+
+use crate::*;
+
+impl VrooomDriver {
+    // ------------------------------------------------------------------------
+    // Command Pools, Command Buffers & Binary Token Recording
+    // ------------------------------------------------------------------------
+
+    pub(crate) unsafe fn create_command_pool(
+        device: sys::VkDevice,
+        p_create_info: *const sys::VkCommandPoolCreateInfo,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+        p_command_pool: *mut sys::VkCommandPool,
+    ) -> sys::VkResult {
+        if device.is_null() || p_create_info.is_null() || p_command_pool.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let info = &*p_create_info;
+        let mut pools = dev.pools.command_pools.lock().unpoisoned();
+        let Some((slot, gen)) = pools.insert(CommandPoolState {
+            queue_family_index: info.queueFamilyIndex,
+            flags: info.flags,
+            allocated_cbs: Vec::new(),
+        }) else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        *p_command_pool = GenHandle::pack(HandleKind::CommandPool, slot, gen).into_raw_handle();
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn destroy_command_pool(
+        device: sys::VkDevice,
+        command_pool: sys::VkCommandPool,
+        _p_allocator: *const sys::VkAllocationCallbacks,
+    ) {
+        if device.is_null() || command_pool.is_null() {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(command_pool);
+        if h.matches_kind(HandleKind::CommandPool) {
+            let removed = dev
+                .pools
+                .command_pools
+                .lock()
+                .unpoisoned()
+                .remove(h.slot(), h.generation());
+            if let Some(pool) = removed {
+                // Ensure no command buffer from this pool is still executing on CP before drop.
+                for &addr in &pool.allocated_cbs {
+                    if addr != 0 {
+                        let cb = &*(addr as *const VrooomCommandBuffer);
+                        if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+                            dev.cp_shared.wait_cp_idle();
+                            break;
+                        }
+                        dev.cp_shared
+                            .wait_until_seq(cb.last_submit_seq.load(Ordering::Acquire));
+                    }
+                }
+                // Per Vulkan spec, destroying a command pool frees all command buffers
+                // allocated from it.
+                for addr in pool.allocated_cbs {
+                    if addr != 0 {
+                        drop(Box::from_raw(addr as *mut VrooomCommandBuffer));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) unsafe fn reset_command_pool(
+        device: sys::VkDevice,
+        command_pool: sys::VkCommandPool,
+        _flags: sys::VkCommandPoolResetFlags,
+    ) -> sys::VkResult {
+        if device.is_null() || command_pool.is_null() {
+            return sys::VK_ERROR_DEVICE_LOST;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(command_pool);
+        if h.matches_kind(HandleKind::CommandPool) {
+            let addrs: Vec<usize> = {
+                let pools = dev.pools.command_pools.lock().unpoisoned();
+                pools
+                    .get(h.slot(), h.generation())
+                    .map(|p| p.allocated_cbs.clone())
+                    .unwrap_or_default()
+            };
+            for addr in addrs {
+                if addr != 0 {
+                    let cb = &mut *(addr as *mut VrooomCommandBuffer);
+                    if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+                        dev.cp_shared.wait_cp_idle();
+                    } else {
+                        dev.cp_shared
+                            .wait_until_seq(cb.last_submit_seq.load(Ordering::Acquire));
+                    }
+                    cb.tokens.reset();
+                    cb.as_jobs.clear();
+                    cb.secondary_snapshot = None;
+                    cb.kept_secondaries.clear();
+                    cb.recording = false;
+                }
+            }
+        }
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn allocate_command_buffers(
+        device: sys::VkDevice,
+        p_allocate_info: *const sys::VkCommandBufferAllocateInfo,
+        p_command_buffers: *mut sys::VkCommandBuffer,
+    ) -> sys::VkResult {
+        if device.is_null() || p_allocate_info.is_null() || p_command_buffers.is_null() {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let info = &*p_allocate_info;
+        let pool_h = GenHandle::from_raw_handle(info.commandPool);
+        let count = info.commandBufferCount as usize;
+        let mut newly_alloc: Vec<*mut VrooomCommandBuffer> = Vec::new();
+        if newly_alloc.try_reserve(count).is_err() {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for _ in 0..count {
+            let Some(tokens) = TokenChunk::try_new_with_dispatch(
+                &crate::device::CP_DISPATCH_TABLE,
+                crate::device::CP_END_SLAB_FN,
+            ) else {
+                for ptr in newly_alloc {
+                    drop(Box::from_raw(ptr));
+                }
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            let cb = Box::new(VrooomCommandBuffer {
+                header: DispatchableHeader::new(),
+                device: device as *mut VrooomDevice,
+                pool_handle: pool_h,
+                level: info.level,
+                recording: false,
+                last_submit_seq: core::sync::atomic::AtomicU64::new(0),
+                tokens,
+                as_jobs: Vec::new(),
+                secondary_snapshot: None,
+                kept_secondaries: Vec::new(),
+            });
+            newly_alloc.push(Box::into_raw(cb));
+        }
+        if pool_h.matches_kind(HandleKind::CommandPool) {
+            let mut pools = dev.pools.command_pools.lock().unpoisoned();
+            if let Some(pool) = pools.get_mut(pool_h.slot(), pool_h.generation()) {
+                if pool.allocated_cbs.try_reserve(newly_alloc.len()).is_err() {
+                    drop(pools);
+                    for ptr in newly_alloc {
+                        drop(Box::from_raw(ptr));
+                    }
+                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                for &ptr in &newly_alloc {
+                    pool.allocated_cbs.push(ptr as usize);
+                }
+            }
+        }
+        for (i, ptr) in newly_alloc.into_iter().enumerate() {
+            *p_command_buffers.add(i) = ptr as sys::VkCommandBuffer;
+        }
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn free_command_buffers(
+        device: sys::VkDevice,
+        command_pool: sys::VkCommandPool,
+        command_buffer_count: u32,
+        p_command_buffers: *const sys::VkCommandBuffer,
+    ) {
+        if p_command_buffers.is_null() {
+            return;
+        }
+        if !device.is_null() && !command_pool.is_null() {
+            let dev = &*(device as *const VrooomDevice);
+            let pool_h = GenHandle::from_raw_handle(command_pool);
+            if pool_h.matches_kind(HandleKind::CommandPool) {
+                let mut pools = dev.pools.command_pools.lock().unpoisoned();
+                if let Some(pool) = pools.get_mut(pool_h.slot(), pool_h.generation()) {
+                    for i in 0..command_buffer_count as usize {
+                        let ptr = *p_command_buffers.add(i);
+                        if !ptr.is_null() {
+                            let addr = ptr as usize;
+                            if let Some(pos) = pool.allocated_cbs.iter().position(|&x| x == addr) {
+                                pool.allocated_cbs.swap_remove(pos);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..command_buffer_count as usize {
+            let ptr = *p_command_buffers.add(i);
+            if !ptr.is_null() {
+                let cb = &*(ptr as *const VrooomCommandBuffer);
+                if !cb.device.is_null() {
+                    let dev = &*cb.device;
+                    if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+                        dev.cp_shared.wait_cp_idle();
+                    } else {
+                        dev.cp_shared
+                            .wait_until_seq(cb.last_submit_seq.load(Ordering::Acquire));
+                    }
+                }
+                drop(Box::from_raw(ptr as *mut VrooomCommandBuffer));
+            }
+        }
+    }
+
+    pub(crate) unsafe fn reset_command_buffer(
+        command_buffer: sys::VkCommandBuffer,
+        _flags: sys::VkCommandBufferResetFlags,
+    ) -> sys::VkResult {
+        if command_buffer.is_null() {
+            return sys::VK_ERROR_DEVICE_LOST;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if !cb.device.is_null() {
+            let dev = &*cb.device;
+            if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+                dev.cp_shared.wait_cp_idle();
+            } else {
+                dev.cp_shared
+                    .wait_until_seq(cb.last_submit_seq.load(Ordering::Acquire));
+            }
+        }
+        cb.tokens.reset();
+        cb.as_jobs.clear();
+        cb.secondary_snapshot = None;
+        cb.kept_secondaries.clear();
+        cb.recording = false;
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn begin_command_buffer(
+        command_buffer: sys::VkCommandBuffer,
+        _p_begin_info: *const sys::VkCommandBufferBeginInfo,
+    ) -> sys::VkResult {
+        if command_buffer.is_null() {
+            return sys::VK_ERROR_DEVICE_LOST;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if !cb.device.is_null() {
+            let dev = &*cb.device;
+            if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+                dev.cp_shared.wait_cp_idle();
+            } else {
+                dev.cp_shared
+                    .wait_until_seq(cb.last_submit_seq.load(Ordering::Acquire));
+            }
+        }
+        cb.tokens.reset();
+        cb.as_jobs.clear();
+        cb.secondary_snapshot = None;
+        cb.kept_secondaries.clear();
+        cb.recording = true;
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn end_command_buffer(command_buffer: sys::VkCommandBuffer) -> sys::VkResult {
+        if command_buffer.is_null() {
+            return sys::VK_ERROR_DEVICE_LOST;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        cb.recording = false;
+        if cb.tokens.oom_or_overflow {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
+            let Some(snap) = cb.tokens.try_clone_active() else {
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            cb.secondary_snapshot = Some(Arc::new(snap));
+        }
+        sys::VK_SUCCESS
+    }
+
+    pub(crate) unsafe fn cmd_bind_pipeline(
+        command_buffer: sys::VkCommandBuffer,
+        pipeline_bind_point: sys::VkPipelineBindPoint,
+        pipeline: sys::VkPipeline,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::BindPipeline,
+            0,
+            &CmdBindPipelinePayload {
+                bind_point: pipeline_bind_point as u32,
+                pipeline_handle: GenHandle::from_raw_handle(pipeline).0,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_bind_descriptor_sets(
+        command_buffer: sys::VkCommandBuffer,
+        pipeline_bind_point: sys::VkPipelineBindPoint,
+        _layout: sys::VkPipelineLayout,
+        first_set: u32,
+        descriptor_set_count: u32,
+        p_descriptor_sets: *const sys::VkDescriptorSet,
+        dynamic_offset_count: u32,
+        p_dynamic_offsets: *const u32,
+    ) {
+        if command_buffer.is_null() || p_descriptor_sets.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let dyn_count = if p_dynamic_offsets.is_null() {
+            0
+        } else {
+            dynamic_offset_count.min(32)
+        };
+        let mut payload = CmdBindDescriptorSetsPayload {
+            bind_point: pipeline_bind_point as u32,
+            first_set,
+            set_count: descriptor_set_count.min(MAX_DESCRIPTOR_SETS as u32),
+            dynamic_offset_count: dyn_count,
+            sets: [0; 8],
+            dynamic_offsets: [0; 32],
+        };
+        for i in 0..payload.set_count as usize {
+            payload.sets[i] = GenHandle::from_raw_handle(*p_descriptor_sets.add(i)).0;
+        }
+        for i in 0..dyn_count as usize {
+            payload.dynamic_offsets[i] = *p_dynamic_offsets.add(i);
+        }
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::BindDescriptorSets, 0, &payload);
+    }
+
+    pub(crate) unsafe fn cmd_push_constants(
+        command_buffer: sys::VkCommandBuffer,
+        _layout: sys::VkPipelineLayout,
+        stage_flags: sys::VkShaderStageFlags,
+        offset: u32,
+        size: u32,
+        p_values: *const c_void,
+    ) {
+        if command_buffer.is_null() || p_values.is_null() || size == 0 {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let copy_len = (size as usize).min(MAX_PUSH_CONSTANT_BYTES);
+        let mut payload = CmdPushConstantsPayload {
+            stage_flags,
+            offset,
+            size: copy_len as u32,
+            data: [0u8; 256],
+        };
+        core::ptr::copy_nonoverlapping(p_values as *const u8, payload.data.as_mut_ptr(), copy_len);
+        let _ = cb.tokens.push_pod(CmdOpcode::PushConstants, 0, &payload);
+    }
+
+    pub(crate) unsafe fn cmd_bind_descriptor_sets2(
+        command_buffer: sys::VkCommandBuffer,
+        p_bind_descriptor_sets_info: *const sys::VkBindDescriptorSetsInfo,
+    ) {
+        if command_buffer.is_null() || p_bind_descriptor_sets_info.is_null() {
+            return;
+        }
+        let info = &*p_bind_descriptor_sets_info;
+        let is_gfx = (info.stageFlags & sys::VK_SHADER_STAGE_ALL_GRAPHICS) != 0
+            || info.stageFlags == sys::VK_SHADER_STAGE_ALL;
+        let is_comp = (info.stageFlags & sys::VK_SHADER_STAGE_COMPUTE_BIT) != 0
+            || info.stageFlags == sys::VK_SHADER_STAGE_ALL;
+        if is_gfx {
+            Self::cmd_bind_descriptor_sets(
+                command_buffer,
+                sys::VK_PIPELINE_BIND_POINT_GRAPHICS,
+                info.layout,
+                info.firstSet,
+                info.descriptorSetCount,
+                info.pDescriptorSets,
+                info.dynamicOffsetCount,
+                info.pDynamicOffsets,
+            );
+        }
+        if is_comp {
+            Self::cmd_bind_descriptor_sets(
+                command_buffer,
+                sys::VK_PIPELINE_BIND_POINT_COMPUTE,
+                info.layout,
+                info.firstSet,
+                info.descriptorSetCount,
+                info.pDescriptorSets,
+                info.dynamicOffsetCount,
+                info.pDynamicOffsets,
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_push_constants2(
+        command_buffer: sys::VkCommandBuffer,
+        p_push_constants_info: *const sys::VkPushConstantsInfo,
+    ) {
+        if command_buffer.is_null() || p_push_constants_info.is_null() {
+            return;
+        }
+        let info = &*p_push_constants_info;
+        Self::cmd_push_constants(
+            command_buffer,
+            info.layout,
+            info.stageFlags,
+            info.offset,
+            info.size,
+            info.pValues,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_push_descriptor_set(
+        command_buffer: sys::VkCommandBuffer,
+        pipeline_bind_point: sys::VkPipelineBindPoint,
+        layout: sys::VkPipelineLayout,
+        set: u32,
+        descriptor_write_count: u32,
+        p_descriptor_writes: *const sys::VkWriteDescriptorSet,
+    ) {
+        if command_buffer.is_null() || p_descriptor_writes.is_null() || descriptor_write_count == 0
+        {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if cb.device.is_null() {
+            return;
+        }
+        let dev = &*cb.device;
+        let dsl_id = if !layout.is_null() && (set as usize) < MAX_DESCRIPTOR_SETS {
+            let lh = GenHandle::from_raw_handle(layout);
+            let dsl_opt = {
+                let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
+                pls.get(lh.slot(), lh.generation())
+                    .and_then(|pl| pl.set_layouts[set as usize].clone())
+            };
+            if let Some(dsl_arc) = dsl_opt {
+                let id = dsl_arc.id;
+                dev.pools
+                    .retained_push_layouts
+                    .lock()
+                    .unpoisoned()
+                    .entry(id)
+                    .or_insert(dsl_arc);
+                id
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let mut stack_entries = [PushDescriptorWriteEntry {
+            dst_binding: 0,
+            dst_array_elem: 0,
+            desc_type: 0,
+            kind: 0,
+            handle_a: 0,
+            handle_b: 0,
+            offset: 0,
+            range: 0,
+        }; 16];
+        let mut stack_len: usize = 0;
+        let mut heap_entries: Vec<PushDescriptorWriteEntry> = Vec::new();
+        let mut inline_blobs: Vec<u8> = Vec::new();
+        let mut push_entry = |e: PushDescriptorWriteEntry| {
+            if heap_entries.is_empty() && stack_len < stack_entries.len() {
+                stack_entries[stack_len] = e;
+                stack_len += 1;
+            } else {
+                if heap_entries.is_empty() {
+                    heap_entries.reserve(stack_len + 16);
+                    heap_entries.extend_from_slice(&stack_entries[..stack_len]);
+                }
+                heap_entries.push(e);
+            }
+        };
+        for i in 0..descriptor_write_count as usize {
+            let w = &*p_descriptor_writes.add(i);
+            match w.descriptorType {
+                sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => {
+                    if w.pBufferInfo.is_null() {
+                        continue;
+                    }
+                    for d in 0..w.descriptorCount as usize {
+                        let bi = &*w.pBufferInfo.add(d);
+                        push_entry(PushDescriptorWriteEntry {
+                            dst_binding: w.dstBinding,
+                            dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
+                            desc_type: w.descriptorType as u32,
+                            kind: 0,
+                            handle_a: GenHandle::from_raw_handle(bi.buffer).0,
+                            handle_b: 0,
+                            offset: bi.offset,
+                            range: bi.range,
+                        });
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                | sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+                | sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
+                    if w.pImageInfo.is_null() {
+                        continue;
+                    }
+                    for d in 0..w.descriptorCount as usize {
+                        let ii = &*w.pImageInfo.add(d);
+                        push_entry(PushDescriptorWriteEntry {
+                            dst_binding: w.dstBinding,
+                            dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
+                            desc_type: w.descriptorType as u32,
+                            kind: 1,
+                            handle_a: GenHandle::from_raw_handle(ii.imageView).0,
+                            handle_b: GenHandle::from_raw_handle(ii.sampler).0,
+                            offset: 0,
+                            range: 0,
+                        });
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                    if w.pTexelBufferView.is_null() {
+                        continue;
+                    }
+                    for d in 0..w.descriptorCount as usize {
+                        let bv = *w.pTexelBufferView.add(d);
+                        push_entry(PushDescriptorWriteEntry {
+                            dst_binding: w.dstBinding,
+                            dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
+                            desc_type: w.descriptorType as u32,
+                            kind: 2,
+                            handle_a: GenHandle::from_raw_handle(bv).0,
+                            handle_b: 0,
+                            offset: 0,
+                            range: 0,
+                        });
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
+                    let mut inline_ptr: *const u8 = core::ptr::null();
+                    let mut inline_size: usize = 0;
+                    walk_pnext(w.pNext, |node| {
+                        if (*node).sType
+                            == sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK
+                        {
+                            let ib =
+                                &*(node as *const sys::VkWriteDescriptorSetInlineUniformBlock);
+                            inline_ptr = ib.pData as *const u8;
+                            inline_size = ib.dataSize as usize;
+                        }
+                    });
+                    if !inline_ptr.is_null() && inline_size > 0 {
+                        let n = inline_size
+                            .min(w.descriptorCount as usize)
+                            .min(MAX_INLINE_UBO_SLAB_BYTES);
+                        push_entry(PushDescriptorWriteEntry {
+                            dst_binding: w.dstBinding,
+                            dst_array_elem: w.dstArrayElement,
+                            desc_type: w.descriptorType as u32,
+                            kind: 3,
+                            handle_a: 0,
+                            handle_b: 0,
+                            offset: 0,
+                            range: n as u64,
+                        });
+                        inline_blobs.extend_from_slice(core::slice::from_raw_parts(inline_ptr, n));
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
+                    let mut as_ptr_arr: *const sys::VkAccelerationStructureKHR = core::ptr::null();
+                    let mut as_count: usize = 0;
+                    walk_pnext(w.pNext, |node| {
+                        if (*node).sType
+                            == sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
+                        {
+                            let aw = &*(node
+                                as *const sys::VkWriteDescriptorSetAccelerationStructureKHR);
+                            as_ptr_arr = aw.pAccelerationStructures;
+                            as_count = aw.accelerationStructureCount as usize;
+                        }
+                    });
+                    if !as_ptr_arr.is_null() {
+                        let n = as_count.min(w.descriptorCount as usize);
+                        for d in 0..n {
+                            let raw_as = *as_ptr_arr.add(d);
+                            push_entry(PushDescriptorWriteEntry {
+                                dst_binding: w.dstBinding,
+                                dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
+                                desc_type: w.descriptorType as u32,
+                                kind: 4,
+                                handle_a: GenHandle::from_raw_handle(raw_as).0,
+                                handle_b: 0,
+                                offset: 0,
+                                range: 0,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let entries_slice: &[PushDescriptorWriteEntry] = if heap_entries.is_empty() {
+            &stack_entries[..stack_len]
+        } else {
+            &heap_entries
+        };
+        let hdr = CmdPushDescriptorSetHeader {
+            bind_point: pipeline_bind_point as u32,
+            set,
+            layout: dsl_id,
+            entry_count: entries_slice.len() as u32,
+            _pad: 0,
+        };
+        let entry_bytes_len =
+            entries_slice.len() * core::mem::size_of::<PushDescriptorWriteEntry>();
+        if inline_blobs.is_empty() {
+            let entry_bytes = if entry_bytes_len > 0 {
+                core::slice::from_raw_parts(entries_slice.as_ptr() as *const u8, entry_bytes_len)
+            } else {
+                &[]
+            };
+            let _ = cb.tokens.push_pod_with_bytes(
+                CmdOpcode::PushDescriptorSet,
+                0,
+                &hdr,
+                entry_bytes,
+            );
+        } else {
+            let mut extra = Vec::with_capacity(entry_bytes_len + inline_blobs.len());
+            if entry_bytes_len > 0 {
+                extra.extend_from_slice(core::slice::from_raw_parts(
+                    entries_slice.as_ptr() as *const u8,
+                    entry_bytes_len,
+                ));
+            }
+            extra.extend_from_slice(&inline_blobs);
+            let _ = cb
+                .tokens
+                .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, &extra);
+        }
+    }
+
+    pub(crate) unsafe fn cmd_push_descriptor_set2(
+        command_buffer: sys::VkCommandBuffer,
+        p_push_descriptor_set_info: *const sys::VkPushDescriptorSetInfo,
+    ) {
+        if command_buffer.is_null() || p_push_descriptor_set_info.is_null() {
+            return;
+        }
+        let info = &*p_push_descriptor_set_info;
+        let is_gfx = (info.stageFlags & sys::VK_SHADER_STAGE_ALL_GRAPHICS) != 0
+            || info.stageFlags == sys::VK_SHADER_STAGE_ALL;
+        let is_comp = (info.stageFlags & sys::VK_SHADER_STAGE_COMPUTE_BIT) != 0
+            || info.stageFlags == sys::VK_SHADER_STAGE_ALL;
+        if is_gfx {
+            Self::cmd_push_descriptor_set(
+                command_buffer,
+                sys::VK_PIPELINE_BIND_POINT_GRAPHICS,
+                info.layout,
+                info.set,
+                info.descriptorWriteCount,
+                info.pDescriptorWrites,
+            );
+        }
+        if is_comp {
+            Self::cmd_push_descriptor_set(
+                command_buffer,
+                sys::VK_PIPELINE_BIND_POINT_COMPUTE,
+                info.layout,
+                info.set,
+                info.descriptorWriteCount,
+                info.pDescriptorWrites,
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_push_descriptor_set_with_template(
+        command_buffer: sys::VkCommandBuffer,
+        descriptor_update_template: sys::VkDescriptorUpdateTemplate,
+        layout: sys::VkPipelineLayout,
+        set: u32,
+        p_data: *const c_void,
+    ) {
+        if command_buffer.is_null() || descriptor_update_template.is_null() || p_data.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if cb.device.is_null() {
+            return;
+        }
+        let dev = &*cb.device;
+        let tpl_h = GenHandle::from_raw_handle(descriptor_update_template);
+        let Some(tpl) = dev
+            .pools
+            .desc_update_templates
+            .get_ref_lockfree(tpl_h.slot(), tpl_h.generation())
+        else {
+            return;
+        };
+        let tpl_entries = &*tpl.entries;
+        let tpl_bind_point = tpl.pipeline_bind_point;
+        let tpl_layout = tpl.pipeline_layout;
+        let tpl_set = tpl.set;
+        let tpl_push_dsl_id = tpl.push_dsl_id;
+        let eff_layout_h = if !layout.is_null() {
+            GenHandle::from_raw_handle(layout)
+        } else {
+            tpl_layout
+        };
+        let eff_set = set;
+        let dsl_id = if tpl_push_dsl_id != 0 && eff_layout_h == tpl_layout && eff_set == tpl_set {
+            tpl_push_dsl_id
+        } else if eff_layout_h.matches_kind(HandleKind::PipelineLayout)
+            && (eff_set as usize) < MAX_DESCRIPTOR_SETS
+        {
+            let dsl_opt = {
+                let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
+                pls.get(eff_layout_h.slot(), eff_layout_h.generation())
+                    .and_then(|pl| pl.set_layouts[eff_set as usize].clone())
+            };
+            if let Some(dsl_arc) = dsl_opt {
+                let id = dsl_arc.id;
+                dev.pools
+                    .retained_push_layouts
+                    .lock()
+                    .unpoisoned()
+                    .entry(id)
+                    .or_insert(dsl_arc);
+                id
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let data_bytes = p_data as *const u8;
+        let mut stack_entries = [PushDescriptorWriteEntry {
+            dst_binding: 0,
+            dst_array_elem: 0,
+            desc_type: 0,
+            kind: 0,
+            handle_a: 0,
+            handle_b: 0,
+            offset: 0,
+            range: 0,
+        }; 16];
+        let mut stack_len: usize = 0;
+        let mut heap_entries: Vec<PushDescriptorWriteEntry> = Vec::new();
+        let mut inline_blobs: Vec<u8> = Vec::new();
+        let mut push_entry = |e: PushDescriptorWriteEntry| {
+            if heap_entries.is_empty() && stack_len < stack_entries.len() {
+                stack_entries[stack_len] = e;
+                stack_len += 1;
+            } else {
+                if heap_entries.is_empty() {
+                    heap_entries.reserve(stack_len + 16);
+                    heap_entries.extend_from_slice(&stack_entries[..stack_len]);
+                }
+                heap_entries.push(e);
+            }
+        };
+        for entry in tpl_entries.iter() {
+            let base = data_bytes.add(entry.offset);
+            match entry.descriptorType {
+                sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => {
+                    for d in 0..entry.descriptorCount as usize {
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
+                        let bi =
+                            &*(base.add(step) as *const sys::VkDescriptorBufferInfo);
+                        push_entry(PushDescriptorWriteEntry {
+                            dst_binding: entry.dstBinding,
+                            dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
+                            desc_type: entry.descriptorType as u32,
+                            kind: 0,
+                            handle_a: GenHandle::from_raw_handle(bi.buffer).0,
+                            handle_b: 0,
+                            offset: bi.offset,
+                            range: bi.range,
+                        });
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                | sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+                | sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
+                    for d in 0..entry.descriptorCount as usize {
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
+                        let ii =
+                            &*(base.add(step) as *const sys::VkDescriptorImageInfo);
+                        push_entry(PushDescriptorWriteEntry {
+                            dst_binding: entry.dstBinding,
+                            dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
+                            desc_type: entry.descriptorType as u32,
+                            kind: 1,
+                            handle_a: GenHandle::from_raw_handle(ii.imageView).0,
+                            handle_b: GenHandle::from_raw_handle(ii.sampler).0,
+                            offset: 0,
+                            range: 0,
+                        });
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                    for d in 0..entry.descriptorCount as usize {
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
+                        let bv = *(base.add(step) as *const sys::VkBufferView);
+                        push_entry(PushDescriptorWriteEntry {
+                            dst_binding: entry.dstBinding,
+                            dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
+                            desc_type: entry.descriptorType as u32,
+                            kind: 2,
+                            handle_a: GenHandle::from_raw_handle(bv).0,
+                            handle_b: 0,
+                            offset: 0,
+                            range: 0,
+                        });
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
+                    let n = (entry.descriptorCount as usize).min(MAX_INLINE_UBO_SLAB_BYTES);
+                    if n > 0 {
+                        push_entry(PushDescriptorWriteEntry {
+                            dst_binding: entry.dstBinding,
+                            dst_array_elem: entry.dstArrayElement,
+                            desc_type: entry.descriptorType as u32,
+                            kind: 3,
+                            handle_a: 0,
+                            handle_b: 0,
+                            offset: 0,
+                            range: n as u64,
+                        });
+                        inline_blobs.extend_from_slice(core::slice::from_raw_parts(base, n));
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
+                    for d in 0..entry.descriptorCount as usize {
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
+                        let raw_as =
+                            *(base.add(step) as *const sys::VkAccelerationStructureKHR);
+                        push_entry(PushDescriptorWriteEntry {
+                            dst_binding: entry.dstBinding,
+                            dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
+                            desc_type: entry.descriptorType as u32,
+                            kind: 4,
+                            handle_a: GenHandle::from_raw_handle(raw_as).0,
+                            handle_b: 0,
+                            offset: 0,
+                            range: 0,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        let entries_slice: &[PushDescriptorWriteEntry] = if heap_entries.is_empty() {
+            &stack_entries[..stack_len]
+        } else {
+            &heap_entries
+        };
+        let hdr = CmdPushDescriptorSetHeader {
+            bind_point: tpl_bind_point as u32,
+            set: eff_set,
+            layout: dsl_id,
+            entry_count: entries_slice.len() as u32,
+            _pad: 0,
+        };
+        let entry_bytes_len =
+            entries_slice.len() * core::mem::size_of::<PushDescriptorWriteEntry>();
+        if inline_blobs.is_empty() {
+            let entry_bytes = if entry_bytes_len > 0 {
+                core::slice::from_raw_parts(entries_slice.as_ptr() as *const u8, entry_bytes_len)
+            } else {
+                &[]
+            };
+            let _ = cb.tokens.push_pod_with_bytes(
+                CmdOpcode::PushDescriptorSet,
+                0,
+                &hdr,
+                entry_bytes,
+            );
+        } else {
+            let mut extra = Vec::with_capacity(entry_bytes_len + inline_blobs.len());
+            if entry_bytes_len > 0 {
+                extra.extend_from_slice(core::slice::from_raw_parts(
+                    entries_slice.as_ptr() as *const u8,
+                    entry_bytes_len,
+                ));
+            }
+            extra.extend_from_slice(&inline_blobs);
+            let _ = cb
+                .tokens
+                .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, &extra);
+        }
+    }
+
+    pub(crate) unsafe fn cmd_push_descriptor_set_with_template2(
+        command_buffer: sys::VkCommandBuffer,
+        p_push_descriptor_set_with_template_info: *const sys::VkPushDescriptorSetWithTemplateInfo,
+    ) {
+        if command_buffer.is_null() || p_push_descriptor_set_with_template_info.is_null() {
+            return;
+        }
+        let info = &*p_push_descriptor_set_with_template_info;
+        Self::cmd_push_descriptor_set_with_template(
+            command_buffer,
+            info.descriptorUpdateTemplate,
+            info.layout,
+            info.set,
+            info.pData,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_pipeline_barrier(
+        command_buffer: sys::VkCommandBuffer,
+        src_stage_mask: sys::VkPipelineStageFlags,
+        dst_stage_mask: sys::VkPipelineStageFlags,
+        _dependency_flags: sys::VkDependencyFlags,
+        _memory_barrier_count: u32,
+        _p_memory_barriers: *const sys::VkMemoryBarrier,
+        _buffer_memory_barrier_count: u32,
+        _p_buffer_memory_barriers: *const sys::VkBufferMemoryBarrier,
+        image_memory_barrier_count: u32,
+        p_image_memory_barriers: *const sys::VkImageMemoryBarrier,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let mut flags = 0u16;
+        if (src_stage_mask & sys::VK_PIPELINE_STAGE_HOST_BIT) != 0 {
+            flags |= device::BARRIER_FLAG_EXTERNAL_ACQUIRE;
+        } else if image_memory_barrier_count > 0 && !p_image_memory_barriers.is_null() {
+            let barriers = core::slice::from_raw_parts(
+                p_image_memory_barriers,
+                image_memory_barrier_count as usize,
+            );
+            const QF_EXT: u32 = sys::VK_QUEUE_FAMILY_EXTERNAL as u32;
+            const QF_FOREIGN: u32 = sys::VK_QUEUE_FAMILY_FOREIGN_EXT as u32;
+            if barriers
+                .iter()
+                .any(|b| b.srcQueueFamilyIndex == QF_EXT || b.srcQueueFamilyIndex == QF_FOREIGN)
+            {
+                flags |= device::BARRIER_FLAG_EXTERNAL_ACQUIRE;
+            }
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::PipelineBarrier,
+            flags,
+            &CmdPipelineBarrierPayload {
+                src_stage_mask: src_stage_mask as u64,
+                dst_stage_mask: dst_stage_mask as u64,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_pipeline_barrier2(
+        command_buffer: sys::VkCommandBuffer,
+        p_dependency_info: *const sys::VkDependencyInfo,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let mut flags = 0u16;
+        if !p_dependency_info.is_null() {
+            let dep = &*p_dependency_info;
+            const QF_EXT: u32 = sys::VK_QUEUE_FAMILY_EXTERNAL as u32;
+            const QF_FOREIGN: u32 = sys::VK_QUEUE_FAMILY_FOREIGN_EXT as u32;
+            if dep.imageMemoryBarrierCount > 0 && !dep.pImageMemoryBarriers.is_null() {
+                let barriers = core::slice::from_raw_parts(
+                    dep.pImageMemoryBarriers,
+                    dep.imageMemoryBarrierCount as usize,
+                );
+                if barriers.iter().any(|b| {
+                    b.srcQueueFamilyIndex == QF_EXT
+                        || b.srcQueueFamilyIndex == QF_FOREIGN
+                        || (b.srcStageMask & (sys::VK_PIPELINE_STAGE_HOST_BIT as u64)) != 0
+                }) {
+                    flags |= device::BARRIER_FLAG_EXTERNAL_ACQUIRE;
+                }
+            }
+            if flags == 0 && dep.memoryBarrierCount > 0 && !dep.pMemoryBarriers.is_null() {
+                let barriers = core::slice::from_raw_parts(
+                    dep.pMemoryBarriers,
+                    dep.memoryBarrierCount as usize,
+                );
+                if barriers.iter().any(|b| {
+                    (b.srcStageMask & (sys::VK_PIPELINE_STAGE_HOST_BIT as u64)) != 0
+                }) {
+                    flags |= device::BARRIER_FLAG_EXTERNAL_ACQUIRE;
+                }
+            }
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::PipelineBarrier2,
+            flags,
+            &CmdPipelineBarrierPayload {
+                src_stage_mask: !0u64,
+                dst_stage_mask: !0u64,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_copy_buffer(
+        command_buffer: sys::VkCommandBuffer,
+        src_buffer: sys::VkBuffer,
+        dst_buffer: sys::VkBuffer,
+        region_count: u32,
+        p_regions: *const sys::VkBufferCopy,
+    ) {
+        if command_buffer.is_null() || p_regions.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let src_h = GenHandle::from_raw_handle(src_buffer).0;
+        let dst_h = GenHandle::from_raw_handle(dst_buffer).0;
+        for i in 0..region_count as usize {
+            let r = &*p_regions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::CopyBuffer,
+                0,
+                &CmdCopyBufferPayload {
+                    src_buffer: src_h,
+                    dst_buffer: dst_h,
+                    src_offset: r.srcOffset,
+                    dst_offset: r.dstOffset,
+                    size: r.size,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_copy_buffer2(
+        command_buffer: sys::VkCommandBuffer,
+        p_copy_buffer_info: *const sys::VkCopyBufferInfo2,
+    ) {
+        if command_buffer.is_null() || p_copy_buffer_info.is_null() {
+            return;
+        }
+        let info = &*p_copy_buffer_info;
+        if info.pRegions.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let src_h = GenHandle::from_raw_handle(info.srcBuffer).0;
+        let dst_h = GenHandle::from_raw_handle(info.dstBuffer).0;
+        for i in 0..info.regionCount as usize {
+            let r = &*info.pRegions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::CopyBuffer2,
+                0,
+                &CmdCopyBufferPayload {
+                    src_buffer: src_h,
+                    dst_buffer: dst_h,
+                    src_offset: r.srcOffset,
+                    dst_offset: r.dstOffset,
+                    size: r.size,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_fill_buffer(
+        command_buffer: sys::VkCommandBuffer,
+        dst_buffer: sys::VkBuffer,
+        dst_offset: sys::VkDeviceSize,
+        size: sys::VkDeviceSize,
+        data: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::FillBuffer,
+            0,
+            &CmdFillBufferPayload {
+                dst_buffer: GenHandle::from_raw_handle(dst_buffer).0,
+                dst_offset,
+                size,
+                data,
+                _pad: 0,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_draw(
+        command_buffer: sys::VkCommandBuffer,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::Draw,
+            0,
+            &CmdDrawPayload {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_draw_indexed(
+        command_buffer: sys::VkCommandBuffer,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::DrawIndexed,
+            0,
+            &CmdDrawIndexedPayload {
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+                _pad: 0,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_begin_render_pass(
+        command_buffer: sys::VkCommandBuffer,
+        p_render_pass_begin: *const sys::VkRenderPassBeginInfo,
+        _contents: sys::VkSubpassContents,
+    ) {
+        if command_buffer.is_null() || p_render_pass_begin.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let bi = &*p_render_pass_begin;
+        let mut clear_values = [[0u32; 4]; 16];
+        let total_clear_count = if bi.pClearValues.is_null() {
+            0
+        } else {
+            bi.clearValueCount as usize
+        };
+        let inline_clear_count = total_clear_count.min(16);
+        for i in 0..inline_clear_count {
+            clear_values[i] = (*bi.pClearValues.add(i)).color.uint32;
+        }
+        let mut has_subpass_sample_locations = 0u32;
+        let mut subpass_sample_loc_mask = 0u32;
+        let mut subpass_sample_locs_count = [0u8; 8];
+        let mut subpass_sample_locs = [[[0.5f32; 2]; 4]; 8];
+        let mut override_attachment_count = 0u32;
+        let mut override_attachments = [0u64; 16];
+        let mut extra_override_attachments: Vec<u64> = Vec::new();
+        walk_pnext(bi.pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT
+            {
+                let slbi = &*(node as *const sys::VkRenderPassSampleLocationsBeginInfoEXT);
+                if !slbi.pPostSubpassSampleLocations.is_null() {
+                    for k in 0..slbi.postSubpassSampleLocationsCount as usize {
+                        let ssl = &*slbi.pPostSubpassSampleLocations.add(k);
+                        let sp_i = ssl.subpassIndex as usize;
+                        if sp_i >= 8 {
+                            continue;
+                        }
+                        let sli = &ssl.sampleLocationsInfo;
+                        if !sli.pSampleLocations.is_null() && sli.sampleLocationsCount > 0 {
+                            let n = sli.sampleLocationsPerPixel.clamp(1, 4) as u8;
+                            let cnt = (sli.sampleLocationsCount as usize).min(4);
+                            for j in 0..cnt {
+                                let loc = &*sli.pSampleLocations.add(j);
+                                subpass_sample_locs[sp_i][j] = [loc.x, loc.y];
+                            }
+                            subpass_sample_locs_count[sp_i] = n;
+                            subpass_sample_loc_mask |= 1u32 << sp_i;
+                            has_subpass_sample_locations = 1;
+                        }
+                    }
+                }
+            } else if (*node).sType == sys::VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO {
+                let abi = &*(node as *const sys::VkRenderPassAttachmentBeginInfo);
+                if !abi.pAttachments.is_null() && abi.attachmentCount > 0 {
+                    let cnt = abi.attachmentCount as usize;
+                    override_attachment_count = cnt as u32;
+                    for k in 0..cnt.min(16) {
+                        override_attachments[k] =
+                            GenHandle::from_raw_handle(*abi.pAttachments.add(k)).0;
+                    }
+                    if cnt > 16 {
+                        extra_override_attachments.clear();
+                        extra_override_attachments.reserve(cnt - 16);
+                        for k in 16..cnt {
+                            extra_override_attachments
+                                .push(GenHandle::from_raw_handle(*abi.pAttachments.add(k)).0);
+                        }
+                    }
+                }
+            }
+        });
+        let payload = CmdBeginRenderPassPayload {
+            render_pass: GenHandle::from_raw_handle(bi.renderPass).0,
+            framebuffer: GenHandle::from_raw_handle(bi.framebuffer).0,
+            render_area: [
+                bi.renderArea.offset.x,
+                bi.renderArea.offset.y,
+                bi.renderArea.extent.width as i32,
+                bi.renderArea.extent.height as i32,
+            ],
+            clear_value_count: total_clear_count as u32,
+            has_subpass_sample_locations,
+            clear_values,
+            subpass_sample_loc_mask,
+            override_attachment_count,
+            override_attachments,
+            subpass_sample_locs_count,
+            subpass_sample_locs,
+        };
+        if total_clear_count > 16 || !extra_override_attachments.is_empty() {
+            let extra_cv = total_clear_count.saturating_sub(16);
+            let mut extra_bytes =
+                Vec::with_capacity(extra_cv * 16 + extra_override_attachments.len() * 8);
+            for i in 16..total_clear_count {
+                let u = (*bi.pClearValues.add(i)).color.uint32;
+                for word in u {
+                    extra_bytes.extend_from_slice(&word.to_ne_bytes());
+                }
+            }
+            for h in &extra_override_attachments {
+                extra_bytes.extend_from_slice(&h.to_ne_bytes());
+            }
+            let _ = cb
+                .tokens
+                .push_pod_with_bytes(CmdOpcode::BeginRenderPass, 1, &payload, &extra_bytes);
+        } else {
+            let _ = cb.tokens.push_pod(CmdOpcode::BeginRenderPass, 0, &payload);
+        }
+    }
+
+    pub(crate) unsafe fn cmd_begin_render_pass2(
+        command_buffer: sys::VkCommandBuffer,
+        p_render_pass_begin: *const sys::VkRenderPassBeginInfo,
+        _p_subpass_begin_info: *const sys::VkSubpassBeginInfo,
+    ) {
+        Self::cmd_begin_render_pass(
+            command_buffer,
+            p_render_pass_begin,
+            sys::VK_SUBPASS_CONTENTS_INLINE,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_next_subpass(
+        command_buffer: sys::VkCommandBuffer,
+        _contents: sys::VkSubpassContents,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(CmdOpcode::NextSubpass, 0, &());
+    }
+
+    pub(crate) unsafe fn cmd_next_subpass2(
+        command_buffer: sys::VkCommandBuffer,
+        _p_subpass_begin_info: *const sys::VkSubpassBeginInfo,
+        _p_subpass_end_info: *const sys::VkSubpassEndInfo,
+    ) {
+        Self::cmd_next_subpass(command_buffer, sys::VK_SUBPASS_CONTENTS_INLINE);
+    }
+
+    pub(crate) unsafe fn cmd_end_render_pass(command_buffer: sys::VkCommandBuffer) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(CmdOpcode::EndRenderPass, 0, &());
+    }
+
+    pub(crate) unsafe fn cmd_end_render_pass2(
+        command_buffer: sys::VkCommandBuffer,
+        _p_subpass_end_info: *const sys::VkSubpassEndInfo,
+    ) {
+        Self::cmd_end_render_pass(command_buffer);
+    }
+
+    pub(crate) unsafe fn cmd_begin_rendering(
+        command_buffer: sys::VkCommandBuffer,
+        p_rendering_info: *const sys::VkRenderingInfo,
+    ) {
+        if command_buffer.is_null() || p_rendering_info.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let ri = &*p_rendering_info;
+        let mut payload = CmdBeginRenderingPayload {
+            color_image_views: [0; 8],
+            color_resolve_views: [0; 8],
+            color_resolve_modes: [sys::VK_RESOLVE_MODE_NONE as u32; 8],
+            color_store_ops: [sys::VK_ATTACHMENT_STORE_OP_STORE as u32; 8],
+            depth_image_view: 0,
+            depth_resolve_view: 0,
+            stencil_resolve_view: 0,
+            depth_resolve_mode: sys::VK_RESOLVE_MODE_NONE as u32,
+            stencil_resolve_mode: sys::VK_RESOLVE_MODE_NONE as u32,
+            depth_store_op: sys::VK_ATTACHMENT_STORE_OP_STORE as u32,
+            stencil_store_op: sys::VK_ATTACHMENT_STORE_OP_STORE as u32,
+            render_area: [
+                ri.renderArea.offset.x,
+                ri.renderArea.offset.y,
+                ri.renderArea.extent.width as i32,
+                ri.renderArea.extent.height as i32,
+            ],
+            color_count: 0,
+            color_load_ops: [sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32; 8],
+            depth_load_op: sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32,
+            stencil_load_op: sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32,
+            clear_stencil: 0,
+            clear_colors: [[0.0; 4]; 8],
+            clear_depth: 1.0,
+            has_depth: 0,
+            has_stencil: 0,
+            layer_count: ri.layerCount.max(1),
+            rendering_flags: ri.flags,
+            view_mask: ri.viewMask,
+        };
+        if ri.colorAttachmentCount > 0 && !ri.pColorAttachments.is_null() {
+            let n = (ri.colorAttachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+            payload.color_count = n as u32;
+            for i in 0..n {
+                let ca = &*ri.pColorAttachments.add(i);
+                if !ca.imageView.is_null() {
+                    payload.color_image_views[i] = GenHandle::from_raw_handle(ca.imageView).0;
+                    payload.color_load_ops[i] = ca.loadOp as u32;
+                    payload.color_store_ops[i] = ca.storeOp as u32;
+                    payload.clear_colors[i] = ca.clearValue.color.float32;
+                    if ca.resolveMode != sys::VK_RESOLVE_MODE_NONE && !ca.resolveImageView.is_null()
+                    {
+                        payload.color_resolve_views[i] =
+                            GenHandle::from_raw_handle(ca.resolveImageView).0;
+                        payload.color_resolve_modes[i] = ca.resolveMode as u32;
+                    }
+                }
+            }
+        }
+        if !ri.pDepthAttachment.is_null() {
+            let da = &*ri.pDepthAttachment;
+            if !da.imageView.is_null() {
+                payload.depth_image_view = GenHandle::from_raw_handle(da.imageView).0;
+                payload.depth_load_op = da.loadOp as u32;
+                payload.depth_store_op = da.storeOp as u32;
+                payload.clear_depth = da.clearValue.depthStencil.depth;
+                payload.clear_stencil = da.clearValue.depthStencil.stencil;
+                payload.has_depth = 1;
+                if da.resolveMode != sys::VK_RESOLVE_MODE_NONE && !da.resolveImageView.is_null() {
+                    payload.depth_resolve_view =
+                        GenHandle::from_raw_handle(da.resolveImageView).0;
+                    payload.depth_resolve_mode = da.resolveMode as u32;
+                }
+            }
+        }
+        if !ri.pStencilAttachment.is_null() {
+            let sa = &*ri.pStencilAttachment;
+            if !sa.imageView.is_null() {
+                if payload.has_depth == 0 {
+                    payload.depth_image_view = GenHandle::from_raw_handle(sa.imageView).0;
+                }
+                payload.has_stencil = 1;
+                payload.stencil_load_op = sa.loadOp as u32;
+                payload.stencil_store_op = sa.storeOp as u32;
+                payload.clear_stencil = sa.clearValue.depthStencil.stencil;
+                if sa.resolveMode != sys::VK_RESOLVE_MODE_NONE && !sa.resolveImageView.is_null() {
+                    payload.stencil_resolve_view =
+                        GenHandle::from_raw_handle(sa.resolveImageView).0;
+                    payload.stencil_resolve_mode = sa.resolveMode as u32;
+                }
+            }
+        }
+        let _ = cb.tokens.push_pod(CmdOpcode::BeginRendering, 0, &payload);
+    }
+
+    pub(crate) unsafe fn cmd_end_rendering(command_buffer: sys::VkCommandBuffer) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(CmdOpcode::EndRendering, 0, &());
+    }
+
+    pub(crate) unsafe fn cmd_end_rendering2_khr(
+        command_buffer: sys::VkCommandBuffer,
+        _p_rendering_end_info: *const sys::VkRenderingEndInfoKHR,
+    ) {
+        Self::cmd_end_rendering(command_buffer);
+    }
+
+    pub(crate) unsafe fn cmd_set_viewport(
+        command_buffer: sys::VkCommandBuffer,
+        first_viewport: u32,
+        viewport_count: u32,
+        p_viewports: *const sys::VkViewport,
+    ) {
+        Self::push_viewports(command_buffer, first_viewport, viewport_count, p_viewports, false);
+    }
+
+    unsafe fn push_viewports(
+        command_buffer: sys::VkCommandBuffer,
+        first_viewport: u32,
+        viewport_count: u32,
+        p_viewports: *const sys::VkViewport,
+        with_count: bool,
+    ) {
+        if command_buffer.is_null() || p_viewports.is_null() || viewport_count == 0 {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let first = first_viewport as usize;
+        let max_n = MAX_VIEWPORTS.saturating_sub(first);
+        let n = (viewport_count as usize).min(max_n);
+        let wc = if with_count {
+            (viewport_count as usize).min(MAX_VIEWPORTS) as u32
+        } else {
+            0
+        };
+        for i in 0..n {
+            let vp = &*p_viewports.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::SetViewport,
+                0,
+                &CmdSetViewportPayload {
+                    index: (first + i) as u32,
+                    with_count: if i == 0 { wc } else { 0 },
+                    x: vp.x,
+                    y: vp.y,
+                    width: vp.width,
+                    height: vp.height,
+                    min_depth: vp.minDepth,
+                    max_depth: vp.maxDepth,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_set_scissor(
+        command_buffer: sys::VkCommandBuffer,
+        first_scissor: u32,
+        scissor_count: u32,
+        p_scissors: *const sys::VkRect2D,
+    ) {
+        Self::push_scissors(command_buffer, first_scissor, scissor_count, p_scissors, false);
+    }
+
+    unsafe fn push_scissors(
+        command_buffer: sys::VkCommandBuffer,
+        first_scissor: u32,
+        scissor_count: u32,
+        p_scissors: *const sys::VkRect2D,
+        with_count: bool,
+    ) {
+        if command_buffer.is_null() || p_scissors.is_null() || scissor_count == 0 {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let first = first_scissor as usize;
+        let max_n = MAX_VIEWPORTS.saturating_sub(first);
+        let n = (scissor_count as usize).min(max_n);
+        let wc = if with_count {
+            (scissor_count as usize).min(MAX_VIEWPORTS) as u32
+        } else {
+            0
+        };
+        for i in 0..n {
+            let sc = &*p_scissors.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::SetScissor,
+                0,
+                &CmdSetScissorPayload {
+                    index: (first + i) as u32,
+                    with_count: if i == 0 { wc } else { 0 },
+                    x: sc.offset.x,
+                    y: sc.offset.y,
+                    width: sc.extent.width,
+                    height: sc.extent.height,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_set_cull_mode(
+        command_buffer: sys::VkCommandBuffer,
+        cull_mode: sys::VkCullModeFlags,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(CmdOpcode::SetCullMode, 0, &cull_mode);
+    }
+
+    pub(crate) unsafe fn cmd_set_front_face(
+        command_buffer: sys::VkCommandBuffer,
+        front_face: sys::VkFrontFace,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let raw = front_face as u32;
+        let _ = cb.tokens.push_pod(CmdOpcode::SetFrontFace, 0, &raw);
+    }
+
+    pub(crate) unsafe fn cmd_set_blend_constants(
+        command_buffer: sys::VkCommandBuffer,
+        blend_constants: *const f32,
+    ) {
+        if command_buffer.is_null() || blend_constants.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let bc = [
+            *blend_constants,
+            *blend_constants.add(1),
+            *blend_constants.add(2),
+            *blend_constants.add(3),
+        ];
+        let _ = cb.tokens.push_pod(CmdOpcode::SetBlendConstants, 0, &bc);
+    }
+
+    pub(crate) unsafe fn cmd_set_line_width(command_buffer: sys::VkCommandBuffer, line_width: f32) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(CmdOpcode::SetLineWidth, 0, &line_width);
+    }
+
+    pub(crate) unsafe fn cmd_set_line_stipple(
+        command_buffer: sys::VkCommandBuffer,
+        line_stipple_factor: u32,
+        line_stipple_pattern: u16,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetLineStipple,
+            0,
+            &CmdSetLineStipplePayload {
+                factor: line_stipple_factor.max(1),
+                pattern: line_stipple_pattern,
+                _pad: 0,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_line_stipple_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        stippled_line_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetLineStippleEnableEXT, 0, &stippled_line_enable);
+    }
+
+    pub(crate) unsafe fn cmd_set_rendering_attachment_locations(
+        command_buffer: sys::VkCommandBuffer,
+        p_location_info: *const sys::VkRenderingAttachmentLocationInfo,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let mut payload = CmdSetRenderingAttachmentLocationsPayload {
+            has_locations: 0,
+            count: 0,
+            locations: [0, 1, 2, 3, 4, 5, 6, 7],
+        };
+        if !p_location_info.is_null() {
+            let info = &*p_location_info;
+            if !info.pColorAttachmentLocations.is_null() {
+                let cnt = (info.colorAttachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+                payload.has_locations = 1;
+                payload.count = cnt as u32;
+                for k in 0..cnt {
+                    payload.locations[k] = *info.pColorAttachmentLocations.add(k);
+                }
+            }
+        }
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetRenderingAttachmentLocations, 0, &payload);
+    }
+
+    pub(crate) unsafe fn cmd_set_rendering_input_attachment_indices(
+        command_buffer: sys::VkCommandBuffer,
+        _p_input_attachment_index_info: *const sys::VkRenderingInputAttachmentIndexInfo,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetRenderingInputAttachmentIndices, 0, &0u32);
+    }
+
+    pub(crate) unsafe fn cmd_set_depth_bias(
+        command_buffer: sys::VkCommandBuffer,
+        depth_bias_constant_factor: f32,
+        depth_bias_clamp: f32,
+        depth_bias_slope_factor: f32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetDepthBias,
+            0,
+            &CmdSetDepthBiasPayload {
+                constant_factor: depth_bias_constant_factor,
+                clamp: depth_bias_clamp,
+                slope_factor: depth_bias_slope_factor,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_stencil_compare_mask(
+        command_buffer: sys::VkCommandBuffer,
+        face_mask: sys::VkStencilFaceFlags,
+        compare_mask: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetStencilCompareMask,
+            0,
+            &CmdSetStencilFaceValPayload {
+                face_mask,
+                value: compare_mask,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_stencil_write_mask(
+        command_buffer: sys::VkCommandBuffer,
+        face_mask: sys::VkStencilFaceFlags,
+        write_mask: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetStencilWriteMask,
+            0,
+            &CmdSetStencilFaceValPayload {
+                face_mask,
+                value: write_mask,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_stencil_reference(
+        command_buffer: sys::VkCommandBuffer,
+        face_mask: sys::VkStencilFaceFlags,
+        reference: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetStencilReference,
+            0,
+            &CmdSetStencilFaceValPayload {
+                face_mask,
+                value: reference,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_primitive_topology(
+        command_buffer: sys::VkCommandBuffer,
+        primitive_topology: sys::VkPrimitiveTopology,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let raw = primitive_topology as u32;
+        let _ = cb.tokens.push_pod(CmdOpcode::SetPrimitiveTopology, 0, &raw);
+    }
+
+    pub(crate) unsafe fn cmd_set_viewport_with_count(
+        command_buffer: sys::VkCommandBuffer,
+        viewport_count: u32,
+        p_viewports: *const sys::VkViewport,
+    ) {
+        Self::push_viewports(command_buffer, 0, viewport_count, p_viewports, true);
+    }
+
+    pub(crate) unsafe fn cmd_set_scissor_with_count(
+        command_buffer: sys::VkCommandBuffer,
+        scissor_count: u32,
+        p_scissors: *const sys::VkRect2D,
+    ) {
+        Self::push_scissors(command_buffer, 0, scissor_count, p_scissors, true);
+    }
+
+    pub(crate) unsafe fn cmd_set_depth_test_enable(
+        command_buffer: sys::VkCommandBuffer,
+        depth_test_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetDepthTestEnable, 0, &depth_test_enable);
+    }
+
+    pub(crate) unsafe fn cmd_set_depth_write_enable(
+        command_buffer: sys::VkCommandBuffer,
+        depth_write_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetDepthWriteEnable, 0, &depth_write_enable);
+    }
+
+    pub(crate) unsafe fn cmd_set_depth_compare_op(
+        command_buffer: sys::VkCommandBuffer,
+        depth_compare_op: sys::VkCompareOp,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let raw = depth_compare_op as u32;
+        let _ = cb.tokens.push_pod(CmdOpcode::SetDepthCompareOp, 0, &raw);
+    }
+
+    pub(crate) unsafe fn cmd_set_stencil_test_enable(
+        command_buffer: sys::VkCommandBuffer,
+        stencil_test_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetStencilTestEnable, 0, &stencil_test_enable);
+    }
+
+    pub(crate) unsafe fn cmd_set_stencil_op(
+        command_buffer: sys::VkCommandBuffer,
+        face_mask: sys::VkStencilFaceFlags,
+        fail_op: sys::VkStencilOp,
+        pass_op: sys::VkStencilOp,
+        depth_fail_op: sys::VkStencilOp,
+        compare_op: sys::VkCompareOp,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetStencilOp,
+            0,
+            &CmdSetStencilOpPayload {
+                face_mask,
+                fail_op: fail_op as u32,
+                pass_op: pass_op as u32,
+                depth_fail_op: depth_fail_op as u32,
+                compare_op: compare_op as u32,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_rasterizer_discard_enable(
+        command_buffer: sys::VkCommandBuffer,
+        rasterizer_discard_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetRasterizerDiscardEnable,
+            0,
+            &rasterizer_discard_enable,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_depth_bias_enable(
+        command_buffer: sys::VkCommandBuffer,
+        depth_bias_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetDepthBiasEnable, 0, &depth_bias_enable);
+    }
+
+    pub(crate) unsafe fn cmd_set_primitive_restart_enable(
+        command_buffer: sys::VkCommandBuffer,
+        primitive_restart_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetPrimitiveRestartEnable,
+            0,
+            &primitive_restart_enable,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_depth_bounds(
+        command_buffer: sys::VkCommandBuffer,
+        min_depth_bounds: f32,
+        max_depth_bounds: f32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetDepthBounds,
+            0,
+            &CmdSetDepthBoundsPayload {
+                min_depth_bounds,
+                max_depth_bounds,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_depth_bounds_test_enable(
+        command_buffer: sys::VkCommandBuffer,
+        depth_bounds_test_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetDepthBoundsTestEnable,
+            0,
+            &depth_bounds_test_enable,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_logic_op_ext(
+        command_buffer: sys::VkCommandBuffer,
+        logic_op: sys::VkLogicOp,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let raw = logic_op as u32;
+        let _ = cb.tokens.push_pod(CmdOpcode::SetLogicOpEXT, 0, &raw);
+    }
+
+    pub(crate) unsafe fn cmd_set_patch_control_points_ext(
+        command_buffer: sys::VkCommandBuffer,
+        patch_control_points: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetPatchControlPointsEXT,
+            0,
+            &patch_control_points,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_vertex_input_ext(
+        command_buffer: sys::VkCommandBuffer,
+        vertex_binding_description_count: u32,
+        p_vertex_binding_descriptions: *const sys::VkVertexInputBindingDescription2EXT,
+        vertex_attribute_description_count: u32,
+        p_vertex_attribute_descriptions: *const sys::VkVertexInputAttributeDescription2EXT,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let b_cnt = if p_vertex_binding_descriptions.is_null() {
+            0
+        } else {
+            vertex_binding_description_count.min(16)
+        };
+        let a_cnt = if p_vertex_attribute_descriptions.is_null() {
+            0
+        } else {
+            vertex_attribute_description_count.min(16)
+        };
+        let mut payload = CmdSetVertexInputPayload {
+            binding_count: b_cnt,
+            attr_count: a_cnt,
+            bindings: [DynVertexBinding::default(); 16],
+            attrs: [DynVertexAttr::default(); 16],
+        };
+        for i in 0..b_cnt as usize {
+            let b = &*p_vertex_binding_descriptions.add(i);
+            payload.bindings[i] = DynVertexBinding {
+                binding: b.binding,
+                stride: b.stride,
+                input_rate: b.inputRate as u32,
+                divisor: b.divisor,
+            };
+        }
+        for i in 0..a_cnt as usize {
+            let a = &*p_vertex_attribute_descriptions.add(i);
+            payload.attrs[i] = DynVertexAttr {
+                location: a.location,
+                binding: a.binding,
+                format: a.format as u32,
+                offset: a.offset,
+            };
+        }
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetVertexInputEXT, 0, &payload);
+    }
+
+    pub(crate) unsafe fn cmd_bind_vertex_buffers2(
+        command_buffer: sys::VkCommandBuffer,
+        first_binding: u32,
+        binding_count: u32,
+        p_buffers: *const sys::VkBuffer,
+        p_offsets: *const sys::VkDeviceSize,
+        p_sizes: *const sys::VkDeviceSize,
+        p_strides: *const sys::VkDeviceSize,
+    ) {
+        if command_buffer.is_null() || p_buffers.is_null() || p_offsets.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let count = binding_count.min(16);
+        let mut payload = CmdBindVertexBuffers2Payload {
+            first_binding,
+            binding_count: count,
+            has_sizes: u32::from(!p_sizes.is_null()),
+            has_strides: u32::from(!p_strides.is_null()),
+            buffers: [0; 16],
+            offsets: [0; 16],
+            sizes: [u64::MAX; 16],
+            strides: [0; 16],
+        };
+        for i in 0..count as usize {
+            payload.buffers[i] = GenHandle::from_raw_handle(*p_buffers.add(i)).0;
+            payload.offsets[i] = *p_offsets.add(i);
+            if !p_sizes.is_null() {
+                payload.sizes[i] = *p_sizes.add(i);
+            }
+            if !p_strides.is_null() {
+                payload.strides[i] = *p_strides.add(i);
+            }
+        }
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::BindVertexBuffers2, 0, &payload);
+    }
+
+    pub(crate) unsafe fn cmd_bind_vertex_buffers(
+        command_buffer: sys::VkCommandBuffer,
+        first_binding: u32,
+        binding_count: u32,
+        p_buffers: *const sys::VkBuffer,
+        p_offsets: *const sys::VkDeviceSize,
+    ) {
+        if command_buffer.is_null() || p_buffers.is_null() || p_offsets.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let count = binding_count.min(16);
+        let mut payload = CmdBindVertexBuffersPayload {
+            first_binding,
+            binding_count: count,
+            buffers: [0; 16],
+            offsets: [0; 16],
+        };
+        for i in 0..count as usize {
+            payload.buffers[i] = GenHandle::from_raw_handle(*p_buffers.add(i)).0;
+            payload.offsets[i] = *p_offsets.add(i);
+        }
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::BindVertexBuffers, 0, &payload);
+    }
+
+    pub(crate) unsafe fn cmd_bind_index_buffer(
+        command_buffer: sys::VkCommandBuffer,
+        buffer: sys::VkBuffer,
+        offset: sys::VkDeviceSize,
+        index_type: sys::VkIndexType,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::BindIndexBuffer,
+            0,
+            &CmdBindIndexBufferPayload {
+                buffer: GenHandle::from_raw_handle(buffer).0,
+                offset,
+                size: u64::MAX,
+                index_type: index_type as u32,
+                _pad: 0,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_bind_index_buffer2(
+        command_buffer: sys::VkCommandBuffer,
+        buffer: sys::VkBuffer,
+        offset: sys::VkDeviceSize,
+        size: sys::VkDeviceSize,
+        index_type: sys::VkIndexType,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::BindIndexBuffer2,
+            0,
+            &CmdBindIndexBufferPayload {
+                buffer: GenHandle::from_raw_handle(buffer).0,
+                offset,
+                size,
+                index_type: index_type as u32,
+                _pad: 0,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_copy_image_to_buffer(
+        command_buffer: sys::VkCommandBuffer,
+        src_image: sys::VkImage,
+        _src_image_layout: sys::VkImageLayout,
+        dst_buffer: sys::VkBuffer,
+        region_count: u32,
+        p_regions: *const sys::VkBufferImageCopy,
+    ) {
+        if command_buffer.is_null() || p_regions.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let img_h = GenHandle::from_raw_handle(src_image).0;
+        let buf_h = GenHandle::from_raw_handle(dst_buffer).0;
+        for i in 0..region_count as usize {
+            let r = &*p_regions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::CopyImageToBuffer,
+                0,
+                &CmdCopyImageToBufferPayload {
+                    src_image: img_h,
+                    dst_buffer: buf_h,
+                    buffer_offset: r.bufferOffset,
+                    buffer_row_length: r.bufferRowLength,
+                    buffer_image_height: r.bufferImageHeight,
+                    image_offset: [r.imageOffset.x, r.imageOffset.y, r.imageOffset.z],
+                    image_extent: [r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth],
+                    mip_level: r.imageSubresource.mipLevel,
+                    base_array_layer: r.imageSubresource.baseArrayLayer,
+                    layer_count: r.imageSubresource.layerCount,
+                    aspect_mask: r.imageSubresource.aspectMask,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_copy_image_to_buffer2(
+        command_buffer: sys::VkCommandBuffer,
+        p_copy_image_to_buffer_info: *const sys::VkCopyImageToBufferInfo2,
+    ) {
+        if command_buffer.is_null() || p_copy_image_to_buffer_info.is_null() {
+            return;
+        }
+        let info = &*p_copy_image_to_buffer_info;
+        if info.pRegions.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let img_h = GenHandle::from_raw_handle(info.srcImage).0;
+        let buf_h = GenHandle::from_raw_handle(info.dstBuffer).0;
+        for i in 0..info.regionCount as usize {
+            let r = &*info.pRegions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::CopyImageToBuffer2,
+                0,
+                &CmdCopyImageToBufferPayload {
+                    src_image: img_h,
+                    dst_buffer: buf_h,
+                    buffer_offset: r.bufferOffset,
+                    buffer_row_length: r.bufferRowLength,
+                    buffer_image_height: r.bufferImageHeight,
+                    image_offset: [r.imageOffset.x, r.imageOffset.y, r.imageOffset.z],
+                    image_extent: [r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth],
+                    mip_level: r.imageSubresource.mipLevel,
+                    base_array_layer: r.imageSubresource.baseArrayLayer,
+                    layer_count: r.imageSubresource.layerCount,
+                    aspect_mask: r.imageSubresource.aspectMask,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_copy_buffer_to_image(
+        command_buffer: sys::VkCommandBuffer,
+        src_buffer: sys::VkBuffer,
+        dst_image: sys::VkImage,
+        _dst_image_layout: sys::VkImageLayout,
+        region_count: u32,
+        p_regions: *const sys::VkBufferImageCopy,
+    ) {
+        if command_buffer.is_null() || p_regions.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let buf_h = GenHandle::from_raw_handle(src_buffer).0;
+        let img_h = GenHandle::from_raw_handle(dst_image).0;
+        for i in 0..region_count as usize {
+            let r = &*p_regions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::CopyBufferToImage,
+                0,
+                &CmdCopyBufferToImagePayload {
+                    src_buffer: buf_h,
+                    dst_image: img_h,
+                    buffer_offset: r.bufferOffset,
+                    buffer_row_length: r.bufferRowLength,
+                    buffer_image_height: r.bufferImageHeight,
+                    image_offset: [r.imageOffset.x, r.imageOffset.y, r.imageOffset.z],
+                    image_extent: [r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth],
+                    mip_level: r.imageSubresource.mipLevel,
+                    base_array_layer: r.imageSubresource.baseArrayLayer,
+                    layer_count: r.imageSubresource.layerCount,
+                    aspect_mask: r.imageSubresource.aspectMask,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_copy_buffer_to_image2(
+        command_buffer: sys::VkCommandBuffer,
+        p_copy_buffer_to_image_info: *const sys::VkCopyBufferToImageInfo2,
+    ) {
+        if command_buffer.is_null() || p_copy_buffer_to_image_info.is_null() {
+            return;
+        }
+        let info = &*p_copy_buffer_to_image_info;
+        if info.pRegions.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let buf_h = GenHandle::from_raw_handle(info.srcBuffer).0;
+        let img_h = GenHandle::from_raw_handle(info.dstImage).0;
+        for i in 0..info.regionCount as usize {
+            let r = &*info.pRegions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::CopyBufferToImage2,
+                0,
+                &CmdCopyBufferToImagePayload {
+                    src_buffer: buf_h,
+                    dst_image: img_h,
+                    buffer_offset: r.bufferOffset,
+                    buffer_row_length: r.bufferRowLength,
+                    buffer_image_height: r.bufferImageHeight,
+                    image_offset: [r.imageOffset.x, r.imageOffset.y, r.imageOffset.z],
+                    image_extent: [r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth],
+                    mip_level: r.imageSubresource.mipLevel,
+                    base_array_layer: r.imageSubresource.baseArrayLayer,
+                    layer_count: r.imageSubresource.layerCount,
+                    aspect_mask: r.imageSubresource.aspectMask,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_copy_image(
+        command_buffer: sys::VkCommandBuffer,
+        src_image: sys::VkImage,
+        _src_image_layout: sys::VkImageLayout,
+        dst_image: sys::VkImage,
+        _dst_image_layout: sys::VkImageLayout,
+        region_count: u32,
+        p_regions: *const sys::VkImageCopy,
+    ) {
+        if command_buffer.is_null() || p_regions.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let src_h = GenHandle::from_raw_handle(src_image).0;
+        let dst_h = GenHandle::from_raw_handle(dst_image).0;
+        for i in 0..region_count as usize {
+            let r = &*p_regions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::CopyImage,
+                0,
+                &CmdCopyImagePayload {
+                    src_image: src_h,
+                    dst_image: dst_h,
+                    src_mip_level: r.srcSubresource.mipLevel,
+                    src_base_layer: r.srcSubresource.baseArrayLayer,
+                    dst_mip_level: r.dstSubresource.mipLevel,
+                    dst_base_layer: r.dstSubresource.baseArrayLayer,
+                    layer_count: r.srcSubresource.layerCount,
+                    dst_layer_count: r.dstSubresource.layerCount,
+                    src_offset: [r.srcOffset.x, r.srcOffset.y, r.srcOffset.z],
+                    dst_offset: [r.dstOffset.x, r.dstOffset.y, r.dstOffset.z],
+                    extent: [r.extent.width, r.extent.height, r.extent.depth],
+                    src_aspect_mask: r.srcSubresource.aspectMask as u16,
+                    dst_aspect_mask: r.dstSubresource.aspectMask as u16,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_copy_image2(
+        command_buffer: sys::VkCommandBuffer,
+        p_copy_image_info: *const sys::VkCopyImageInfo2,
+    ) {
+        if command_buffer.is_null() || p_copy_image_info.is_null() {
+            return;
+        }
+        let info = &*p_copy_image_info;
+        if info.pRegions.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let src_h = GenHandle::from_raw_handle(info.srcImage).0;
+        let dst_h = GenHandle::from_raw_handle(info.dstImage).0;
+        for i in 0..info.regionCount as usize {
+            let r = &*info.pRegions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::CopyImage2,
+                0,
+                &CmdCopyImagePayload {
+                    src_image: src_h,
+                    dst_image: dst_h,
+                    src_mip_level: r.srcSubresource.mipLevel,
+                    src_base_layer: r.srcSubresource.baseArrayLayer,
+                    dst_mip_level: r.dstSubresource.mipLevel,
+                    dst_base_layer: r.dstSubresource.baseArrayLayer,
+                    layer_count: r.srcSubresource.layerCount,
+                    dst_layer_count: r.dstSubresource.layerCount,
+                    src_offset: [r.srcOffset.x, r.srcOffset.y, r.srcOffset.z],
+                    dst_offset: [r.dstOffset.x, r.dstOffset.y, r.dstOffset.z],
+                    extent: [r.extent.width, r.extent.height, r.extent.depth],
+                    src_aspect_mask: r.srcSubresource.aspectMask as u16,
+                    dst_aspect_mask: r.dstSubresource.aspectMask as u16,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_blit_image(
+        command_buffer: sys::VkCommandBuffer,
+        src_image: sys::VkImage,
+        _src_image_layout: sys::VkImageLayout,
+        dst_image: sys::VkImage,
+        _dst_image_layout: sys::VkImageLayout,
+        region_count: u32,
+        p_regions: *const sys::VkImageBlit,
+        filter: sys::VkFilter,
+    ) {
+        if command_buffer.is_null() || p_regions.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let src_h = GenHandle::from_raw_handle(src_image).0;
+        let dst_h = GenHandle::from_raw_handle(dst_image).0;
+        for i in 0..region_count as usize {
+            let r = &*p_regions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::BlitImage,
+                0,
+                &CmdBlitImagePayload {
+                    src_image: src_h,
+                    dst_image: dst_h,
+                    src_mip_level: r.srcSubresource.mipLevel,
+                    src_base_layer: r.srcSubresource.baseArrayLayer,
+                    dst_mip_level: r.dstSubresource.mipLevel,
+                    dst_base_layer: r.dstSubresource.baseArrayLayer,
+                    layer_count: r.srcSubresource.layerCount.min(r.dstSubresource.layerCount),
+                    filter: filter as u32,
+                    src_offsets: [
+                        [r.srcOffsets[0].x, r.srcOffsets[0].y, r.srcOffsets[0].z],
+                        [r.srcOffsets[1].x, r.srcOffsets[1].y, r.srcOffsets[1].z],
+                    ],
+                    dst_offsets: [
+                        [r.dstOffsets[0].x, r.dstOffsets[0].y, r.dstOffsets[0].z],
+                        [r.dstOffsets[1].x, r.dstOffsets[1].y, r.dstOffsets[1].z],
+                    ],
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_blit_image2(
+        command_buffer: sys::VkCommandBuffer,
+        p_blit_image_info: *const sys::VkBlitImageInfo2,
+    ) {
+        if command_buffer.is_null() || p_blit_image_info.is_null() {
+            return;
+        }
+        let info = &*p_blit_image_info;
+        if info.pRegions.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let src_h = GenHandle::from_raw_handle(info.srcImage).0;
+        let dst_h = GenHandle::from_raw_handle(info.dstImage).0;
+        for i in 0..info.regionCount as usize {
+            let r = &*info.pRegions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::BlitImage2,
+                0,
+                &CmdBlitImagePayload {
+                    src_image: src_h,
+                    dst_image: dst_h,
+                    src_mip_level: r.srcSubresource.mipLevel,
+                    src_base_layer: r.srcSubresource.baseArrayLayer,
+                    dst_mip_level: r.dstSubresource.mipLevel,
+                    dst_base_layer: r.dstSubresource.baseArrayLayer,
+                    layer_count: r.srcSubresource.layerCount.min(r.dstSubresource.layerCount),
+                    filter: info.filter as u32,
+                    src_offsets: [
+                        [r.srcOffsets[0].x, r.srcOffsets[0].y, r.srcOffsets[0].z],
+                        [r.srcOffsets[1].x, r.srcOffsets[1].y, r.srcOffsets[1].z],
+                    ],
+                    dst_offsets: [
+                        [r.dstOffsets[0].x, r.dstOffsets[0].y, r.dstOffsets[0].z],
+                        [r.dstOffsets[1].x, r.dstOffsets[1].y, r.dstOffsets[1].z],
+                    ],
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_resolve_image(
+        command_buffer: sys::VkCommandBuffer,
+        src_image: sys::VkImage,
+        _src_image_layout: sys::VkImageLayout,
+        dst_image: sys::VkImage,
+        _dst_image_layout: sys::VkImageLayout,
+        region_count: u32,
+        p_regions: *const sys::VkImageResolve,
+    ) {
+        if command_buffer.is_null() || p_regions.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let src_h = GenHandle::from_raw_handle(src_image).0;
+        let dst_h = GenHandle::from_raw_handle(dst_image).0;
+        for i in 0..region_count as usize {
+            let r = &*p_regions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::ResolveImage,
+                0,
+                &CmdResolveImagePayload {
+                    src_image: src_h,
+                    dst_image: dst_h,
+                    src_mip_level: r.srcSubresource.mipLevel,
+                    src_base_layer: r.srcSubresource.baseArrayLayer,
+                    dst_mip_level: r.dstSubresource.mipLevel,
+                    dst_base_layer: r.dstSubresource.baseArrayLayer,
+                    layer_count: r.srcSubresource.layerCount,
+                    dst_layer_count: r.dstSubresource.layerCount,
+                    src_offset: [r.srcOffset.x, r.srcOffset.y, r.srcOffset.z],
+                    dst_offset: [r.dstOffset.x, r.dstOffset.y, r.dstOffset.z],
+                    extent: [r.extent.width, r.extent.height, r.extent.depth],
+                    aspect_mask: r.srcSubresource.aspectMask,
+                    resolve_mode: 0,
+                    stencil_resolve_mode: 0,
+                    resolve_flags: 0,
+                    _pad3: 0,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_resolve_image2(
+        command_buffer: sys::VkCommandBuffer,
+        p_resolve_image_info: *const sys::VkResolveImageInfo2,
+    ) {
+        if command_buffer.is_null() || p_resolve_image_info.is_null() {
+            return;
+        }
+        let info = &*p_resolve_image_info;
+        if info.pRegions.is_null() {
+            return;
+        }
+        let mut resolve_mode = 0u32;
+        let mut stencil_resolve_mode = 0u32;
+        let mut resolve_flags = 0u32;
+        walk_pnext(info.pNext, |node| {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_RESOLVE_IMAGE_MODE_INFO_KHR {
+                let mi = &*(node as *const sys::VkResolveImageModeInfoKHR);
+                resolve_mode = mi.resolveMode as u32;
+                stencil_resolve_mode = mi.stencilResolveMode as u32;
+                resolve_flags = mi.flags;
+            }
+        });
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let src_h = GenHandle::from_raw_handle(info.srcImage).0;
+        let dst_h = GenHandle::from_raw_handle(info.dstImage).0;
+        for i in 0..info.regionCount as usize {
+            let r = &*info.pRegions.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::ResolveImage2,
+                0,
+                &CmdResolveImagePayload {
+                    src_image: src_h,
+                    dst_image: dst_h,
+                    src_mip_level: r.srcSubresource.mipLevel,
+                    src_base_layer: r.srcSubresource.baseArrayLayer,
+                    dst_mip_level: r.dstSubresource.mipLevel,
+                    dst_base_layer: r.dstSubresource.baseArrayLayer,
+                    layer_count: r.srcSubresource.layerCount,
+                    dst_layer_count: r.dstSubresource.layerCount,
+                    src_offset: [r.srcOffset.x, r.srcOffset.y, r.srcOffset.z],
+                    dst_offset: [r.dstOffset.x, r.dstOffset.y, r.dstOffset.z],
+                    extent: [r.extent.width, r.extent.height, r.extent.depth],
+                    aspect_mask: r.srcSubresource.aspectMask,
+                    resolve_mode,
+                    stencil_resolve_mode,
+                    resolve_flags,
+                    _pad3: 0,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_set_sample_locations_ext(
+        command_buffer: sys::VkCommandBuffer,
+        p_sample_locations_info: *const sys::VkSampleLocationsInfoEXT,
+    ) {
+        if command_buffer.is_null() || p_sample_locations_info.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let sli = &*p_sample_locations_info;
+        let mut coords = [[0.5f32; 2]; 4];
+        if !sli.pSampleLocations.is_null() {
+            let cnt = (sli.sampleLocationsCount as usize).min(4);
+            for i in 0..cnt {
+                let loc = &*sli.pSampleLocations.add(i);
+                coords[i] = [loc.x, loc.y];
+            }
+        }
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetSampleLocationsEXT,
+            0,
+            &CmdSetSampleLocationsPayload {
+                samples_per_pixel: sli.sampleLocationsPerPixel.clamp(1, 4),
+                _pad: 0,
+                coords,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_update_buffer(
+        command_buffer: sys::VkCommandBuffer,
+        dst_buffer: sys::VkBuffer,
+        dst_offset: sys::VkDeviceSize,
+        data_size: sys::VkDeviceSize,
+        p_data: *const c_void,
+    ) {
+        if command_buffer.is_null() || p_data.is_null() || data_size == 0 || data_size > 65536 {
+            return;
+        }
+        let Some(bytes) = checked_raw_slice(p_data as *const u8, data_size as usize) else {
+            return;
+        };
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let buf_h = GenHandle::from_raw_handle(dst_buffer).0;
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            let chunk = (bytes.len() - cursor).min(4096);
+            let Some(off) = dst_offset.checked_add(cursor as u64) else {
+                break;
+            };
+            let hdr = CmdUpdateBufferHeader {
+                dst_buffer: buf_h,
+                dst_offset: off,
+                data_size: chunk as u32,
+                _pad: 0,
+            };
+            if !cb
+                .tokens
+                .push_pod_with_bytes(CmdOpcode::UpdateBuffer, 0, &hdr, &bytes[cursor..cursor + chunk])
+            {
+                break;
+            }
+            cursor += chunk;
+        }
+    }
+
+    pub(crate) unsafe fn cmd_clear_color_image(
+        command_buffer: sys::VkCommandBuffer,
+        image: sys::VkImage,
+        _image_layout: sys::VkImageLayout,
+        p_color: *const sys::VkClearColorValue,
+        range_count: u32,
+        p_ranges: *const sys::VkImageSubresourceRange,
+    ) {
+        if command_buffer.is_null() || p_color.is_null() || p_ranges.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let img_h = GenHandle::from_raw_handle(image).0;
+        let color = (*p_color).float32;
+        for i in 0..range_count as usize {
+            let r = &*p_ranges.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::ClearColorImage,
+                0,
+                &CmdClearColorImagePayload {
+                    image: img_h,
+                    color,
+                    base_mip_level: r.baseMipLevel,
+                    level_count: r.levelCount,
+                    base_array_layer: r.baseArrayLayer,
+                    layer_count: r.layerCount,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_clear_depth_stencil_image(
+        command_buffer: sys::VkCommandBuffer,
+        image: sys::VkImage,
+        _image_layout: sys::VkImageLayout,
+        p_depth_stencil: *const sys::VkClearDepthStencilValue,
+        range_count: u32,
+        p_ranges: *const sys::VkImageSubresourceRange,
+    ) {
+        if command_buffer.is_null() || p_depth_stencil.is_null() || p_ranges.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let img_h = GenHandle::from_raw_handle(image).0;
+        let ds = &*p_depth_stencil;
+        for i in 0..range_count as usize {
+            let r = &*p_ranges.add(i);
+            let _ = cb.tokens.push_pod(
+                CmdOpcode::ClearDepthStencilImage,
+                0,
+                &CmdClearDepthStencilImagePayload {
+                    image: img_h,
+                    depth: ds.depth,
+                    stencil: ds.stencil,
+                    aspect_mask: r.aspectMask,
+                    base_mip_level: r.baseMipLevel,
+                    level_count: r.levelCount,
+                    base_array_layer: r.baseArrayLayer,
+                    layer_count: r.layerCount,
+                },
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_clear_attachments(
+        command_buffer: sys::VkCommandBuffer,
+        attachment_count: u32,
+        p_attachments: *const sys::VkClearAttachment,
+        rect_count: u32,
+        p_rects: *const sys::VkClearRect,
+    ) {
+        if command_buffer.is_null()
+            || p_attachments.is_null()
+            || p_rects.is_null()
+            || attachment_count == 0
+            || rect_count == 0
+        {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let total_atts = attachment_count as usize;
+        let total_rects = rect_count as usize;
+        let mut att_base = 0usize;
+        while att_base < total_atts {
+            let a_chunk = (total_atts - att_base).min(9);
+            let mut rect_base = 0usize;
+            while rect_base < total_rects {
+                let r_chunk = (total_rects - rect_base).min(16);
+                let mut payload = CmdClearAttachmentsPayload {
+                    attachment_count: a_chunk as u32,
+                    rect_count: r_chunk as u32,
+                    attachments: [ClearAttachmentEntry::default(); 9],
+                    rects: [[0; 4]; 16],
+                    rect_layers: [[0, 1]; 16],
+                };
+                for i in 0..a_chunk {
+                    let a = &*p_attachments.add(att_base + i);
+                    payload.attachments[i] = ClearAttachmentEntry {
+                        aspect_mask: a.aspectMask,
+                        color_attachment: a.colorAttachment,
+                        clear_color: a.clearValue.color.float32,
+                        clear_depth: a.clearValue.depthStencil.depth,
+                        clear_stencil: a.clearValue.depthStencil.stencil,
+                    };
+                }
+                for j in 0..r_chunk {
+                    let r = &*p_rects.add(rect_base + j);
+                    payload.rects[j] = [
+                        r.rect.offset.x,
+                        r.rect.offset.y,
+                        r.rect.extent.width as i32,
+                        r.rect.extent.height as i32,
+                    ];
+                    payload.rect_layers[j] = [r.baseArrayLayer, r.layerCount.max(1)];
+                }
+                let _ = cb.tokens.push_pod(CmdOpcode::ClearAttachments, 0, &payload);
+                rect_base += r_chunk;
+            }
+            att_base += a_chunk;
+        }
+    }
+
+    pub(crate) unsafe fn cmd_dispatch(
+        command_buffer: sys::VkCommandBuffer,
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::Dispatch,
+            0,
+            &CmdDispatchPayload {
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_dispatch_base(
+        command_buffer: sys::VkCommandBuffer,
+        base_group_x: u32,
+        base_group_y: u32,
+        base_group_z: u32,
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::DispatchBase,
+            0,
+            &CmdDispatchBasePayload {
+                base_group_x,
+                base_group_y,
+                base_group_z,
+                group_count_x,
+                group_count_y,
+                group_count_z,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_dispatch_indirect(
+        command_buffer: sys::VkCommandBuffer,
+        buffer: sys::VkBuffer,
+        offset: sys::VkDeviceSize,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::DispatchIndirect,
+            0,
+            &CmdDispatchIndirectPayload {
+                buffer: GenHandle::from_raw_handle(buffer).0,
+                offset,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_draw_indirect(
+        command_buffer: sys::VkCommandBuffer,
+        buffer: sys::VkBuffer,
+        offset: sys::VkDeviceSize,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::DrawIndirect,
+            0,
+            &CmdDrawIndirectPayload {
+                buffer: GenHandle::from_raw_handle(buffer).0,
+                offset,
+                draw_count,
+                stride,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_draw_indexed_indirect(
+        command_buffer: sys::VkCommandBuffer,
+        buffer: sys::VkBuffer,
+        offset: sys::VkDeviceSize,
+        draw_count: u32,
+        stride: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::DrawIndexedIndirect,
+            0,
+            &CmdDrawIndirectPayload {
+                buffer: GenHandle::from_raw_handle(buffer).0,
+                offset,
+                draw_count,
+                stride,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_draw_indirect_count(
+        command_buffer: sys::VkCommandBuffer,
+        buffer: sys::VkBuffer,
+        offset: sys::VkDeviceSize,
+        count_buffer: sys::VkBuffer,
+        count_buffer_offset: sys::VkDeviceSize,
+        max_draw_count: u32,
+        stride: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::DrawIndirectCount,
+            0,
+            &CmdDrawIndirectCountPayload {
+                buffer: GenHandle::from_raw_handle(buffer).0,
+                offset,
+                count_buffer: GenHandle::from_raw_handle(count_buffer).0,
+                count_buffer_offset,
+                max_draw_count,
+                stride,
+            },
+        );
+    }
+
+    pub(crate) unsafe fn cmd_draw_indexed_indirect_count(
+        command_buffer: sys::VkCommandBuffer,
+        buffer: sys::VkBuffer,
+        offset: sys::VkDeviceSize,
+        count_buffer: sys::VkBuffer,
+        count_buffer_offset: sys::VkDeviceSize,
+        max_draw_count: u32,
+        stride: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::DrawIndexedIndirectCount,
+            0,
+            &CmdDrawIndirectCountPayload {
+                buffer: GenHandle::from_raw_handle(buffer).0,
+                offset,
+                count_buffer: GenHandle::from_raw_handle(count_buffer).0,
+                count_buffer_offset,
+                max_draw_count,
+                stride,
+            },
+        );
+    }
+
+}

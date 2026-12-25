@@ -30,8 +30,21 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+
+/// Recover the inner guard or value from a `std::sync::LockResult`, avoiding
+/// cascading poison panics across FFI boundaries or worker threads.
+pub trait PoisonExt<T> {
+    fn unpoisoned(self) -> T;
+}
+
+impl<T> PoisonExt<T> for LockResult<T> {
+    #[inline]
+    fn unpoisoned(self) -> T {
+        self.unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 /// Cache-line padded wrapper (`128 B` to eliminate both x86-64 L2 spatial-prefetcher pair
 /// contention and ARM64 / Apple Silicon 128 B cache-line false sharing).
@@ -816,6 +829,14 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
     pub fn live_count(&self) -> usize {
         self.live
     }
+
+    pub fn for_each_live_mut<F: FnMut(&mut T)>(&mut self, mut f: F) {
+        for entry in self.entries.iter_mut() {
+            if entry.occupied && entry.initialized {
+                unsafe { f(entry.value.assume_init_mut()) };
+            }
+        }
+    }
 }
 
 impl<T, const CAP: usize> Drop for SlotPool<T, CAP> {
@@ -1171,6 +1192,35 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
     pub fn live_count(&self) -> usize {
         self.alloc.live
     }
+
+    /// Visit every currently-occupied slot mutably while holding the slab's exclusive guard.
+    pub fn for_each_live_mut<F: FnMut(&mut T)>(&mut self, mut f: F) {
+        let total = self.alloc.next_slot as usize;
+        let chunk_len = ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_LEN;
+        let mut visited = 0usize;
+        for chunk_idx in 0..NUM_CHUNKS {
+            if visited >= total {
+                break;
+            }
+            let chunk_ptr = self.slab.chunks[chunk_idx].load(Ordering::Acquire);
+            if chunk_ptr.is_null() {
+                visited += chunk_len;
+                continue;
+            }
+            let n = chunk_len.min(total - visited);
+            for i in 0..n {
+                let entry = unsafe { &*chunk_ptr.add(i) };
+                if (entry.state.load(Ordering::Acquire) & SLAB_OCCUPIED_BIT) != 0 {
+                    unsafe {
+                        if *entry.initialized.get() {
+                            f((*entry.value.get()).assume_init_mut());
+                        }
+                    }
+                }
+            }
+            visited += n;
+        }
+    }
 }
 
 impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize> Drop
@@ -1370,7 +1420,7 @@ impl DeviceScheduler {
             && self.in_flight_jobs.fetch_sub(1, Ordering::SeqCst) == 1
             && self.drain_waiters.load(Ordering::SeqCst) > 0
         {
-            let _g = self.drain_lock.lock().unwrap();
+            let _g = self.drain_lock.lock().unpoisoned();
             self.drain_cv.notify_all();
         }
         res
@@ -1380,7 +1430,7 @@ impl DeviceScheduler {
     pub fn wake_all(&self) {
         core::sync::atomic::fence(Ordering::SeqCst);
         if self.sleeping_workers.load(Ordering::SeqCst) > 0 {
-            let mut g = self.wake_lock.lock().unwrap();
+            let mut g = self.wake_lock.lock().unpoisoned();
             *g = g.wrapping_add(1);
             self.wake_cv.notify_all();
         }
@@ -1404,7 +1454,7 @@ impl DeviceScheduler {
         if self.in_flight_jobs.fetch_sub(1, Ordering::SeqCst) == 1
             && self.drain_waiters.load(Ordering::SeqCst) > 0
         {
-            let _g = self.drain_lock.lock().unwrap();
+            let _g = self.drain_lock.lock().unpoisoned();
             self.drain_cv.notify_all();
         }
     }
@@ -1421,10 +1471,10 @@ impl DeviceScheduler {
                 return;
             }
         }
-        let mut g = self.drain_lock.lock().unwrap();
+        let mut g = self.drain_lock.lock().unpoisoned();
         self.drain_waiters.fetch_add(1, Ordering::SeqCst);
         while self.in_flight_jobs.load(Ordering::SeqCst) > 0 {
-            g = self.drain_cv.wait(g).unwrap();
+            g = self.drain_cv.wait(g).unpoisoned();
         }
         self.drain_waiters.fetch_sub(1, Ordering::Relaxed);
     }
@@ -1490,8 +1540,17 @@ impl DeviceScheduler {
                         if !urgent_geom && (tile_pressure || preferred == PipelineStage::BackendShader)
                         {
                             if let Some(ref t) = tiles_clone {
-                                if (t.run_one_tile)(idx) {
-                                    continue;
+                                let tile_res = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| (t.run_one_tile)(idx)),
+                                );
+                                match tile_res {
+                                    Ok(true) => continue,
+                                    Ok(false) => {}
+                                    Err(payload) => {
+                                        eprintln!(
+                                            "[vrooom] worker {idx} caught panic in fast-path tile: {payload:?}"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1513,7 +1572,7 @@ impl DeviceScheduler {
                             if sched.in_flight_jobs.fetch_sub(1, Ordering::SeqCst) == 1
                                 && sched.drain_waiters.load(Ordering::SeqCst) > 0
                             {
-                                let _g = sched.drain_lock.lock().unwrap();
+                                let _g = sched.drain_lock.lock().unpoisoned();
                                 sched.drain_cv.notify_all();
                             }
                             continue;
@@ -1579,7 +1638,7 @@ impl DeviceScheduler {
                         if let Some(ref t) = tiles_clone {
                             (t.flush_worker_caches)(idx);
                         }
-                        let seq = sched.wake_lock.lock().unwrap();
+                        let seq = sched.wake_lock.lock().unpoisoned();
                         sched.sleeping_workers.fetch_add(1, Ordering::SeqCst);
                         // Formal Dekker StoreLoad barrier pairing with `wake_all()`'s SeqCst
                         // fence + `sleeping_workers.load(SeqCst)` so Relaxed `approx_len()`
@@ -1600,7 +1659,7 @@ impl DeviceScheduler {
                             } else {
                                 None
                             };
-                            let guard = sched.wake_cv.wait(seq).unwrap();
+                            let guard = sched.wake_cv.wait(seq).unpoisoned();
                             sched.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
                             if let Some(t0) = sleep_t0 {
                                 let dt = t0.elapsed().as_nanos() as u64;
@@ -1639,7 +1698,7 @@ impl Drop for WorkerPool {
     fn drop(&mut self) {
         self.sched.shutdown.store(true, Ordering::Release);
         {
-            let mut g = self.sched.wake_lock.lock().unwrap();
+            let mut g = self.sched.wake_lock.lock().unpoisoned();
             *g = g.wrapping_add(1);
             self.sched.wake_cv.notify_all();
         }

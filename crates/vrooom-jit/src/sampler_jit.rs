@@ -24,6 +24,7 @@
 //! compiled shader retains `Arc<CompiledSamplerHelper>` for every fetch specialization it
 //! uses. When all shaders using a specialization are destroyed, its JIT code is freed.
 
+use vrooom_sched::PoisonExt;
 use core::mem::offset_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
@@ -43,10 +44,10 @@ use crate::runtime::{
 };
 use crate::shared_cache::SharedCachePool;
 use crate::texture::{
-    select_wave_cached_rgba8, vrooom_sample_2d_mip_rgba8_fast, vrooom_sample_2d_quad,
-    vrooom_sample_2d_single_mip_cached, vrooom_sample_2d_single_mip_fast,
-    vrooom_sample_wave_fallback, vrooom_sample_wave_kill, SAMPLE_FLAG_ARRAYED, SAMPLE_FLAG_BIAS,
-    SAMPLE_FLAG_CONST_OFFSET, SAMPLE_FLAG_DREF, SAMPLE_FLAG_EXPLICIT_LOD,
+    select_sample_2d_single_mip_fast, select_wave_cached_rgba8, vrooom_sample_2d_mip_rgba8_fast,
+    vrooom_sample_2d_single_mip_cached, vrooom_sample_wave_fallback, vrooom_sample_wave_kill,
+    SAMPLE_FLAG_ARRAYED, SAMPLE_FLAG_BIAS, SAMPLE_FLAG_CONST_OFFSET, SAMPLE_FLAG_DREF,
+    SAMPLE_FLAG_EXPLICIT_LOD,
 };
 
 // VkFormat numeric constants matching vulkan_core.h
@@ -200,32 +201,7 @@ impl SamplerCacheKey {
     }
 }
 
-/// Uniform ABI for every compiled specialized 4-lane (2×2 quad) texture sampler helper.
-pub type SpecializedSampleFn = unsafe extern "C" fn(
-    desc: *const DescriptorTable,
-    img_sb: u32,
-    samp_sb: u32,
-    u4: *const f32,
-    v4: *const f32,
-    extra4: *const f32,
-    flags: u32,
-    out_rgba4: *mut f32,
-);
-
-/// Default fallback matching `SpecializedSampleFn` (used for uninitialized slots or
-/// complex/exotic mip+dref+sRGB formats until lowered inline).
-pub unsafe extern "C" fn fallback_specialized_sample(
-    desc: *const DescriptorTable,
-    img_sb: u32,
-    samp_sb: u32,
-    u4: *const f32,
-    v4: *const f32,
-    extra4: *const f32,
-    flags: u32,
-    out_rgba4: *mut f32,
-) {
-    vrooom_sample_2d_quad(desc, img_sb, samp_sb, u4, v4, extra4, flags, out_rgba4);
-}
+pub use vrooom_tex::abi::{fallback_specialized_sample, SpecializedSampleFn};
 
 /// Refcounted compiled texture sampler helper backed by the shared multi-buffered `JitArenaPool`.
 pub struct CompiledSamplerHelper {
@@ -296,8 +272,8 @@ impl SamplerHelperCache {
 
     /// Defer dropping an evicted `Arc<CompiledSamplerHelper>` until two quiescent epochs pass.
     pub fn retire_deferred(&self, helper: Arc<CompiledSamplerHelper>) {
-        let idx = (self.retire_epoch.load(Ordering::Acquire) & 1) as usize;
         if let Ok(mut bins) = self.retire_bins.lock() {
+            let idx = (self.retire_epoch.load(Ordering::Acquire) & 1) as usize;
             bins[idx].push(helper);
         }
     }
@@ -305,12 +281,12 @@ impl SamplerHelperCache {
     /// Advance the double-buffered retirement epoch (call at quiescent `wait_all_idle` points),
     /// freeing previously retired sampler helpers so their JIT arena slabs can be reclaimed.
     pub fn advance_epoch(&self) {
-        let next = self
-            .retire_epoch
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        let drain_idx = (next & 1) as usize;
         let to_drop = if let Ok(mut bins) = self.retire_bins.lock() {
+            let next = self
+                .retire_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            let drain_idx = (next & 1) as usize;
             core::mem::take(&mut bins[drain_idx])
         } else {
             Vec::new()
@@ -332,14 +308,14 @@ impl SamplerHelperCache {
     ) -> Arc<CompiledSamplerHelper> {
         // Fast path: shader already holds an Arc for this exact key.
         {
-            let local = shader_refs.lock().unwrap();
+            let local = shader_refs.lock().unpoisoned();
             if let Some(h) = local.get(&key) {
                 return Arc::clone(h);
             }
         }
         // Check shared device cache without holding the lock during Cranelift compilation!
         let existing = {
-            let global = self.entries.lock().unwrap();
+            let global = self.entries.lock().unpoisoned();
             global.get(&key).and_then(Weak::upgrade)
         };
         let helper = if let Some(h) = existing {
@@ -347,7 +323,7 @@ impl SamplerHelperCache {
         } else {
             // Compile OUTSIDE the mutex so concurrent threads never block on cold compiles.
             let compiled = Arc::new(compile_specialized_sampler(&self.arena, key));
-            let mut global = self.entries.lock().unwrap();
+            let mut global = self.entries.lock().unpoisoned();
             if let Some(winner) = global.get(&key).and_then(Weak::upgrade) {
                 // Another thread compiled the same key concurrently; drop our duplicate cleanly.
                 drop(global);
@@ -362,7 +338,7 @@ impl SamplerHelperCache {
                 compiled
             }
         };
-        let mut local = shader_refs.lock().unwrap();
+        let mut local = shader_refs.lock().unpoisoned();
         if local.len() >= MAX_BOUND_SAMPLERS_PER_SHADER && !local.contains_key(&key) {
             // Bound per-shader sampler retention and move evicted helpers into the quiescent
             // epoch retirement bin so any in-flight raw fn pointers remain valid.
@@ -379,7 +355,7 @@ impl SamplerHelperCache {
     pub fn live_entry_count(&self) -> usize {
         self.entries
             .lock()
-            .unwrap()
+            .unpoisoned()
             .values()
             .filter(|w| w.strong_count() > 0)
             .count()
@@ -492,52 +468,14 @@ fn select_fast_simd_single_mip(key: &SamplerCacheKey) -> Option<SpecializedSampl
             (true, true, true) => vrooom_sample_2d_single_mip_cached::<true, true, true>,
         });
     }
-    #[cfg(target_arch = "x86_64")]
-    if crate::texture::has_avx2_fma() {
-        use crate::texture::vrooom_sample_2d_single_mip_fast_avx2 as fast_avx2;
-        return Some(match (bgra, srgb, linear) {
-            (false, false, false) => fast_avx2::<false, false, false>,
-            (false, false, true) => fast_avx2::<false, false, true>,
-            (true, false, false) => fast_avx2::<true, false, false>,
-            (true, false, true) => fast_avx2::<true, false, true>,
-            (false, true, false) => fast_avx2::<false, true, false>,
-            (false, true, true) => fast_avx2::<false, true, true>,
-            (true, true, false) => fast_avx2::<true, true, false>,
-            (true, true, true) => fast_avx2::<true, true, true>,
-        });
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        use crate::texture::vrooom_sample_2d_single_mip_fast_neon as fast_neon;
-        return Some(match (bgra, srgb, linear) {
-            (false, false, false) => fast_neon::<false, false, false>,
-            (false, false, true) => fast_neon::<false, false, true>,
-            (true, false, false) => fast_neon::<true, false, false>,
-            (true, false, true) => fast_neon::<true, false, true>,
-            (false, true, false) => fast_neon::<false, true, false>,
-            (false, true, true) => fast_neon::<false, true, true>,
-            (true, true, false) => fast_neon::<true, true, false>,
-            (true, true, true) => fast_neon::<true, true, true>,
-        });
-    }
-    #[allow(unreachable_code)]
-    Some(match (bgra, srgb, linear) {
-        (false, false, false) => vrooom_sample_2d_single_mip_fast::<false, false, false>,
-        (false, false, true) => vrooom_sample_2d_single_mip_fast::<false, false, true>,
-        (true, false, false) => vrooom_sample_2d_single_mip_fast::<true, false, false>,
-        (true, false, true) => vrooom_sample_2d_single_mip_fast::<true, false, true>,
-        (false, true, false) => vrooom_sample_2d_single_mip_fast::<false, true, false>,
-        (false, true, true) => vrooom_sample_2d_single_mip_fast::<false, true, true>,
-        (true, true, false) => vrooom_sample_2d_single_mip_fast::<true, true, false>,
-        (true, true, true) => vrooom_sample_2d_single_mip_fast::<true, true, true>,
-    })
+    Some(select_sample_2d_single_mip_fast(bgra, srgb, linear))
 }
 
 /// The SIMD kernel for one quad of a plain 2D sample whose image and sampler are only known when the
 /// shader runs (descriptor arrays), or None where only the general sampler does. `flags` are the
 /// sample's `SAMPLE_FLAG_*`.
 #[inline]
-pub(crate) fn dynamic_quad_kernel(
+pub fn dynamic_quad_kernel(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
     flags: u32,
@@ -664,6 +602,13 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
                 crate::etc2::is_etc2_srgb_format(key.format),
             );
         }
+        if key.layout_kind == crate::runtime::IMG_LAYOUT_BC
+            && crate::bc::is_bc_8bit_format(key.format)
+        {
+            return crate::texture::select_wave_compressed_bc_8bit(
+                crate::bc::is_bc_srgb_format(key.format),
+            );
+        }
     }
 
     if key.layout_kind != 0 {
@@ -718,149 +663,60 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
         return vrooom_sample_wave_fallback;
     }
 
-    #[cfg(target_arch = "x86_64")]
-    if crate::texture::has_avx2_fma() {
-        let addr_mode = if has_border {
-            3u8
-        } else if key.address_u == VK_SAMPLER_ADDRESS_MODE_REPEAT
-            && key.address_v == VK_SAMPLER_ADDRESS_MODE_REPEAT
-        {
-            0u8
-        } else if key.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
-            && key.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
-        {
-            1u8
-        } else {
-            2u8
-        };
-        let mag_lin = key.mag_filter == VK_FILTER_LINEAR;
-        let min_lin = key.min_filter == VK_FILTER_LINEAR;
-        let mip_lin = key.mipmap_mode == VK_FILTER_LINEAR;
-        if (key.format == VK_FORMAT_R8_UNORM || key.format == VK_FORMAT_A8_UNORM)
-            && key.dim_kind == 0
-            && key.view_type == 1
-        {
-            let is_alpha = key.format == VK_FORMAT_A8_UNORM;
-            if single_mip_noop {
-                return crate::texture::select_wave_avx2_2d_single_r8(is_alpha, mag_lin, addr_mode);
-            }
-            return crate::texture::select_wave_avx2_2d_mip_r8(
-                is_alpha, mip_lin, mag_lin, min_lin, addr_mode,
-            );
-        }
-        if key.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
-            && key.dim_kind == 0
-            && key.view_type == 1
-        {
-            if single_mip_noop {
-                return crate::texture::select_wave_avx2_2d_single_a2b10g10r10(mag_lin, addr_mode);
-            }
-            return crate::texture::select_wave_avx2_2d_mip_a2b10g10r10(
-                mip_lin, mag_lin, min_lin, addr_mode,
-            );
-        }
-        let rgba8_opt = match key.format {
-            VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => Some((false, false)),
-            VK_FORMAT_B8G8R8A8_UNORM => Some((true, false)),
-            VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_A8B8G8R8_SRGB_PACK32 => Some((false, true)),
-            VK_FORMAT_B8G8R8A8_SRGB => Some((true, true)),
-            _ => None,
-        };
-        if let Some((bgra, srgb)) = rgba8_opt {
-            if key.dim_kind == 0 && key.view_type == 1 {
-                if single_mip_noop {
-                    return crate::texture::select_wave_avx2_2d_single(
-                        bgra, srgb, mag_lin, addr_mode,
-                    );
-                }
-                return crate::texture::select_wave_avx2_2d_mip(
-                    bgra, srgb, mip_lin, mag_lin, min_lin, addr_mode,
-                );
-            }
-            if key.dim_kind == 3 && key.view_type == 3 {
-                return crate::texture::select_wave_avx2_cube(
-                    bgra, srgb, mip_lin, mag_lin, min_lin,
-                );
-            }
-        } else if key.dim_kind == 0 && key.view_type == 1 {
-            if let Some(f) =
-                crate::texture::select_wave_avx2_2d_generic_fmt(key.format, key.is_stencil)
-            {
-                return f;
-            }
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
+    let addr_mode = if has_border {
+        3u8
+    } else if key.address_u == VK_SAMPLER_ADDRESS_MODE_REPEAT
+        && key.address_v == VK_SAMPLER_ADDRESS_MODE_REPEAT
     {
-        let addr_mode = if has_border {
-            3u8
-        } else if key.address_u == VK_SAMPLER_ADDRESS_MODE_REPEAT
-            && key.address_v == VK_SAMPLER_ADDRESS_MODE_REPEAT
-        {
-            0u8
-        } else if key.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
-            && key.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
-        {
-            1u8
-        } else {
-            2u8
-        };
-        let mag_lin = key.mag_filter == VK_FILTER_LINEAR;
-        let min_lin = key.min_filter == VK_FILTER_LINEAR;
-        let mip_lin = key.mipmap_mode == VK_FILTER_LINEAR;
-        if (key.format == VK_FORMAT_R8_UNORM || key.format == VK_FORMAT_A8_UNORM)
-            && key.dim_kind == 0
-            && key.view_type == 1
-        {
-            let is_alpha = key.format == VK_FORMAT_A8_UNORM;
-            if single_mip_noop {
-                return crate::texture::select_wave_neon_2d_single_r8(is_alpha, mag_lin, addr_mode);
-            }
-            return crate::texture::select_wave_neon_2d_mip_r8(
-                is_alpha, mip_lin, mag_lin, min_lin, addr_mode,
-            );
+        0u8
+    } else if key.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        && key.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    {
+        1u8
+    } else {
+        2u8
+    };
+    let mag_lin = key.mag_filter == VK_FILTER_LINEAR;
+    let mip_lin = key.mipmap_mode == VK_FILTER_LINEAR;
+    if (key.format == VK_FORMAT_R8_UNORM || key.format == VK_FORMAT_A8_UNORM)
+        && key.dim_kind == 0
+        && key.view_type == 1
+    {
+        let is_alpha = key.format == VK_FORMAT_A8_UNORM;
+        if single_mip_noop {
+            return crate::texture::select_wave_2d_single_r8(is_alpha, mag_lin, addr_mode);
         }
-        if key.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
-            && key.dim_kind == 0
-            && key.view_type == 1
-        {
-            if single_mip_noop {
-                return crate::texture::select_wave_neon_2d_single_a2b10g10r10(mag_lin, addr_mode);
-            }
-            return crate::texture::select_wave_neon_2d_mip_a2b10g10r10(
-                mip_lin, mag_lin, min_lin, addr_mode,
-            );
+        return crate::texture::select_wave_2d_mip_r8(is_alpha, mip_lin, addr_mode);
+    }
+    if key.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+        && key.dim_kind == 0
+        && key.view_type == 1
+    {
+        if single_mip_noop {
+            return crate::texture::select_wave_2d_single_a2b10g10r10(mag_lin, addr_mode);
         }
-        let rgba8_opt = match key.format {
-            VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => Some((false, false)),
-            VK_FORMAT_B8G8R8A8_UNORM => Some((true, false)),
-            VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_A8B8G8R8_SRGB_PACK32 => Some((false, true)),
-            VK_FORMAT_B8G8R8A8_SRGB => Some((true, true)),
-            _ => None,
-        };
-        if let Some((bgra, srgb)) = rgba8_opt {
-            if key.dim_kind == 0 && key.view_type == 1 {
-                if single_mip_noop {
-                    return crate::texture::select_wave_neon_2d_single(
-                        bgra, srgb, mag_lin, addr_mode,
-                    );
-                }
-                return crate::texture::select_wave_neon_2d_mip(
-                    bgra, srgb, mip_lin, mag_lin, min_lin, addr_mode,
-                );
+        return crate::texture::select_wave_2d_mip_a2b10g10r10(mip_lin, addr_mode);
+    }
+    let rgba8_opt = match key.format {
+        VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => Some((false, false)),
+        VK_FORMAT_B8G8R8A8_UNORM => Some((true, false)),
+        VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_A8B8G8R8_SRGB_PACK32 => Some((false, true)),
+        VK_FORMAT_B8G8R8A8_SRGB => Some((true, true)),
+        _ => None,
+    };
+    if let Some((bgra, srgb)) = rgba8_opt {
+        if key.dim_kind == 0 && key.view_type == 1 {
+            if single_mip_noop {
+                return crate::texture::select_wave_2d_single(bgra, srgb, mag_lin, addr_mode);
             }
-            if key.dim_kind == 3 && key.view_type == 3 {
-                return crate::texture::select_wave_neon_cube(
-                    bgra, srgb, mip_lin, mag_lin, min_lin,
-                );
-            }
-        } else if key.dim_kind == 0 && key.view_type == 1 {
-            if let Some(f) =
-                crate::texture::select_wave_neon_2d_generic_fmt(key.format, key.is_stencil)
-            {
-                return f;
-            }
+            return crate::texture::select_wave_2d_mip(bgra, srgb, mip_lin, addr_mode);
+        }
+        if key.dim_kind == 3 && key.view_type == 3 {
+            return crate::texture::select_wave_cube(bgra, srgb, mip_lin);
+        }
+    } else if key.dim_kind == 0 && key.view_type == 1 {
+        if let Some(f) = crate::texture::select_wave_2d_generic_fmt(key.format, key.is_stencil) {
+            return f;
         }
     }
     vrooom_sample_wave_fallback
@@ -1212,6 +1068,8 @@ fn build_cranelift_sampler_kernel(
 
         let base_layer64 = fb.ins().uextend(types::I64, base_layer);
         let layer_off = fb.ins().imul(base_layer64, layer_stride);
+        let layer_hi = fb.ins().umulhi(base_layer64, layer_stride);
+        let no_wrap_layer = fb.ins().icmp_imm_u(IntCC::Equal, layer_hi, 0);
         let tot_off = fb.ins().iadd(layer_off, mip_offset);
         let img_size = fb.ins().load(
             types::I64,
@@ -1235,13 +1093,16 @@ fn build_cranelift_sampler_kernel(
             fb.ins().imul_imm_u(mw_64, bpp)
         };
         let level_bytes = fb.ins().iadd(last_row_off, row_bytes);
+        let no_wrap_level = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, level_bytes, last_row_off);
         let end_off = fb.ins().iadd(tot_off, level_bytes);
         let no_wrap1 = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, tot_off, layer_off);
         let no_wrap2 = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, end_off, tot_off);
         let in_size = fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, end_off, img_size);
+        let b_ok0 = fb.ins().band(no_wrap_layer, no_wrap_level);
         let b_ok1 = fb.ins().band(no_wrap1, no_wrap2);
         let b_ok2 = fb.ins().band(in_size, dims_ok);
-        let bounds_ok = fb.ins().band(b_ok1, b_ok2);
+        let b_ok3 = fb.ins().band(b_ok0, b_ok1);
+        let bounds_ok = fb.ins().band(b_ok3, b_ok2);
         let sample_blk = fb.create_block();
         fb.ins().brif(bounds_ok, sample_blk, &[], null_blk, &[]);
 

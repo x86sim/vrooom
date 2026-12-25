@@ -1,0 +1,2153 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Core `WaveLowerer` state, SIMD/pointer/resource value types, f16 quantization,
+//! ray-query lowering, and SSA/constant evaluation.
+
+use super::*;
+
+// ============================================================================
+// Unified Wide-Wave SIMD Lowerer (Compute / Vertex / Pull-Model Fragment)
+// ============================================================================
+
+#[derive(Clone)]
+pub(super) enum SimdVal {
+    Scalar(Value),      // F32X4 or I32X4 (bools = I32X4 -1/0 per lane)
+    Vector(Vec<Value>), // 2..4 components, each F32X4 or I32X4
+}
+
+impl SimdVal {
+    pub(super) fn as_scalar(&self) -> Result<Value, CompileError> {
+        match self {
+            Self::Scalar(v) => Ok(*v),
+            Self::Vector(_) => Err(CompileError::Unsupported(
+                "expected scalar SimdVal, found vector".into(),
+            )),
+        }
+    }
+
+    pub(super) fn as_components(&self) -> Vec<Value> {
+        match self {
+            Self::Scalar(v) => vec![*v],
+            Self::Vector(vs) => vs.clone(),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(super) enum RayQueryStorage {
+    /// Lives on the Cranelift stack (non-barrier shaders).
+    Stack(StackSlot),
+    /// Lives persistently inside the per-strip coroutine spill buffer (barrier shaders).
+    Spill(u32),
+}
+
+#[derive(Clone)]
+pub(super) enum PtrVal {
+    Local {
+        vars: Vec<Variable>,
+        comp_offset: usize,
+        dyn_comp_offset: Option<Variable>,
+        /// GCD stride (in flattened components) of dynamic index terms (0 if static).
+        dyn_stride: usize,
+        /// Exact maximum sum of `(dim_len - 1) * elem_stride` across dynamic index terms.
+        dyn_max_offset: usize,
+        pointee_ty: u32,
+    },
+    Builtin {
+        builtin: BuiltIn,
+        is_output: bool,
+        comp: Option<usize>,
+        dyn_comp: Option<Variable>,
+        arr_len: usize,
+        pointee_ty: u32,
+    },
+    /// Struct interface block (`Block`) containing BuiltIn and/or user varying members.
+    StageBlock {
+        struct_ty: u32,
+        base_slot: usize,
+        is_output: bool,
+        flat: bool,
+        no_perspective: bool,
+        centroid: bool,
+    },
+    /// Vertex shader input attribute (`Location(loc)`).
+    VsInput {
+        scalar_slot: usize,
+        dyn_slot: Option<Variable>,
+        pointee_ty: u32,
+    },
+    /// Vertex shader output varying (`Location(loc)`).
+    VsOutput {
+        scalar_slot: usize,
+        dyn_slot: Option<Variable>,
+        pointee_ty: u32,
+    },
+    /// Geometry shader input array before vertex index is consumed (`gl_in[]`, `in T foo[]`, `in Block foo[]`, or builtin arrays).
+    GsInputArray {
+        builtin: Option<BuiltIn>,
+        base_slot: usize,
+        array_ty: u32,
+        vert_ty: u32,
+    },
+    /// Geometry shader input interface block for one vertex (`gl_in[i]` or `gs_in[i]`).
+    GsInputBlock {
+        vert_ptr: Variable,
+        struct_ty: u32,
+        base_slot: usize,
+    },
+    /// Geometry shader per-vertex BuiltIn input (`gl_in[i].gl_Position` / `PointSize` / `ClipDistance` / `CullDistance`).
+    GsInputBuiltin {
+        vert_ptr: Variable,
+        builtin: BuiltIn,
+        comp: Option<usize>,
+        dyn_comp: Option<Variable>,
+        pointee_ty: u32,
+    },
+    /// Geometry shader per-vertex user varying input (`v_in[i]` / `gs_in[i].member`).
+    GsInputVarying {
+        vert_ptr: Variable,
+        scalar_slot: usize,
+        dyn_slot: Option<Variable>,
+        pointee_ty: u32,
+    },
+    /// Geometry shader user varying output (`Location(loc)`).
+    GsOutput {
+        scalar_slot: usize,
+        dyn_slot: Option<Variable>,
+        pointee_ty: u32,
+    },
+    /// Fragment shader pull-model varying input (`Location(loc)`).
+    FsInput {
+        scalar_slot: usize,
+        dyn_slot: Option<Variable>,
+        flat: bool,
+        no_perspective: bool,
+        centroid: bool,
+        pointee_ty: u32,
+    },
+    /// Fragment shader color output (`Location(loc)`).
+    FsOutput {
+        location: usize,
+        comp_offset: usize,
+        dyn_loc: Option<Variable>,
+        dyn_comp: Option<Variable>,
+        pointee_ty: u32,
+    },
+    Buffer {
+        set: u32,
+        binding: u32,
+        dyn_binding: Option<Variable>, // I32 dynamic descriptor binding index
+        is_desc_array: bool,
+        is_readonly_ubo: bool,
+        const_offset: Option<u32>,
+        byte_offset: Variable, // I32X4
+        pointee_ty: u32,
+        matrix_stride: u32,
+        row_major: bool,
+    },
+    PushConstant {
+        const_offset: Option<u32>,
+        byte_offset: Variable, // I32X4
+        pointee_ty: u32,
+        matrix_stride: u32,
+        row_major: bool,
+    },
+    /// Per-CU 64 KiB Workgroup shared memory (`StorageClass::Workgroup` / LDS).
+    Workgroup {
+        byte_offset: Variable, // I32X4
+        pointee_ty: u32,
+        matrix_stride: u32,
+        row_major: bool,
+    },
+    UniformConstant {
+        set: u32,
+        binding: u32,
+        dyn_binding: Option<Variable>, // I32 dynamic descriptor binding index
+        pointee_ty: u32,
+    },
+    /// 64-bit per-lane raw device address (`VK_KHR_buffer_device_address` / `PhysicalStorageBuffer`,
+    /// or bounded `VariablePointersStorageBuffer` pointers lowered via `OpSelect`/`OpPhi`).
+    RawAddr {
+        addrs: [Variable; 4], // [I64; 4]
+        /// Optional `(base, end)` byte-address bounds per lane for robustBufferAccess clamping.
+        /// `None` for unbounded `PhysicalStorageBuffer` (BDA) addresses.
+        bounds: Option<([Variable; 4], [Variable; 4])>,
+        pointee_ty: u32,
+        matrix_stride: u32,
+        row_major: bool,
+        /// True when derived from `OpImageTexelPointer` (forbids `OpPtrAccessChain` even after `OpCopyObject`).
+        is_image: bool,
+    },
+    /// Pointer to a `Function`/`Private` `OpTypeRayQueryKHR` scalar or array.
+    RayQuery {
+        storage: RayQueryStorage,
+        elem_offset: usize,
+        dyn_elem_offset: Option<Variable>, // I32X4 element offset
+        total_elems: usize,
+        pointee_ty: u32,
+    },
+}
+
+impl PtrVal {
+    /// Invoke `f` on every dynamically-tracked `Variable` carried by this pointer
+    /// (excluding `Local::vars`, which are tracked via `local_vars`).
+    pub(super) fn for_each_tracked_var(&self, mut f: impl FnMut(Variable)) {
+        match self {
+            PtrVal::Local { dyn_comp_offset, .. } => {
+                if let Some(v) = *dyn_comp_offset {
+                    f(v);
+                }
+            }
+            PtrVal::Builtin { dyn_comp, .. } => {
+                if let Some(v) = *dyn_comp {
+                    f(v);
+                }
+            }
+            PtrVal::VsInput { dyn_slot, .. }
+            | PtrVal::VsOutput { dyn_slot, .. }
+            | PtrVal::GsOutput { dyn_slot, .. }
+            | PtrVal::FsInput { dyn_slot, .. } => {
+                if let Some(v) = *dyn_slot {
+                    f(v);
+                }
+            }
+            PtrVal::GsInputBlock { vert_ptr, .. } => {
+                f(*vert_ptr);
+            }
+            PtrVal::GsInputBuiltin {
+                vert_ptr, dyn_comp, ..
+            } => {
+                f(*vert_ptr);
+                if let Some(v) = *dyn_comp {
+                    f(v);
+                }
+            }
+            PtrVal::GsInputVarying {
+                vert_ptr, dyn_slot, ..
+            } => {
+                f(*vert_ptr);
+                if let Some(v) = *dyn_slot {
+                    f(v);
+                }
+            }
+            PtrVal::Buffer {
+                dyn_binding,
+                byte_offset,
+                ..
+            } => {
+                f(*byte_offset);
+                if let Some(v) = *dyn_binding {
+                    f(v);
+                }
+            }
+            PtrVal::PushConstant { byte_offset, .. } | PtrVal::Workgroup { byte_offset, .. } => {
+                f(*byte_offset);
+            }
+            PtrVal::UniformConstant { dyn_binding, .. } => {
+                if let Some(v) = *dyn_binding {
+                    f(v);
+                }
+            }
+            PtrVal::RawAddr { addrs, bounds, .. } => {
+                for &v in addrs {
+                    f(v);
+                }
+                if let Some((bases, ends)) = bounds {
+                    for &v in bases {
+                        f(v);
+                    }
+                    for &v in ends {
+                        f(v);
+                    }
+                }
+            }
+            PtrVal::RayQuery {
+                dyn_elem_offset, ..
+            } => {
+                if let Some(v) = *dyn_elem_offset {
+                    f(v);
+                }
+            }
+            PtrVal::FsOutput {
+                dyn_loc, dyn_comp, ..
+            } => {
+                if let Some(v) = *dyn_loc {
+                    f(v);
+                }
+                if let Some(v) = *dyn_comp {
+                    f(v);
+                }
+            }
+            PtrVal::StageBlock { .. } | PtrVal::GsInputArray { .. } => {}
+        }
+    }
+}
+
+/// Determines which `OpControlBarrier` phases require spilling a Cranelift `Variable`.
+#[derive(Copy, Clone, Debug)]
+pub(super) enum SpillPolicy {
+    /// Always live across all barriers (e.g. exec_mask, alive_mask, entry-fn local_vars & phi_vars).
+    Always,
+    /// Only live across barriers whose index is in `start..end` (e.g. Selection/Loop/Switch/Call masks).
+    BarrierRange(usize, usize),
+    /// CFG-tracked variable (SSA & PtrVal vars): live at barrier `bi` iff some def block can reach
+    /// `save_blk[bi]` AND some use block is reachable from `resume_blk[bi]` (and not single-block-only).
+    Tracked,
+}
+
+impl MemElemKind {
+    pub(super) fn bytes(self) -> u32 {
+        match self {
+            Self::U8 | Self::I8 => 1,
+            Self::U16 | Self::I16 | Self::F16 => 2,
+            Self::I32 | Self::F32 => 4,
+            Self::I64 => 8,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum MemElemKind {
+    U8,
+    I8,
+    U16,
+    I16,
+    F16,
+    I32,
+    F32,
+    I64,
+}
+
+impl MemElemKind {
+    #[inline]
+    pub(super) fn byte_size(self) -> i64 {
+        match self {
+            MemElemKind::U8 | MemElemKind::I8 => 1,
+            MemElemKind::U16 | MemElemKind::I16 | MemElemKind::F16 => 2,
+            MemElemKind::I32 | MemElemKind::F32 => 4,
+            MemElemKind::I64 => 8,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub(super) enum ResourceVal {
+    Image {
+        set: u32,
+        binding: u32,
+        dyn_binding: Option<Variable>,
+        image_ty: u32,
+    },
+    Sampler {
+        set: u32,
+        binding: u32,
+        dyn_binding: Option<Variable>,
+    },
+    SampledImage {
+        img_set: u32,
+        img_binding: u32,
+        img_dyn_binding: Option<Variable>,
+        samp_set: u32,
+        samp_binding: u32,
+        samp_dyn_binding: Option<Variable>,
+        image_ty: u32,
+    },
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct LoopCtx {
+    pub(super) header_label: u32,
+    pub(super) merge_label: u32,
+    pub(super) continue_label: u32,
+    pub(super) loop_active_var: Variable,
+    pub(super) loop_cont_var: Variable,
+}
+
+pub(super) struct SwitchCtx {
+    pub(super) merge_label: u32,
+    pub(super) active_var: Variable,
+    pub(super) target_masks: HashMap<u32, Variable>,
+}
+
+pub(super) struct WaveLowerer<'a> {
+    pub(super) spv: &'a SpirvModule,
+    pub(super) func: &'a SpirvFunction,
+    pub(super) stage: CompileStage,
+    pub(super) blocks_by_label: HashMap<u32, &'a SpirvBlock>,
+    pub(super) local_size: [u32; 3],
+    pub(super) derivative_group_quads: bool,
+    pub(super) rounding_mode_rtz_16: bool,
+    pub(super) ptr_ty: types::Type,
+    pub(super) fb: FunctionBuilder<'a>,
+    pub(super) math: MathHelperRefs,
+
+    // Shared wave-prologue values
+    pub(super) ctx_ptr: Value,
+    pub(super) desc_table_ptr: Value,
+    pub(super) push_const_ptr: Value,
+    pub(super) push_const_size: Value,
+    pub(super) strip_byte_off: Value, // i64 = (strip * 4) * 4 = strip << 4 (for SOA [slot][64] arrays!)
+    pub(super) view_index_v: Value,
+
+    // Compute-specific uniform & per-strip state
+    pub(super) wg_id: [Value; 3],
+    pub(super) num_wg: [Value; 3],
+    pub(super) local_sz: [Value; 3],
+    pub(super) local_id_v: [Value; 3],
+    pub(super) global_id_v: [Value; 3],
+    pub(super) local_idx_v: Value,
+    pub(super) subgroup_id_v: Value,
+    pub(super) workgroup_mem_ptr: Value,
+    pub(super) workgroup_mem_size_u64: Value,
+    pub(super) resume_phase: Value,
+    pub(super) spill_ptr: Value,
+    pub(super) spill_stride_u64: Value,
+    pub(super) lds_var_offsets: HashMap<u32, u32>,
+    pub(super) workgroup_mem_bytes: u32,
+
+    // Cooperative OpControlBarrier coroutine state (Compute only)
+    pub(super) has_barrier_coroutine: bool,
+    pub(super) total_barriers_in_func: usize,
+    pub(super) spill_candidates: Vec<(Variable, types::Type, SpillPolicy)>,
+    pub(super) var_def_blks: HashMap<u32, Vec<Block>>,
+    pub(super) var_use_blks: HashMap<u32, Vec<Block>>,
+    pub(super) spill_next_off: u32,
+    pub(super) barriers: Vec<(u32, Block, Block)>, // (phase_id, save_blk, resume_blk)
+    pub(super) yield_phase_var: Variable,
+
+    // Vertex-specific uniform & per-strip state
+    pub(super) vs_instance_v: Value,
+    pub(super) vs_base_vertex_v: Value,
+    pub(super) vs_base_instance_v: Value,
+    pub(super) vs_draw_index_v: Value,
+    pub(super) vs_vertex_idx_v: Value,
+    pub(super) vs_vertex_indices_ptr: Value,
+    pub(super) vs_in_attrs_ptr: Value,
+    pub(super) vs_out_pos_ptr: Value,
+    pub(super) vs_out_attrs_ptr: Value,
+    pub(super) vs_out_point_size_ptr: Value,
+    pub(super) vs_out_clip_dist_ptr: Value,
+    pub(super) vs_out_cull_dist_ptr: Value,
+    pub(super) vs_out_viewport_index_ptr: Value,
+    pub(super) vs_clip_dist_count: usize,
+    pub(super) vs_cull_dist_count: usize,
+
+    // Geometry-specific uniform state
+    pub(super) gs_in_verts_ptr: Value,
+    pub(super) gs_in_vert_count: Value,
+    pub(super) gs_in_prim_id_v: Value,
+    pub(super) gs_invocation_id_v: Value,
+    pub(super) gs_writes_prim_id: bool,
+    pub(super) gs_writes_layer: bool,
+    pub(super) gs_writes_viewport_index: bool,
+
+    // Fragment-specific uniform (loaded ONCE per wave!) & per-quad barycentric state
+    pub(super) fs_variant: FsVariant,
+    pub(super) fs_static: FsStaticInfo,
+    pub(super) fs_tri_ptr: Value,
+    pub(super) fs_z_lut_ptr: Value,
+    pub(super) fs_out_color_ptr: Value,
+    pub(super) fs_out_depth_ptr: Value,
+    pub(super) fs_quad_base: Value,
+    pub(super) fs_tile_px_x: Value,
+    pub(super) fs_tile_px_y: Value,
+    pub(super) fs_initial_live_mask_u64: Value,
+    pub(super) fs_front_facing_v: Value,
+    pub(super) fs_prim_id_v: Value,
+    pub(super) fs_layer_v: Value,
+    pub(super) fs_viewport_index_v: Value,
+    pub(super) fs_is_point_mask_v: Value,
+    pub(super) fs_point_min_x_v: Value,
+    pub(super) fs_point_min_y_v: Value,
+    pub(super) fs_point_inv_size_v: Value,
+    pub(super) fs_sample_id_v: Value,
+    pub(super) fs_sample_pos_x_v: Value,
+    pub(super) fs_sample_pos_y_v: Value,
+    pub(super) fs_sample_mask_in_ptr: Value,
+    pub(super) fs_sample_mask_out_ptr: Value,
+    pub(super) fs_out_stencil_ref_ptr: Value,
+    pub(super) fs_centroid_dx_ptr: Value,
+    pub(super) fs_centroid_dy_ptr: Value,
+    pub(super) fs_px_quad0_v: Value,
+    pub(super) fs_py_quad0_v: Value,
+    pub(super) fs_cx_quad0_v: Value,
+    pub(super) fs_cy_quad0_v: Value,
+    pub(super) fs_z_org_v: Value,
+    pub(super) fs_dz_dx_v: Value,
+    pub(super) fs_dz_dy_v: Value,
+    pub(super) fs_b1_quad0_v: Value,
+    pub(super) fs_b2_quad0_v: Value,
+    pub(super) fs_is_affine: Value,
+    pub(super) fs_skip_depth: Value,
+    pub(super) fs_hoisted_all_linear: bool,
+    pub(super) fs_hoisted_varyings: HashMap<usize, HoistedVarying>,
+    pub(super) fs_preeval_varyings: HashMap<usize, StackSlot>,
+    pub(super) fs_preeval_done: bool,
+    pub(super) fs_strip_varying_cache: HashMap<(usize, bool, bool), Value>,
+    pub(super) fs_strip_centroid_bary: [Option<(Value, Value)>; 2],
+    // Per-quad computed values
+    pub(super) fs_ox_v: Value,
+    pub(super) fs_oy_v: Value,
+    pub(super) fs_px_v: Value,
+    pub(super) fs_py_v: Value,
+    pub(super) fs_b1_v: Value,
+    pub(super) fs_b2_v: Value,
+    pub(super) fs_q_v: Value,
+    pub(super) fs_persp_i_v: Value,
+    pub(super) fs_persp_j_v: Value,
+    pub(super) fs_frag_z_v: Value,
+    pub(super) fs_live_mask_var: Variable,
+    /// Lanes permanently terminated by `OpKill` / `OpTerminateInvocation` (distinct from helper
+    /// lanes and `OpDemoteToHelperInvocation` lanes, which must stay active for derivatives!).
+    pub(super) fs_killed_mask_var: Variable,
+
+    // Per-strip execution masks & control-flow nesting state
+    pub(super) exec_mask_var: Variable,
+    pub(super) alive_mask_var: Variable,
+    #[cfg(feature = "hardened")]
+    pub(super) loop_fuel_var: Variable,
+    pub(super) cf_depth: u32,
+    pub(super) region_depth: u32,
+    pub(super) region_active: HashSet<u32>,
+    pub(super) any_lane_killed_or_returned: bool,
+    pub(super) callee_early_returned: bool,
+    pub(super) early_exit_events: u32,
+    pub(super) main_early_exit_blk: Option<Block>,
+    pub(super) fn_early_exit_stack: Vec<Option<Block>>,
+    pub(super) sincos_cache: HashMap<(Block, Value), (Value, Value)>,
+
+    // Metadata gathered during lowering
+    pub(super) max_varying_scalars: usize,
+    pub(super) uses_discard: bool,
+    pub(super) writes_depth: bool,
+    pub(super) fs_color_output_mask: u8,
+    pub(super) fs_writes_dual_src: bool,
+    pub(super) fs_uncond_color_comp_mask: [u8; 9],
+    pub(super) sample_sites: Vec<SampleSiteDesc>,
+    pub(super) tex_scratch_slot: StackSlot,
+    /// Sampling plans, handed out in turn to the samples of images picked at run time.
+    pub(super) tex_plans: Option<StackSlot>,
+    pub(super) next_tex_plan: usize,
+    pub(super) wave_tex_ready: HashMap<u32, WaveTexSlotInfo>,
+    pub(super) wave_tex_skip_entry: HashSet<usize>,
+    pub(super) wave_tex_entry_label: u32,
+    pub(super) wave_tex_saved_pi_slot: Option<StackSlot>,
+    pub(super) wave_tex_saved_pj_slot: Option<StackSlot>,
+    pub(super) wave_tex_skip_main_bary: bool,
+
+    // SSA / local / pointer / descriptor resource tables & inlined call stack
+    pub(super) ssa_vars: HashMap<u32, Vec<Variable>>,
+    /// Results used only by the SPIR-V block that defines them (`block_local_results`), as plain
+    /// values. A `Variable` costs the SSA builder a table entry per CLIF block, so one per result
+    /// component took gigabytes on a shader with 27k blocks.
+    pub(super) ssa_vals: HashMap<u32, SimdVal>,
+    pub(super) block_local: std::collections::HashSet<u32>,
+    /// The shader writes no memory, so what it reads can't change under it.
+    pub(super) reads_only: bool,
+    /// The search for the shader's inputs, or their values to build in.
+    pub(super) inputs: Option<&'a Inputs<'a>>,
+    /// The load being lowered is of push constants, from this offset; and whether of an address.
+    pub(super) push_load: Option<(u32, bool)>,
+    /// The addresses loaded from the push constants, or halves of them: the offset, and how many
+    /// bytes. A buffer moves from draw to draw, so an address is no input.
+    pub(super) pushed: HashMap<Value, (u32, u32)>,
+    /// The constants that are inputs' values.
+    pub(super) from_input: HashMap<Value, usize>,
+    /// `is_uniform`'s answers.
+    pub(super) uniform: HashMap<Value, bool>,
+    /// Function variables and phis (`Variable`s) a definition of which may differ between lanes.
+    pub(super) mixed_vars: std::collections::HashSet<u32>,
+    /// SPIR-V loops around the code being lowered.
+    pub(super) loop_depth: u32,
+    pub(super) ssa_types: HashMap<u32, u32>,
+    /// SSA IDs whose FP32 lane values are already exact IEEE-754 binary16 values.
+    pub(super) exact_f16_ssa: HashSet<u32>,
+    pub(super) ptrs: HashMap<u32, PtrVal>,
+    pub(super) resources: HashMap<u32, ResourceVal>,
+    pub(super) local_vars: HashMap<u32, Vec<Variable>>,
+    pub(super) local_var_tys: HashMap<u32, u32>,
+    pub(super) ray_query_vars: HashMap<u32, (RayQueryStorage, usize, u32)>,
+    pub(super) ray_query_spill_bytes: u32,
+    pub(super) rq_scratch_slot: Option<StackSlot>,
+    pub(super) strip_var_opt: Option<Variable>,
+    pub(super) phi_vars: HashMap<u32, Vec<Variable>>,
+    pub(super) phi_ptr_bounds: HashMap<u32, ([Variable; 4], [Variable; 4])>,
+    pub(super) call_ret_stack: Vec<Vec<Variable>>,
+    pub(super) call_depth: usize,
+    /// Total SPIR-V basic-block emissions across `emit_region` to prevent exponential diamond-CFG DoS.
+    pub(super) emitted_blocks: u32,
+}
+
+/// Returns `true` if `OpControlBarrier` has execution scope <= `Scope::Workgroup` (2),
+/// requiring a workgroup coroutine yield. Subgroup (3) and Invocation (4) barriers execute
+/// in lockstep within a single SIMD4 strip and only require a memory fence.
+pub(super) fn is_workgroup_control_barrier(spv: &SpirvModule, ops: &[u32]) -> bool {
+    let Some(&exec_scope_id) = ops.first() else {
+        return false;
+    };
+    spv.const_as_u32(exec_scope_id)
+        .map(|s| s <= 2)
+        .unwrap_or(true)
+}
+
+/// Count total workgroup-scoped `OpControlBarrier` instructions statically reachable in `func`
+/// (including inlined `OpFunctionCall` callees up to depth 16).
+pub(super) fn count_barriers_in_func(spv: &SpirvModule, func: &SpirvFunction, depth: usize) -> usize {
+    if depth >= 16 {
+        return 0;
+    }
+    let mut n = 0usize;
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            if inst.op == Op::ControlBarrier && is_workgroup_control_barrier(spv, &inst.operands) {
+                n += 1;
+            } else if inst.op == Op::FunctionCall && inst.operands.len() >= 3 {
+                if let Some(callee) = spv.functions.get(&inst.operands[2]) {
+                    n += count_barriers_in_func(spv, callee, depth + 1);
+                }
+            }
+        }
+    }
+    n
+}
+
+pub(super) struct InlineImg2DHeader {
+    #[cfg(feature = "workload-hist")]
+    pub(super) img_ptr: Value,
+    pub(super) base_ptr: Value,
+    pub(super) stride_u64: Value,
+    pub(super) mw_i32: Value,
+    pub(super) mh_i32: Value,
+    pub(super) format_i32: Value,
+    pub(super) bpp_i32: Value,
+    pub(super) aspect_mask_i32: Value,
+    pub(super) samples_i32: Value,
+    pub(super) sample_stride_u64: Value,
+    pub(super) common_ok_i8: Value,
+}
+
+impl<'a> WaveLowerer<'a> {
+    #[inline]
+    pub(super) fn inst_result_pair(&self, inst: &SpirvInst) -> Result<(u32, u32), CompileError> {
+        inst.result_pair().ok_or_else(|| {
+            CompileError::Unsupported(format!("{:?} missing result type/id", inst.op))
+        })
+    }
+
+    pub(super) fn new(
+        spv: &'a SpirvModule,
+        func: &'a SpirvFunction,
+        stage: CompileStage,
+        fs_variant: FsVariant,
+        fs_static: FsStaticInfo,
+        local_size: [u32; 3],
+        derivative_group_quads: bool,
+        rounding_mode_rtz_16: bool,
+        ptr_ty: types::Type,
+        mut fb: FunctionBuilder<'a>,
+        math: MathHelperRefs,
+    ) -> Self {
+        let blocks_by_label = func.blocks.iter().map(|b| (b.label_id, b)).collect();
+        let total_barriers_in_func = if stage == CompileStage::Compute && spv.has_control_barrier {
+            count_barriers_in_func(spv, func, 0)
+        } else {
+            0
+        };
+        let has_barrier_coroutine = total_barriers_in_func > 0;
+        let exec_mask_var = fb.declare_var(types::I32X4);
+        let alive_mask_var = fb.declare_var(types::I32X4);
+        #[cfg(feature = "hardened")]
+        let loop_fuel_var = fb.declare_var(types::I32);
+        let fs_live_mask_var = fb.declare_var(types::I32X4);
+        let fs_killed_mask_var = fb.declare_var(types::I32X4);
+        let yield_phase_var = fb.declare_var(types::I32);
+
+        let mut spill_candidates = Vec::new();
+        let spill_next_off = 0u32;
+        if has_barrier_coroutine {
+            spill_candidates.push((exec_mask_var, types::I32X4, SpillPolicy::Always));
+            spill_candidates.push((alive_mask_var, types::I32X4, SpillPolicy::Always));
+            #[cfg(feature = "hardened")]
+            spill_candidates.push((loop_fuel_var, types::I32, SpillPolicy::Always));
+        }
+
+        // Lay out all StorageClass::Workgroup (shared / LDS) variables deterministically.
+        // Per VK_KHR_workgroup_memory_explicit_layout: all Block-decorated Workgroup globals
+        // share the same workgroup storage starting at byte offset 0.
+        let mut wg_globals: Vec<(u32, u32)> = spv
+            .global_vars
+            .values()
+            .filter(|gv| gv.storage_class == StorageClass::Workgroup)
+            .map(|gv| (gv.id, gv.pointee_ty))
+            .collect();
+        wg_globals.sort_unstable_by_key(|&(id, _)| id);
+        let mut lds_var_offsets = HashMap::new();
+        let mut block_max = 0u32;
+        for &(gv_id, pointee_ty) in &wg_globals {
+            if matches!(
+                spv.types.get(&pointee_ty),
+                Some(SpirvType::Struct { is_block: true, .. })
+            ) {
+                lds_var_offsets.insert(gv_id, 0);
+                let sz = spv.type_byte_size(pointee_ty).max(4);
+                block_max = block_max.max(sz);
+            }
+        }
+        let mut lds_cur = block_max.saturating_add(15) & !15;
+        for (gv_id, pointee_ty) in wg_globals {
+            if lds_var_offsets.contains_key(&gv_id) {
+                continue;
+            }
+            lds_cur = lds_cur.saturating_add(15) & !15;
+            lds_var_offsets.insert(gv_id, lds_cur);
+            let sz = spv.type_byte_size(pointee_ty).max(4);
+            lds_cur = lds_cur.saturating_add(sz);
+        }
+        let workgroup_mem_bytes = lds_cur.saturating_add(15) & !15;
+
+        // 320-byte, 16-byte aligned scratch slot for 4-lane texture/image/grad/gather + non-uniform ABI.
+        let tex_scratch_slot =
+            fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 320, 4));
+        let dummy = Value::from_u32(0);
+        Self {
+            spv,
+            func,
+            stage,
+            blocks_by_label,
+            local_size,
+            derivative_group_quads,
+            rounding_mode_rtz_16,
+            ptr_ty,
+            fb,
+            math,
+            ctx_ptr: dummy,
+            desc_table_ptr: dummy,
+            push_const_ptr: dummy,
+            push_const_size: dummy,
+            strip_byte_off: dummy,
+            view_index_v: dummy,
+            wg_id: [dummy; 3],
+            num_wg: [dummy; 3],
+            local_sz: [dummy; 3],
+            local_id_v: [dummy; 3],
+            global_id_v: [dummy; 3],
+            local_idx_v: dummy,
+            subgroup_id_v: dummy,
+            workgroup_mem_ptr: dummy,
+            workgroup_mem_size_u64: dummy,
+            resume_phase: dummy,
+            spill_ptr: dummy,
+            spill_stride_u64: dummy,
+            lds_var_offsets,
+            workgroup_mem_bytes,
+            has_barrier_coroutine,
+            total_barriers_in_func,
+            spill_candidates,
+            var_def_blks: HashMap::new(),
+            var_use_blks: HashMap::new(),
+            spill_next_off,
+            barriers: Vec::new(),
+            yield_phase_var,
+            vs_instance_v: dummy,
+            vs_base_vertex_v: dummy,
+            vs_base_instance_v: dummy,
+            vs_draw_index_v: dummy,
+            vs_vertex_idx_v: dummy,
+            vs_vertex_indices_ptr: dummy,
+            vs_in_attrs_ptr: dummy,
+            vs_out_pos_ptr: dummy,
+            vs_out_attrs_ptr: dummy,
+            vs_out_point_size_ptr: dummy,
+            vs_out_clip_dist_ptr: dummy,
+            vs_out_cull_dist_ptr: dummy,
+            vs_out_viewport_index_ptr: dummy,
+            vs_clip_dist_count: 0,
+            vs_cull_dist_count: 0,
+            gs_in_verts_ptr: dummy,
+            gs_in_vert_count: dummy,
+            gs_in_prim_id_v: dummy,
+            gs_invocation_id_v: dummy,
+            gs_writes_prim_id: false,
+            gs_writes_layer: false,
+            gs_writes_viewport_index: false,
+            fs_variant,
+            fs_static,
+            fs_tri_ptr: dummy,
+            fs_z_lut_ptr: dummy,
+            fs_out_color_ptr: dummy,
+            fs_out_depth_ptr: dummy,
+            fs_quad_base: dummy,
+            fs_tile_px_x: dummy,
+            fs_tile_px_y: dummy,
+            fs_initial_live_mask_u64: dummy,
+            fs_front_facing_v: dummy,
+            fs_prim_id_v: dummy,
+            fs_layer_v: dummy,
+            fs_viewport_index_v: dummy,
+            fs_is_point_mask_v: dummy,
+            fs_point_min_x_v: dummy,
+            fs_point_min_y_v: dummy,
+            fs_point_inv_size_v: dummy,
+            fs_sample_id_v: dummy,
+            fs_sample_pos_x_v: dummy,
+            fs_sample_pos_y_v: dummy,
+            fs_sample_mask_in_ptr: dummy,
+            fs_sample_mask_out_ptr: dummy,
+            fs_out_stencil_ref_ptr: dummy,
+            fs_centroid_dx_ptr: dummy,
+            fs_centroid_dy_ptr: dummy,
+            fs_px_quad0_v: dummy,
+            fs_py_quad0_v: dummy,
+            fs_cx_quad0_v: dummy,
+            fs_cy_quad0_v: dummy,
+            fs_z_org_v: dummy,
+            fs_dz_dx_v: dummy,
+            fs_dz_dy_v: dummy,
+            fs_b1_quad0_v: dummy,
+            fs_b2_quad0_v: dummy,
+            fs_is_affine: dummy,
+            fs_skip_depth: dummy,
+            fs_hoisted_all_linear: false,
+            fs_hoisted_varyings: HashMap::new(),
+            fs_preeval_varyings: HashMap::new(),
+            fs_preeval_done: false,
+            fs_strip_varying_cache: HashMap::new(),
+            fs_strip_centroid_bary: [None, None],
+            fs_ox_v: dummy,
+            fs_oy_v: dummy,
+            fs_px_v: dummy,
+            fs_py_v: dummy,
+            fs_b1_v: dummy,
+            fs_b2_v: dummy,
+            fs_q_v: dummy,
+            fs_persp_i_v: dummy,
+            fs_persp_j_v: dummy,
+            fs_frag_z_v: dummy,
+            fs_live_mask_var,
+            fs_killed_mask_var,
+            exec_mask_var,
+            alive_mask_var,
+            #[cfg(feature = "hardened")]
+            loop_fuel_var,
+            cf_depth: 0,
+            region_depth: 0,
+            region_active: HashSet::new(),
+            any_lane_killed_or_returned: false,
+            callee_early_returned: false,
+            early_exit_events: 0,
+            main_early_exit_blk: None,
+            fn_early_exit_stack: Vec::new(),
+            sincos_cache: HashMap::new(),
+            max_varying_scalars: 0,
+            uses_discard: false,
+            writes_depth: false,
+            fs_color_output_mask: 0,
+            fs_writes_dual_src: false,
+            fs_uncond_color_comp_mask: [0; 9],
+            sample_sites: Vec::new(),
+            tex_scratch_slot,
+            tex_plans: None,
+            next_tex_plan: 0,
+            wave_tex_ready: HashMap::new(),
+            wave_tex_skip_entry: HashSet::new(),
+            wave_tex_entry_label: 0,
+            wave_tex_saved_pi_slot: None,
+            wave_tex_saved_pj_slot: None,
+            wave_tex_skip_main_bary: false,
+            ssa_vars: HashMap::new(),
+            ssa_vals: HashMap::new(),
+            block_local: block_local_results(spv),
+            reads_only: false,
+            inputs: None,
+            push_load: None,
+            pushed: HashMap::new(),
+            from_input: HashMap::new(),
+            uniform: HashMap::new(),
+            mixed_vars: std::collections::HashSet::new(),
+            loop_depth: 0,
+            ssa_types: HashMap::new(),
+            exact_f16_ssa: HashSet::new(),
+            ptrs: HashMap::new(),
+            resources: HashMap::new(),
+            local_vars: HashMap::new(),
+            local_var_tys: HashMap::new(),
+            ray_query_vars: HashMap::new(),
+            ray_query_spill_bytes: 0,
+            rq_scratch_slot: None,
+            strip_var_opt: None,
+            phi_vars: HashMap::new(),
+            phi_ptr_bounds: HashMap::new(),
+            call_ret_stack: Vec::new(),
+            call_depth: 0,
+            emitted_blocks: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn is_uncond_local_lane(&self) -> bool {
+        self.cf_depth == 0 && !self.any_lane_killed_or_returned && !self.callee_early_returned
+    }
+
+    #[inline(always)]
+    pub(super) fn fast_fmin_vec(&mut self, x: Value, y: Value) -> Value {
+        let vty = self.fb.func.dfg.value_type(x);
+        if vty == types::F32X4 || vty == types::F64X2 {
+            // Exact CLIF pattern lowered to a single x64 `vminps`/`vminpd` (lower.isle:1556),
+            // and on AArch64 avoids Cranelift's NaN-propagating `fmin` so `min(NaN, y) == y`
+            // matches x86_64 and GLSL `FMin`.
+            let cmp = self.fb.ins().fcmp(FloatCC::LessThan, x, y);
+            let mask = self.fb.ins().bitcast(vty, MemFlagsData::new(), cmp);
+            let mn = self.fb.ins().bitselect(mask, x, y);
+            if self.spv.uses_float_controls && vty == types::F32X4 {
+                let z = self.splat_f32(0.0);
+                let xz = self.fb.ins().fcmp(FloatCC::Equal, x, z);
+                let yz = self.fb.ins().fcmp(FloatCC::Equal, y, z);
+                let bz = self.fb.ins().band(xz, yz);
+                let xb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
+                let yb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), y);
+                let zmin_b = self.fb.ins().bor(xb, yb);
+                let zmin = self
+                    .fb
+                    .ins()
+                    .bitcast(types::F32X4, MemFlagsData::new(), zmin_b);
+                return self.masked_select(bz, zmin, mn);
+            }
+            return mn;
+        }
+        self.fb.ins().fmin(x, y)
+    }
+
+    #[inline(always)]
+    pub(super) fn fast_fmax_vec(&mut self, x: Value, y: Value) -> Value {
+        let vty = self.fb.func.dfg.value_type(x);
+        if vty == types::F32X4 || vty == types::F64X2 {
+            // Exact CLIF pattern lowered to a single x64 `vmaxps`/`vmaxpd` (lower.isle:1561),
+            // and on AArch64 avoids Cranelift's NaN-propagating `fmax` so `max(NaN, y) == y`
+            // matches x86_64 and GLSL `FMax`.
+            let cmp = self.fb.ins().fcmp(FloatCC::LessThan, y, x);
+            let mask = self.fb.ins().bitcast(vty, MemFlagsData::new(), cmp);
+            let mx = self.fb.ins().bitselect(mask, x, y);
+            if self.spv.uses_float_controls && vty == types::F32X4 {
+                let z = self.splat_f32(0.0);
+                let xz = self.fb.ins().fcmp(FloatCC::Equal, x, z);
+                let yz = self.fb.ins().fcmp(FloatCC::Equal, y, z);
+                let bz = self.fb.ins().band(xz, yz);
+                let xb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
+                let yb = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), y);
+                let zmax_b = self.fb.ins().band(xb, yb);
+                let zmax = self
+                    .fb
+                    .ins()
+                    .bitcast(types::F32X4, MemFlagsData::new(), zmax_b);
+                return self.masked_select(bz, zmax, mx);
+            }
+            return mx;
+        }
+        self.fb.ins().fmax(x, y)
+    }
+
+    /// One `f16` to `f32`, exactly, by table: a load where the arithmetic takes some 20 instructions.
+    pub(super) fn emit_f16_to_f32(&mut self, h_i16: Value) -> Value {
+        let table = self.fb.ins().symbol_value(self.ptr_ty, self.math.f16_table);
+        let index = self.fb.ins().uextend(types::I64, h_i16);
+        let off = self.fb.ins().ishl_imm_u(index, 2);
+        let entry = self.fb.ins().iadd(table, off);
+        let flags = MemFlagsData::trusted().with_readonly().with_can_move();
+        self.fb.ins().load(types::F32, flags, entry, 0)
+    }
+
+    /// Whether a value is a constant that, as the second operand of `minps` (`max` false) or `maxps`,
+    /// makes the result right for every first one: no lane a NaN, or a zero with the losing sign.
+    fn settles_min_max(&self, v: Value, max: bool) -> bool {
+        let settles = |c: f32| !c.is_nan() && (c != 0.0 || c.is_sign_positive() == max);
+        let dfg = &self.fb.func.dfg;
+        let ValueDef::Result(inst, 0) = dfg.value_def(dfg.resolve_aliases(v)) else {
+            return false;
+        };
+        match dfg.insts[inst] {
+            InstructionData::UnaryConst { opcode: Opcode::Vconst, constant_handle } => {
+                let lanes = dfg.constants.get(constant_handle).as_slice().chunks_exact(4);
+                lanes.into_iter().all(|b| settles(f32::from_le_bytes(b.try_into().unwrap())))
+            }
+            InstructionData::Unary { opcode: Opcode::Splat, arg } => {
+                let ValueDef::Result(inst, 0) = dfg.value_def(dfg.resolve_aliases(arg)) else {
+                    return false;
+                };
+                matches!(dfg.insts[inst], InstructionData::UnaryIeee32 { imm, .. }
+                    if settles(f32::from_bits(imm.bits())))
+            }
+            _ => false,
+        }
+    }
+
+    /// `NMin` (`max` false) and `NMax`: the operand that is a number, where one is NaN. x86-64's
+    /// `minps` and `maxps` return their second operand for a NaN and for two zeros, so most constants
+    /// there need no more than the one instruction. GLSL.std.450 leaves open which of -0 and +0 comes
+    /// out: the lesser and the greater, as from `fmin` and `fmax`.
+    pub(super) fn emit_number_min_max(&mut self, x: Value, y: Value, max: bool) -> Value {
+        let x_nan = |s: &mut Self| s.fb.ins().fcmp(FloatCC::NotEqual, x, x);
+        let y_nan = |s: &mut Self| s.fb.ins().fcmp(FloatCC::NotEqual, y, y);
+        if self.fb.func.dfg.value_type(x) != types::F32X4 {
+            let either = if max { self.fb.ins().fmax(x, y) } else { self.fb.ins().fmin(x, y) };
+            let (x_nan, y_nan) = (x_nan(self), y_nan(self));
+            let r = self.masked_select(y_nan, x, either);
+            return self.masked_select(x_nan, y, r);
+        }
+        // The form Cranelift lowers to the one instruction (`fast_fmax_vec`).
+        let one = |s: &mut Self, x: Value, y: Value| {
+            let (a, b) = if max { (y, x) } else { (x, y) };
+            let less = s.fb.ins().fcmp(FloatCC::LessThan, a, b);
+            let less = s.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), less);
+            s.fb.ins().bitselect(less, x, y)
+        };
+        if self.settles_min_max(y, max) {
+            return one(self, x, y);
+        }
+        if self.settles_min_max(x, max) {
+            return one(self, y, x);
+        }
+        // Both ways round differ only for two zeros (and NaNs, replaced below): join their signs.
+        let (r, q) = (one(self, x, y), one(self, y, x));
+        let r = if max { self.fb.ins().band(r, q) } else { self.fb.ins().bor(r, q) };
+        let (x_nan, y_nan) = (x_nan(self), y_nan(self));
+        let r = self.masked_select(y_nan, x, r);
+        self.masked_select(x_nan, y, r)
+    }
+
+    /// Exact IEEE-754 branchless 4-lane SIMD `f16` (low 16 bits of `I32X4`) -> `F32X4` conversion.
+    /// Zero FFI calls, zero register spills, bit-exact across all 65,536 `u16` values (including
+    /// subnormals, `-0.0`, `±Inf`, and `NaN` payloads).
+    pub(super) fn emit_f16x4_to_f32x4(&mut self, h_i32x4: Value) -> Value {
+        let sign_m = self.splat_i32(0x8000u32 as i32);
+        let abs_m = self.splat_i32(0x7FFFu32 as i32);
+        let exp_m = self.splat_i32(0x7C00u32 as i32);
+        let zero_i = self.splat_i32(0);
+        let magic_i = self.splat_i32(0x3880_0000u32 as i32); // 2^-14
+        let magic_f = self.splat_f32(f32::from_bits(0x3880_0000));
+        let bias_i = self.splat_i32(0x3800_0000u32 as i32); // (127 - 15) << 23
+        let inf_i = self.splat_i32(0x7F80_0000u32 as i32);
+
+        let sign_raw = self.fb.ins().band(h_i32x4, sign_m);
+        let sign = self.fb.ins().ishl_imm_u(sign_raw, 16);
+        let abs_h = self.fb.ins().band(h_i32x4, abs_m);
+        let shifted = self.fb.ins().ishl_imm_u(abs_h, 13);
+        let exp = self.fb.ins().band(abs_h, exp_m);
+
+        let is_zero_sub = self.fb.ins().icmp(IntCC::Equal, exp, zero_i);
+        let is_inf_nan = self.fb.ins().icmp(IntCC::Equal, exp, exp_m);
+
+        let sub_or = self.fb.ins().bor(shifted, magic_i);
+        let sub_f_raw = self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), sub_or);
+        let sub_f = self.fb.ins().fsub(sub_f_raw, magic_f);
+        let sub_bits = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), sub_f);
+
+        let norm_bits = self.fb.ins().iadd(shifted, bias_i);
+        let inf_nan_bits = self.fb.ins().bor(shifted, inf_i);
+
+        let non_sub = self.fb.ins().bitselect(is_inf_nan, inf_nan_bits, norm_bits);
+        let mag_bits = self.fb.ins().bitselect(is_zero_sub, sub_bits, non_sub);
+        let final_bits = self.fb.ins().bor(mag_bits, sign);
+        self.fb
+            .ins()
+            .bitcast(types::F32X4, MemFlagsData::new(), final_bits)
+    }
+
+    /// Exact IEEE-754 branchless 4-lane SIMD `F32X4` -> `f16` (RTE ties-to-even, in low 16 bits
+    /// of `I32X4`). Zero FFI calls, zero register spills; handles subnormals, ties-to-even
+    /// transitions (`0x387F_F000 -> 0x0400`, `0x477F_F000 -> 0x7C00`), `-0.0`, `±Inf`, and `NaN`.
+    pub(super) fn emit_f32x4_to_f16x4_rte(&mut self, v_f32x4: Value) -> Value {
+        let bits = self
+            .fb
+            .ins()
+            .bitcast(types::I32X4, MemFlagsData::new(), v_f32x4);
+        let sign_shr = self.fb.ins().ushr_imm_u(bits, 16);
+        let sign_m = self.splat_i32(0x8000u32 as i32);
+        let sign = self.fb.ins().band(sign_shr, sign_m);
+        let abs_m = self.splat_i32(0x7FFF_FFFFu32 as i32);
+        let abs_b = self.fb.ins().band(bits, abs_m);
+
+        // Bit 31 of `abs_b` is 0, so signed SIMD compares equal unsigned with zero SSE2 sign-flip!
+        let min_norm = self.splat_i32(0x3880_0000u32 as i32);
+        let max_norm_ovf = self.splat_i32(0x4780_0000u32 as i32);
+        let inf_bits = self.splat_i32(0x7F80_0000u32 as i32);
+        let is_sub = self.fb.ins().icmp(IntCC::SignedLessThan, abs_b, min_norm);
+        let is_ovf = self
+            .fb
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, abs_b, max_norm_ovf);
+        let is_nan = self.fb.ins().icmp(IntCC::SignedGreaterThan, abs_b, inf_bits);
+
+        // Subnormal / underflow: add 0.5f (ULP = 2^-24 = exact f16 subnormal step, hardware RTE!).
+        let abs_f = self
+            .fb
+            .ins()
+            .bitcast(types::F32X4, MemFlagsData::new(), abs_b);
+        let half_f = self.splat_f32(0.5);
+        let half_i = self.splat_i32(0x3F00_0000u32 as i32);
+        let sub_sum = self.fb.ins().fadd(abs_f, half_f);
+        let sub_sum_i = self
+            .fb
+            .ins()
+            .bitcast(types::I32X4, MemFlagsData::new(), sub_sum);
+        let sub_h = self.fb.ins().isub(sub_sum_i, half_i);
+
+        // Normal RTE: round_bias = 0x0FFF + ((abs_b >> 13) & 1).
+        let bias_i = self.splat_i32(0x3800_0000u32 as i32);
+        let r_base = self.splat_i32(0x0FFFu32 as i32);
+        let one_i = self.splat_i32(1);
+        let shr13 = self.fb.ins().ushr_imm_u(abs_b, 13);
+        let lsb = self.fb.ins().band(shr13, one_i);
+        let r_bias = self.fb.ins().iadd(r_base, lsb);
+        let rebiased = self.fb.ins().isub(abs_b, bias_i);
+        let rounded = self.fb.ins().iadd(rebiased, r_bias);
+        let norm_h = self.fb.ins().ushr_imm_u(rounded, 13);
+
+        // Overflow -> Inf (0x7C00), NaN -> quiet NaN with payload (0x7E00 | ((abs_b >> 13) & 0x3FF)).
+        let h_inf = self.splat_i32(0x7C00u32 as i32);
+        let h_qnan = self.splat_i32(0x7E00u32 as i32);
+        let mant_m = self.splat_i32(0x03FFu32 as i32);
+        let nan_payload = self.fb.ins().band(shr13, mant_m);
+        let nan_h = self.fb.ins().bor(h_qnan, nan_payload);
+
+        let ovf_or_norm = self.fb.ins().bitselect(is_ovf, h_inf, norm_h);
+        let non_sub = self.fb.ins().bitselect(is_nan, nan_h, ovf_or_norm);
+        let mag = self.fb.ins().bitselect(is_sub, sub_h, non_sub);
+        self.fb.ins().bor(sign, mag)
+    }
+
+    /// Diagnostic knob (`VROOOM_FAST_F16=1`, default `false`): when enabled, non-RTZ
+    /// `Op::FConvert(f32 -> f16)` keeps values in FP32 without software FP16 rounding
+    /// (FP16 memory stores / `PackHalf2x16` / bitcasts still convert explicitly).
+    #[inline]
+    pub(super) fn fast_f16_enabled() -> bool {
+        crate::jit_arena::fast_f16_enabled()
+    }
+
+    /// Exact IEEE-754 branchless 4-lane SIMD `f32 -> f16 (RTE) -> f32` quantization directly
+    /// in FP32 space (~10 ops vs ~55 ops for pack+unpack). Bit-exact across all `f32` values
+    /// including subnormals, ties-to-even boundaries, overflow to `±Inf`, `-0.0`, and `NaN`.
+    pub(super) fn emit_f32x4_quantize_f16_rte(&mut self, v_f32x4: Value) -> Value {
+        #[cfg(target_arch = "x86_64")]
+        if crate::f16c::enabled() {
+            return crate::f16c::quantize(&mut self.fb, v_f32x4);
+        }
+        // Adding and subtracting 2^13 times the power of two at or below |x| leaves the 11 bits an
+        // f16 holds, rounded by the hardware to even. Below 2^-14 the power stays there: the grid
+        // of the subnormals. A NaN stays one through the sum (`maxps` passes the bound for it).
+        let abs = self.fb.ins().fabs(v_f32x4);
+        let min_normal = self.splat_f32(f32::from_bits(0x3880_0000));
+        let above = self.fb.ins().fcmp(FloatCC::LessThan, min_normal, abs);
+        let above = self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), above);
+        let bound = self.fb.ins().bitselect(above, abs, min_normal);
+        let exp_m = self.splat_f32(f32::INFINITY);
+        let power = self.fb.ins().band(bound, exp_m);
+        let scale = self.splat_f32(8192.0);
+        let grid = self.fb.ins().fmul(power, scale);
+        let sum = self.fb.ins().fadd(abs, grid);
+        let rounded = self.fb.ins().fsub(sum, grid);
+        // From halfway past the largest f16 on: infinity.
+        let limit = self.splat_f32(65520.0);
+        let over = self.fb.ins().fcmp(FloatCC::GreaterThanOrEqual, abs, limit);
+        let mag = self.masked_select(over, exp_m, rounded);
+        let sign_m = self.splat_f32(-0.0);
+        let sign = self.fb.ins().band(v_f32x4, sign_m);
+        self.fb.ins().bor(mag, sign)
+    }
+
+    /// SPIR-V `OpQuantizeToF16`: quantize FP32 lanes to FP16 precision and range,
+    /// flushing values below the smallest normal FP16 (`2^-14`) to signed zero,
+    /// overflowing magnitudes beyond FP16 max to signed `±Inf`, and preserving `NaN`.
+    pub(super) fn emit_f32x4_op_quantize_to_f16(&mut self, v_f32x4: Value) -> Value {
+        let bits = self
+            .fb
+            .ins()
+            .bitcast(types::I32X4, MemFlagsData::new(), v_f32x4);
+        let sign_m = self.splat_i32(0x8000_0000u32 as i32);
+        let abs_m = self.splat_i32(0x7FFF_FFFFu32 as i32);
+        let sign = self.fb.ins().band(bits, sign_m);
+        let abs_b = self.fb.ins().band(bits, abs_m);
+
+        let min_norm = self.splat_i32(0x3880_0000u32 as i32); // 2^-14
+        let max_ovf = self.splat_i32(0x4780_0000u32 as i32); // 65536.0 -> Inf
+        let inf_bits = self.splat_i32(0x7F80_0000u32 as i32);
+        let zero_i = self.splat_i32(0);
+        let is_sub = self.fb.ins().icmp(IntCC::SignedLessThan, abs_b, min_norm);
+        let is_nan = self.fb.ins().icmp(IntCC::SignedGreaterThan, abs_b, inf_bits);
+
+        let r_base = self.splat_i32(0x0FFFu32 as i32);
+        let one_i = self.splat_i32(1);
+        let mant_clr = self.splat_i32(!0x1FFFu32 as i32);
+        let shr13 = self.fb.ins().ushr_imm_u(abs_b, 13);
+        let lsb = self.fb.ins().band(shr13, one_i);
+        let r_bias = self.fb.ins().iadd(r_base, lsb);
+        let sum = self.fb.ins().iadd(abs_b, r_bias);
+        let norm_b = self.fb.ins().band(sum, mant_clr);
+        let is_ovf = self
+            .fb
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, norm_b, max_ovf);
+
+        let qnan_bit = self.splat_i32(0x0040_0000u32 as i32);
+        let qnan_b = self.fb.ins().bor(abs_b, qnan_bit);
+
+        let ovf_or_norm = self.fb.ins().bitselect(is_ovf, inf_bits, norm_b);
+        let non_sub = self.fb.ins().bitselect(is_nan, qnan_b, ovf_or_norm);
+        let mag = self.fb.ins().bitselect(is_sub, zero_i, non_sub);
+        let final_bits = self.fb.ins().bor(sign, mag);
+        self.fb
+            .ins()
+            .bitcast(types::F32X4, MemFlagsData::new(), final_bits)
+    }
+
+    pub(super) fn maybe_round_f16(&mut self, val: SimdVal, ty_id: u32) -> SimdVal {
+        if !self.spv.uses_float_controls || self.float_scalar_width(ty_id) != Some(16) {
+            return val;
+        }
+        if !self.rounding_mode_rtz_16 {
+            return self.map_unary(&val, |s, v| s.emit_f32x4_quantize_f16_rte(v));
+        }
+        let f2h = self.math.f32_to_f16_rtz;
+        self.map_unary(&val, |s, v| {
+            let mut res = s.zero_vec(types::F32X4);
+            for lane in 0..4u8 {
+                let fx = s.fb.ins().extractlane(v, lane);
+                let c1 = s.fb.ins().call(f2h, &[fx]);
+                let h = s.fb.inst_results(c1)[0];
+                let c2 = s.fb.ins().call(s.math.f16_to_f32, &[h]);
+                let r = s.fb.inst_results(c2)[0];
+                res = s.fb.ins().insertlane(res, r, lane);
+            }
+            res
+        })
+    }
+
+    pub(super) fn is_i64_scalar(&self, ty_id: u32) -> bool {
+        match self.spv.types.get(&ty_id) {
+            Some(SpirvType::Int { width: 64, .. }) => true,
+            Some(SpirvType::AccelerationStructureKHR) => true,
+            Some(SpirvType::Pointer { storage_class, .. }) => is_first_class_ptr_sc(*storage_class),
+            _ => false,
+        }
+    }
+
+    pub(super) fn clif_scalar_vec_ty(&self, ty_id: u32) -> types::Type {
+        match self.spv.types.get(&ty_id) {
+            Some(SpirvType::Float { .. }) => types::F32X4,
+            Some(SpirvType::Int { width: 64, .. }) | Some(SpirvType::AccelerationStructureKHR) => {
+                types::I64
+            }
+            Some(SpirvType::Pointer { storage_class, .. })
+                if is_first_class_ptr_sc(*storage_class) =>
+            {
+                types::I64
+            }
+            _ => types::I32X4,
+        }
+    }
+
+    pub(super) fn ray_query_elem_count(&self, ty_id: u32) -> Option<usize> {
+        match self.spv.types.get(&ty_id) {
+            Some(SpirvType::RayQueryKHR) => Some(1),
+            Some(SpirvType::Array {
+                elem_ty,
+                len_const_id,
+                ..
+            }) => {
+                let inner = self.ray_query_elem_count(*elem_ty)?;
+                let len = self.const_u32(*len_const_id).unwrap_or(1).max(1) as usize;
+                Some(inner.saturating_mul(len))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn alloc_ray_query_storage(&mut self, count: usize) -> Result<RayQueryStorage, CompileError> {
+        const MAX_RQ_STORAGE_BYTES: usize = 64 * 1024 * 1024;
+        let total = count
+            .max(1)
+            .checked_mul(crate::rt::RAY_QUERY_QUAD_BYTES)
+            .filter(|&b| b <= MAX_RQ_STORAGE_BYTES)
+            .ok_or_else(|| {
+                CompileError::OutOfMemory(format!(
+                    "rayQueryEXT array storage ({count} elements) exceeds limit"
+                ))
+            })?;
+        let bytes = total as u32;
+        if self.has_barrier_coroutine {
+            let aligned = self
+                .ray_query_spill_bytes
+                .checked_add(15)
+                .map(|v| v & !15)
+                .ok_or_else(|| CompileError::OutOfMemory("rayQueryEXT spill overflow".into()))?;
+            let end = aligned
+                .checked_add(bytes)
+                .filter(|&b| (b as usize) <= MAX_RQ_STORAGE_BYTES)
+                .ok_or_else(|| CompileError::OutOfMemory("rayQueryEXT spill overflow".into()))?;
+            self.ray_query_spill_bytes = end;
+            Ok(RayQueryStorage::Spill(aligned))
+        } else {
+            let slot = self.fb.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                bytes,
+                4,
+            ));
+            Ok(RayQueryStorage::Stack(slot))
+        }
+    }
+
+    pub(super) fn rq_scratch_addr(&mut self, offset: i32) -> Value {
+        let slot = match self.rq_scratch_slot {
+            Some(s) => s,
+            None => {
+                let s = self.fb.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    256,
+                    4,
+                ));
+                self.rq_scratch_slot = Some(s);
+                s
+            }
+        };
+        self.fb.ins().stack_addr(self.ptr_ty, slot, offset)
+    }
+
+    pub(super) fn emit_rq_base_ptr(&mut self, storage: RayQueryStorage) -> Value {
+        match storage {
+            RayQueryStorage::Stack(slot) => self.fb.ins().stack_addr(self.ptr_ty, slot, 0),
+            RayQueryStorage::Spill(off) => {
+                let strip = self
+                    .strip_var_opt
+                    .map(|sv| self.fb.use_var(sv))
+                    .unwrap_or_else(|| self.fb.ins().iconst(types::I32, 0));
+                let strip_u64 = self.fb.ins().uextend(types::I64, strip);
+                let strip_off = self.fb.ins().imul(strip_u64, self.spill_stride_u64);
+                let frame_ptr = self.fb.ins().iadd(self.spill_ptr, strip_off);
+                if off == 0 {
+                    frame_ptr
+                } else {
+                    self.fb.ins().iadd_imm_u(frame_ptr, off as i64)
+                }
+            }
+        }
+    }
+
+    pub(super) fn emit_active_exec_mask_u32(&mut self) -> Value {
+        let active_v = self.fb.use_var(self.exec_mask_var);
+        let mut mask_i32 = self.fb.ins().iconst(types::I32, 0);
+        let zero32 = self.fb.ins().iconst(types::I32, 0);
+        for lane in 0..4u8 {
+            let lv = self.fb.ins().extractlane(active_v, lane);
+            let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, lv, 0);
+            let bit = self.fb.ins().iconst(types::I32, 1i64 << lane);
+            let add = self.fb.ins().select(on, bit, zero32);
+            mask_i32 = self.fb.ins().bor(mask_i32, add);
+        }
+        mask_i32
+    }
+
+    pub(super) fn resolve_ray_query_ptr(
+        &mut self,
+        rq_ptr_id: u32,
+    ) -> Result<(RayQueryStorage, usize, Option<Variable>, usize), CompileError> {
+        match self.resolve_ptr(rq_ptr_id)? {
+            PtrVal::RayQuery {
+                storage,
+                elem_offset,
+                dyn_elem_offset,
+                total_elems,
+                ..
+            } => Ok((storage, elem_offset, dyn_elem_offset, total_elems)),
+            _ => Err(CompileError::Unsupported(
+                "RayQuery op requires pointer to OpTypeRayQueryKHR".into(),
+            )),
+        }
+    }
+
+    pub(super) fn emit_rq_elem_ptr_const(
+        &mut self,
+        base_ptr: Value,
+        elem_offset: usize,
+        total_elems: usize,
+    ) -> Value {
+        let clamped = elem_offset.min(total_elems.saturating_sub(1));
+        let byte_off = (clamped * crate::rt::RAY_QUERY_QUAD_BYTES) as i64;
+        if byte_off == 0 {
+            base_ptr
+        } else {
+            self.fb.ins().iadd_imm_u(base_ptr, byte_off)
+        }
+    }
+
+    pub(super) fn emit_rq_elem_ptr_lane(
+        &mut self,
+        base_ptr: Value,
+        elem_offset: usize,
+        dyn_v: Value,
+        lane: u8,
+        total_elems: usize,
+    ) -> Value {
+        let dv = self.fb.ins().extractlane(dyn_v, lane);
+        let raw = if elem_offset == 0 {
+            dv
+        } else {
+            self.fb.ins().iadd_imm_u(dv, elem_offset as i64)
+        };
+        let zero = self.fb.ins().iconst(types::I32, 0);
+        let max_i = self
+            .fb
+            .ins()
+            .iconst(types::I32, total_elems.saturating_sub(1) as i64);
+        let c0 = self.fb.ins().smax(raw, zero);
+        let c1 = self.fb.ins().smin(c0, max_i);
+        let idx64 = self.fb.ins().uextend(types::I64, c1);
+        let off64 = self
+            .fb
+            .ins()
+            .imul_imm_u(idx64, crate::rt::RAY_QUERY_QUAD_BYTES as i64);
+        self.fb.ins().iadd(base_ptr, off64)
+    }
+
+    pub(super) fn emit_ray_query_init(&mut self, ops: &[u32]) -> Result<(), CompileError> {
+        let (storage, elem_offset, dyn_elem_offset, total_elems) =
+            self.resolve_ray_query_ptr(ops[0])?;
+        let accel_comps = self.eval_val(ops[1])?.as_components();
+        let ray_flags = self.eval_val(ops[2])?.as_scalar()?;
+        let cull_mask = self.eval_val(ops[3])?.as_scalar()?;
+        let origin = self.eval_val(ops[4])?.as_components();
+        let t_min = self.eval_val(ops[5])?.as_scalar()?;
+        let dir = self.eval_val(ops[6])?.as_components();
+        let t_max = self.eval_val(ops[7])?.as_scalar()?;
+        if origin.len() < 3 || dir.len() < 3 {
+            return Err(CompileError::Unsupported(
+                "OpRayQueryInitializeKHR expects vec3 origin and direction".into(),
+            ));
+        }
+
+        let args_ptr = self.rq_scratch_addr(0);
+        let flags = MemFlagsData::trusted();
+        let zero64 = self.fb.ins().iconst(types::I64, 0);
+        for lane in 0..4usize {
+            let tlas_l = if lane < accel_comps.len() {
+                accel_comps[lane]
+            } else if !accel_comps.is_empty() {
+                accel_comps[0]
+            } else {
+                zero64
+            };
+            self.fb
+                .ins()
+                .store(flags, tlas_l, args_ptr, (lane * 8) as i32);
+        }
+        self.fb.ins().store(flags, ray_flags, args_ptr, 32);
+        self.fb.ins().store(flags, cull_mask, args_ptr, 48);
+        self.fb.ins().store(flags, origin[0], args_ptr, 64);
+        self.fb.ins().store(flags, origin[1], args_ptr, 80);
+        self.fb.ins().store(flags, origin[2], args_ptr, 96);
+        self.fb.ins().store(flags, t_min, args_ptr, 112);
+        self.fb.ins().store(flags, dir[0], args_ptr, 128);
+        self.fb.ins().store(flags, dir[1], args_ptr, 144);
+        self.fb.ins().store(flags, dir[2], args_ptr, 160);
+        self.fb.ins().store(flags, t_max, args_ptr, 176);
+
+        let exec_mask = self.emit_active_exec_mask_u32();
+        let base_ptr = self.emit_rq_base_ptr(storage);
+        if let Some(dv) = dyn_elem_offset {
+            let dyn_v = self.fb.use_var(dv);
+            for lane in 0..4u8 {
+                let rq_ptr =
+                    self.emit_rq_elem_ptr_lane(base_ptr, elem_offset, dyn_v, lane, total_elems);
+                let lbit = self.fb.ins().iconst(types::I32, 1i64 << lane);
+                let lmask = self.fb.ins().band(exec_mask, lbit);
+                self.fb
+                    .ins()
+                    .call(self.math.rq_init, &[rq_ptr, args_ptr, lmask]);
+            }
+        } else {
+            let rq_ptr = self.emit_rq_elem_ptr_const(base_ptr, elem_offset, total_elems);
+            self.fb
+                .ins()
+                .call(self.math.rq_init, &[rq_ptr, args_ptr, exec_mask]);
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_ray_query_proceed(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
+        let (rt, rid) = self.inst_result_pair(inst)?;
+        let (storage, elem_offset, dyn_elem_offset, total_elems) =
+            self.resolve_ray_query_ptr(inst.operands[2])?;
+        let exec_mask = self.emit_active_exec_mask_u32();
+        let base_ptr = self.emit_rq_base_ptr(storage);
+        let out_mask = if let Some(dv) = dyn_elem_offset {
+            let dyn_v = self.fb.use_var(dv);
+            let mut acc = self.fb.ins().iconst(types::I32, 0);
+            for lane in 0..4u8 {
+                let rq_ptr =
+                    self.emit_rq_elem_ptr_lane(base_ptr, elem_offset, dyn_v, lane, total_elems);
+                let lbit = self.fb.ins().iconst(types::I32, 1i64 << lane);
+                let lmask = self.fb.ins().band(exec_mask, lbit);
+                let call = self.fb.ins().call(self.math.rq_proceed, &[rq_ptr, lmask]);
+                let r = self.fb.inst_results(call)[0];
+                acc = self.fb.ins().bor(acc, r);
+            }
+            acc
+        } else {
+            let rq_ptr = self.emit_rq_elem_ptr_const(base_ptr, elem_offset, total_elems);
+            let call = self
+                .fb
+                .ins()
+                .call(self.math.rq_proceed, &[rq_ptr, exec_mask]);
+            self.fb.inst_results(call)[0]
+        };
+        let splat = self.fb.ins().splat(types::I32X4, out_mask);
+        let bits = self.const_i32x4([1, 2, 4, 8]);
+        let masked = self.fb.ins().band(splat, bits);
+        let zero = self.splat_i32(0);
+        let bool_v = self.fb.ins().icmp(IntCC::NotEqual, masked, zero);
+        self.define_ssa(rid, rt, SimdVal::Scalar(bool_v));
+        Ok(())
+    }
+
+    pub(super) fn emit_ray_query_simple(
+        &mut self,
+        rq_ptr_id: u32,
+        func: cranelift_codegen::ir::FuncRef,
+    ) -> Result<(), CompileError> {
+        let (storage, elem_offset, dyn_elem_offset, total_elems) =
+            self.resolve_ray_query_ptr(rq_ptr_id)?;
+        let exec_mask = self.emit_active_exec_mask_u32();
+        let base_ptr = self.emit_rq_base_ptr(storage);
+        if let Some(dv) = dyn_elem_offset {
+            let dyn_v = self.fb.use_var(dv);
+            for lane in 0..4u8 {
+                let rq_ptr =
+                    self.emit_rq_elem_ptr_lane(base_ptr, elem_offset, dyn_v, lane, total_elems);
+                let lbit = self.fb.ins().iconst(types::I32, 1i64 << lane);
+                let lmask = self.fb.ins().band(exec_mask, lbit);
+                self.fb.ins().call(func, &[rq_ptr, lmask]);
+            }
+        } else {
+            let rq_ptr = self.emit_rq_elem_ptr_const(base_ptr, elem_offset, total_elems);
+            self.fb.ins().call(func, &[rq_ptr, exec_mask]);
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_ray_query_generate(&mut self, ops: &[u32]) -> Result<(), CompileError> {
+        let (storage, elem_offset, dyn_elem_offset, total_elems) =
+            self.resolve_ray_query_ptr(ops[0])?;
+        let hit_t = self.eval_val(ops[1])?.as_scalar()?;
+        let hit_t_ptr = self.rq_scratch_addr(0);
+        let flags = MemFlagsData::trusted();
+        self.fb.ins().store(flags, hit_t, hit_t_ptr, 0);
+        let exec_mask = self.emit_active_exec_mask_u32();
+        let base_ptr = self.emit_rq_base_ptr(storage);
+        if let Some(dv) = dyn_elem_offset {
+            let dyn_v = self.fb.use_var(dv);
+            for lane in 0..4u8 {
+                let rq_ptr =
+                    self.emit_rq_elem_ptr_lane(base_ptr, elem_offset, dyn_v, lane, total_elems);
+                let lbit = self.fb.ins().iconst(types::I32, 1i64 << lane);
+                let lmask = self.fb.ins().band(exec_mask, lbit);
+                self.fb
+                    .ins()
+                    .call(self.math.rq_generate, &[rq_ptr, hit_t_ptr, lmask]);
+            }
+        } else {
+            let rq_ptr = self.emit_rq_elem_ptr_const(base_ptr, elem_offset, total_elems);
+            self.fb
+                .ins()
+                .call(self.math.rq_generate, &[rq_ptr, hit_t_ptr, exec_mask]);
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_ray_query_get(
+        &mut self,
+        inst: &SpirvInst,
+        prop: u32,
+        has_intersection_op: bool,
+    ) -> Result<(), CompileError> {
+        let (rt, rid) = self.inst_result_pair(inst)?;
+        let (storage, elem_offset, dyn_elem_offset, total_elems) =
+            self.resolve_ray_query_ptr(inst.operands[2])?;
+        let comm_v = if has_intersection_op {
+            self.eval_val(inst.operands[3])?.as_scalar()?
+        } else {
+            self.splat_i32(0)
+        };
+        let comm_ptr = self.rq_scratch_addr(0);
+        let out_ptr = self.rq_scratch_addr(16);
+        let flags = MemFlagsData::trusted();
+        self.fb.ins().store(flags, comm_v, comm_ptr, 0);
+        let prop_v = self.fb.ins().iconst(types::I32, prop as i64);
+        let comp_tys = self.type_component_types(rt);
+        let exec_mask = self.emit_active_exec_mask_u32();
+        let base_ptr = self.emit_rq_base_ptr(storage);
+
+        // `rq_scratch_slot` holds 16 B (`comm_ptr`) + 240 B (`out_ptr`, 15 × 16-byte SIMD slots).
+        if comp_tys.len() > 15 {
+            return Err(CompileError::Unsupported(format!(
+                "OpRayQueryGet* return type has {} components (> 15 scratch limit)",
+                comp_tys.len()
+            )));
+        }
+        let vals = if let Some(dv) = dyn_elem_offset {
+            let dyn_v = self.fb.use_var(dv);
+            let mut acc: Vec<Value> = comp_tys.iter().map(|&vty| self.zero_vec(vty)).collect();
+            for lane in 0..4u8 {
+                let rq_ptr =
+                    self.emit_rq_elem_ptr_lane(base_ptr, elem_offset, dyn_v, lane, total_elems);
+                let lbit = self.fb.ins().iconst(types::I32, 1i64 << lane);
+                let lmask = self.fb.ins().band(exec_mask, lbit);
+                self.fb
+                    .ins()
+                    .call(self.math.rq_get, &[rq_ptr, prop_v, comm_ptr, out_ptr, lmask]);
+                for (i, &vty) in comp_tys.iter().enumerate() {
+                    let scalar_ty = if vty == types::F32X4 {
+                        types::F32
+                    } else {
+                        types::I32
+                    };
+                    let sv = self.fb.ins().load(
+                        scalar_ty,
+                        flags,
+                        out_ptr,
+                        (i * 16 + (lane as usize) * 4) as i32,
+                    );
+                    acc[i] = self.fb.ins().insertlane(acc[i], sv, lane);
+                }
+            }
+            acc
+        } else {
+            let rq_ptr = self.emit_rq_elem_ptr_const(base_ptr, elem_offset, total_elems);
+            self.fb
+                .ins()
+                .call(self.math.rq_get, &[rq_ptr, prop_v, comm_ptr, out_ptr, exec_mask]);
+            let mut out = Vec::with_capacity(comp_tys.len());
+            for (i, &vty) in comp_tys.iter().enumerate() {
+                let v = self.fb.ins().load(vty, flags, out_ptr, (i * 16) as i32);
+                out.push(v);
+            }
+            out
+        };
+
+        let res = if vals.len() == 1 {
+            SimdVal::Scalar(vals[0])
+        } else {
+            SimdVal::Vector(vals)
+        };
+        self.define_ssa(rid, rt, res);
+        Ok(())
+    }
+
+    pub(super) fn type_component_types(&self, ty_id: u32) -> Vec<types::Type> {
+        match self.spv.types.get(&ty_id) {
+            Some(SpirvType::Vector { elem_ty, count }) => {
+                if self.is_i64_scalar(*elem_ty) {
+                    vec![types::I64; (*count as usize) * 4]
+                } else {
+                    vec![self.clif_scalar_vec_ty(*elem_ty); *count as usize]
+                }
+            }
+            Some(SpirvType::Matrix { col_ty, col_count }) => {
+                let col_tys = self.type_component_types(*col_ty);
+                let mut out = Vec::with_capacity(col_tys.len() * (*col_count as usize));
+                for _ in 0..*col_count {
+                    out.extend_from_slice(&col_tys);
+                }
+                out
+            }
+            Some(SpirvType::Array {
+                elem_ty,
+                len_const_id,
+                ..
+            }) => {
+                let len = self.const_u32(*len_const_id).unwrap_or(1) as usize;
+                let elem_tys = self.type_component_types(*elem_ty);
+                let mut out = Vec::with_capacity(elem_tys.len() * len);
+                for _ in 0..len {
+                    out.extend_from_slice(&elem_tys);
+                }
+                out
+            }
+            Some(SpirvType::Struct { member_tys, .. }) => {
+                let mut out = Vec::new();
+                for &m in member_tys {
+                    out.extend(self.type_component_types(m));
+                }
+                out
+            }
+            Some(SpirvType::Void) | None => Vec::new(),
+            _ => {
+                if self.is_i64_scalar(ty_id) {
+                    vec![types::I64; 4]
+                } else {
+                    vec![self.clif_scalar_vec_ty(ty_id)]
+                }
+            }
+        }
+    }
+
+    pub(super) fn zero_vec(&mut self, vty: types::Type) -> Value {
+        if vty == types::F32X4 {
+            let z = self.fb.ins().f32const(0.0);
+            self.fb.ins().splat(types::F32X4, z)
+        } else if vty == types::I64 {
+            self.fb.ins().iconst(types::I64, 0)
+        } else if vty == types::F64 {
+            self.fb.ins().f64const(0.0)
+        } else if vty == types::I32 {
+            self.fb.ins().iconst(types::I32, 0)
+        } else if vty == types::F32 {
+            self.fb.ins().f32const(0.0)
+        } else {
+            let z = self.fb.ins().iconst(types::I32, 0);
+            self.fb.ins().splat(types::I32X4, z)
+        }
+    }
+
+    pub(super) fn splat_i32(&mut self, v: i32) -> Value {
+        let s = self.fb.ins().iconst(types::I32, v as i64);
+        self.fb.ins().splat(types::I32X4, s)
+    }
+
+    pub(super) fn splat_f32(&mut self, v: f32) -> Value {
+        let s = self.fb.ins().f32const(v);
+        self.fb.ins().splat(types::F32X4, s)
+    }
+
+    pub(super) fn splat_i64_lanes(&mut self, v: i64) -> [Value; 4] {
+        let c = self.fb.ins().iconst(types::I64, v);
+        [c, c, c, c]
+    }
+
+    pub(super) fn declare_tracked_var(&mut self, vty: types::Type) -> Variable {
+        let var = self.fb.declare_var(vty);
+        if self.has_barrier_coroutine {
+            self.spill_candidates.push((var, vty, SpillPolicy::Always));
+        }
+        var
+    }
+
+    pub(super) fn declare_tracked_var_opt(&mut self, vty: types::Type) -> Variable {
+        let var = self.fb.declare_var(vty);
+        if self.has_barrier_coroutine {
+            self.spill_candidates.push((var, vty, SpillPolicy::Tracked));
+        }
+        var
+    }
+
+    pub(super) fn new_tracked_var(&mut self, vty: types::Type, init: Value) -> Variable {
+        let var = self.declare_tracked_var(vty);
+        self.fb.def_var(var, init);
+        var
+    }
+
+    pub(super) fn new_opt_tracked_var(&mut self, vty: types::Type, init: Value) -> Variable {
+        let var = self.declare_tracked_var_opt(vty);
+        self.fb.def_var(var, init);
+        self.record_var_def(var);
+        var
+    }
+
+    pub(super) fn new_scoped_tracked_var(
+        &mut self,
+        vty: types::Type,
+        init: Value,
+        bar_start: usize,
+    ) -> (Variable, Option<usize>) {
+        let var = self.fb.declare_var(vty);
+        self.fb.def_var(var, init);
+        let idx = if self.has_barrier_coroutine {
+            let i = self.spill_candidates.len();
+            self.spill_candidates
+                .push((var, vty, SpillPolicy::BarrierRange(bar_start, bar_start)));
+            Some(i)
+        } else {
+            None
+        };
+        (var, idx)
+    }
+
+    pub(super) fn close_scoped_vars(&mut self, idxs: &[Option<usize>], bar_start: usize) {
+        if !self.has_barrier_coroutine {
+            return;
+        }
+        let bar_end = self.barriers.len();
+        for &opt_i in idxs {
+            if let Some(i) = opt_i {
+                if let Some(entry) = self.spill_candidates.get_mut(i) {
+                    entry.2 = SpillPolicy::BarrierRange(bar_start, bar_end);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_var_def(&mut self, var: Variable) {
+        if !self.has_barrier_coroutine {
+            return;
+        }
+        if let Some(blk) = self.fb.current_block() {
+            let list = self.var_def_blks.entry(var.as_u32()).or_default();
+            if list.last() != Some(&blk) {
+                list.push(blk);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_var_use(&mut self, var: Variable) {
+        if !self.has_barrier_coroutine {
+            return;
+        }
+        if let Some(blk) = self.fb.current_block() {
+            let list = self.var_use_blks.entry(var.as_u32()).or_default();
+            if list.last() != Some(&blk) {
+                list.push(blk);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_ptr_use(&mut self, ptr: &PtrVal) {
+        if !self.has_barrier_coroutine {
+            return;
+        }
+        if let Some(blk) = self.fb.current_block() {
+            ptr.for_each_tracked_var(|var| {
+                let list = self.var_use_blks.entry(var.as_u32()).or_default();
+                if list.last() != Some(&blk) {
+                    list.push(blk);
+                }
+            });
+        }
+    }
+
+    #[inline]
+    pub(super) fn maybe_seal(&mut self, blk: Block) {
+        if !self.has_barrier_coroutine {
+            self.fb.seal_block(blk);
+        }
+    }
+
+    pub(super) fn define_ssa(&mut self, id: u32, ty_id: u32, val: SimdVal) {
+        // A barrier coroutine can leave and re-enter in the middle of a block, so there every result
+        // stays a tracked variable.
+        if !self.has_barrier_coroutine && self.block_local.contains(&id) {
+            self.ssa_vals.insert(id, val);
+            self.ssa_types.insert(id, ty_id);
+            return;
+        }
+        let comps = val.as_components();
+        let vars = if let Some(existing) = self.ssa_vars.get(&id).cloned() {
+            existing
+        } else {
+            let mut declared = Vec::with_capacity(comps.len());
+            for &v in &comps {
+                let vty = self.fb.func.dfg.value_type(v);
+                declared.push(self.declare_tracked_var_opt(vty));
+            }
+            self.ssa_vars.insert(id, declared.clone());
+            declared
+        };
+        for (&var, &v) in vars.iter().zip(comps.iter()) {
+            self.fb.def_var(var, v);
+            self.record_var_def(var);
+        }
+        self.ssa_types.insert(id, ty_id);
+    }
+
+    pub(super) fn eval_val(&mut self, id: u32) -> Result<SimdVal, CompileError> {
+        if let Some(vars) = self.phi_vars.get(&id).cloned() {
+            if vars.len() == 1 {
+                return Ok(SimdVal::Scalar(self.use_noted(vars[0])));
+            }
+            return Ok(SimdVal::Vector(
+                vars.into_iter().map(|v| self.use_noted(v)).collect(),
+            ));
+        }
+        if let Some(val) = self.ssa_vals.get(&id) {
+            return Ok(val.clone());
+        }
+        if let Some(vars) = self.ssa_vars.get(&id).cloned() {
+            if self.has_barrier_coroutine {
+                for &v in &vars {
+                    self.record_var_use(v);
+                }
+            }
+            if vars.len() == 1 {
+                return Ok(SimdVal::Scalar(self.fb.use_var(vars[0])));
+            }
+            return Ok(SimdVal::Vector(
+                vars.into_iter().map(|v| self.fb.use_var(v)).collect(),
+            ));
+        }
+        if let Some(c) = self.spv.consts.get(&id).cloned() {
+            return self.eval_const(&c);
+        }
+        if self.ptrs.contains_key(&id) || self.spv.global_vars.contains_key(&id) {
+            if let Ok(ptr) = self.resolve_ptr(id) {
+                if let Ok(addrs) = self.emit_ptr_to_raw_addrs(&ptr) {
+                    return Ok(SimdVal::Vector(addrs.to_vec()));
+                }
+            }
+        }
+        Err(CompileError::Unsupported(format!(
+            "unresolved SPIR-V value id %{id}"
+        )))
+    }
+
+    pub(super) fn value_type_id(&self, id: u32) -> Option<u32> {
+        if let Some(&ty) = self.ssa_types.get(&id) {
+            return Some(ty);
+        }
+        if let Some(c) = self.spv.consts.get(&id) {
+            return c.ty_id(None);
+        }
+        if let Some(gv) = self.spv.global_vars.get(&id) {
+            return Some(gv.ptr_ty);
+        }
+        None
+    }
+
+    /// Resolve the SPIR-V `StorageClass` of any pointer ID (SSA, constant, global, or Function local).
+    pub(super) fn ptr_storage_class(&self, id: u32) -> Option<StorageClass> {
+        if let Some(ty_id) = self.value_type_id(id) {
+            if let Some(SpirvType::Pointer { storage_class, .. }) = self.spv.types.get(&ty_id) {
+                return Some(*storage_class);
+            }
+        }
+        if self.local_var_tys.contains_key(&id)
+            || self.local_vars.contains_key(&id)
+            || self.ray_query_vars.contains_key(&id)
+        {
+            return Some(StorageClass::Function);
+        }
+        None
+    }
+
+    /// Enforce exact SPIR-V `StorageClass` equality between an expected pointer type and a pointer
+    /// operand, preventing storage-class re-tagging (`Workgroup`/`Image`/`StorageBuffer` -> BDA).
+    pub(super) fn verify_ptr_storage_class(
+        &self,
+        expected_ptr_ty: u32,
+        operand_id: u32,
+        op_name: &str,
+    ) -> Result<(), CompileError> {
+        let Some(SpirvType::Pointer {
+            storage_class: expected_sc,
+            ..
+        }) = self.spv.types.get(&expected_ptr_ty)
+        else {
+            return Ok(());
+        };
+        let actual_sc = self.ptr_storage_class(operand_id);
+        if actual_sc != Some(*expected_sc) {
+            return Err(CompileError::Unsupported(format!(
+                "{op_name} pointer storage class mismatch: expected {expected_sc:?}, got {actual_sc:?} for %{operand_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_ptr_to_raw_addrs(&mut self, ptr: &PtrVal) -> Result<[Value; 4], CompileError> {
+        self.emit_ptr_to_raw_addrs_and_bounds(ptr).map(|(a, _)| a)
+    }
+
+    pub(super) fn emit_ptr_to_raw_addrs_and_bounds(
+        &mut self,
+        ptr: &PtrVal,
+    ) -> Result<([Value; 4], Option<([Value; 4], [Value; 4])>), CompileError> {
+        match ptr {
+            PtrVal::RawAddr { addrs, bounds, .. } => {
+                let a = [
+                    self.fb.use_var(addrs[0]),
+                    self.fb.use_var(addrs[1]),
+                    self.fb.use_var(addrs[2]),
+                    self.fb.use_var(addrs[3]),
+                ];
+                let b = bounds.map(|(bv, ev)| {
+                    (
+                        [
+                            self.fb.use_var(bv[0]),
+                            self.fb.use_var(bv[1]),
+                            self.fb.use_var(bv[2]),
+                            self.fb.use_var(bv[3]),
+                        ],
+                        [
+                            self.fb.use_var(ev[0]),
+                            self.fb.use_var(ev[1]),
+                            self.fb.use_var(ev[2]),
+                            self.fb.use_var(ev[3]),
+                        ],
+                    )
+                });
+                Ok((a, b))
+            }
+            PtrVal::Buffer {
+                set,
+                binding,
+                dyn_binding,
+                byte_offset,
+                ..
+            } => {
+                let zero64 = self.fb.ins().iconst(types::I64, 0);
+                let off_v = self.fb.use_var(*byte_offset);
+                let mut out = [zero64; 4];
+                let mut bases = [zero64; 4];
+                let mut ends = [zero64; 4];
+                if let Some(dv) = *dyn_binding {
+                    let b_v = self.fb.use_var(dv);
+                    for lane in 0..4u8 {
+                        let b_lane = self.fb.ins().extractlane(b_v, lane);
+                        let (base_ptr, size_u64) =
+                            self.load_buffer_base_and_size_for_idx(*set, b_lane);
+                        let is_null = self.fb.ins().icmp_imm_u(IntCC::Equal, base_ptr, 0);
+                        let off32 = self.fb.ins().extractlane(off_v, lane);
+                        let off64 = self.fb.ins().sextend(types::I64, off32);
+                        let addr = self.fb.ins().iadd(base_ptr, off64);
+                        let end_ptr = self.fb.ins().iadd(base_ptr, size_u64);
+                        out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
+                        bases[lane as usize] = self.fb.ins().select(is_null, zero64, base_ptr);
+                        ends[lane as usize] = self.fb.ins().select(is_null, zero64, end_ptr);
+                    }
+                } else {
+                    let (base_ptr, size_u64) = self.load_buffer_base_and_size(*set, *binding, None);
+                    let is_null = self.fb.ins().icmp_imm_u(IntCC::Equal, base_ptr, 0);
+                    let end_ptr = self.fb.ins().iadd(base_ptr, size_u64);
+                    let safe_base = self.fb.ins().select(is_null, zero64, base_ptr);
+                    let safe_end = self.fb.ins().select(is_null, zero64, end_ptr);
+                    for lane in 0..4u8 {
+                        let off32 = self.fb.ins().extractlane(off_v, lane);
+                        let off64 = self.fb.ins().sextend(types::I64, off32);
+                        let addr = self.fb.ins().iadd(base_ptr, off64);
+                        out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
+                        bases[lane as usize] = safe_base;
+                        ends[lane as usize] = safe_end;
+                    }
+                }
+                Ok((out, Some((bases, ends))))
+            }
+            PtrVal::Workgroup { byte_offset, .. } => {
+                let is_null = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::Equal, self.workgroup_mem_ptr, 0);
+                let zero64 = self.fb.ins().iconst(types::I64, 0);
+                let end_ptr = self
+                    .fb
+                    .ins()
+                    .iadd(self.workgroup_mem_ptr, self.workgroup_mem_size_u64);
+                let safe_base = self
+                    .fb
+                    .ins()
+                    .select(is_null, zero64, self.workgroup_mem_ptr);
+                let safe_end = self.fb.ins().select(is_null, zero64, end_ptr);
+                let off_v = self.fb.use_var(*byte_offset);
+                let mut out = [zero64; 4];
+                for lane in 0..4u8 {
+                    let off32 = self.fb.ins().extractlane(off_v, lane);
+                    let off64 = self.fb.ins().sextend(types::I64, off32);
+                    let addr = self.fb.ins().iadd(self.workgroup_mem_ptr, off64);
+                    out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
+                }
+                Ok((out, Some(([safe_base; 4], [safe_end; 4]))))
+            }
+            PtrVal::PushConstant { byte_offset, .. } => {
+                let is_null = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::Equal, self.push_const_ptr, 0);
+                let zero64 = self.fb.ins().iconst(types::I64, 0);
+                let sz64 = self.fb.ins().uextend(types::I64, self.push_const_size);
+                let end_ptr = self.fb.ins().iadd(self.push_const_ptr, sz64);
+                let safe_base = self.fb.ins().select(is_null, zero64, self.push_const_ptr);
+                let safe_end = self.fb.ins().select(is_null, zero64, end_ptr);
+                let off_v = self.fb.use_var(*byte_offset);
+                let mut out = [zero64; 4];
+                for lane in 0..4u8 {
+                    let off32 = self.fb.ins().extractlane(off_v, lane);
+                    let off64 = self.fb.ins().sextend(types::I64, off32);
+                    let addr = self.fb.ins().iadd(self.push_const_ptr, off64);
+                    out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
+                }
+                Ok((out, Some(([safe_base; 4], [safe_end; 4]))))
+            }
+            _ => Err(CompileError::Unsupported(
+                "cannot convert pointer storage class to raw device address".into(),
+            )),
+        }
+    }
+
+    pub(super) fn eval_const(&mut self, c: &SpirvConst) -> Result<SimdVal, CompileError> {
+        match c {
+            SpirvConst::Bool(b) => Ok(SimdVal::Scalar(self.splat_i32(if *b { -1 } else { 0 }))),
+            SpirvConst::Scalar { ty_id, bits } => match self.spv.types.get(ty_id) {
+                Some(SpirvType::Float { width: 16 }) => {
+                    let f = f16_to_f32_bits(*bits as u16);
+                    Ok(SimdVal::Scalar(self.splat_f32(f)))
+                }
+                Some(SpirvType::Float { width: 64 }) => {
+                    let f = f64::from_bits(*bits) as f32;
+                    Ok(SimdVal::Scalar(self.splat_f32(f)))
+                }
+                Some(SpirvType::Float { .. }) => {
+                    let f = f32::from_bits(*bits as u32);
+                    Ok(SimdVal::Scalar(self.splat_f32(f)))
+                }
+                Some(SpirvType::Int { width: 64, .. }) => {
+                    Ok(SimdVal::Vector(self.splat_i64_lanes(*bits as i64).to_vec()))
+                }
+                Some(SpirvType::Int {
+                    width: 8,
+                    signed: true,
+                }) => Ok(SimdVal::Scalar(self.splat_i32((*bits as i8) as i32))),
+                Some(SpirvType::Int {
+                    width: 8,
+                    signed: false,
+                }) => Ok(SimdVal::Scalar(self.splat_i32((*bits as u8) as i32))),
+                Some(SpirvType::Int {
+                    width: 16,
+                    signed: true,
+                }) => Ok(SimdVal::Scalar(self.splat_i32((*bits as i16) as i32))),
+                Some(SpirvType::Int {
+                    width: 16,
+                    signed: false,
+                }) => Ok(SimdVal::Scalar(self.splat_i32((*bits as u16) as i32))),
+                _ => Ok(SimdVal::Scalar(self.splat_i32(*bits as i32))),
+            },
+            SpirvConst::Composite { constituents, .. } => {
+                let mut out = Vec::with_capacity(constituents.len());
+                for &cid in constituents {
+                    let v = self.eval_val(cid)?;
+                    out.extend(v.as_components());
+                }
+                Ok(SimdVal::Vector(out))
+            }
+            SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id } => {
+                let comp_tys = self.type_component_types(*ty_id);
+                if comp_tys.len() <= 1 {
+                    let vty = comp_tys.first().copied().unwrap_or(types::I32X4);
+                    Ok(SimdVal::Scalar(self.zero_vec(vty)))
+                } else {
+                    let vals = comp_tys.into_iter().map(|t| self.zero_vec(t)).collect();
+                    Ok(SimdVal::Vector(vals))
+                }
+            }
+        }
+    }
+
+}

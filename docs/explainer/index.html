@@ -54,7 +54,7 @@
       <div class="hero-pills">
         <span class="pill"><span class="pill-dot" style="background:#74d4b3"></span>Pure Rust + Cranelift JIT</span>
         <span class="pill"><span class="pill-dot" style="background:#78c4fa"></span>Vulkan 1.4 ICD v7</span>
-        <span class="pill"><span class="pill-dot" style="background:#a899ff"></span>x86-64 AVX2 &amp; ARM64 NEON</span>
+        <span class="pill"><span class="pill-dot" style="background:#a899ff"></span>fearless_simd (AVX-512/AVX2 &amp; NEON)</span>
         <span class="pill"><span class="pill-dot" style="background:#f7cf63"></span>"No OOM in VROOOM"</span>
       </div>
     </div>
@@ -171,7 +171,7 @@
           <li>
             <strong>Instant Vulkan Subgroups:</strong> Cross-lane operations like
             <code>subgroupBallot</code>, <code>subgroupAdd</code>, and <code>quadSwapHorizontal</code>
-            compile down to a couple of register shuffles on both SSE2/AVX2 and ARM64 NEON.
+            compile down to a couple of register shuffles on SSE2/AVX2/AVX-512 and ARM64 NEON.
           </li>
         </ul>
         <div class="callout humor">
@@ -196,7 +196,7 @@
           <li><strong>ICD v7 &amp; Panic Firewall:</strong> Every C FFI entry point is wrapped in <code>catch_unwind</code> so Rust panics never cross back into C/C++ apps.</li>
           <li><strong>Command Processor (CP) Thread:</strong> A dedicated per-device thread consumes submitted command buffers in strict FIFO queue order, tracking fences and timeline semaphores.</li>
           <li><strong>Out-of-Order Worker Pool:</strong> A fixed team of workers dynamically runs parallel Vertex/Geometry shading, Super-Tile Rasterization + Fragment + ROP, Compute Units, and Transfers.</li>
-          <li><strong>WSI Presenter:</strong> Finished frames head out through Wayland (<code>dma-buf</code> / <code>wl_shm</code>), X11/XCB (<code>MIT-SHM</code>), Headless, or Android gralloc.</li>
+          <li><strong>WSI Presenter:</strong> Finished frames head out through Wayland (<code>dma-buf</code> / <code>wl_shm</code>), X11 (<code>XCB</code> &amp; <code>Xlib</code> <code>MIT-SHM</code>), Headless, or Android gralloc.</li>
         </ul>
         <div class="callout code-note">
           <strong class="callout-label">What's Next?</strong>

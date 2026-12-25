@@ -186,25 +186,15 @@ pub struct TileSchedulerConfig {
 
 impl Default for TileSchedulerConfig {
     fn default() -> Self {
-        let tile_quantum = std::env::var("VROOOM_TILE_QUANTUM")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&q| q >= 1)
-            .unwrap_or(16);
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
         let default_rast = (cores / 4).clamp(1, 8);
-        let rasterizer_threads = std::env::var("VROOOM_RAST_THREADS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(default_rast);
         Self {
             super_tile: SuperTileSize::from_env(),
-            tile_quantum,
+            tile_quantum: 16,
             hot_depth_threshold: 8,
-            rasterizer_threads,
+            rasterizer_threads: default_rast,
         }
     }
 }

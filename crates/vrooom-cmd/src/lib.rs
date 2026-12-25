@@ -113,6 +113,33 @@ impl TokenChunk {
         }
     }
 
+    /// Deep-copy all active recorded slabs (including trailing end sentinels) into an independent
+    /// immutable snapshot so secondary command buffers cannot UAF if reset/freed before submission.
+    pub fn try_clone_active(&self) -> Option<Self> {
+        let count = (self.active_slab + 1).min(self.slabs.len());
+        let mut slabs = Vec::with_capacity(count);
+        let mut slab_used = Vec::with_capacity(count);
+        let mut slab_tokens = Vec::with_capacity(count);
+        for s in 0..count {
+            let mut dst = Self::try_alloc_slab()?;
+            let used = self.slab_used[s].min(Self::USABLE_SLAB_BYTES);
+            let copy_len = used + size_of::<TokenHeader>();
+            dst.0[..copy_len].copy_from_slice(&self.slabs[s].0[..copy_len]);
+            slabs.push(dst);
+            slab_used.push(used);
+            slab_tokens.push(self.slab_tokens[s]);
+        }
+        Some(Self {
+            slabs,
+            slab_used,
+            slab_tokens,
+            active_slab: count.saturating_sub(1),
+            dispatch_table: self.dispatch_table,
+            end_sentinel: self.end_sentinel,
+            oom_or_overflow: self.oom_or_overflow,
+        })
+    }
+
     pub fn new_boxed() -> Self {
         let mut s = Self {
             slabs: vec![Self::alloc_slab()],
@@ -550,6 +577,9 @@ pub struct CmdBeginRenderingPayload {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct CmdSetViewportPayload {
+    pub index: u32,
+    /// Non-zero when issued by `vkCmdSetViewportWithCount`: sets dynamic viewport count.
+    pub with_count: u32,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -561,6 +591,9 @@ pub struct CmdSetViewportPayload {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CmdSetScissorPayload {
+    pub index: u32,
+    /// Non-zero when issued by `vkCmdSetScissorWithCount`: sets dynamic scissor count.
+    pub with_count: u32,
     pub x: i32,
     pub y: i32,
     pub width: u32,
@@ -1092,6 +1125,41 @@ pub struct CmdDrawIndirectByteCountPayload {
 #[derive(Copy, Clone, Debug)]
 pub struct CmdAsJobPayload {
     pub job_ptr: u64,
+}
+
+/// Fixed-size POD payload for `vkCmdBeginDebugUtilsLabelEXT` / `vkCmdInsertDebugUtilsLabelEXT`.
+/// Stores up to 120 UTF-8 bytes of `pLabelName` plus RGBA color (144 bytes total, zero heap alloc).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct CmdDebugUtilsLabelPayload {
+    pub color: [f32; 4],
+    pub name_len: u32,
+    pub _pad: u32,
+    pub name: [u8; 120],
+}
+
+impl CmdDebugUtilsLabelPayload {
+    #[inline]
+    pub fn from_name_and_color(name: &str, color: [f32; 4]) -> Self {
+        let mut buf = [0u8; 120];
+        let mut n = name.len().min(buf.len());
+        while n > 0 && !name.is_char_boundary(n) {
+            n -= 1;
+        }
+        buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+        Self {
+            color,
+            name_len: n as u32,
+            _pad: 0,
+            name: buf,
+        }
+    }
+
+    #[inline]
+    pub fn name_str(&self) -> &str {
+        let n = (self.name_len as usize).min(self.name.len());
+        core::str::from_utf8(&self.name[..n]).unwrap_or("")
+    }
 }
 
 /// Sink implemented by the per-device Command Processor token interpreter.

@@ -4,7 +4,7 @@
         "name": "VK_LAYER_VROOOM_compat",
         "type": "GLOBAL",
         "library_path": "./libVkLayer_vrooom_compat.so",
-        "api_version": "1.4.361",
+        "api_version": "1.4.369",
         "implementation_version": "1",
         "description": "Masks Lavapipe extensions, features, and MSAA limits to match VROOOM capabilities for portable GFXReconstruct capture"
     }

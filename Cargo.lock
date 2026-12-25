@@ -212,6 +212,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "fearless_simd"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
+
+[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -431,6 +437,7 @@ dependencies = [
  "vrooom-cmd",
  "vrooom-jit",
  "vrooom-rast",
+ "vrooom-rop",
  "vrooom-sched",
  "vrooom-spirv",
  "vrooom-vk",
@@ -449,13 +456,25 @@ dependencies = [
  "vrooom-rast",
  "vrooom-sched",
  "vrooom-spirv",
+ "vrooom-tex",
 ]
 
 [[package]]
 name = "vrooom-rast"
 version = "0.1.0"
 dependencies = [
+ "fearless_simd",
  "vrooom-sched",
+]
+
+[[package]]
+name = "vrooom-rop"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+ "vrooom-rast",
+ "vrooom-sched",
+ "vrooom-vk",
 ]
 
 [[package]]
@@ -465,6 +484,15 @@ version = "0.1.0"
 [[package]]
 name = "vrooom-spirv"
 version = "0.1.0"
+
+[[package]]
+name = "vrooom-tex"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+ "libc",
+ "vrooom-vk",
+]
 
 [[package]]
 name = "vrooom-vk"

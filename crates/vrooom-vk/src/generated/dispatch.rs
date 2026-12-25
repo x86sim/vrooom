@@ -23509,5 +23509,4095 @@ pub fn lookup_device_proc<D: VulkanDriver>(
     }
 }
 
+/// Internal per-method forwarding helper emitted from `vk.xml`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __delegate_vulkan_driver_method {
+    ($ty:ty, create_instance) => {
+        #[inline(always)]
+        unsafe fn create_instance(p_create_info: *const $crate::sys::VkInstanceCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_instance: *mut $crate::sys::VkInstance) -> $crate::sys::VkResult {
+            <$ty>::create_instance(p_create_info, p_allocator, p_instance)
+        }
+    };
+    ($ty:ty, destroy_instance) => {
+        #[inline(always)]
+        unsafe fn destroy_instance(instance: $crate::sys::VkInstance, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_instance(instance, p_allocator)
+        }
+    };
+    ($ty:ty, enumerate_physical_devices) => {
+        #[inline(always)]
+        unsafe fn enumerate_physical_devices(instance: $crate::sys::VkInstance, p_physical_device_count: *mut u32, p_physical_devices: *mut $crate::sys::VkPhysicalDevice) -> $crate::sys::VkResult {
+            <$ty>::enumerate_physical_devices(instance, p_physical_device_count, p_physical_devices)
+        }
+    };
+    ($ty:ty, get_physical_device_features) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_features(physical_device: $crate::sys::VkPhysicalDevice, p_features: *mut $crate::sys::VkPhysicalDeviceFeatures) {
+            <$ty>::get_physical_device_features(physical_device, p_features)
+        }
+    };
+    ($ty:ty, get_physical_device_format_properties) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_format_properties(physical_device: $crate::sys::VkPhysicalDevice, format: $crate::sys::VkFormat, p_format_properties: *mut $crate::sys::VkFormatProperties) {
+            <$ty>::get_physical_device_format_properties(physical_device, format, p_format_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_image_format_properties) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_image_format_properties(physical_device: $crate::sys::VkPhysicalDevice, format: $crate::sys::VkFormat, type_: $crate::sys::VkImageType, tiling: $crate::sys::VkImageTiling, usage: $crate::sys::VkImageUsageFlags, flags: $crate::sys::VkImageCreateFlags, p_image_format_properties: *mut $crate::sys::VkImageFormatProperties) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_image_format_properties(physical_device, format, type_, tiling, usage, flags, p_image_format_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_properties) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_properties(physical_device: $crate::sys::VkPhysicalDevice, p_properties: *mut $crate::sys::VkPhysicalDeviceProperties) {
+            <$ty>::get_physical_device_properties(physical_device, p_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_queue_family_properties) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_queue_family_properties(physical_device: $crate::sys::VkPhysicalDevice, p_queue_family_property_count: *mut u32, p_queue_family_properties: *mut $crate::sys::VkQueueFamilyProperties) {
+            <$ty>::get_physical_device_queue_family_properties(physical_device, p_queue_family_property_count, p_queue_family_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_memory_properties) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_memory_properties(physical_device: $crate::sys::VkPhysicalDevice, p_memory_properties: *mut $crate::sys::VkPhysicalDeviceMemoryProperties) {
+            <$ty>::get_physical_device_memory_properties(physical_device, p_memory_properties)
+        }
+    };
+    ($ty:ty, get_instance_proc_addr) => {
+        #[inline(always)]
+        unsafe fn get_instance_proc_addr(instance: $crate::sys::VkInstance, p_name: *const core::ffi::c_char) -> $crate::sys::PFN_vkVoidFunction {
+            <$ty>::get_instance_proc_addr(instance, p_name)
+        }
+    };
+    ($ty:ty, get_device_proc_addr) => {
+        #[inline(always)]
+        unsafe fn get_device_proc_addr(device: $crate::sys::VkDevice, p_name: *const core::ffi::c_char) -> $crate::sys::PFN_vkVoidFunction {
+            <$ty>::get_device_proc_addr(device, p_name)
+        }
+    };
+    ($ty:ty, create_device) => {
+        #[inline(always)]
+        unsafe fn create_device(physical_device: $crate::sys::VkPhysicalDevice, p_create_info: *const $crate::sys::VkDeviceCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_device: *mut $crate::sys::VkDevice) -> $crate::sys::VkResult {
+            <$ty>::create_device(physical_device, p_create_info, p_allocator, p_device)
+        }
+    };
+    ($ty:ty, destroy_device) => {
+        #[inline(always)]
+        unsafe fn destroy_device(device: $crate::sys::VkDevice, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_device(device, p_allocator)
+        }
+    };
+    ($ty:ty, enumerate_instance_extension_properties) => {
+        #[inline(always)]
+        unsafe fn enumerate_instance_extension_properties(p_layer_name: *const core::ffi::c_char, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkExtensionProperties) -> $crate::sys::VkResult {
+            <$ty>::enumerate_instance_extension_properties(p_layer_name, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, enumerate_device_extension_properties) => {
+        #[inline(always)]
+        unsafe fn enumerate_device_extension_properties(physical_device: $crate::sys::VkPhysicalDevice, p_layer_name: *const core::ffi::c_char, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkExtensionProperties) -> $crate::sys::VkResult {
+            <$ty>::enumerate_device_extension_properties(physical_device, p_layer_name, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, enumerate_instance_layer_properties) => {
+        #[inline(always)]
+        unsafe fn enumerate_instance_layer_properties(p_property_count: *mut u32, p_properties: *mut $crate::sys::VkLayerProperties) -> $crate::sys::VkResult {
+            <$ty>::enumerate_instance_layer_properties(p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, enumerate_device_layer_properties) => {
+        #[inline(always)]
+        unsafe fn enumerate_device_layer_properties(physical_device: $crate::sys::VkPhysicalDevice, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkLayerProperties) -> $crate::sys::VkResult {
+            <$ty>::enumerate_device_layer_properties(physical_device, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, get_device_queue) => {
+        #[inline(always)]
+        unsafe fn get_device_queue(device: $crate::sys::VkDevice, queue_family_index: u32, queue_index: u32, p_queue: *mut $crate::sys::VkQueue) {
+            <$ty>::get_device_queue(device, queue_family_index, queue_index, p_queue)
+        }
+    };
+    ($ty:ty, queue_submit) => {
+        #[inline(always)]
+        unsafe fn queue_submit(queue: $crate::sys::VkQueue, submit_count: u32, p_submits: *const $crate::sys::VkSubmitInfo, fence: $crate::sys::VkFence) -> $crate::sys::VkResult {
+            <$ty>::queue_submit(queue, submit_count, p_submits, fence)
+        }
+    };
+    ($ty:ty, queue_wait_idle) => {
+        #[inline(always)]
+        unsafe fn queue_wait_idle(queue: $crate::sys::VkQueue) -> $crate::sys::VkResult {
+            <$ty>::queue_wait_idle(queue)
+        }
+    };
+    ($ty:ty, device_wait_idle) => {
+        #[inline(always)]
+        unsafe fn device_wait_idle(device: $crate::sys::VkDevice) -> $crate::sys::VkResult {
+            <$ty>::device_wait_idle(device)
+        }
+    };
+    ($ty:ty, allocate_memory) => {
+        #[inline(always)]
+        unsafe fn allocate_memory(device: $crate::sys::VkDevice, p_allocate_info: *const $crate::sys::VkMemoryAllocateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_memory: *mut $crate::sys::VkDeviceMemory) -> $crate::sys::VkResult {
+            <$ty>::allocate_memory(device, p_allocate_info, p_allocator, p_memory)
+        }
+    };
+    ($ty:ty, free_memory) => {
+        #[inline(always)]
+        unsafe fn free_memory(device: $crate::sys::VkDevice, memory: $crate::sys::VkDeviceMemory, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::free_memory(device, memory, p_allocator)
+        }
+    };
+    ($ty:ty, map_memory) => {
+        #[inline(always)]
+        unsafe fn map_memory(device: $crate::sys::VkDevice, memory: $crate::sys::VkDeviceMemory, offset: $crate::sys::VkDeviceSize, size: $crate::sys::VkDeviceSize, flags: $crate::sys::VkMemoryMapFlags, pp_data: *mut *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::map_memory(device, memory, offset, size, flags, pp_data)
+        }
+    };
+    ($ty:ty, unmap_memory) => {
+        #[inline(always)]
+        unsafe fn unmap_memory(device: $crate::sys::VkDevice, memory: $crate::sys::VkDeviceMemory) {
+            <$ty>::unmap_memory(device, memory)
+        }
+    };
+    ($ty:ty, flush_mapped_memory_ranges) => {
+        #[inline(always)]
+        unsafe fn flush_mapped_memory_ranges(device: $crate::sys::VkDevice, memory_range_count: u32, p_memory_ranges: *const $crate::sys::VkMappedMemoryRange) -> $crate::sys::VkResult {
+            <$ty>::flush_mapped_memory_ranges(device, memory_range_count, p_memory_ranges)
+        }
+    };
+    ($ty:ty, invalidate_mapped_memory_ranges) => {
+        #[inline(always)]
+        unsafe fn invalidate_mapped_memory_ranges(device: $crate::sys::VkDevice, memory_range_count: u32, p_memory_ranges: *const $crate::sys::VkMappedMemoryRange) -> $crate::sys::VkResult {
+            <$ty>::invalidate_mapped_memory_ranges(device, memory_range_count, p_memory_ranges)
+        }
+    };
+    ($ty:ty, get_device_memory_commitment) => {
+        #[inline(always)]
+        unsafe fn get_device_memory_commitment(device: $crate::sys::VkDevice, memory: $crate::sys::VkDeviceMemory, p_committed_memory_in_bytes: *mut $crate::sys::VkDeviceSize) {
+            <$ty>::get_device_memory_commitment(device, memory, p_committed_memory_in_bytes)
+        }
+    };
+    ($ty:ty, bind_buffer_memory) => {
+        #[inline(always)]
+        unsafe fn bind_buffer_memory(device: $crate::sys::VkDevice, buffer: $crate::sys::VkBuffer, memory: $crate::sys::VkDeviceMemory, memory_offset: $crate::sys::VkDeviceSize) -> $crate::sys::VkResult {
+            <$ty>::bind_buffer_memory(device, buffer, memory, memory_offset)
+        }
+    };
+    ($ty:ty, bind_image_memory) => {
+        #[inline(always)]
+        unsafe fn bind_image_memory(device: $crate::sys::VkDevice, image: $crate::sys::VkImage, memory: $crate::sys::VkDeviceMemory, memory_offset: $crate::sys::VkDeviceSize) -> $crate::sys::VkResult {
+            <$ty>::bind_image_memory(device, image, memory, memory_offset)
+        }
+    };
+    ($ty:ty, get_buffer_memory_requirements) => {
+        #[inline(always)]
+        unsafe fn get_buffer_memory_requirements(device: $crate::sys::VkDevice, buffer: $crate::sys::VkBuffer, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements) {
+            <$ty>::get_buffer_memory_requirements(device, buffer, p_memory_requirements)
+        }
+    };
+    ($ty:ty, get_image_memory_requirements) => {
+        #[inline(always)]
+        unsafe fn get_image_memory_requirements(device: $crate::sys::VkDevice, image: $crate::sys::VkImage, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements) {
+            <$ty>::get_image_memory_requirements(device, image, p_memory_requirements)
+        }
+    };
+    ($ty:ty, get_image_sparse_memory_requirements) => {
+        #[inline(always)]
+        unsafe fn get_image_sparse_memory_requirements(device: $crate::sys::VkDevice, image: $crate::sys::VkImage, p_sparse_memory_requirement_count: *mut u32, p_sparse_memory_requirements: *mut $crate::sys::VkSparseImageMemoryRequirements) {
+            <$ty>::get_image_sparse_memory_requirements(device, image, p_sparse_memory_requirement_count, p_sparse_memory_requirements)
+        }
+    };
+    ($ty:ty, get_physical_device_sparse_image_format_properties) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_sparse_image_format_properties(physical_device: $crate::sys::VkPhysicalDevice, format: $crate::sys::VkFormat, type_: $crate::sys::VkImageType, samples: $crate::sys::VkSampleCountFlagBits, usage: $crate::sys::VkImageUsageFlags, tiling: $crate::sys::VkImageTiling, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkSparseImageFormatProperties) {
+            <$ty>::get_physical_device_sparse_image_format_properties(physical_device, format, type_, samples, usage, tiling, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, queue_bind_sparse) => {
+        #[inline(always)]
+        unsafe fn queue_bind_sparse(queue: $crate::sys::VkQueue, bind_info_count: u32, p_bind_info: *const $crate::sys::VkBindSparseInfo, fence: $crate::sys::VkFence) -> $crate::sys::VkResult {
+            <$ty>::queue_bind_sparse(queue, bind_info_count, p_bind_info, fence)
+        }
+    };
+    ($ty:ty, create_fence) => {
+        #[inline(always)]
+        unsafe fn create_fence(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkFenceCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_fence: *mut $crate::sys::VkFence) -> $crate::sys::VkResult {
+            <$ty>::create_fence(device, p_create_info, p_allocator, p_fence)
+        }
+    };
+    ($ty:ty, destroy_fence) => {
+        #[inline(always)]
+        unsafe fn destroy_fence(device: $crate::sys::VkDevice, fence: $crate::sys::VkFence, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_fence(device, fence, p_allocator)
+        }
+    };
+    ($ty:ty, reset_fences) => {
+        #[inline(always)]
+        unsafe fn reset_fences(device: $crate::sys::VkDevice, fence_count: u32, p_fences: *const $crate::sys::VkFence) -> $crate::sys::VkResult {
+            <$ty>::reset_fences(device, fence_count, p_fences)
+        }
+    };
+    ($ty:ty, get_fence_status) => {
+        #[inline(always)]
+        unsafe fn get_fence_status(device: $crate::sys::VkDevice, fence: $crate::sys::VkFence) -> $crate::sys::VkResult {
+            <$ty>::get_fence_status(device, fence)
+        }
+    };
+    ($ty:ty, wait_for_fences) => {
+        #[inline(always)]
+        unsafe fn wait_for_fences(device: $crate::sys::VkDevice, fence_count: u32, p_fences: *const $crate::sys::VkFence, wait_all: $crate::sys::VkBool32, timeout: u64) -> $crate::sys::VkResult {
+            <$ty>::wait_for_fences(device, fence_count, p_fences, wait_all, timeout)
+        }
+    };
+    ($ty:ty, create_semaphore) => {
+        #[inline(always)]
+        unsafe fn create_semaphore(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkSemaphoreCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_semaphore: *mut $crate::sys::VkSemaphore) -> $crate::sys::VkResult {
+            <$ty>::create_semaphore(device, p_create_info, p_allocator, p_semaphore)
+        }
+    };
+    ($ty:ty, destroy_semaphore) => {
+        #[inline(always)]
+        unsafe fn destroy_semaphore(device: $crate::sys::VkDevice, semaphore: $crate::sys::VkSemaphore, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_semaphore(device, semaphore, p_allocator)
+        }
+    };
+    ($ty:ty, create_query_pool) => {
+        #[inline(always)]
+        unsafe fn create_query_pool(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkQueryPoolCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_query_pool: *mut $crate::sys::VkQueryPool) -> $crate::sys::VkResult {
+            <$ty>::create_query_pool(device, p_create_info, p_allocator, p_query_pool)
+        }
+    };
+    ($ty:ty, destroy_query_pool) => {
+        #[inline(always)]
+        unsafe fn destroy_query_pool(device: $crate::sys::VkDevice, query_pool: $crate::sys::VkQueryPool, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_query_pool(device, query_pool, p_allocator)
+        }
+    };
+    ($ty:ty, get_query_pool_results) => {
+        #[inline(always)]
+        unsafe fn get_query_pool_results(device: $crate::sys::VkDevice, query_pool: $crate::sys::VkQueryPool, first_query: u32, query_count: u32, data_size: usize, p_data: *mut core::ffi::c_void, stride: $crate::sys::VkDeviceSize, flags: $crate::sys::VkQueryResultFlags) -> $crate::sys::VkResult {
+            <$ty>::get_query_pool_results(device, query_pool, first_query, query_count, data_size, p_data, stride, flags)
+        }
+    };
+    ($ty:ty, create_buffer) => {
+        #[inline(always)]
+        unsafe fn create_buffer(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkBufferCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_buffer: *mut $crate::sys::VkBuffer) -> $crate::sys::VkResult {
+            <$ty>::create_buffer(device, p_create_info, p_allocator, p_buffer)
+        }
+    };
+    ($ty:ty, destroy_buffer) => {
+        #[inline(always)]
+        unsafe fn destroy_buffer(device: $crate::sys::VkDevice, buffer: $crate::sys::VkBuffer, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_buffer(device, buffer, p_allocator)
+        }
+    };
+    ($ty:ty, create_image) => {
+        #[inline(always)]
+        unsafe fn create_image(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkImageCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_image: *mut $crate::sys::VkImage) -> $crate::sys::VkResult {
+            <$ty>::create_image(device, p_create_info, p_allocator, p_image)
+        }
+    };
+    ($ty:ty, destroy_image) => {
+        #[inline(always)]
+        unsafe fn destroy_image(device: $crate::sys::VkDevice, image: $crate::sys::VkImage, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_image(device, image, p_allocator)
+        }
+    };
+    ($ty:ty, get_image_subresource_layout) => {
+        #[inline(always)]
+        unsafe fn get_image_subresource_layout(device: $crate::sys::VkDevice, image: $crate::sys::VkImage, p_subresource: *const $crate::sys::VkImageSubresource, p_layout: *mut $crate::sys::VkSubresourceLayout) {
+            <$ty>::get_image_subresource_layout(device, image, p_subresource, p_layout)
+        }
+    };
+    ($ty:ty, create_image_view) => {
+        #[inline(always)]
+        unsafe fn create_image_view(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkImageViewCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_view: *mut $crate::sys::VkImageView) -> $crate::sys::VkResult {
+            <$ty>::create_image_view(device, p_create_info, p_allocator, p_view)
+        }
+    };
+    ($ty:ty, destroy_image_view) => {
+        #[inline(always)]
+        unsafe fn destroy_image_view(device: $crate::sys::VkDevice, image_view: $crate::sys::VkImageView, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_image_view(device, image_view, p_allocator)
+        }
+    };
+    ($ty:ty, create_command_pool) => {
+        #[inline(always)]
+        unsafe fn create_command_pool(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkCommandPoolCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_command_pool: *mut $crate::sys::VkCommandPool) -> $crate::sys::VkResult {
+            <$ty>::create_command_pool(device, p_create_info, p_allocator, p_command_pool)
+        }
+    };
+    ($ty:ty, destroy_command_pool) => {
+        #[inline(always)]
+        unsafe fn destroy_command_pool(device: $crate::sys::VkDevice, command_pool: $crate::sys::VkCommandPool, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_command_pool(device, command_pool, p_allocator)
+        }
+    };
+    ($ty:ty, reset_command_pool) => {
+        #[inline(always)]
+        unsafe fn reset_command_pool(device: $crate::sys::VkDevice, command_pool: $crate::sys::VkCommandPool, flags: $crate::sys::VkCommandPoolResetFlags) -> $crate::sys::VkResult {
+            <$ty>::reset_command_pool(device, command_pool, flags)
+        }
+    };
+    ($ty:ty, allocate_command_buffers) => {
+        #[inline(always)]
+        unsafe fn allocate_command_buffers(device: $crate::sys::VkDevice, p_allocate_info: *const $crate::sys::VkCommandBufferAllocateInfo, p_command_buffers: *mut $crate::sys::VkCommandBuffer) -> $crate::sys::VkResult {
+            <$ty>::allocate_command_buffers(device, p_allocate_info, p_command_buffers)
+        }
+    };
+    ($ty:ty, free_command_buffers) => {
+        #[inline(always)]
+        unsafe fn free_command_buffers(device: $crate::sys::VkDevice, command_pool: $crate::sys::VkCommandPool, command_buffer_count: u32, p_command_buffers: *const $crate::sys::VkCommandBuffer) {
+            <$ty>::free_command_buffers(device, command_pool, command_buffer_count, p_command_buffers)
+        }
+    };
+    ($ty:ty, begin_command_buffer) => {
+        #[inline(always)]
+        unsafe fn begin_command_buffer(command_buffer: $crate::sys::VkCommandBuffer, p_begin_info: *const $crate::sys::VkCommandBufferBeginInfo) -> $crate::sys::VkResult {
+            <$ty>::begin_command_buffer(command_buffer, p_begin_info)
+        }
+    };
+    ($ty:ty, end_command_buffer) => {
+        #[inline(always)]
+        unsafe fn end_command_buffer(command_buffer: $crate::sys::VkCommandBuffer) -> $crate::sys::VkResult {
+            <$ty>::end_command_buffer(command_buffer)
+        }
+    };
+    ($ty:ty, reset_command_buffer) => {
+        #[inline(always)]
+        unsafe fn reset_command_buffer(command_buffer: $crate::sys::VkCommandBuffer, flags: $crate::sys::VkCommandBufferResetFlags) -> $crate::sys::VkResult {
+            <$ty>::reset_command_buffer(command_buffer, flags)
+        }
+    };
+    ($ty:ty, cmd_copy_buffer) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_buffer(command_buffer: $crate::sys::VkCommandBuffer, src_buffer: $crate::sys::VkBuffer, dst_buffer: $crate::sys::VkBuffer, region_count: u32, p_regions: *const $crate::sys::VkBufferCopy) {
+            <$ty>::cmd_copy_buffer(command_buffer, src_buffer, dst_buffer, region_count, p_regions)
+        }
+    };
+    ($ty:ty, cmd_copy_image) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_image(command_buffer: $crate::sys::VkCommandBuffer, src_image: $crate::sys::VkImage, src_image_layout: $crate::sys::VkImageLayout, dst_image: $crate::sys::VkImage, dst_image_layout: $crate::sys::VkImageLayout, region_count: u32, p_regions: *const $crate::sys::VkImageCopy) {
+            <$ty>::cmd_copy_image(command_buffer, src_image, src_image_layout, dst_image, dst_image_layout, region_count, p_regions)
+        }
+    };
+    ($ty:ty, cmd_copy_buffer_to_image) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_buffer_to_image(command_buffer: $crate::sys::VkCommandBuffer, src_buffer: $crate::sys::VkBuffer, dst_image: $crate::sys::VkImage, dst_image_layout: $crate::sys::VkImageLayout, region_count: u32, p_regions: *const $crate::sys::VkBufferImageCopy) {
+            <$ty>::cmd_copy_buffer_to_image(command_buffer, src_buffer, dst_image, dst_image_layout, region_count, p_regions)
+        }
+    };
+    ($ty:ty, cmd_copy_image_to_buffer) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_image_to_buffer(command_buffer: $crate::sys::VkCommandBuffer, src_image: $crate::sys::VkImage, src_image_layout: $crate::sys::VkImageLayout, dst_buffer: $crate::sys::VkBuffer, region_count: u32, p_regions: *const $crate::sys::VkBufferImageCopy) {
+            <$ty>::cmd_copy_image_to_buffer(command_buffer, src_image, src_image_layout, dst_buffer, region_count, p_regions)
+        }
+    };
+    ($ty:ty, cmd_update_buffer) => {
+        #[inline(always)]
+        unsafe fn cmd_update_buffer(command_buffer: $crate::sys::VkCommandBuffer, dst_buffer: $crate::sys::VkBuffer, dst_offset: $crate::sys::VkDeviceSize, data_size: $crate::sys::VkDeviceSize, p_data: *const core::ffi::c_void) {
+            <$ty>::cmd_update_buffer(command_buffer, dst_buffer, dst_offset, data_size, p_data)
+        }
+    };
+    ($ty:ty, cmd_fill_buffer) => {
+        #[inline(always)]
+        unsafe fn cmd_fill_buffer(command_buffer: $crate::sys::VkCommandBuffer, dst_buffer: $crate::sys::VkBuffer, dst_offset: $crate::sys::VkDeviceSize, size: $crate::sys::VkDeviceSize, data: u32) {
+            <$ty>::cmd_fill_buffer(command_buffer, dst_buffer, dst_offset, size, data)
+        }
+    };
+    ($ty:ty, cmd_pipeline_barrier) => {
+        #[inline(always)]
+        unsafe fn cmd_pipeline_barrier(command_buffer: $crate::sys::VkCommandBuffer, src_stage_mask: $crate::sys::VkPipelineStageFlags, dst_stage_mask: $crate::sys::VkPipelineStageFlags, dependency_flags: $crate::sys::VkDependencyFlags, memory_barrier_count: u32, p_memory_barriers: *const $crate::sys::VkMemoryBarrier, buffer_memory_barrier_count: u32, p_buffer_memory_barriers: *const $crate::sys::VkBufferMemoryBarrier, image_memory_barrier_count: u32, p_image_memory_barriers: *const $crate::sys::VkImageMemoryBarrier) {
+            <$ty>::cmd_pipeline_barrier(command_buffer, src_stage_mask, dst_stage_mask, dependency_flags, memory_barrier_count, p_memory_barriers, buffer_memory_barrier_count, p_buffer_memory_barriers, image_memory_barrier_count, p_image_memory_barriers)
+        }
+    };
+    ($ty:ty, cmd_begin_query) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_query(command_buffer: $crate::sys::VkCommandBuffer, query_pool: $crate::sys::VkQueryPool, query: u32, flags: $crate::sys::VkQueryControlFlags) {
+            <$ty>::cmd_begin_query(command_buffer, query_pool, query, flags)
+        }
+    };
+    ($ty:ty, cmd_end_query) => {
+        #[inline(always)]
+        unsafe fn cmd_end_query(command_buffer: $crate::sys::VkCommandBuffer, query_pool: $crate::sys::VkQueryPool, query: u32) {
+            <$ty>::cmd_end_query(command_buffer, query_pool, query)
+        }
+    };
+    ($ty:ty, cmd_reset_query_pool) => {
+        #[inline(always)]
+        unsafe fn cmd_reset_query_pool(command_buffer: $crate::sys::VkCommandBuffer, query_pool: $crate::sys::VkQueryPool, first_query: u32, query_count: u32) {
+            <$ty>::cmd_reset_query_pool(command_buffer, query_pool, first_query, query_count)
+        }
+    };
+    ($ty:ty, cmd_write_timestamp) => {
+        #[inline(always)]
+        unsafe fn cmd_write_timestamp(command_buffer: $crate::sys::VkCommandBuffer, pipeline_stage: $crate::sys::VkPipelineStageFlagBits, query_pool: $crate::sys::VkQueryPool, query: u32) {
+            <$ty>::cmd_write_timestamp(command_buffer, pipeline_stage, query_pool, query)
+        }
+    };
+    ($ty:ty, cmd_copy_query_pool_results) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_query_pool_results(command_buffer: $crate::sys::VkCommandBuffer, query_pool: $crate::sys::VkQueryPool, first_query: u32, query_count: u32, dst_buffer: $crate::sys::VkBuffer, dst_offset: $crate::sys::VkDeviceSize, stride: $crate::sys::VkDeviceSize, flags: $crate::sys::VkQueryResultFlags) {
+            <$ty>::cmd_copy_query_pool_results(command_buffer, query_pool, first_query, query_count, dst_buffer, dst_offset, stride, flags)
+        }
+    };
+    ($ty:ty, cmd_execute_commands) => {
+        #[inline(always)]
+        unsafe fn cmd_execute_commands(command_buffer: $crate::sys::VkCommandBuffer, command_buffer_count: u32, p_command_buffers: *const $crate::sys::VkCommandBuffer) {
+            <$ty>::cmd_execute_commands(command_buffer, command_buffer_count, p_command_buffers)
+        }
+    };
+    ($ty:ty, create_event) => {
+        #[inline(always)]
+        unsafe fn create_event(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkEventCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_event: *mut $crate::sys::VkEvent) -> $crate::sys::VkResult {
+            <$ty>::create_event(device, p_create_info, p_allocator, p_event)
+        }
+    };
+    ($ty:ty, destroy_event) => {
+        #[inline(always)]
+        unsafe fn destroy_event(device: $crate::sys::VkDevice, event: $crate::sys::VkEvent, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_event(device, event, p_allocator)
+        }
+    };
+    ($ty:ty, get_event_status) => {
+        #[inline(always)]
+        unsafe fn get_event_status(device: $crate::sys::VkDevice, event: $crate::sys::VkEvent) -> $crate::sys::VkResult {
+            <$ty>::get_event_status(device, event)
+        }
+    };
+    ($ty:ty, set_event) => {
+        #[inline(always)]
+        unsafe fn set_event(device: $crate::sys::VkDevice, event: $crate::sys::VkEvent) -> $crate::sys::VkResult {
+            <$ty>::set_event(device, event)
+        }
+    };
+    ($ty:ty, reset_event) => {
+        #[inline(always)]
+        unsafe fn reset_event(device: $crate::sys::VkDevice, event: $crate::sys::VkEvent) -> $crate::sys::VkResult {
+            <$ty>::reset_event(device, event)
+        }
+    };
+    ($ty:ty, create_buffer_view) => {
+        #[inline(always)]
+        unsafe fn create_buffer_view(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkBufferViewCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_view: *mut $crate::sys::VkBufferView) -> $crate::sys::VkResult {
+            <$ty>::create_buffer_view(device, p_create_info, p_allocator, p_view)
+        }
+    };
+    ($ty:ty, destroy_buffer_view) => {
+        #[inline(always)]
+        unsafe fn destroy_buffer_view(device: $crate::sys::VkDevice, buffer_view: $crate::sys::VkBufferView, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_buffer_view(device, buffer_view, p_allocator)
+        }
+    };
+    ($ty:ty, create_shader_module) => {
+        #[inline(always)]
+        unsafe fn create_shader_module(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkShaderModuleCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_shader_module: *mut $crate::sys::VkShaderModule) -> $crate::sys::VkResult {
+            <$ty>::create_shader_module(device, p_create_info, p_allocator, p_shader_module)
+        }
+    };
+    ($ty:ty, destroy_shader_module) => {
+        #[inline(always)]
+        unsafe fn destroy_shader_module(device: $crate::sys::VkDevice, shader_module: $crate::sys::VkShaderModule, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_shader_module(device, shader_module, p_allocator)
+        }
+    };
+    ($ty:ty, create_pipeline_cache) => {
+        #[inline(always)]
+        unsafe fn create_pipeline_cache(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkPipelineCacheCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_pipeline_cache: *mut $crate::sys::VkPipelineCache) -> $crate::sys::VkResult {
+            <$ty>::create_pipeline_cache(device, p_create_info, p_allocator, p_pipeline_cache)
+        }
+    };
+    ($ty:ty, destroy_pipeline_cache) => {
+        #[inline(always)]
+        unsafe fn destroy_pipeline_cache(device: $crate::sys::VkDevice, pipeline_cache: $crate::sys::VkPipelineCache, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_pipeline_cache(device, pipeline_cache, p_allocator)
+        }
+    };
+    ($ty:ty, get_pipeline_cache_data) => {
+        #[inline(always)]
+        unsafe fn get_pipeline_cache_data(device: $crate::sys::VkDevice, pipeline_cache: $crate::sys::VkPipelineCache, p_data_size: *mut usize, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_pipeline_cache_data(device, pipeline_cache, p_data_size, p_data)
+        }
+    };
+    ($ty:ty, merge_pipeline_caches) => {
+        #[inline(always)]
+        unsafe fn merge_pipeline_caches(device: $crate::sys::VkDevice, dst_cache: $crate::sys::VkPipelineCache, src_cache_count: u32, p_src_caches: *const $crate::sys::VkPipelineCache) -> $crate::sys::VkResult {
+            <$ty>::merge_pipeline_caches(device, dst_cache, src_cache_count, p_src_caches)
+        }
+    };
+    ($ty:ty, create_compute_pipelines) => {
+        #[inline(always)]
+        unsafe fn create_compute_pipelines(device: $crate::sys::VkDevice, pipeline_cache: $crate::sys::VkPipelineCache, create_info_count: u32, p_create_infos: *const $crate::sys::VkComputePipelineCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_pipelines: *mut $crate::sys::VkPipeline) -> $crate::sys::VkResult {
+            <$ty>::create_compute_pipelines(device, pipeline_cache, create_info_count, p_create_infos, p_allocator, p_pipelines)
+        }
+    };
+    ($ty:ty, destroy_pipeline) => {
+        #[inline(always)]
+        unsafe fn destroy_pipeline(device: $crate::sys::VkDevice, pipeline: $crate::sys::VkPipeline, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_pipeline(device, pipeline, p_allocator)
+        }
+    };
+    ($ty:ty, create_pipeline_layout) => {
+        #[inline(always)]
+        unsafe fn create_pipeline_layout(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkPipelineLayoutCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_pipeline_layout: *mut $crate::sys::VkPipelineLayout) -> $crate::sys::VkResult {
+            <$ty>::create_pipeline_layout(device, p_create_info, p_allocator, p_pipeline_layout)
+        }
+    };
+    ($ty:ty, destroy_pipeline_layout) => {
+        #[inline(always)]
+        unsafe fn destroy_pipeline_layout(device: $crate::sys::VkDevice, pipeline_layout: $crate::sys::VkPipelineLayout, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_pipeline_layout(device, pipeline_layout, p_allocator)
+        }
+    };
+    ($ty:ty, create_sampler) => {
+        #[inline(always)]
+        unsafe fn create_sampler(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkSamplerCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_sampler: *mut $crate::sys::VkSampler) -> $crate::sys::VkResult {
+            <$ty>::create_sampler(device, p_create_info, p_allocator, p_sampler)
+        }
+    };
+    ($ty:ty, destroy_sampler) => {
+        #[inline(always)]
+        unsafe fn destroy_sampler(device: $crate::sys::VkDevice, sampler: $crate::sys::VkSampler, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_sampler(device, sampler, p_allocator)
+        }
+    };
+    ($ty:ty, create_descriptor_set_layout) => {
+        #[inline(always)]
+        unsafe fn create_descriptor_set_layout(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkDescriptorSetLayoutCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_set_layout: *mut $crate::sys::VkDescriptorSetLayout) -> $crate::sys::VkResult {
+            <$ty>::create_descriptor_set_layout(device, p_create_info, p_allocator, p_set_layout)
+        }
+    };
+    ($ty:ty, destroy_descriptor_set_layout) => {
+        #[inline(always)]
+        unsafe fn destroy_descriptor_set_layout(device: $crate::sys::VkDevice, descriptor_set_layout: $crate::sys::VkDescriptorSetLayout, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_descriptor_set_layout(device, descriptor_set_layout, p_allocator)
+        }
+    };
+    ($ty:ty, create_descriptor_pool) => {
+        #[inline(always)]
+        unsafe fn create_descriptor_pool(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkDescriptorPoolCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_descriptor_pool: *mut $crate::sys::VkDescriptorPool) -> $crate::sys::VkResult {
+            <$ty>::create_descriptor_pool(device, p_create_info, p_allocator, p_descriptor_pool)
+        }
+    };
+    ($ty:ty, destroy_descriptor_pool) => {
+        #[inline(always)]
+        unsafe fn destroy_descriptor_pool(device: $crate::sys::VkDevice, descriptor_pool: $crate::sys::VkDescriptorPool, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_descriptor_pool(device, descriptor_pool, p_allocator)
+        }
+    };
+    ($ty:ty, reset_descriptor_pool) => {
+        #[inline(always)]
+        unsafe fn reset_descriptor_pool(device: $crate::sys::VkDevice, descriptor_pool: $crate::sys::VkDescriptorPool, flags: $crate::sys::VkDescriptorPoolResetFlags) -> $crate::sys::VkResult {
+            <$ty>::reset_descriptor_pool(device, descriptor_pool, flags)
+        }
+    };
+    ($ty:ty, allocate_descriptor_sets) => {
+        #[inline(always)]
+        unsafe fn allocate_descriptor_sets(device: $crate::sys::VkDevice, p_allocate_info: *const $crate::sys::VkDescriptorSetAllocateInfo, p_descriptor_sets: *mut $crate::sys::VkDescriptorSet) -> $crate::sys::VkResult {
+            <$ty>::allocate_descriptor_sets(device, p_allocate_info, p_descriptor_sets)
+        }
+    };
+    ($ty:ty, free_descriptor_sets) => {
+        #[inline(always)]
+        unsafe fn free_descriptor_sets(device: $crate::sys::VkDevice, descriptor_pool: $crate::sys::VkDescriptorPool, descriptor_set_count: u32, p_descriptor_sets: *const $crate::sys::VkDescriptorSet) -> $crate::sys::VkResult {
+            <$ty>::free_descriptor_sets(device, descriptor_pool, descriptor_set_count, p_descriptor_sets)
+        }
+    };
+    ($ty:ty, update_descriptor_sets) => {
+        #[inline(always)]
+        unsafe fn update_descriptor_sets(device: $crate::sys::VkDevice, descriptor_write_count: u32, p_descriptor_writes: *const $crate::sys::VkWriteDescriptorSet, descriptor_copy_count: u32, p_descriptor_copies: *const $crate::sys::VkCopyDescriptorSet) {
+            <$ty>::update_descriptor_sets(device, descriptor_write_count, p_descriptor_writes, descriptor_copy_count, p_descriptor_copies)
+        }
+    };
+    ($ty:ty, cmd_bind_pipeline) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_pipeline(command_buffer: $crate::sys::VkCommandBuffer, pipeline_bind_point: $crate::sys::VkPipelineBindPoint, pipeline: $crate::sys::VkPipeline) {
+            <$ty>::cmd_bind_pipeline(command_buffer, pipeline_bind_point, pipeline)
+        }
+    };
+    ($ty:ty, cmd_bind_descriptor_sets) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_descriptor_sets(command_buffer: $crate::sys::VkCommandBuffer, pipeline_bind_point: $crate::sys::VkPipelineBindPoint, layout: $crate::sys::VkPipelineLayout, first_set: u32, descriptor_set_count: u32, p_descriptor_sets: *const $crate::sys::VkDescriptorSet, dynamic_offset_count: u32, p_dynamic_offsets: *const u32) {
+            <$ty>::cmd_bind_descriptor_sets(command_buffer, pipeline_bind_point, layout, first_set, descriptor_set_count, p_descriptor_sets, dynamic_offset_count, p_dynamic_offsets)
+        }
+    };
+    ($ty:ty, cmd_clear_color_image) => {
+        #[inline(always)]
+        unsafe fn cmd_clear_color_image(command_buffer: $crate::sys::VkCommandBuffer, image: $crate::sys::VkImage, image_layout: $crate::sys::VkImageLayout, p_color: *const $crate::sys::VkClearColorValue, range_count: u32, p_ranges: *const $crate::sys::VkImageSubresourceRange) {
+            <$ty>::cmd_clear_color_image(command_buffer, image, image_layout, p_color, range_count, p_ranges)
+        }
+    };
+    ($ty:ty, cmd_dispatch) => {
+        #[inline(always)]
+        unsafe fn cmd_dispatch(command_buffer: $crate::sys::VkCommandBuffer, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
+            <$ty>::cmd_dispatch(command_buffer, group_count_x, group_count_y, group_count_z)
+        }
+    };
+    ($ty:ty, cmd_dispatch_indirect) => {
+        #[inline(always)]
+        unsafe fn cmd_dispatch_indirect(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize) {
+            <$ty>::cmd_dispatch_indirect(command_buffer, buffer, offset)
+        }
+    };
+    ($ty:ty, cmd_set_event) => {
+        #[inline(always)]
+        unsafe fn cmd_set_event(command_buffer: $crate::sys::VkCommandBuffer, event: $crate::sys::VkEvent, stage_mask: $crate::sys::VkPipelineStageFlags) {
+            <$ty>::cmd_set_event(command_buffer, event, stage_mask)
+        }
+    };
+    ($ty:ty, cmd_reset_event) => {
+        #[inline(always)]
+        unsafe fn cmd_reset_event(command_buffer: $crate::sys::VkCommandBuffer, event: $crate::sys::VkEvent, stage_mask: $crate::sys::VkPipelineStageFlags) {
+            <$ty>::cmd_reset_event(command_buffer, event, stage_mask)
+        }
+    };
+    ($ty:ty, cmd_wait_events) => {
+        #[inline(always)]
+        unsafe fn cmd_wait_events(command_buffer: $crate::sys::VkCommandBuffer, event_count: u32, p_events: *const $crate::sys::VkEvent, src_stage_mask: $crate::sys::VkPipelineStageFlags, dst_stage_mask: $crate::sys::VkPipelineStageFlags, memory_barrier_count: u32, p_memory_barriers: *const $crate::sys::VkMemoryBarrier, buffer_memory_barrier_count: u32, p_buffer_memory_barriers: *const $crate::sys::VkBufferMemoryBarrier, image_memory_barrier_count: u32, p_image_memory_barriers: *const $crate::sys::VkImageMemoryBarrier) {
+            <$ty>::cmd_wait_events(command_buffer, event_count, p_events, src_stage_mask, dst_stage_mask, memory_barrier_count, p_memory_barriers, buffer_memory_barrier_count, p_buffer_memory_barriers, image_memory_barrier_count, p_image_memory_barriers)
+        }
+    };
+    ($ty:ty, cmd_push_constants) => {
+        #[inline(always)]
+        unsafe fn cmd_push_constants(command_buffer: $crate::sys::VkCommandBuffer, layout: $crate::sys::VkPipelineLayout, stage_flags: $crate::sys::VkShaderStageFlags, offset: u32, size: u32, p_values: *const core::ffi::c_void) {
+            <$ty>::cmd_push_constants(command_buffer, layout, stage_flags, offset, size, p_values)
+        }
+    };
+    ($ty:ty, create_graphics_pipelines) => {
+        #[inline(always)]
+        unsafe fn create_graphics_pipelines(device: $crate::sys::VkDevice, pipeline_cache: $crate::sys::VkPipelineCache, create_info_count: u32, p_create_infos: *const $crate::sys::VkGraphicsPipelineCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_pipelines: *mut $crate::sys::VkPipeline) -> $crate::sys::VkResult {
+            <$ty>::create_graphics_pipelines(device, pipeline_cache, create_info_count, p_create_infos, p_allocator, p_pipelines)
+        }
+    };
+    ($ty:ty, create_framebuffer) => {
+        #[inline(always)]
+        unsafe fn create_framebuffer(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkFramebufferCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_framebuffer: *mut $crate::sys::VkFramebuffer) -> $crate::sys::VkResult {
+            <$ty>::create_framebuffer(device, p_create_info, p_allocator, p_framebuffer)
+        }
+    };
+    ($ty:ty, destroy_framebuffer) => {
+        #[inline(always)]
+        unsafe fn destroy_framebuffer(device: $crate::sys::VkDevice, framebuffer: $crate::sys::VkFramebuffer, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_framebuffer(device, framebuffer, p_allocator)
+        }
+    };
+    ($ty:ty, create_render_pass) => {
+        #[inline(always)]
+        unsafe fn create_render_pass(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkRenderPassCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_render_pass: *mut $crate::sys::VkRenderPass) -> $crate::sys::VkResult {
+            <$ty>::create_render_pass(device, p_create_info, p_allocator, p_render_pass)
+        }
+    };
+    ($ty:ty, destroy_render_pass) => {
+        #[inline(always)]
+        unsafe fn destroy_render_pass(device: $crate::sys::VkDevice, render_pass: $crate::sys::VkRenderPass, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_render_pass(device, render_pass, p_allocator)
+        }
+    };
+    ($ty:ty, get_render_area_granularity) => {
+        #[inline(always)]
+        unsafe fn get_render_area_granularity(device: $crate::sys::VkDevice, render_pass: $crate::sys::VkRenderPass, p_granularity: *mut $crate::sys::VkExtent2D) {
+            <$ty>::get_render_area_granularity(device, render_pass, p_granularity)
+        }
+    };
+    ($ty:ty, cmd_set_viewport) => {
+        #[inline(always)]
+        unsafe fn cmd_set_viewport(command_buffer: $crate::sys::VkCommandBuffer, first_viewport: u32, viewport_count: u32, p_viewports: *const $crate::sys::VkViewport) {
+            <$ty>::cmd_set_viewport(command_buffer, first_viewport, viewport_count, p_viewports)
+        }
+    };
+    ($ty:ty, cmd_set_scissor) => {
+        #[inline(always)]
+        unsafe fn cmd_set_scissor(command_buffer: $crate::sys::VkCommandBuffer, first_scissor: u32, scissor_count: u32, p_scissors: *const $crate::sys::VkRect2D) {
+            <$ty>::cmd_set_scissor(command_buffer, first_scissor, scissor_count, p_scissors)
+        }
+    };
+    ($ty:ty, cmd_set_line_width) => {
+        #[inline(always)]
+        unsafe fn cmd_set_line_width(command_buffer: $crate::sys::VkCommandBuffer, line_width: f32) {
+            <$ty>::cmd_set_line_width(command_buffer, line_width)
+        }
+    };
+    ($ty:ty, cmd_set_depth_bias) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_bias(command_buffer: $crate::sys::VkCommandBuffer, depth_bias_constant_factor: f32, depth_bias_clamp: f32, depth_bias_slope_factor: f32) {
+            <$ty>::cmd_set_depth_bias(command_buffer, depth_bias_constant_factor, depth_bias_clamp, depth_bias_slope_factor)
+        }
+    };
+    ($ty:ty, cmd_set_blend_constants) => {
+        #[inline(always)]
+        unsafe fn cmd_set_blend_constants(command_buffer: $crate::sys::VkCommandBuffer, blend_constants: *const f32) {
+            <$ty>::cmd_set_blend_constants(command_buffer, blend_constants)
+        }
+    };
+    ($ty:ty, cmd_set_depth_bounds) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_bounds(command_buffer: $crate::sys::VkCommandBuffer, min_depth_bounds: f32, max_depth_bounds: f32) {
+            <$ty>::cmd_set_depth_bounds(command_buffer, min_depth_bounds, max_depth_bounds)
+        }
+    };
+    ($ty:ty, cmd_set_stencil_compare_mask) => {
+        #[inline(always)]
+        unsafe fn cmd_set_stencil_compare_mask(command_buffer: $crate::sys::VkCommandBuffer, face_mask: $crate::sys::VkStencilFaceFlags, compare_mask: u32) {
+            <$ty>::cmd_set_stencil_compare_mask(command_buffer, face_mask, compare_mask)
+        }
+    };
+    ($ty:ty, cmd_set_stencil_write_mask) => {
+        #[inline(always)]
+        unsafe fn cmd_set_stencil_write_mask(command_buffer: $crate::sys::VkCommandBuffer, face_mask: $crate::sys::VkStencilFaceFlags, write_mask: u32) {
+            <$ty>::cmd_set_stencil_write_mask(command_buffer, face_mask, write_mask)
+        }
+    };
+    ($ty:ty, cmd_set_stencil_reference) => {
+        #[inline(always)]
+        unsafe fn cmd_set_stencil_reference(command_buffer: $crate::sys::VkCommandBuffer, face_mask: $crate::sys::VkStencilFaceFlags, reference: u32) {
+            <$ty>::cmd_set_stencil_reference(command_buffer, face_mask, reference)
+        }
+    };
+    ($ty:ty, cmd_bind_index_buffer) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_index_buffer(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize, index_type: $crate::sys::VkIndexType) {
+            <$ty>::cmd_bind_index_buffer(command_buffer, buffer, offset, index_type)
+        }
+    };
+    ($ty:ty, cmd_bind_vertex_buffers) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_vertex_buffers(command_buffer: $crate::sys::VkCommandBuffer, first_binding: u32, binding_count: u32, p_buffers: *const $crate::sys::VkBuffer, p_offsets: *const $crate::sys::VkDeviceSize) {
+            <$ty>::cmd_bind_vertex_buffers(command_buffer, first_binding, binding_count, p_buffers, p_offsets)
+        }
+    };
+    ($ty:ty, cmd_draw) => {
+        #[inline(always)]
+        unsafe fn cmd_draw(command_buffer: $crate::sys::VkCommandBuffer, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+            <$ty>::cmd_draw(command_buffer, vertex_count, instance_count, first_vertex, first_instance)
+        }
+    };
+    ($ty:ty, cmd_draw_indexed) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_indexed(command_buffer: $crate::sys::VkCommandBuffer, index_count: u32, instance_count: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
+            <$ty>::cmd_draw_indexed(command_buffer, index_count, instance_count, first_index, vertex_offset, first_instance)
+        }
+    };
+    ($ty:ty, cmd_draw_indirect) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_indirect(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize, draw_count: u32, stride: u32) {
+            <$ty>::cmd_draw_indirect(command_buffer, buffer, offset, draw_count, stride)
+        }
+    };
+    ($ty:ty, cmd_draw_indexed_indirect) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_indexed_indirect(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize, draw_count: u32, stride: u32) {
+            <$ty>::cmd_draw_indexed_indirect(command_buffer, buffer, offset, draw_count, stride)
+        }
+    };
+    ($ty:ty, cmd_blit_image) => {
+        #[inline(always)]
+        unsafe fn cmd_blit_image(command_buffer: $crate::sys::VkCommandBuffer, src_image: $crate::sys::VkImage, src_image_layout: $crate::sys::VkImageLayout, dst_image: $crate::sys::VkImage, dst_image_layout: $crate::sys::VkImageLayout, region_count: u32, p_regions: *const $crate::sys::VkImageBlit, filter: $crate::sys::VkFilter) {
+            <$ty>::cmd_blit_image(command_buffer, src_image, src_image_layout, dst_image, dst_image_layout, region_count, p_regions, filter)
+        }
+    };
+    ($ty:ty, cmd_clear_depth_stencil_image) => {
+        #[inline(always)]
+        unsafe fn cmd_clear_depth_stencil_image(command_buffer: $crate::sys::VkCommandBuffer, image: $crate::sys::VkImage, image_layout: $crate::sys::VkImageLayout, p_depth_stencil: *const $crate::sys::VkClearDepthStencilValue, range_count: u32, p_ranges: *const $crate::sys::VkImageSubresourceRange) {
+            <$ty>::cmd_clear_depth_stencil_image(command_buffer, image, image_layout, p_depth_stencil, range_count, p_ranges)
+        }
+    };
+    ($ty:ty, cmd_clear_attachments) => {
+        #[inline(always)]
+        unsafe fn cmd_clear_attachments(command_buffer: $crate::sys::VkCommandBuffer, attachment_count: u32, p_attachments: *const $crate::sys::VkClearAttachment, rect_count: u32, p_rects: *const $crate::sys::VkClearRect) {
+            <$ty>::cmd_clear_attachments(command_buffer, attachment_count, p_attachments, rect_count, p_rects)
+        }
+    };
+    ($ty:ty, cmd_resolve_image) => {
+        #[inline(always)]
+        unsafe fn cmd_resolve_image(command_buffer: $crate::sys::VkCommandBuffer, src_image: $crate::sys::VkImage, src_image_layout: $crate::sys::VkImageLayout, dst_image: $crate::sys::VkImage, dst_image_layout: $crate::sys::VkImageLayout, region_count: u32, p_regions: *const $crate::sys::VkImageResolve) {
+            <$ty>::cmd_resolve_image(command_buffer, src_image, src_image_layout, dst_image, dst_image_layout, region_count, p_regions)
+        }
+    };
+    ($ty:ty, cmd_begin_render_pass) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_render_pass(command_buffer: $crate::sys::VkCommandBuffer, p_render_pass_begin: *const $crate::sys::VkRenderPassBeginInfo, contents: $crate::sys::VkSubpassContents) {
+            <$ty>::cmd_begin_render_pass(command_buffer, p_render_pass_begin, contents)
+        }
+    };
+    ($ty:ty, cmd_next_subpass) => {
+        #[inline(always)]
+        unsafe fn cmd_next_subpass(command_buffer: $crate::sys::VkCommandBuffer, contents: $crate::sys::VkSubpassContents) {
+            <$ty>::cmd_next_subpass(command_buffer, contents)
+        }
+    };
+    ($ty:ty, cmd_end_render_pass) => {
+        #[inline(always)]
+        unsafe fn cmd_end_render_pass(command_buffer: $crate::sys::VkCommandBuffer) {
+            <$ty>::cmd_end_render_pass(command_buffer)
+        }
+    };
+    ($ty:ty, enumerate_instance_version) => {
+        #[inline(always)]
+        unsafe fn enumerate_instance_version(p_api_version: *mut u32) -> $crate::sys::VkResult {
+            <$ty>::enumerate_instance_version(p_api_version)
+        }
+    };
+    ($ty:ty, bind_buffer_memory2) => {
+        #[inline(always)]
+        unsafe fn bind_buffer_memory2(device: $crate::sys::VkDevice, bind_info_count: u32, p_bind_infos: *const $crate::sys::VkBindBufferMemoryInfo) -> $crate::sys::VkResult {
+            <$ty>::bind_buffer_memory2(device, bind_info_count, p_bind_infos)
+        }
+    };
+    ($ty:ty, bind_image_memory2) => {
+        #[inline(always)]
+        unsafe fn bind_image_memory2(device: $crate::sys::VkDevice, bind_info_count: u32, p_bind_infos: *const $crate::sys::VkBindImageMemoryInfo) -> $crate::sys::VkResult {
+            <$ty>::bind_image_memory2(device, bind_info_count, p_bind_infos)
+        }
+    };
+    ($ty:ty, get_device_group_peer_memory_features) => {
+        #[inline(always)]
+        unsafe fn get_device_group_peer_memory_features(device: $crate::sys::VkDevice, heap_index: u32, local_device_index: u32, remote_device_index: u32, p_peer_memory_features: *mut $crate::sys::VkPeerMemoryFeatureFlags) {
+            <$ty>::get_device_group_peer_memory_features(device, heap_index, local_device_index, remote_device_index, p_peer_memory_features)
+        }
+    };
+    ($ty:ty, cmd_set_device_mask) => {
+        #[inline(always)]
+        unsafe fn cmd_set_device_mask(command_buffer: $crate::sys::VkCommandBuffer, device_mask: u32) {
+            <$ty>::cmd_set_device_mask(command_buffer, device_mask)
+        }
+    };
+    ($ty:ty, enumerate_physical_device_groups) => {
+        #[inline(always)]
+        unsafe fn enumerate_physical_device_groups(instance: $crate::sys::VkInstance, p_physical_device_group_count: *mut u32, p_physical_device_group_properties: *mut $crate::sys::VkPhysicalDeviceGroupProperties) -> $crate::sys::VkResult {
+            <$ty>::enumerate_physical_device_groups(instance, p_physical_device_group_count, p_physical_device_group_properties)
+        }
+    };
+    ($ty:ty, get_image_memory_requirements2) => {
+        #[inline(always)]
+        unsafe fn get_image_memory_requirements2(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkImageMemoryRequirementsInfo2, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements2) {
+            <$ty>::get_image_memory_requirements2(device, p_info, p_memory_requirements)
+        }
+    };
+    ($ty:ty, get_buffer_memory_requirements2) => {
+        #[inline(always)]
+        unsafe fn get_buffer_memory_requirements2(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkBufferMemoryRequirementsInfo2, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements2) {
+            <$ty>::get_buffer_memory_requirements2(device, p_info, p_memory_requirements)
+        }
+    };
+    ($ty:ty, get_image_sparse_memory_requirements2) => {
+        #[inline(always)]
+        unsafe fn get_image_sparse_memory_requirements2(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkImageSparseMemoryRequirementsInfo2, p_sparse_memory_requirement_count: *mut u32, p_sparse_memory_requirements: *mut $crate::sys::VkSparseImageMemoryRequirements2) {
+            <$ty>::get_image_sparse_memory_requirements2(device, p_info, p_sparse_memory_requirement_count, p_sparse_memory_requirements)
+        }
+    };
+    ($ty:ty, get_physical_device_features2) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_features2(physical_device: $crate::sys::VkPhysicalDevice, p_features: *mut $crate::sys::VkPhysicalDeviceFeatures2) {
+            <$ty>::get_physical_device_features2(physical_device, p_features)
+        }
+    };
+    ($ty:ty, get_physical_device_properties2) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_properties2(physical_device: $crate::sys::VkPhysicalDevice, p_properties: *mut $crate::sys::VkPhysicalDeviceProperties2) {
+            <$ty>::get_physical_device_properties2(physical_device, p_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_format_properties2) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_format_properties2(physical_device: $crate::sys::VkPhysicalDevice, format: $crate::sys::VkFormat, p_format_properties: *mut $crate::sys::VkFormatProperties2) {
+            <$ty>::get_physical_device_format_properties2(physical_device, format, p_format_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_image_format_properties2) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_image_format_properties2(physical_device: $crate::sys::VkPhysicalDevice, p_image_format_info: *const $crate::sys::VkPhysicalDeviceImageFormatInfo2, p_image_format_properties: *mut $crate::sys::VkImageFormatProperties2) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_image_format_properties2(physical_device, p_image_format_info, p_image_format_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_queue_family_properties2) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_queue_family_properties2(physical_device: $crate::sys::VkPhysicalDevice, p_queue_family_property_count: *mut u32, p_queue_family_properties: *mut $crate::sys::VkQueueFamilyProperties2) {
+            <$ty>::get_physical_device_queue_family_properties2(physical_device, p_queue_family_property_count, p_queue_family_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_memory_properties2) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_memory_properties2(physical_device: $crate::sys::VkPhysicalDevice, p_memory_properties: *mut $crate::sys::VkPhysicalDeviceMemoryProperties2) {
+            <$ty>::get_physical_device_memory_properties2(physical_device, p_memory_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_sparse_image_format_properties2) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_sparse_image_format_properties2(physical_device: $crate::sys::VkPhysicalDevice, p_format_info: *const $crate::sys::VkPhysicalDeviceSparseImageFormatInfo2, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkSparseImageFormatProperties2) {
+            <$ty>::get_physical_device_sparse_image_format_properties2(physical_device, p_format_info, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, trim_command_pool) => {
+        #[inline(always)]
+        unsafe fn trim_command_pool(device: $crate::sys::VkDevice, command_pool: $crate::sys::VkCommandPool, flags: $crate::sys::VkCommandPoolTrimFlags) {
+            <$ty>::trim_command_pool(device, command_pool, flags)
+        }
+    };
+    ($ty:ty, get_device_queue2) => {
+        #[inline(always)]
+        unsafe fn get_device_queue2(device: $crate::sys::VkDevice, p_queue_info: *const $crate::sys::VkDeviceQueueInfo2, p_queue: *mut $crate::sys::VkQueue) {
+            <$ty>::get_device_queue2(device, p_queue_info, p_queue)
+        }
+    };
+    ($ty:ty, get_physical_device_external_buffer_properties) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_external_buffer_properties(physical_device: $crate::sys::VkPhysicalDevice, p_external_buffer_info: *const $crate::sys::VkPhysicalDeviceExternalBufferInfo, p_external_buffer_properties: *mut $crate::sys::VkExternalBufferProperties) {
+            <$ty>::get_physical_device_external_buffer_properties(physical_device, p_external_buffer_info, p_external_buffer_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_external_fence_properties) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_external_fence_properties(physical_device: $crate::sys::VkPhysicalDevice, p_external_fence_info: *const $crate::sys::VkPhysicalDeviceExternalFenceInfo, p_external_fence_properties: *mut $crate::sys::VkExternalFenceProperties) {
+            <$ty>::get_physical_device_external_fence_properties(physical_device, p_external_fence_info, p_external_fence_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_external_semaphore_properties) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_external_semaphore_properties(physical_device: $crate::sys::VkPhysicalDevice, p_external_semaphore_info: *const $crate::sys::VkPhysicalDeviceExternalSemaphoreInfo, p_external_semaphore_properties: *mut $crate::sys::VkExternalSemaphoreProperties) {
+            <$ty>::get_physical_device_external_semaphore_properties(physical_device, p_external_semaphore_info, p_external_semaphore_properties)
+        }
+    };
+    ($ty:ty, cmd_dispatch_base) => {
+        #[inline(always)]
+        unsafe fn cmd_dispatch_base(command_buffer: $crate::sys::VkCommandBuffer, base_group_x: u32, base_group_y: u32, base_group_z: u32, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
+            <$ty>::cmd_dispatch_base(command_buffer, base_group_x, base_group_y, base_group_z, group_count_x, group_count_y, group_count_z)
+        }
+    };
+    ($ty:ty, create_descriptor_update_template) => {
+        #[inline(always)]
+        unsafe fn create_descriptor_update_template(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkDescriptorUpdateTemplateCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_descriptor_update_template: *mut $crate::sys::VkDescriptorUpdateTemplate) -> $crate::sys::VkResult {
+            <$ty>::create_descriptor_update_template(device, p_create_info, p_allocator, p_descriptor_update_template)
+        }
+    };
+    ($ty:ty, destroy_descriptor_update_template) => {
+        #[inline(always)]
+        unsafe fn destroy_descriptor_update_template(device: $crate::sys::VkDevice, descriptor_update_template: $crate::sys::VkDescriptorUpdateTemplate, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_descriptor_update_template(device, descriptor_update_template, p_allocator)
+        }
+    };
+    ($ty:ty, update_descriptor_set_with_template) => {
+        #[inline(always)]
+        unsafe fn update_descriptor_set_with_template(device: $crate::sys::VkDevice, descriptor_set: $crate::sys::VkDescriptorSet, descriptor_update_template: $crate::sys::VkDescriptorUpdateTemplate, p_data: *const core::ffi::c_void) {
+            <$ty>::update_descriptor_set_with_template(device, descriptor_set, descriptor_update_template, p_data)
+        }
+    };
+    ($ty:ty, get_descriptor_set_layout_support) => {
+        #[inline(always)]
+        unsafe fn get_descriptor_set_layout_support(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkDescriptorSetLayoutCreateInfo, p_support: *mut $crate::sys::VkDescriptorSetLayoutSupport) {
+            <$ty>::get_descriptor_set_layout_support(device, p_create_info, p_support)
+        }
+    };
+    ($ty:ty, create_sampler_ycbcr_conversion) => {
+        #[inline(always)]
+        unsafe fn create_sampler_ycbcr_conversion(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkSamplerYcbcrConversionCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_ycbcr_conversion: *mut $crate::sys::VkSamplerYcbcrConversion) -> $crate::sys::VkResult {
+            <$ty>::create_sampler_ycbcr_conversion(device, p_create_info, p_allocator, p_ycbcr_conversion)
+        }
+    };
+    ($ty:ty, destroy_sampler_ycbcr_conversion) => {
+        #[inline(always)]
+        unsafe fn destroy_sampler_ycbcr_conversion(device: $crate::sys::VkDevice, ycbcr_conversion: $crate::sys::VkSamplerYcbcrConversion, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_sampler_ycbcr_conversion(device, ycbcr_conversion, p_allocator)
+        }
+    };
+    ($ty:ty, reset_query_pool) => {
+        #[inline(always)]
+        unsafe fn reset_query_pool(device: $crate::sys::VkDevice, query_pool: $crate::sys::VkQueryPool, first_query: u32, query_count: u32) {
+            <$ty>::reset_query_pool(device, query_pool, first_query, query_count)
+        }
+    };
+    ($ty:ty, get_semaphore_counter_value) => {
+        #[inline(always)]
+        unsafe fn get_semaphore_counter_value(device: $crate::sys::VkDevice, semaphore: $crate::sys::VkSemaphore, p_value: *mut u64) -> $crate::sys::VkResult {
+            <$ty>::get_semaphore_counter_value(device, semaphore, p_value)
+        }
+    };
+    ($ty:ty, wait_semaphores) => {
+        #[inline(always)]
+        unsafe fn wait_semaphores(device: $crate::sys::VkDevice, p_wait_info: *const $crate::sys::VkSemaphoreWaitInfo, timeout: u64) -> $crate::sys::VkResult {
+            <$ty>::wait_semaphores(device, p_wait_info, timeout)
+        }
+    };
+    ($ty:ty, signal_semaphore) => {
+        #[inline(always)]
+        unsafe fn signal_semaphore(device: $crate::sys::VkDevice, p_signal_info: *const $crate::sys::VkSemaphoreSignalInfo) -> $crate::sys::VkResult {
+            <$ty>::signal_semaphore(device, p_signal_info)
+        }
+    };
+    ($ty:ty, get_buffer_device_address) => {
+        #[inline(always)]
+        unsafe fn get_buffer_device_address(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkBufferDeviceAddressInfo) -> $crate::sys::VkDeviceAddress {
+            <$ty>::get_buffer_device_address(device, p_info)
+        }
+    };
+    ($ty:ty, get_buffer_opaque_capture_address) => {
+        #[inline(always)]
+        unsafe fn get_buffer_opaque_capture_address(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkBufferDeviceAddressInfo) -> u64 {
+            <$ty>::get_buffer_opaque_capture_address(device, p_info)
+        }
+    };
+    ($ty:ty, get_device_memory_opaque_capture_address) => {
+        #[inline(always)]
+        unsafe fn get_device_memory_opaque_capture_address(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkDeviceMemoryOpaqueCaptureAddressInfo) -> u64 {
+            <$ty>::get_device_memory_opaque_capture_address(device, p_info)
+        }
+    };
+    ($ty:ty, cmd_draw_indirect_count) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_indirect_count(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize, count_buffer: $crate::sys::VkBuffer, count_buffer_offset: $crate::sys::VkDeviceSize, max_draw_count: u32, stride: u32) {
+            <$ty>::cmd_draw_indirect_count(command_buffer, buffer, offset, count_buffer, count_buffer_offset, max_draw_count, stride)
+        }
+    };
+    ($ty:ty, cmd_draw_indexed_indirect_count) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_indexed_indirect_count(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize, count_buffer: $crate::sys::VkBuffer, count_buffer_offset: $crate::sys::VkDeviceSize, max_draw_count: u32, stride: u32) {
+            <$ty>::cmd_draw_indexed_indirect_count(command_buffer, buffer, offset, count_buffer, count_buffer_offset, max_draw_count, stride)
+        }
+    };
+    ($ty:ty, create_render_pass2) => {
+        #[inline(always)]
+        unsafe fn create_render_pass2(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkRenderPassCreateInfo2, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_render_pass: *mut $crate::sys::VkRenderPass) -> $crate::sys::VkResult {
+            <$ty>::create_render_pass2(device, p_create_info, p_allocator, p_render_pass)
+        }
+    };
+    ($ty:ty, cmd_begin_render_pass2) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_render_pass2(command_buffer: $crate::sys::VkCommandBuffer, p_render_pass_begin: *const $crate::sys::VkRenderPassBeginInfo, p_subpass_begin_info: *const $crate::sys::VkSubpassBeginInfo) {
+            <$ty>::cmd_begin_render_pass2(command_buffer, p_render_pass_begin, p_subpass_begin_info)
+        }
+    };
+    ($ty:ty, cmd_next_subpass2) => {
+        #[inline(always)]
+        unsafe fn cmd_next_subpass2(command_buffer: $crate::sys::VkCommandBuffer, p_subpass_begin_info: *const $crate::sys::VkSubpassBeginInfo, p_subpass_end_info: *const $crate::sys::VkSubpassEndInfo) {
+            <$ty>::cmd_next_subpass2(command_buffer, p_subpass_begin_info, p_subpass_end_info)
+        }
+    };
+    ($ty:ty, cmd_end_render_pass2) => {
+        #[inline(always)]
+        unsafe fn cmd_end_render_pass2(command_buffer: $crate::sys::VkCommandBuffer, p_subpass_end_info: *const $crate::sys::VkSubpassEndInfo) {
+            <$ty>::cmd_end_render_pass2(command_buffer, p_subpass_end_info)
+        }
+    };
+    ($ty:ty, get_physical_device_tool_properties) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_tool_properties(physical_device: $crate::sys::VkPhysicalDevice, p_tool_count: *mut u32, p_tool_properties: *mut $crate::sys::VkPhysicalDeviceToolProperties) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_tool_properties(physical_device, p_tool_count, p_tool_properties)
+        }
+    };
+    ($ty:ty, create_private_data_slot) => {
+        #[inline(always)]
+        unsafe fn create_private_data_slot(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkPrivateDataSlotCreateInfo, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_private_data_slot: *mut $crate::sys::VkPrivateDataSlot) -> $crate::sys::VkResult {
+            <$ty>::create_private_data_slot(device, p_create_info, p_allocator, p_private_data_slot)
+        }
+    };
+    ($ty:ty, destroy_private_data_slot) => {
+        #[inline(always)]
+        unsafe fn destroy_private_data_slot(device: $crate::sys::VkDevice, private_data_slot: $crate::sys::VkPrivateDataSlot, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_private_data_slot(device, private_data_slot, p_allocator)
+        }
+    };
+    ($ty:ty, set_private_data) => {
+        #[inline(always)]
+        unsafe fn set_private_data(device: $crate::sys::VkDevice, object_type: $crate::sys::VkObjectType, object_handle: u64, private_data_slot: $crate::sys::VkPrivateDataSlot, data: u64) -> $crate::sys::VkResult {
+            <$ty>::set_private_data(device, object_type, object_handle, private_data_slot, data)
+        }
+    };
+    ($ty:ty, get_private_data) => {
+        #[inline(always)]
+        unsafe fn get_private_data(device: $crate::sys::VkDevice, object_type: $crate::sys::VkObjectType, object_handle: u64, private_data_slot: $crate::sys::VkPrivateDataSlot, p_data: *mut u64) {
+            <$ty>::get_private_data(device, object_type, object_handle, private_data_slot, p_data)
+        }
+    };
+    ($ty:ty, cmd_pipeline_barrier2) => {
+        #[inline(always)]
+        unsafe fn cmd_pipeline_barrier2(command_buffer: $crate::sys::VkCommandBuffer, p_dependency_info: *const $crate::sys::VkDependencyInfo) {
+            <$ty>::cmd_pipeline_barrier2(command_buffer, p_dependency_info)
+        }
+    };
+    ($ty:ty, cmd_write_timestamp2) => {
+        #[inline(always)]
+        unsafe fn cmd_write_timestamp2(command_buffer: $crate::sys::VkCommandBuffer, stage: $crate::sys::VkPipelineStageFlags2, query_pool: $crate::sys::VkQueryPool, query: u32) {
+            <$ty>::cmd_write_timestamp2(command_buffer, stage, query_pool, query)
+        }
+    };
+    ($ty:ty, queue_submit2) => {
+        #[inline(always)]
+        unsafe fn queue_submit2(queue: $crate::sys::VkQueue, submit_count: u32, p_submits: *const $crate::sys::VkSubmitInfo2, fence: $crate::sys::VkFence) -> $crate::sys::VkResult {
+            <$ty>::queue_submit2(queue, submit_count, p_submits, fence)
+        }
+    };
+    ($ty:ty, cmd_copy_buffer2) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_buffer2(command_buffer: $crate::sys::VkCommandBuffer, p_copy_buffer_info: *const $crate::sys::VkCopyBufferInfo2) {
+            <$ty>::cmd_copy_buffer2(command_buffer, p_copy_buffer_info)
+        }
+    };
+    ($ty:ty, cmd_copy_image2) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_image2(command_buffer: $crate::sys::VkCommandBuffer, p_copy_image_info: *const $crate::sys::VkCopyImageInfo2) {
+            <$ty>::cmd_copy_image2(command_buffer, p_copy_image_info)
+        }
+    };
+    ($ty:ty, cmd_copy_buffer_to_image2) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_buffer_to_image2(command_buffer: $crate::sys::VkCommandBuffer, p_copy_buffer_to_image_info: *const $crate::sys::VkCopyBufferToImageInfo2) {
+            <$ty>::cmd_copy_buffer_to_image2(command_buffer, p_copy_buffer_to_image_info)
+        }
+    };
+    ($ty:ty, cmd_copy_image_to_buffer2) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_image_to_buffer2(command_buffer: $crate::sys::VkCommandBuffer, p_copy_image_to_buffer_info: *const $crate::sys::VkCopyImageToBufferInfo2) {
+            <$ty>::cmd_copy_image_to_buffer2(command_buffer, p_copy_image_to_buffer_info)
+        }
+    };
+    ($ty:ty, get_device_buffer_memory_requirements) => {
+        #[inline(always)]
+        unsafe fn get_device_buffer_memory_requirements(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkDeviceBufferMemoryRequirements, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements2) {
+            <$ty>::get_device_buffer_memory_requirements(device, p_info, p_memory_requirements)
+        }
+    };
+    ($ty:ty, get_device_image_memory_requirements) => {
+        #[inline(always)]
+        unsafe fn get_device_image_memory_requirements(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkDeviceImageMemoryRequirements, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements2) {
+            <$ty>::get_device_image_memory_requirements(device, p_info, p_memory_requirements)
+        }
+    };
+    ($ty:ty, get_device_image_sparse_memory_requirements) => {
+        #[inline(always)]
+        unsafe fn get_device_image_sparse_memory_requirements(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkDeviceImageMemoryRequirements, p_sparse_memory_requirement_count: *mut u32, p_sparse_memory_requirements: *mut $crate::sys::VkSparseImageMemoryRequirements2) {
+            <$ty>::get_device_image_sparse_memory_requirements(device, p_info, p_sparse_memory_requirement_count, p_sparse_memory_requirements)
+        }
+    };
+    ($ty:ty, cmd_set_event2) => {
+        #[inline(always)]
+        unsafe fn cmd_set_event2(command_buffer: $crate::sys::VkCommandBuffer, event: $crate::sys::VkEvent, p_dependency_info: *const $crate::sys::VkDependencyInfo) {
+            <$ty>::cmd_set_event2(command_buffer, event, p_dependency_info)
+        }
+    };
+    ($ty:ty, cmd_reset_event2) => {
+        #[inline(always)]
+        unsafe fn cmd_reset_event2(command_buffer: $crate::sys::VkCommandBuffer, event: $crate::sys::VkEvent, stage_mask: $crate::sys::VkPipelineStageFlags2) {
+            <$ty>::cmd_reset_event2(command_buffer, event, stage_mask)
+        }
+    };
+    ($ty:ty, cmd_wait_events2) => {
+        #[inline(always)]
+        unsafe fn cmd_wait_events2(command_buffer: $crate::sys::VkCommandBuffer, event_count: u32, p_events: *const $crate::sys::VkEvent, p_dependency_infos: *const $crate::sys::VkDependencyInfo) {
+            <$ty>::cmd_wait_events2(command_buffer, event_count, p_events, p_dependency_infos)
+        }
+    };
+    ($ty:ty, cmd_blit_image2) => {
+        #[inline(always)]
+        unsafe fn cmd_blit_image2(command_buffer: $crate::sys::VkCommandBuffer, p_blit_image_info: *const $crate::sys::VkBlitImageInfo2) {
+            <$ty>::cmd_blit_image2(command_buffer, p_blit_image_info)
+        }
+    };
+    ($ty:ty, cmd_resolve_image2) => {
+        #[inline(always)]
+        unsafe fn cmd_resolve_image2(command_buffer: $crate::sys::VkCommandBuffer, p_resolve_image_info: *const $crate::sys::VkResolveImageInfo2) {
+            <$ty>::cmd_resolve_image2(command_buffer, p_resolve_image_info)
+        }
+    };
+    ($ty:ty, cmd_begin_rendering) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_rendering(command_buffer: $crate::sys::VkCommandBuffer, p_rendering_info: *const $crate::sys::VkRenderingInfo) {
+            <$ty>::cmd_begin_rendering(command_buffer, p_rendering_info)
+        }
+    };
+    ($ty:ty, cmd_end_rendering) => {
+        #[inline(always)]
+        unsafe fn cmd_end_rendering(command_buffer: $crate::sys::VkCommandBuffer) {
+            <$ty>::cmd_end_rendering(command_buffer)
+        }
+    };
+    ($ty:ty, cmd_set_cull_mode) => {
+        #[inline(always)]
+        unsafe fn cmd_set_cull_mode(command_buffer: $crate::sys::VkCommandBuffer, cull_mode: $crate::sys::VkCullModeFlags) {
+            <$ty>::cmd_set_cull_mode(command_buffer, cull_mode)
+        }
+    };
+    ($ty:ty, cmd_set_front_face) => {
+        #[inline(always)]
+        unsafe fn cmd_set_front_face(command_buffer: $crate::sys::VkCommandBuffer, front_face: $crate::sys::VkFrontFace) {
+            <$ty>::cmd_set_front_face(command_buffer, front_face)
+        }
+    };
+    ($ty:ty, cmd_set_primitive_topology) => {
+        #[inline(always)]
+        unsafe fn cmd_set_primitive_topology(command_buffer: $crate::sys::VkCommandBuffer, primitive_topology: $crate::sys::VkPrimitiveTopology) {
+            <$ty>::cmd_set_primitive_topology(command_buffer, primitive_topology)
+        }
+    };
+    ($ty:ty, cmd_set_viewport_with_count) => {
+        #[inline(always)]
+        unsafe fn cmd_set_viewport_with_count(command_buffer: $crate::sys::VkCommandBuffer, viewport_count: u32, p_viewports: *const $crate::sys::VkViewport) {
+            <$ty>::cmd_set_viewport_with_count(command_buffer, viewport_count, p_viewports)
+        }
+    };
+    ($ty:ty, cmd_set_scissor_with_count) => {
+        #[inline(always)]
+        unsafe fn cmd_set_scissor_with_count(command_buffer: $crate::sys::VkCommandBuffer, scissor_count: u32, p_scissors: *const $crate::sys::VkRect2D) {
+            <$ty>::cmd_set_scissor_with_count(command_buffer, scissor_count, p_scissors)
+        }
+    };
+    ($ty:ty, cmd_bind_vertex_buffers2) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_vertex_buffers2(command_buffer: $crate::sys::VkCommandBuffer, first_binding: u32, binding_count: u32, p_buffers: *const $crate::sys::VkBuffer, p_offsets: *const $crate::sys::VkDeviceSize, p_sizes: *const $crate::sys::VkDeviceSize, p_strides: *const $crate::sys::VkDeviceSize) {
+            <$ty>::cmd_bind_vertex_buffers2(command_buffer, first_binding, binding_count, p_buffers, p_offsets, p_sizes, p_strides)
+        }
+    };
+    ($ty:ty, cmd_set_depth_test_enable) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_test_enable(command_buffer: $crate::sys::VkCommandBuffer, depth_test_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_depth_test_enable(command_buffer, depth_test_enable)
+        }
+    };
+    ($ty:ty, cmd_set_depth_write_enable) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_write_enable(command_buffer: $crate::sys::VkCommandBuffer, depth_write_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_depth_write_enable(command_buffer, depth_write_enable)
+        }
+    };
+    ($ty:ty, cmd_set_depth_compare_op) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_compare_op(command_buffer: $crate::sys::VkCommandBuffer, depth_compare_op: $crate::sys::VkCompareOp) {
+            <$ty>::cmd_set_depth_compare_op(command_buffer, depth_compare_op)
+        }
+    };
+    ($ty:ty, cmd_set_depth_bounds_test_enable) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_bounds_test_enable(command_buffer: $crate::sys::VkCommandBuffer, depth_bounds_test_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_depth_bounds_test_enable(command_buffer, depth_bounds_test_enable)
+        }
+    };
+    ($ty:ty, cmd_set_stencil_test_enable) => {
+        #[inline(always)]
+        unsafe fn cmd_set_stencil_test_enable(command_buffer: $crate::sys::VkCommandBuffer, stencil_test_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_stencil_test_enable(command_buffer, stencil_test_enable)
+        }
+    };
+    ($ty:ty, cmd_set_stencil_op) => {
+        #[inline(always)]
+        unsafe fn cmd_set_stencil_op(command_buffer: $crate::sys::VkCommandBuffer, face_mask: $crate::sys::VkStencilFaceFlags, fail_op: $crate::sys::VkStencilOp, pass_op: $crate::sys::VkStencilOp, depth_fail_op: $crate::sys::VkStencilOp, compare_op: $crate::sys::VkCompareOp) {
+            <$ty>::cmd_set_stencil_op(command_buffer, face_mask, fail_op, pass_op, depth_fail_op, compare_op)
+        }
+    };
+    ($ty:ty, cmd_set_rasterizer_discard_enable) => {
+        #[inline(always)]
+        unsafe fn cmd_set_rasterizer_discard_enable(command_buffer: $crate::sys::VkCommandBuffer, rasterizer_discard_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_rasterizer_discard_enable(command_buffer, rasterizer_discard_enable)
+        }
+    };
+    ($ty:ty, cmd_set_depth_bias_enable) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_bias_enable(command_buffer: $crate::sys::VkCommandBuffer, depth_bias_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_depth_bias_enable(command_buffer, depth_bias_enable)
+        }
+    };
+    ($ty:ty, cmd_set_primitive_restart_enable) => {
+        #[inline(always)]
+        unsafe fn cmd_set_primitive_restart_enable(command_buffer: $crate::sys::VkCommandBuffer, primitive_restart_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_primitive_restart_enable(command_buffer, primitive_restart_enable)
+        }
+    };
+    ($ty:ty, map_memory2) => {
+        #[inline(always)]
+        unsafe fn map_memory2(device: $crate::sys::VkDevice, p_memory_map_info: *const $crate::sys::VkMemoryMapInfo, pp_data: *mut *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::map_memory2(device, p_memory_map_info, pp_data)
+        }
+    };
+    ($ty:ty, unmap_memory2) => {
+        #[inline(always)]
+        unsafe fn unmap_memory2(device: $crate::sys::VkDevice, p_memory_unmap_info: *const $crate::sys::VkMemoryUnmapInfo) -> $crate::sys::VkResult {
+            <$ty>::unmap_memory2(device, p_memory_unmap_info)
+        }
+    };
+    ($ty:ty, get_device_image_subresource_layout) => {
+        #[inline(always)]
+        unsafe fn get_device_image_subresource_layout(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkDeviceImageSubresourceInfo, p_layout: *mut $crate::sys::VkSubresourceLayout2) {
+            <$ty>::get_device_image_subresource_layout(device, p_info, p_layout)
+        }
+    };
+    ($ty:ty, get_image_subresource_layout2) => {
+        #[inline(always)]
+        unsafe fn get_image_subresource_layout2(device: $crate::sys::VkDevice, image: $crate::sys::VkImage, p_subresource: *const $crate::sys::VkImageSubresource2, p_layout: *mut $crate::sys::VkSubresourceLayout2) {
+            <$ty>::get_image_subresource_layout2(device, image, p_subresource, p_layout)
+        }
+    };
+    ($ty:ty, copy_memory_to_image) => {
+        #[inline(always)]
+        unsafe fn copy_memory_to_image(device: $crate::sys::VkDevice, p_copy_memory_to_image_info: *const $crate::sys::VkCopyMemoryToImageInfo) -> $crate::sys::VkResult {
+            <$ty>::copy_memory_to_image(device, p_copy_memory_to_image_info)
+        }
+    };
+    ($ty:ty, copy_image_to_memory) => {
+        #[inline(always)]
+        unsafe fn copy_image_to_memory(device: $crate::sys::VkDevice, p_copy_image_to_memory_info: *const $crate::sys::VkCopyImageToMemoryInfo) -> $crate::sys::VkResult {
+            <$ty>::copy_image_to_memory(device, p_copy_image_to_memory_info)
+        }
+    };
+    ($ty:ty, copy_image_to_image) => {
+        #[inline(always)]
+        unsafe fn copy_image_to_image(device: $crate::sys::VkDevice, p_copy_image_to_image_info: *const $crate::sys::VkCopyImageToImageInfo) -> $crate::sys::VkResult {
+            <$ty>::copy_image_to_image(device, p_copy_image_to_image_info)
+        }
+    };
+    ($ty:ty, transition_image_layout) => {
+        #[inline(always)]
+        unsafe fn transition_image_layout(device: $crate::sys::VkDevice, transition_count: u32, p_transitions: *const $crate::sys::VkHostImageLayoutTransitionInfo) -> $crate::sys::VkResult {
+            <$ty>::transition_image_layout(device, transition_count, p_transitions)
+        }
+    };
+    ($ty:ty, cmd_push_descriptor_set) => {
+        #[inline(always)]
+        unsafe fn cmd_push_descriptor_set(command_buffer: $crate::sys::VkCommandBuffer, pipeline_bind_point: $crate::sys::VkPipelineBindPoint, layout: $crate::sys::VkPipelineLayout, set: u32, descriptor_write_count: u32, p_descriptor_writes: *const $crate::sys::VkWriteDescriptorSet) {
+            <$ty>::cmd_push_descriptor_set(command_buffer, pipeline_bind_point, layout, set, descriptor_write_count, p_descriptor_writes)
+        }
+    };
+    ($ty:ty, cmd_push_descriptor_set_with_template) => {
+        #[inline(always)]
+        unsafe fn cmd_push_descriptor_set_with_template(command_buffer: $crate::sys::VkCommandBuffer, descriptor_update_template: $crate::sys::VkDescriptorUpdateTemplate, layout: $crate::sys::VkPipelineLayout, set: u32, p_data: *const core::ffi::c_void) {
+            <$ty>::cmd_push_descriptor_set_with_template(command_buffer, descriptor_update_template, layout, set, p_data)
+        }
+    };
+    ($ty:ty, cmd_bind_descriptor_sets2) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_descriptor_sets2(command_buffer: $crate::sys::VkCommandBuffer, p_bind_descriptor_sets_info: *const $crate::sys::VkBindDescriptorSetsInfo) {
+            <$ty>::cmd_bind_descriptor_sets2(command_buffer, p_bind_descriptor_sets_info)
+        }
+    };
+    ($ty:ty, cmd_push_constants2) => {
+        #[inline(always)]
+        unsafe fn cmd_push_constants2(command_buffer: $crate::sys::VkCommandBuffer, p_push_constants_info: *const $crate::sys::VkPushConstantsInfo) {
+            <$ty>::cmd_push_constants2(command_buffer, p_push_constants_info)
+        }
+    };
+    ($ty:ty, cmd_push_descriptor_set2) => {
+        #[inline(always)]
+        unsafe fn cmd_push_descriptor_set2(command_buffer: $crate::sys::VkCommandBuffer, p_push_descriptor_set_info: *const $crate::sys::VkPushDescriptorSetInfo) {
+            <$ty>::cmd_push_descriptor_set2(command_buffer, p_push_descriptor_set_info)
+        }
+    };
+    ($ty:ty, cmd_push_descriptor_set_with_template2) => {
+        #[inline(always)]
+        unsafe fn cmd_push_descriptor_set_with_template2(command_buffer: $crate::sys::VkCommandBuffer, p_push_descriptor_set_with_template_info: *const $crate::sys::VkPushDescriptorSetWithTemplateInfo) {
+            <$ty>::cmd_push_descriptor_set_with_template2(command_buffer, p_push_descriptor_set_with_template_info)
+        }
+    };
+    ($ty:ty, cmd_set_line_stipple) => {
+        #[inline(always)]
+        unsafe fn cmd_set_line_stipple(command_buffer: $crate::sys::VkCommandBuffer, line_stipple_factor: u32, line_stipple_pattern: u16) {
+            <$ty>::cmd_set_line_stipple(command_buffer, line_stipple_factor, line_stipple_pattern)
+        }
+    };
+    ($ty:ty, cmd_bind_index_buffer2) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_index_buffer2(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize, size: $crate::sys::VkDeviceSize, index_type: $crate::sys::VkIndexType) {
+            <$ty>::cmd_bind_index_buffer2(command_buffer, buffer, offset, size, index_type)
+        }
+    };
+    ($ty:ty, get_rendering_area_granularity) => {
+        #[inline(always)]
+        unsafe fn get_rendering_area_granularity(device: $crate::sys::VkDevice, p_rendering_area_info: *const $crate::sys::VkRenderingAreaInfo, p_granularity: *mut $crate::sys::VkExtent2D) {
+            <$ty>::get_rendering_area_granularity(device, p_rendering_area_info, p_granularity)
+        }
+    };
+    ($ty:ty, cmd_set_rendering_attachment_locations) => {
+        #[inline(always)]
+        unsafe fn cmd_set_rendering_attachment_locations(command_buffer: $crate::sys::VkCommandBuffer, p_location_info: *const $crate::sys::VkRenderingAttachmentLocationInfo) {
+            <$ty>::cmd_set_rendering_attachment_locations(command_buffer, p_location_info)
+        }
+    };
+    ($ty:ty, cmd_set_rendering_input_attachment_indices) => {
+        #[inline(always)]
+        unsafe fn cmd_set_rendering_input_attachment_indices(command_buffer: $crate::sys::VkCommandBuffer, p_input_attachment_index_info: *const $crate::sys::VkRenderingInputAttachmentIndexInfo) {
+            <$ty>::cmd_set_rendering_input_attachment_indices(command_buffer, p_input_attachment_index_info)
+        }
+    };
+    ($ty:ty, destroy_surface_khr) => {
+        #[inline(always)]
+        unsafe fn destroy_surface_khr(instance: $crate::sys::VkInstance, surface: $crate::sys::VkSurfaceKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_surface_khr(instance, surface, p_allocator)
+        }
+    };
+    ($ty:ty, get_physical_device_surface_support_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_surface_support_khr(physical_device: $crate::sys::VkPhysicalDevice, queue_family_index: u32, surface: $crate::sys::VkSurfaceKHR, p_supported: *mut $crate::sys::VkBool32) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_surface_support_khr(physical_device, queue_family_index, surface, p_supported)
+        }
+    };
+    ($ty:ty, get_physical_device_surface_capabilities_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_surface_capabilities_khr(physical_device: $crate::sys::VkPhysicalDevice, surface: $crate::sys::VkSurfaceKHR, p_surface_capabilities: *mut $crate::sys::VkSurfaceCapabilitiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_surface_capabilities_khr(physical_device, surface, p_surface_capabilities)
+        }
+    };
+    ($ty:ty, get_physical_device_surface_formats_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_surface_formats_khr(physical_device: $crate::sys::VkPhysicalDevice, surface: $crate::sys::VkSurfaceKHR, p_surface_format_count: *mut u32, p_surface_formats: *mut $crate::sys::VkSurfaceFormatKHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_surface_formats_khr(physical_device, surface, p_surface_format_count, p_surface_formats)
+        }
+    };
+    ($ty:ty, get_physical_device_surface_present_modes_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_surface_present_modes_khr(physical_device: $crate::sys::VkPhysicalDevice, surface: $crate::sys::VkSurfaceKHR, p_present_mode_count: *mut u32, p_present_modes: *mut $crate::sys::VkPresentModeKHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_surface_present_modes_khr(physical_device, surface, p_present_mode_count, p_present_modes)
+        }
+    };
+    ($ty:ty, create_swapchain_khr) => {
+        #[inline(always)]
+        unsafe fn create_swapchain_khr(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkSwapchainCreateInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_swapchain: *mut $crate::sys::VkSwapchainKHR) -> $crate::sys::VkResult {
+            <$ty>::create_swapchain_khr(device, p_create_info, p_allocator, p_swapchain)
+        }
+    };
+    ($ty:ty, destroy_swapchain_khr) => {
+        #[inline(always)]
+        unsafe fn destroy_swapchain_khr(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_swapchain_khr(device, swapchain, p_allocator)
+        }
+    };
+    ($ty:ty, get_swapchain_images_khr) => {
+        #[inline(always)]
+        unsafe fn get_swapchain_images_khr(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, p_swapchain_image_count: *mut u32, p_swapchain_images: *mut $crate::sys::VkImage) -> $crate::sys::VkResult {
+            <$ty>::get_swapchain_images_khr(device, swapchain, p_swapchain_image_count, p_swapchain_images)
+        }
+    };
+    ($ty:ty, acquire_next_image_khr) => {
+        #[inline(always)]
+        unsafe fn acquire_next_image_khr(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, timeout: u64, semaphore: $crate::sys::VkSemaphore, fence: $crate::sys::VkFence, p_image_index: *mut u32) -> $crate::sys::VkResult {
+            <$ty>::acquire_next_image_khr(device, swapchain, timeout, semaphore, fence, p_image_index)
+        }
+    };
+    ($ty:ty, queue_present_khr) => {
+        #[inline(always)]
+        unsafe fn queue_present_khr(queue: $crate::sys::VkQueue, p_present_info: *const $crate::sys::VkPresentInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::queue_present_khr(queue, p_present_info)
+        }
+    };
+    ($ty:ty, get_device_group_present_capabilities_khr) => {
+        #[inline(always)]
+        unsafe fn get_device_group_present_capabilities_khr(device: $crate::sys::VkDevice, p_device_group_present_capabilities: *mut $crate::sys::VkDeviceGroupPresentCapabilitiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_device_group_present_capabilities_khr(device, p_device_group_present_capabilities)
+        }
+    };
+    ($ty:ty, get_device_group_surface_present_modes_khr) => {
+        #[inline(always)]
+        unsafe fn get_device_group_surface_present_modes_khr(device: $crate::sys::VkDevice, surface: $crate::sys::VkSurfaceKHR, p_modes: *mut $crate::sys::VkDeviceGroupPresentModeFlagsKHR) -> $crate::sys::VkResult {
+            <$ty>::get_device_group_surface_present_modes_khr(device, surface, p_modes)
+        }
+    };
+    ($ty:ty, get_physical_device_present_rectangles_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_present_rectangles_khr(physical_device: $crate::sys::VkPhysicalDevice, surface: $crate::sys::VkSurfaceKHR, p_rect_count: *mut u32, p_rects: *mut $crate::sys::VkRect2D) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_present_rectangles_khr(physical_device, surface, p_rect_count, p_rects)
+        }
+    };
+    ($ty:ty, acquire_next_image2_khr) => {
+        #[inline(always)]
+        unsafe fn acquire_next_image2_khr(device: $crate::sys::VkDevice, p_acquire_info: *const $crate::sys::VkAcquireNextImageInfoKHR, p_image_index: *mut u32) -> $crate::sys::VkResult {
+            <$ty>::acquire_next_image2_khr(device, p_acquire_info, p_image_index)
+        }
+    };
+    ($ty:ty, get_physical_device_display_properties_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_display_properties_khr(physical_device: $crate::sys::VkPhysicalDevice, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkDisplayPropertiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_display_properties_khr(physical_device, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_display_plane_properties_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_display_plane_properties_khr(physical_device: $crate::sys::VkPhysicalDevice, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkDisplayPlanePropertiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_display_plane_properties_khr(physical_device, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, get_display_plane_supported_displays_khr) => {
+        #[inline(always)]
+        unsafe fn get_display_plane_supported_displays_khr(physical_device: $crate::sys::VkPhysicalDevice, plane_index: u32, p_display_count: *mut u32, p_displays: *mut $crate::sys::VkDisplayKHR) -> $crate::sys::VkResult {
+            <$ty>::get_display_plane_supported_displays_khr(physical_device, plane_index, p_display_count, p_displays)
+        }
+    };
+    ($ty:ty, get_display_mode_properties_khr) => {
+        #[inline(always)]
+        unsafe fn get_display_mode_properties_khr(physical_device: $crate::sys::VkPhysicalDevice, display: $crate::sys::VkDisplayKHR, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkDisplayModePropertiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_display_mode_properties_khr(physical_device, display, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, create_display_mode_khr) => {
+        #[inline(always)]
+        unsafe fn create_display_mode_khr(physical_device: $crate::sys::VkPhysicalDevice, display: $crate::sys::VkDisplayKHR, p_create_info: *const $crate::sys::VkDisplayModeCreateInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_mode: *mut $crate::sys::VkDisplayModeKHR) -> $crate::sys::VkResult {
+            <$ty>::create_display_mode_khr(physical_device, display, p_create_info, p_allocator, p_mode)
+        }
+    };
+    ($ty:ty, get_display_plane_capabilities_khr) => {
+        #[inline(always)]
+        unsafe fn get_display_plane_capabilities_khr(physical_device: $crate::sys::VkPhysicalDevice, mode: $crate::sys::VkDisplayModeKHR, plane_index: u32, p_capabilities: *mut $crate::sys::VkDisplayPlaneCapabilitiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_display_plane_capabilities_khr(physical_device, mode, plane_index, p_capabilities)
+        }
+    };
+    ($ty:ty, create_display_plane_surface_khr) => {
+        #[inline(always)]
+        unsafe fn create_display_plane_surface_khr(instance: $crate::sys::VkInstance, p_create_info: *const $crate::sys::VkDisplaySurfaceCreateInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_surface: *mut $crate::sys::VkSurfaceKHR) -> $crate::sys::VkResult {
+            <$ty>::create_display_plane_surface_khr(instance, p_create_info, p_allocator, p_surface)
+        }
+    };
+    ($ty:ty, create_shared_swapchains_khr) => {
+        #[inline(always)]
+        unsafe fn create_shared_swapchains_khr(device: $crate::sys::VkDevice, swapchain_count: u32, p_create_infos: *const $crate::sys::VkSwapchainCreateInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_swapchains: *mut $crate::sys::VkSwapchainKHR) -> $crate::sys::VkResult {
+            <$ty>::create_shared_swapchains_khr(device, swapchain_count, p_create_infos, p_allocator, p_swapchains)
+        }
+    };
+    ($ty:ty, create_xcb_surface_khr) => {
+        #[inline(always)]
+        unsafe fn create_xcb_surface_khr(instance: $crate::sys::VkInstance, p_create_info: *const $crate::sys::VkXcbSurfaceCreateInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_surface: *mut $crate::sys::VkSurfaceKHR) -> $crate::sys::VkResult {
+            <$ty>::create_xcb_surface_khr(instance, p_create_info, p_allocator, p_surface)
+        }
+    };
+    ($ty:ty, get_physical_device_xcb_presentation_support_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_xcb_presentation_support_khr(physical_device: $crate::sys::VkPhysicalDevice, queue_family_index: u32, connection: *mut $crate::sys::xcb_connection_t, visual_id: $crate::sys::xcb_visualid_t) -> $crate::sys::VkBool32 {
+            <$ty>::get_physical_device_xcb_presentation_support_khr(physical_device, queue_family_index, connection, visual_id)
+        }
+    };
+    ($ty:ty, create_wayland_surface_khr) => {
+        #[inline(always)]
+        unsafe fn create_wayland_surface_khr(instance: $crate::sys::VkInstance, p_create_info: *const $crate::sys::VkWaylandSurfaceCreateInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_surface: *mut $crate::sys::VkSurfaceKHR) -> $crate::sys::VkResult {
+            <$ty>::create_wayland_surface_khr(instance, p_create_info, p_allocator, p_surface)
+        }
+    };
+    ($ty:ty, get_physical_device_wayland_presentation_support_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_wayland_presentation_support_khr(physical_device: $crate::sys::VkPhysicalDevice, queue_family_index: u32, display: *mut $crate::sys::wl_display) -> $crate::sys::VkBool32 {
+            <$ty>::get_physical_device_wayland_presentation_support_khr(physical_device, queue_family_index, display)
+        }
+    };
+    ($ty:ty, get_physical_device_video_capabilities_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_video_capabilities_khr(physical_device: $crate::sys::VkPhysicalDevice, p_video_profile: *const $crate::sys::VkVideoProfileInfoKHR, p_capabilities: *mut $crate::sys::VkVideoCapabilitiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_video_capabilities_khr(physical_device, p_video_profile, p_capabilities)
+        }
+    };
+    ($ty:ty, get_physical_device_video_format_properties_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_video_format_properties_khr(physical_device: $crate::sys::VkPhysicalDevice, p_video_format_info: *const $crate::sys::VkPhysicalDeviceVideoFormatInfoKHR, p_video_format_property_count: *mut u32, p_video_format_properties: *mut $crate::sys::VkVideoFormatPropertiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_video_format_properties_khr(physical_device, p_video_format_info, p_video_format_property_count, p_video_format_properties)
+        }
+    };
+    ($ty:ty, create_video_session_khr) => {
+        #[inline(always)]
+        unsafe fn create_video_session_khr(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkVideoSessionCreateInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_video_session: *mut $crate::sys::VkVideoSessionKHR) -> $crate::sys::VkResult {
+            <$ty>::create_video_session_khr(device, p_create_info, p_allocator, p_video_session)
+        }
+    };
+    ($ty:ty, destroy_video_session_khr) => {
+        #[inline(always)]
+        unsafe fn destroy_video_session_khr(device: $crate::sys::VkDevice, video_session: $crate::sys::VkVideoSessionKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_video_session_khr(device, video_session, p_allocator)
+        }
+    };
+    ($ty:ty, get_video_session_memory_requirements_khr) => {
+        #[inline(always)]
+        unsafe fn get_video_session_memory_requirements_khr(device: $crate::sys::VkDevice, video_session: $crate::sys::VkVideoSessionKHR, p_memory_requirements_count: *mut u32, p_memory_requirements: *mut $crate::sys::VkVideoSessionMemoryRequirementsKHR) -> $crate::sys::VkResult {
+            <$ty>::get_video_session_memory_requirements_khr(device, video_session, p_memory_requirements_count, p_memory_requirements)
+        }
+    };
+    ($ty:ty, bind_video_session_memory_khr) => {
+        #[inline(always)]
+        unsafe fn bind_video_session_memory_khr(device: $crate::sys::VkDevice, video_session: $crate::sys::VkVideoSessionKHR, bind_session_memory_info_count: u32, p_bind_session_memory_infos: *const $crate::sys::VkBindVideoSessionMemoryInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::bind_video_session_memory_khr(device, video_session, bind_session_memory_info_count, p_bind_session_memory_infos)
+        }
+    };
+    ($ty:ty, create_video_session_parameters_khr) => {
+        #[inline(always)]
+        unsafe fn create_video_session_parameters_khr(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkVideoSessionParametersCreateInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_video_session_parameters: *mut $crate::sys::VkVideoSessionParametersKHR) -> $crate::sys::VkResult {
+            <$ty>::create_video_session_parameters_khr(device, p_create_info, p_allocator, p_video_session_parameters)
+        }
+    };
+    ($ty:ty, update_video_session_parameters_khr) => {
+        #[inline(always)]
+        unsafe fn update_video_session_parameters_khr(device: $crate::sys::VkDevice, video_session_parameters: $crate::sys::VkVideoSessionParametersKHR, p_update_info: *const $crate::sys::VkVideoSessionParametersUpdateInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::update_video_session_parameters_khr(device, video_session_parameters, p_update_info)
+        }
+    };
+    ($ty:ty, destroy_video_session_parameters_khr) => {
+        #[inline(always)]
+        unsafe fn destroy_video_session_parameters_khr(device: $crate::sys::VkDevice, video_session_parameters: $crate::sys::VkVideoSessionParametersKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_video_session_parameters_khr(device, video_session_parameters, p_allocator)
+        }
+    };
+    ($ty:ty, cmd_begin_video_coding_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_video_coding_khr(command_buffer: $crate::sys::VkCommandBuffer, p_begin_info: *const $crate::sys::VkVideoBeginCodingInfoKHR) {
+            <$ty>::cmd_begin_video_coding_khr(command_buffer, p_begin_info)
+        }
+    };
+    ($ty:ty, cmd_end_video_coding_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_end_video_coding_khr(command_buffer: $crate::sys::VkCommandBuffer, p_end_coding_info: *const $crate::sys::VkVideoEndCodingInfoKHR) {
+            <$ty>::cmd_end_video_coding_khr(command_buffer, p_end_coding_info)
+        }
+    };
+    ($ty:ty, cmd_control_video_coding_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_control_video_coding_khr(command_buffer: $crate::sys::VkCommandBuffer, p_coding_control_info: *const $crate::sys::VkVideoCodingControlInfoKHR) {
+            <$ty>::cmd_control_video_coding_khr(command_buffer, p_coding_control_info)
+        }
+    };
+    ($ty:ty, cmd_decode_video_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_decode_video_khr(command_buffer: $crate::sys::VkCommandBuffer, p_decode_info: *const $crate::sys::VkVideoDecodeInfoKHR) {
+            <$ty>::cmd_decode_video_khr(command_buffer, p_decode_info)
+        }
+    };
+    ($ty:ty, get_memory_fd_khr) => {
+        #[inline(always)]
+        unsafe fn get_memory_fd_khr(device: $crate::sys::VkDevice, p_get_fd_info: *const $crate::sys::VkMemoryGetFdInfoKHR, p_fd: *mut core::ffi::c_int) -> $crate::sys::VkResult {
+            <$ty>::get_memory_fd_khr(device, p_get_fd_info, p_fd)
+        }
+    };
+    ($ty:ty, get_memory_fd_properties_khr) => {
+        #[inline(always)]
+        unsafe fn get_memory_fd_properties_khr(device: $crate::sys::VkDevice, handle_type: $crate::sys::VkExternalMemoryHandleTypeFlagBits, fd: core::ffi::c_int, p_memory_fd_properties: *mut $crate::sys::VkMemoryFdPropertiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_memory_fd_properties_khr(device, handle_type, fd, p_memory_fd_properties)
+        }
+    };
+    ($ty:ty, import_semaphore_fd_khr) => {
+        #[inline(always)]
+        unsafe fn import_semaphore_fd_khr(device: $crate::sys::VkDevice, p_import_semaphore_fd_info: *const $crate::sys::VkImportSemaphoreFdInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::import_semaphore_fd_khr(device, p_import_semaphore_fd_info)
+        }
+    };
+    ($ty:ty, get_semaphore_fd_khr) => {
+        #[inline(always)]
+        unsafe fn get_semaphore_fd_khr(device: $crate::sys::VkDevice, p_get_fd_info: *const $crate::sys::VkSemaphoreGetFdInfoKHR, p_fd: *mut core::ffi::c_int) -> $crate::sys::VkResult {
+            <$ty>::get_semaphore_fd_khr(device, p_get_fd_info, p_fd)
+        }
+    };
+    ($ty:ty, get_swapchain_status_khr) => {
+        #[inline(always)]
+        unsafe fn get_swapchain_status_khr(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR) -> $crate::sys::VkResult {
+            <$ty>::get_swapchain_status_khr(device, swapchain)
+        }
+    };
+    ($ty:ty, import_fence_fd_khr) => {
+        #[inline(always)]
+        unsafe fn import_fence_fd_khr(device: $crate::sys::VkDevice, p_import_fence_fd_info: *const $crate::sys::VkImportFenceFdInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::import_fence_fd_khr(device, p_import_fence_fd_info)
+        }
+    };
+    ($ty:ty, get_fence_fd_khr) => {
+        #[inline(always)]
+        unsafe fn get_fence_fd_khr(device: $crate::sys::VkDevice, p_get_fd_info: *const $crate::sys::VkFenceGetFdInfoKHR, p_fd: *mut core::ffi::c_int) -> $crate::sys::VkResult {
+            <$ty>::get_fence_fd_khr(device, p_get_fd_info, p_fd)
+        }
+    };
+    ($ty:ty, enumerate_physical_device_queue_family_performance_query_counters_khr) => {
+        #[inline(always)]
+        unsafe fn enumerate_physical_device_queue_family_performance_query_counters_khr(physical_device: $crate::sys::VkPhysicalDevice, queue_family_index: u32, p_counter_count: *mut u32, p_counters: *mut $crate::sys::VkPerformanceCounterKHR, p_counter_descriptions: *mut $crate::sys::VkPerformanceCounterDescriptionKHR) -> $crate::sys::VkResult {
+            <$ty>::enumerate_physical_device_queue_family_performance_query_counters_khr(physical_device, queue_family_index, p_counter_count, p_counters, p_counter_descriptions)
+        }
+    };
+    ($ty:ty, get_physical_device_queue_family_performance_query_passes_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_queue_family_performance_query_passes_khr(physical_device: $crate::sys::VkPhysicalDevice, p_performance_query_create_info: *const $crate::sys::VkQueryPoolPerformanceCreateInfoKHR, p_num_passes: *mut u32) {
+            <$ty>::get_physical_device_queue_family_performance_query_passes_khr(physical_device, p_performance_query_create_info, p_num_passes)
+        }
+    };
+    ($ty:ty, acquire_profiling_lock_khr) => {
+        #[inline(always)]
+        unsafe fn acquire_profiling_lock_khr(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkAcquireProfilingLockInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::acquire_profiling_lock_khr(device, p_info)
+        }
+    };
+    ($ty:ty, release_profiling_lock_khr) => {
+        #[inline(always)]
+        unsafe fn release_profiling_lock_khr(device: $crate::sys::VkDevice) {
+            <$ty>::release_profiling_lock_khr(device)
+        }
+    };
+    ($ty:ty, get_physical_device_surface_capabilities2_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_surface_capabilities2_khr(physical_device: $crate::sys::VkPhysicalDevice, p_surface_info: *const $crate::sys::VkPhysicalDeviceSurfaceInfo2KHR, p_surface_capabilities: *mut $crate::sys::VkSurfaceCapabilities2KHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_surface_capabilities2_khr(physical_device, p_surface_info, p_surface_capabilities)
+        }
+    };
+    ($ty:ty, get_physical_device_surface_formats2_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_surface_formats2_khr(physical_device: $crate::sys::VkPhysicalDevice, p_surface_info: *const $crate::sys::VkPhysicalDeviceSurfaceInfo2KHR, p_surface_format_count: *mut u32, p_surface_formats: *mut $crate::sys::VkSurfaceFormat2KHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_surface_formats2_khr(physical_device, p_surface_info, p_surface_format_count, p_surface_formats)
+        }
+    };
+    ($ty:ty, get_physical_device_display_properties2_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_display_properties2_khr(physical_device: $crate::sys::VkPhysicalDevice, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkDisplayProperties2KHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_display_properties2_khr(physical_device, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_display_plane_properties2_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_display_plane_properties2_khr(physical_device: $crate::sys::VkPhysicalDevice, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkDisplayPlaneProperties2KHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_display_plane_properties2_khr(physical_device, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, get_display_mode_properties2_khr) => {
+        #[inline(always)]
+        unsafe fn get_display_mode_properties2_khr(physical_device: $crate::sys::VkPhysicalDevice, display: $crate::sys::VkDisplayKHR, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkDisplayModeProperties2KHR) -> $crate::sys::VkResult {
+            <$ty>::get_display_mode_properties2_khr(physical_device, display, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, get_display_plane_capabilities2_khr) => {
+        #[inline(always)]
+        unsafe fn get_display_plane_capabilities2_khr(physical_device: $crate::sys::VkPhysicalDevice, p_display_plane_info: *const $crate::sys::VkDisplayPlaneInfo2KHR, p_capabilities: *mut $crate::sys::VkDisplayPlaneCapabilities2KHR) -> $crate::sys::VkResult {
+            <$ty>::get_display_plane_capabilities2_khr(physical_device, p_display_plane_info, p_capabilities)
+        }
+    };
+    ($ty:ty, get_physical_device_fragment_shading_rates_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_fragment_shading_rates_khr(physical_device: $crate::sys::VkPhysicalDevice, p_fragment_shading_rate_count: *mut u32, p_fragment_shading_rates: *mut $crate::sys::VkPhysicalDeviceFragmentShadingRateKHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_fragment_shading_rates_khr(physical_device, p_fragment_shading_rate_count, p_fragment_shading_rates)
+        }
+    };
+    ($ty:ty, cmd_set_fragment_shading_rate_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_set_fragment_shading_rate_khr(command_buffer: $crate::sys::VkCommandBuffer, p_fragment_size: *const $crate::sys::VkExtent2D, combiner_ops: *const $crate::sys::VkFragmentShadingRateCombinerOpKHR) {
+            <$ty>::cmd_set_fragment_shading_rate_khr(command_buffer, p_fragment_size, combiner_ops)
+        }
+    };
+    ($ty:ty, wait_for_present_khr) => {
+        #[inline(always)]
+        unsafe fn wait_for_present_khr(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, present_id: u64, timeout: u64) -> $crate::sys::VkResult {
+            <$ty>::wait_for_present_khr(device, swapchain, present_id, timeout)
+        }
+    };
+    ($ty:ty, create_deferred_operation_khr) => {
+        #[inline(always)]
+        unsafe fn create_deferred_operation_khr(device: $crate::sys::VkDevice, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_deferred_operation: *mut $crate::sys::VkDeferredOperationKHR) -> $crate::sys::VkResult {
+            <$ty>::create_deferred_operation_khr(device, p_allocator, p_deferred_operation)
+        }
+    };
+    ($ty:ty, destroy_deferred_operation_khr) => {
+        #[inline(always)]
+        unsafe fn destroy_deferred_operation_khr(device: $crate::sys::VkDevice, operation: $crate::sys::VkDeferredOperationKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_deferred_operation_khr(device, operation, p_allocator)
+        }
+    };
+    ($ty:ty, get_deferred_operation_max_concurrency_khr) => {
+        #[inline(always)]
+        unsafe fn get_deferred_operation_max_concurrency_khr(device: $crate::sys::VkDevice, operation: $crate::sys::VkDeferredOperationKHR) -> u32 {
+            <$ty>::get_deferred_operation_max_concurrency_khr(device, operation)
+        }
+    };
+    ($ty:ty, get_deferred_operation_result_khr) => {
+        #[inline(always)]
+        unsafe fn get_deferred_operation_result_khr(device: $crate::sys::VkDevice, operation: $crate::sys::VkDeferredOperationKHR) -> $crate::sys::VkResult {
+            <$ty>::get_deferred_operation_result_khr(device, operation)
+        }
+    };
+    ($ty:ty, deferred_operation_join_khr) => {
+        #[inline(always)]
+        unsafe fn deferred_operation_join_khr(device: $crate::sys::VkDevice, operation: $crate::sys::VkDeferredOperationKHR) -> $crate::sys::VkResult {
+            <$ty>::deferred_operation_join_khr(device, operation)
+        }
+    };
+    ($ty:ty, get_pipeline_executable_properties_khr) => {
+        #[inline(always)]
+        unsafe fn get_pipeline_executable_properties_khr(device: $crate::sys::VkDevice, p_pipeline_info: *const $crate::sys::VkPipelineInfoKHR, p_executable_count: *mut u32, p_properties: *mut $crate::sys::VkPipelineExecutablePropertiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_pipeline_executable_properties_khr(device, p_pipeline_info, p_executable_count, p_properties)
+        }
+    };
+    ($ty:ty, get_pipeline_executable_statistics_khr) => {
+        #[inline(always)]
+        unsafe fn get_pipeline_executable_statistics_khr(device: $crate::sys::VkDevice, p_executable_info: *const $crate::sys::VkPipelineExecutableInfoKHR, p_statistic_count: *mut u32, p_statistics: *mut $crate::sys::VkPipelineExecutableStatisticKHR) -> $crate::sys::VkResult {
+            <$ty>::get_pipeline_executable_statistics_khr(device, p_executable_info, p_statistic_count, p_statistics)
+        }
+    };
+    ($ty:ty, get_pipeline_executable_internal_representations_khr) => {
+        #[inline(always)]
+        unsafe fn get_pipeline_executable_internal_representations_khr(device: $crate::sys::VkDevice, p_executable_info: *const $crate::sys::VkPipelineExecutableInfoKHR, p_internal_representation_count: *mut u32, p_internal_representations: *mut $crate::sys::VkPipelineExecutableInternalRepresentationKHR) -> $crate::sys::VkResult {
+            <$ty>::get_pipeline_executable_internal_representations_khr(device, p_executable_info, p_internal_representation_count, p_internal_representations)
+        }
+    };
+    ($ty:ty, get_physical_device_video_encode_quality_level_properties_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_video_encode_quality_level_properties_khr(physical_device: $crate::sys::VkPhysicalDevice, p_quality_level_info: *const $crate::sys::VkPhysicalDeviceVideoEncodeQualityLevelInfoKHR, p_quality_level_properties: *mut $crate::sys::VkVideoEncodeQualityLevelPropertiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_video_encode_quality_level_properties_khr(physical_device, p_quality_level_info, p_quality_level_properties)
+        }
+    };
+    ($ty:ty, get_encoded_video_session_parameters_khr) => {
+        #[inline(always)]
+        unsafe fn get_encoded_video_session_parameters_khr(device: $crate::sys::VkDevice, p_video_session_parameters_info: *const $crate::sys::VkVideoEncodeSessionParametersGetInfoKHR, p_feedback_info: *mut $crate::sys::VkVideoEncodeSessionParametersFeedbackInfoKHR, p_data_size: *mut usize, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_encoded_video_session_parameters_khr(device, p_video_session_parameters_info, p_feedback_info, p_data_size, p_data)
+        }
+    };
+    ($ty:ty, cmd_encode_video_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_encode_video_khr(command_buffer: $crate::sys::VkCommandBuffer, p_encode_info: *const $crate::sys::VkVideoEncodeInfoKHR) {
+            <$ty>::cmd_encode_video_khr(command_buffer, p_encode_info)
+        }
+    };
+    ($ty:ty, cmd_bind_index_buffer3_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_index_buffer3_khr(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkBindIndexBuffer3InfoKHR) {
+            <$ty>::cmd_bind_index_buffer3_khr(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_bind_vertex_buffers3_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_vertex_buffers3_khr(command_buffer: $crate::sys::VkCommandBuffer, first_binding: u32, binding_count: u32, p_binding_infos: *const $crate::sys::VkBindVertexBuffer3InfoKHR) {
+            <$ty>::cmd_bind_vertex_buffers3_khr(command_buffer, first_binding, binding_count, p_binding_infos)
+        }
+    };
+    ($ty:ty, cmd_draw_indirect2_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_indirect2_khr(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkDrawIndirect2InfoKHR) {
+            <$ty>::cmd_draw_indirect2_khr(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_draw_indexed_indirect2_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_indexed_indirect2_khr(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkDrawIndirect2InfoKHR) {
+            <$ty>::cmd_draw_indexed_indirect2_khr(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_dispatch_indirect2_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_dispatch_indirect2_khr(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkDispatchIndirect2InfoKHR) {
+            <$ty>::cmd_dispatch_indirect2_khr(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_copy_memory_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_memory_khr(command_buffer: $crate::sys::VkCommandBuffer, p_copy_memory_info: *const $crate::sys::VkCopyDeviceMemoryInfoKHR) {
+            <$ty>::cmd_copy_memory_khr(command_buffer, p_copy_memory_info)
+        }
+    };
+    ($ty:ty, cmd_copy_memory_to_image_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_memory_to_image_khr(command_buffer: $crate::sys::VkCommandBuffer, p_copy_memory_info: *const $crate::sys::VkCopyDeviceMemoryImageInfoKHR) {
+            <$ty>::cmd_copy_memory_to_image_khr(command_buffer, p_copy_memory_info)
+        }
+    };
+    ($ty:ty, cmd_copy_image_to_memory_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_image_to_memory_khr(command_buffer: $crate::sys::VkCommandBuffer, p_copy_memory_info: *const $crate::sys::VkCopyDeviceMemoryImageInfoKHR) {
+            <$ty>::cmd_copy_image_to_memory_khr(command_buffer, p_copy_memory_info)
+        }
+    };
+    ($ty:ty, cmd_update_memory_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_update_memory_khr(command_buffer: $crate::sys::VkCommandBuffer, p_dst_range: *const $crate::sys::VkDeviceAddressRangeKHR, dst_flags: $crate::sys::VkAddressCommandFlagsKHR, data_size: $crate::sys::VkDeviceSize, p_data: *const core::ffi::c_void) {
+            <$ty>::cmd_update_memory_khr(command_buffer, p_dst_range, dst_flags, data_size, p_data)
+        }
+    };
+    ($ty:ty, cmd_fill_memory_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_fill_memory_khr(command_buffer: $crate::sys::VkCommandBuffer, p_dst_range: *const $crate::sys::VkDeviceAddressRangeKHR, dst_flags: $crate::sys::VkAddressCommandFlagsKHR, data: u32) {
+            <$ty>::cmd_fill_memory_khr(command_buffer, p_dst_range, dst_flags, data)
+        }
+    };
+    ($ty:ty, cmd_copy_query_pool_results_to_memory_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_query_pool_results_to_memory_khr(command_buffer: $crate::sys::VkCommandBuffer, query_pool: $crate::sys::VkQueryPool, first_query: u32, query_count: u32, p_dst_range: *const $crate::sys::VkStridedDeviceAddressRangeKHR, dst_flags: $crate::sys::VkAddressCommandFlagsKHR, query_result_flags: $crate::sys::VkQueryResultFlags) {
+            <$ty>::cmd_copy_query_pool_results_to_memory_khr(command_buffer, query_pool, first_query, query_count, p_dst_range, dst_flags, query_result_flags)
+        }
+    };
+    ($ty:ty, cmd_draw_indirect_count2_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_indirect_count2_khr(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkDrawIndirectCount2InfoKHR) {
+            <$ty>::cmd_draw_indirect_count2_khr(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_draw_indexed_indirect_count2_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_indexed_indirect_count2_khr(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkDrawIndirectCount2InfoKHR) {
+            <$ty>::cmd_draw_indexed_indirect_count2_khr(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_begin_conditional_rendering2_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_conditional_rendering2_ext(command_buffer: $crate::sys::VkCommandBuffer, p_conditional_rendering_begin: *const $crate::sys::VkConditionalRenderingBeginInfo2EXT) {
+            <$ty>::cmd_begin_conditional_rendering2_ext(command_buffer, p_conditional_rendering_begin)
+        }
+    };
+    ($ty:ty, cmd_bind_transform_feedback_buffers2_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_transform_feedback_buffers2_ext(command_buffer: $crate::sys::VkCommandBuffer, first_binding: u32, binding_count: u32, p_binding_infos: *const $crate::sys::VkBindTransformFeedbackBuffer2InfoEXT) {
+            <$ty>::cmd_bind_transform_feedback_buffers2_ext(command_buffer, first_binding, binding_count, p_binding_infos)
+        }
+    };
+    ($ty:ty, cmd_begin_transform_feedback2_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_transform_feedback2_ext(command_buffer: $crate::sys::VkCommandBuffer, first_counter_range: u32, counter_range_count: u32, p_counter_infos: *const $crate::sys::VkBindTransformFeedbackBuffer2InfoEXT) {
+            <$ty>::cmd_begin_transform_feedback2_ext(command_buffer, first_counter_range, counter_range_count, p_counter_infos)
+        }
+    };
+    ($ty:ty, cmd_end_transform_feedback2_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_end_transform_feedback2_ext(command_buffer: $crate::sys::VkCommandBuffer, first_counter_range: u32, counter_range_count: u32, p_counter_infos: *const $crate::sys::VkBindTransformFeedbackBuffer2InfoEXT) {
+            <$ty>::cmd_end_transform_feedback2_ext(command_buffer, first_counter_range, counter_range_count, p_counter_infos)
+        }
+    };
+    ($ty:ty, cmd_draw_indirect_byte_count2_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_indirect_byte_count2_ext(command_buffer: $crate::sys::VkCommandBuffer, instance_count: u32, first_instance: u32, p_counter_info: *const $crate::sys::VkBindTransformFeedbackBuffer2InfoEXT, counter_offset: u32, vertex_stride: u32) {
+            <$ty>::cmd_draw_indirect_byte_count2_ext(command_buffer, instance_count, first_instance, p_counter_info, counter_offset, vertex_stride)
+        }
+    };
+    ($ty:ty, cmd_draw_mesh_tasks_indirect2_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_mesh_tasks_indirect2_ext(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkDrawIndirect2InfoKHR) {
+            <$ty>::cmd_draw_mesh_tasks_indirect2_ext(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_draw_mesh_tasks_indirect_count2_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_mesh_tasks_indirect_count2_ext(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkDrawIndirectCount2InfoKHR) {
+            <$ty>::cmd_draw_mesh_tasks_indirect_count2_ext(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_write_marker_to_memory_amd) => {
+        #[inline(always)]
+        unsafe fn cmd_write_marker_to_memory_amd(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkMemoryMarkerInfoAMD) {
+            <$ty>::cmd_write_marker_to_memory_amd(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, create_acceleration_structure2_khr) => {
+        #[inline(always)]
+        unsafe fn create_acceleration_structure2_khr(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkAccelerationStructureCreateInfo2KHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_acceleration_structure: *mut $crate::sys::VkAccelerationStructureKHR) -> $crate::sys::VkResult {
+            <$ty>::create_acceleration_structure2_khr(device, p_create_info, p_allocator, p_acceleration_structure)
+        }
+    };
+    ($ty:ty, cmd_trace_rays_indirect2_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_trace_rays_indirect2_khr(command_buffer: $crate::sys::VkCommandBuffer, indirect_device_address: $crate::sys::VkDeviceAddress) {
+            <$ty>::cmd_trace_rays_indirect2_khr(command_buffer, indirect_device_address)
+        }
+    };
+    ($ty:ty, wait_for_present2_khr) => {
+        #[inline(always)]
+        unsafe fn wait_for_present2_khr(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, p_present_wait2_info: *const $crate::sys::VkPresentWait2InfoKHR) -> $crate::sys::VkResult {
+            <$ty>::wait_for_present2_khr(device, swapchain, p_present_wait2_info)
+        }
+    };
+    ($ty:ty, create_pipeline_binaries_khr) => {
+        #[inline(always)]
+        unsafe fn create_pipeline_binaries_khr(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkPipelineBinaryCreateInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_binaries: *mut $crate::sys::VkPipelineBinaryHandlesInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::create_pipeline_binaries_khr(device, p_create_info, p_allocator, p_binaries)
+        }
+    };
+    ($ty:ty, destroy_pipeline_binary_khr) => {
+        #[inline(always)]
+        unsafe fn destroy_pipeline_binary_khr(device: $crate::sys::VkDevice, pipeline_binary: $crate::sys::VkPipelineBinaryKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_pipeline_binary_khr(device, pipeline_binary, p_allocator)
+        }
+    };
+    ($ty:ty, get_pipeline_key_khr) => {
+        #[inline(always)]
+        unsafe fn get_pipeline_key_khr(device: $crate::sys::VkDevice, p_pipeline_create_info: *const $crate::sys::VkPipelineCreateInfoKHR, p_pipeline_key: *mut $crate::sys::VkPipelineBinaryKeyKHR) -> $crate::sys::VkResult {
+            <$ty>::get_pipeline_key_khr(device, p_pipeline_create_info, p_pipeline_key)
+        }
+    };
+    ($ty:ty, get_pipeline_binary_data_khr) => {
+        #[inline(always)]
+        unsafe fn get_pipeline_binary_data_khr(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkPipelineBinaryDataInfoKHR, p_pipeline_binary_key: *mut $crate::sys::VkPipelineBinaryKeyKHR, p_pipeline_binary_data_size: *mut usize, p_pipeline_binary_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_pipeline_binary_data_khr(device, p_info, p_pipeline_binary_key, p_pipeline_binary_data_size, p_pipeline_binary_data)
+        }
+    };
+    ($ty:ty, release_captured_pipeline_data_khr) => {
+        #[inline(always)]
+        unsafe fn release_captured_pipeline_data_khr(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkReleaseCapturedPipelineDataInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks) -> $crate::sys::VkResult {
+            <$ty>::release_captured_pipeline_data_khr(device, p_info, p_allocator)
+        }
+    };
+    ($ty:ty, release_swapchain_images_khr) => {
+        #[inline(always)]
+        unsafe fn release_swapchain_images_khr(device: $crate::sys::VkDevice, p_release_info: *const $crate::sys::VkReleaseSwapchainImagesInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::release_swapchain_images_khr(device, p_release_info)
+        }
+    };
+    ($ty:ty, get_physical_device_cooperative_matrix_properties_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_cooperative_matrix_properties_khr(physical_device: $crate::sys::VkPhysicalDevice, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkCooperativeMatrixPropertiesKHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_cooperative_matrix_properties_khr(physical_device, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_calibrateable_time_domains_khr) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_calibrateable_time_domains_khr(physical_device: $crate::sys::VkPhysicalDevice, p_time_domain_count: *mut u32, p_time_domains: *mut $crate::sys::VkTimeDomainKHR) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_calibrateable_time_domains_khr(physical_device, p_time_domain_count, p_time_domains)
+        }
+    };
+    ($ty:ty, get_calibrated_timestamps_khr) => {
+        #[inline(always)]
+        unsafe fn get_calibrated_timestamps_khr(device: $crate::sys::VkDevice, timestamp_count: u32, p_timestamp_infos: *const $crate::sys::VkCalibratedTimestampInfoKHR, p_timestamps: *mut u64, p_max_deviation: *mut u64) -> $crate::sys::VkResult {
+            <$ty>::get_calibrated_timestamps_khr(device, timestamp_count, p_timestamp_infos, p_timestamps, p_max_deviation)
+        }
+    };
+    ($ty:ty, cmd_set_descriptor_buffer_offsets2_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_descriptor_buffer_offsets2_ext(command_buffer: $crate::sys::VkCommandBuffer, p_set_descriptor_buffer_offsets_info: *const $crate::sys::VkSetDescriptorBufferOffsetsInfoEXT) {
+            <$ty>::cmd_set_descriptor_buffer_offsets2_ext(command_buffer, p_set_descriptor_buffer_offsets_info)
+        }
+    };
+    ($ty:ty, cmd_bind_descriptor_buffer_embedded_samplers2_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_descriptor_buffer_embedded_samplers2_ext(command_buffer: $crate::sys::VkCommandBuffer, p_bind_descriptor_buffer_embedded_samplers_info: *const $crate::sys::VkBindDescriptorBufferEmbeddedSamplersInfoEXT) {
+            <$ty>::cmd_bind_descriptor_buffer_embedded_samplers2_ext(command_buffer, p_bind_descriptor_buffer_embedded_samplers_info)
+        }
+    };
+    ($ty:ty, cmd_copy_memory_indirect_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_memory_indirect_khr(command_buffer: $crate::sys::VkCommandBuffer, p_copy_memory_indirect_info: *const $crate::sys::VkCopyMemoryIndirectInfoKHR) {
+            <$ty>::cmd_copy_memory_indirect_khr(command_buffer, p_copy_memory_indirect_info)
+        }
+    };
+    ($ty:ty, cmd_copy_memory_to_image_indirect_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_memory_to_image_indirect_khr(command_buffer: $crate::sys::VkCommandBuffer, p_copy_memory_to_image_indirect_info: *const $crate::sys::VkCopyMemoryToImageIndirectInfoKHR) {
+            <$ty>::cmd_copy_memory_to_image_indirect_khr(command_buffer, p_copy_memory_to_image_indirect_info)
+        }
+    };
+    ($ty:ty, get_device_fault_reports_khr) => {
+        #[inline(always)]
+        unsafe fn get_device_fault_reports_khr(device: $crate::sys::VkDevice, timeout: u64, p_fault_counts: *mut u32, p_fault_info: *mut $crate::sys::VkDeviceFaultInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::get_device_fault_reports_khr(device, timeout, p_fault_counts, p_fault_info)
+        }
+    };
+    ($ty:ty, get_device_fault_debug_info_khr) => {
+        #[inline(always)]
+        unsafe fn get_device_fault_debug_info_khr(device: $crate::sys::VkDevice, p_debug_info: *mut $crate::sys::VkDeviceFaultDebugInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::get_device_fault_debug_info_khr(device, p_debug_info)
+        }
+    };
+    ($ty:ty, cmd_end_rendering2_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_end_rendering2_khr(command_buffer: $crate::sys::VkCommandBuffer, p_rendering_end_info: *const $crate::sys::VkRenderingEndInfoKHR) {
+            <$ty>::cmd_end_rendering2_khr(command_buffer, p_rendering_end_info)
+        }
+    };
+    ($ty:ty, create_debug_report_callback_ext) => {
+        #[inline(always)]
+        unsafe fn create_debug_report_callback_ext(instance: $crate::sys::VkInstance, p_create_info: *const $crate::sys::VkDebugReportCallbackCreateInfoEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_callback: *mut $crate::sys::VkDebugReportCallbackEXT) -> $crate::sys::VkResult {
+            <$ty>::create_debug_report_callback_ext(instance, p_create_info, p_allocator, p_callback)
+        }
+    };
+    ($ty:ty, destroy_debug_report_callback_ext) => {
+        #[inline(always)]
+        unsafe fn destroy_debug_report_callback_ext(instance: $crate::sys::VkInstance, callback: $crate::sys::VkDebugReportCallbackEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_debug_report_callback_ext(instance, callback, p_allocator)
+        }
+    };
+    ($ty:ty, debug_report_message_ext) => {
+        #[inline(always)]
+        unsafe fn debug_report_message_ext(instance: $crate::sys::VkInstance, flags: $crate::sys::VkDebugReportFlagsEXT, object_type: $crate::sys::VkDebugReportObjectTypeEXT, object: u64, location: usize, message_code: i32, p_layer_prefix: *const core::ffi::c_char, p_message: *const core::ffi::c_char) {
+            <$ty>::debug_report_message_ext(instance, flags, object_type, object, location, message_code, p_layer_prefix, p_message)
+        }
+    };
+    ($ty:ty, debug_marker_set_object_tag_ext) => {
+        #[inline(always)]
+        unsafe fn debug_marker_set_object_tag_ext(device: $crate::sys::VkDevice, p_tag_info: *const $crate::sys::VkDebugMarkerObjectTagInfoEXT) -> $crate::sys::VkResult {
+            <$ty>::debug_marker_set_object_tag_ext(device, p_tag_info)
+        }
+    };
+    ($ty:ty, debug_marker_set_object_name_ext) => {
+        #[inline(always)]
+        unsafe fn debug_marker_set_object_name_ext(device: $crate::sys::VkDevice, p_name_info: *const $crate::sys::VkDebugMarkerObjectNameInfoEXT) -> $crate::sys::VkResult {
+            <$ty>::debug_marker_set_object_name_ext(device, p_name_info)
+        }
+    };
+    ($ty:ty, cmd_debug_marker_begin_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_debug_marker_begin_ext(command_buffer: $crate::sys::VkCommandBuffer, p_marker_info: *const $crate::sys::VkDebugMarkerMarkerInfoEXT) {
+            <$ty>::cmd_debug_marker_begin_ext(command_buffer, p_marker_info)
+        }
+    };
+    ($ty:ty, cmd_debug_marker_end_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_debug_marker_end_ext(command_buffer: $crate::sys::VkCommandBuffer) {
+            <$ty>::cmd_debug_marker_end_ext(command_buffer)
+        }
+    };
+    ($ty:ty, cmd_debug_marker_insert_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_debug_marker_insert_ext(command_buffer: $crate::sys::VkCommandBuffer, p_marker_info: *const $crate::sys::VkDebugMarkerMarkerInfoEXT) {
+            <$ty>::cmd_debug_marker_insert_ext(command_buffer, p_marker_info)
+        }
+    };
+    ($ty:ty, cmd_bind_transform_feedback_buffers_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_transform_feedback_buffers_ext(command_buffer: $crate::sys::VkCommandBuffer, first_binding: u32, binding_count: u32, p_buffers: *const $crate::sys::VkBuffer, p_offsets: *const $crate::sys::VkDeviceSize, p_sizes: *const $crate::sys::VkDeviceSize) {
+            <$ty>::cmd_bind_transform_feedback_buffers_ext(command_buffer, first_binding, binding_count, p_buffers, p_offsets, p_sizes)
+        }
+    };
+    ($ty:ty, cmd_begin_transform_feedback_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_transform_feedback_ext(command_buffer: $crate::sys::VkCommandBuffer, first_counter_buffer: u32, counter_buffer_count: u32, p_counter_buffers: *const $crate::sys::VkBuffer, p_counter_buffer_offsets: *const $crate::sys::VkDeviceSize) {
+            <$ty>::cmd_begin_transform_feedback_ext(command_buffer, first_counter_buffer, counter_buffer_count, p_counter_buffers, p_counter_buffer_offsets)
+        }
+    };
+    ($ty:ty, cmd_end_transform_feedback_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_end_transform_feedback_ext(command_buffer: $crate::sys::VkCommandBuffer, first_counter_buffer: u32, counter_buffer_count: u32, p_counter_buffers: *const $crate::sys::VkBuffer, p_counter_buffer_offsets: *const $crate::sys::VkDeviceSize) {
+            <$ty>::cmd_end_transform_feedback_ext(command_buffer, first_counter_buffer, counter_buffer_count, p_counter_buffers, p_counter_buffer_offsets)
+        }
+    };
+    ($ty:ty, cmd_begin_query_indexed_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_query_indexed_ext(command_buffer: $crate::sys::VkCommandBuffer, query_pool: $crate::sys::VkQueryPool, query: u32, flags: $crate::sys::VkQueryControlFlags, index: u32) {
+            <$ty>::cmd_begin_query_indexed_ext(command_buffer, query_pool, query, flags, index)
+        }
+    };
+    ($ty:ty, cmd_end_query_indexed_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_end_query_indexed_ext(command_buffer: $crate::sys::VkCommandBuffer, query_pool: $crate::sys::VkQueryPool, query: u32, index: u32) {
+            <$ty>::cmd_end_query_indexed_ext(command_buffer, query_pool, query, index)
+        }
+    };
+    ($ty:ty, cmd_draw_indirect_byte_count_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_indirect_byte_count_ext(command_buffer: $crate::sys::VkCommandBuffer, instance_count: u32, first_instance: u32, counter_buffer: $crate::sys::VkBuffer, counter_buffer_offset: $crate::sys::VkDeviceSize, counter_offset: u32, vertex_stride: u32) {
+            <$ty>::cmd_draw_indirect_byte_count_ext(command_buffer, instance_count, first_instance, counter_buffer, counter_buffer_offset, counter_offset, vertex_stride)
+        }
+    };
+    ($ty:ty, create_cu_module_nvx) => {
+        #[inline(always)]
+        unsafe fn create_cu_module_nvx(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkCuModuleCreateInfoNVX, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_module: *mut $crate::sys::VkCuModuleNVX) -> $crate::sys::VkResult {
+            <$ty>::create_cu_module_nvx(device, p_create_info, p_allocator, p_module)
+        }
+    };
+    ($ty:ty, create_cu_function_nvx) => {
+        #[inline(always)]
+        unsafe fn create_cu_function_nvx(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkCuFunctionCreateInfoNVX, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_function: *mut $crate::sys::VkCuFunctionNVX) -> $crate::sys::VkResult {
+            <$ty>::create_cu_function_nvx(device, p_create_info, p_allocator, p_function)
+        }
+    };
+    ($ty:ty, destroy_cu_module_nvx) => {
+        #[inline(always)]
+        unsafe fn destroy_cu_module_nvx(device: $crate::sys::VkDevice, module: $crate::sys::VkCuModuleNVX, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_cu_module_nvx(device, module, p_allocator)
+        }
+    };
+    ($ty:ty, destroy_cu_function_nvx) => {
+        #[inline(always)]
+        unsafe fn destroy_cu_function_nvx(device: $crate::sys::VkDevice, function: $crate::sys::VkCuFunctionNVX, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_cu_function_nvx(device, function, p_allocator)
+        }
+    };
+    ($ty:ty, cmd_cu_launch_kernel_nvx) => {
+        #[inline(always)]
+        unsafe fn cmd_cu_launch_kernel_nvx(command_buffer: $crate::sys::VkCommandBuffer, p_launch_info: *const $crate::sys::VkCuLaunchInfoNVX) {
+            <$ty>::cmd_cu_launch_kernel_nvx(command_buffer, p_launch_info)
+        }
+    };
+    ($ty:ty, get_image_view_handle_nvx) => {
+        #[inline(always)]
+        unsafe fn get_image_view_handle_nvx(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkImageViewHandleInfoNVX) -> u32 {
+            <$ty>::get_image_view_handle_nvx(device, p_info)
+        }
+    };
+    ($ty:ty, get_image_view_handle64_nvx) => {
+        #[inline(always)]
+        unsafe fn get_image_view_handle64_nvx(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkImageViewHandleInfoNVX) -> u64 {
+            <$ty>::get_image_view_handle64_nvx(device, p_info)
+        }
+    };
+    ($ty:ty, get_image_view_address_nvx) => {
+        #[inline(always)]
+        unsafe fn get_image_view_address_nvx(device: $crate::sys::VkDevice, image_view: $crate::sys::VkImageView, p_properties: *mut $crate::sys::VkImageViewAddressPropertiesNVX) -> $crate::sys::VkResult {
+            <$ty>::get_image_view_address_nvx(device, image_view, p_properties)
+        }
+    };
+    ($ty:ty, get_device_combined_image_sampler_index_nvx) => {
+        #[inline(always)]
+        unsafe fn get_device_combined_image_sampler_index_nvx(device: $crate::sys::VkDevice, image_view_index: u64, sampler_index: u64) -> u64 {
+            <$ty>::get_device_combined_image_sampler_index_nvx(device, image_view_index, sampler_index)
+        }
+    };
+    ($ty:ty, get_shader_info_amd) => {
+        #[inline(always)]
+        unsafe fn get_shader_info_amd(device: $crate::sys::VkDevice, pipeline: $crate::sys::VkPipeline, shader_stage: $crate::sys::VkShaderStageFlagBits, info_type: $crate::sys::VkShaderInfoTypeAMD, p_info_size: *mut usize, p_info: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_shader_info_amd(device, pipeline, shader_stage, info_type, p_info_size, p_info)
+        }
+    };
+    ($ty:ty, get_physical_device_external_image_format_properties_nv) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_external_image_format_properties_nv(physical_device: $crate::sys::VkPhysicalDevice, format: $crate::sys::VkFormat, type_: $crate::sys::VkImageType, tiling: $crate::sys::VkImageTiling, usage: $crate::sys::VkImageUsageFlags, flags: $crate::sys::VkImageCreateFlags, external_handle_type: $crate::sys::VkExternalMemoryHandleTypeFlagsNV, p_external_image_format_properties: *mut $crate::sys::VkExternalImageFormatPropertiesNV) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_external_image_format_properties_nv(physical_device, format, type_, tiling, usage, flags, external_handle_type, p_external_image_format_properties)
+        }
+    };
+    ($ty:ty, cmd_begin_conditional_rendering_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_conditional_rendering_ext(command_buffer: $crate::sys::VkCommandBuffer, p_conditional_rendering_begin: *const $crate::sys::VkConditionalRenderingBeginInfoEXT) {
+            <$ty>::cmd_begin_conditional_rendering_ext(command_buffer, p_conditional_rendering_begin)
+        }
+    };
+    ($ty:ty, cmd_end_conditional_rendering_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_end_conditional_rendering_ext(command_buffer: $crate::sys::VkCommandBuffer) {
+            <$ty>::cmd_end_conditional_rendering_ext(command_buffer)
+        }
+    };
+    ($ty:ty, cmd_set_viewport_w_scaling_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_viewport_w_scaling_nv(command_buffer: $crate::sys::VkCommandBuffer, first_viewport: u32, viewport_count: u32, p_viewport_w_scalings: *const $crate::sys::VkViewportWScalingNV) {
+            <$ty>::cmd_set_viewport_w_scaling_nv(command_buffer, first_viewport, viewport_count, p_viewport_w_scalings)
+        }
+    };
+    ($ty:ty, release_display_ext) => {
+        #[inline(always)]
+        unsafe fn release_display_ext(physical_device: $crate::sys::VkPhysicalDevice, display: $crate::sys::VkDisplayKHR) -> $crate::sys::VkResult {
+            <$ty>::release_display_ext(physical_device, display)
+        }
+    };
+    ($ty:ty, get_physical_device_surface_capabilities2_ext) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_surface_capabilities2_ext(physical_device: $crate::sys::VkPhysicalDevice, surface: $crate::sys::VkSurfaceKHR, p_surface_capabilities: *mut $crate::sys::VkSurfaceCapabilities2EXT) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_surface_capabilities2_ext(physical_device, surface, p_surface_capabilities)
+        }
+    };
+    ($ty:ty, display_power_control_ext) => {
+        #[inline(always)]
+        unsafe fn display_power_control_ext(device: $crate::sys::VkDevice, display: $crate::sys::VkDisplayKHR, p_display_power_info: *const $crate::sys::VkDisplayPowerInfoEXT) -> $crate::sys::VkResult {
+            <$ty>::display_power_control_ext(device, display, p_display_power_info)
+        }
+    };
+    ($ty:ty, register_device_event_ext) => {
+        #[inline(always)]
+        unsafe fn register_device_event_ext(device: $crate::sys::VkDevice, p_device_event_info: *const $crate::sys::VkDeviceEventInfoEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_fence: *mut $crate::sys::VkFence) -> $crate::sys::VkResult {
+            <$ty>::register_device_event_ext(device, p_device_event_info, p_allocator, p_fence)
+        }
+    };
+    ($ty:ty, register_display_event_ext) => {
+        #[inline(always)]
+        unsafe fn register_display_event_ext(device: $crate::sys::VkDevice, display: $crate::sys::VkDisplayKHR, p_display_event_info: *const $crate::sys::VkDisplayEventInfoEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_fence: *mut $crate::sys::VkFence) -> $crate::sys::VkResult {
+            <$ty>::register_display_event_ext(device, display, p_display_event_info, p_allocator, p_fence)
+        }
+    };
+    ($ty:ty, get_swapchain_counter_ext) => {
+        #[inline(always)]
+        unsafe fn get_swapchain_counter_ext(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, counter: $crate::sys::VkSurfaceCounterFlagBitsEXT, p_counter_value: *mut u64) -> $crate::sys::VkResult {
+            <$ty>::get_swapchain_counter_ext(device, swapchain, counter, p_counter_value)
+        }
+    };
+    ($ty:ty, get_refresh_cycle_duration_google) => {
+        #[inline(always)]
+        unsafe fn get_refresh_cycle_duration_google(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, p_display_timing_properties: *mut $crate::sys::VkRefreshCycleDurationGOOGLE) -> $crate::sys::VkResult {
+            <$ty>::get_refresh_cycle_duration_google(device, swapchain, p_display_timing_properties)
+        }
+    };
+    ($ty:ty, get_past_presentation_timing_google) => {
+        #[inline(always)]
+        unsafe fn get_past_presentation_timing_google(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, p_presentation_timing_count: *mut u32, p_presentation_timings: *mut $crate::sys::VkPastPresentationTimingGOOGLE) -> $crate::sys::VkResult {
+            <$ty>::get_past_presentation_timing_google(device, swapchain, p_presentation_timing_count, p_presentation_timings)
+        }
+    };
+    ($ty:ty, cmd_set_discard_rectangle_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_discard_rectangle_ext(command_buffer: $crate::sys::VkCommandBuffer, first_discard_rectangle: u32, discard_rectangle_count: u32, p_discard_rectangles: *const $crate::sys::VkRect2D) {
+            <$ty>::cmd_set_discard_rectangle_ext(command_buffer, first_discard_rectangle, discard_rectangle_count, p_discard_rectangles)
+        }
+    };
+    ($ty:ty, cmd_set_discard_rectangle_enable_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_discard_rectangle_enable_ext(command_buffer: $crate::sys::VkCommandBuffer, discard_rectangle_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_discard_rectangle_enable_ext(command_buffer, discard_rectangle_enable)
+        }
+    };
+    ($ty:ty, cmd_set_discard_rectangle_mode_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_discard_rectangle_mode_ext(command_buffer: $crate::sys::VkCommandBuffer, discard_rectangle_mode: $crate::sys::VkDiscardRectangleModeEXT) {
+            <$ty>::cmd_set_discard_rectangle_mode_ext(command_buffer, discard_rectangle_mode)
+        }
+    };
+    ($ty:ty, set_hdr_metadata_ext) => {
+        #[inline(always)]
+        unsafe fn set_hdr_metadata_ext(device: $crate::sys::VkDevice, swapchain_count: u32, p_swapchains: *const $crate::sys::VkSwapchainKHR, p_metadata: *const $crate::sys::VkHdrMetadataEXT) {
+            <$ty>::set_hdr_metadata_ext(device, swapchain_count, p_swapchains, p_metadata)
+        }
+    };
+    ($ty:ty, set_debug_utils_object_name_ext) => {
+        #[inline(always)]
+        unsafe fn set_debug_utils_object_name_ext(device: $crate::sys::VkDevice, p_name_info: *const $crate::sys::VkDebugUtilsObjectNameInfoEXT) -> $crate::sys::VkResult {
+            <$ty>::set_debug_utils_object_name_ext(device, p_name_info)
+        }
+    };
+    ($ty:ty, set_debug_utils_object_tag_ext) => {
+        #[inline(always)]
+        unsafe fn set_debug_utils_object_tag_ext(device: $crate::sys::VkDevice, p_tag_info: *const $crate::sys::VkDebugUtilsObjectTagInfoEXT) -> $crate::sys::VkResult {
+            <$ty>::set_debug_utils_object_tag_ext(device, p_tag_info)
+        }
+    };
+    ($ty:ty, queue_begin_debug_utils_label_ext) => {
+        #[inline(always)]
+        unsafe fn queue_begin_debug_utils_label_ext(queue: $crate::sys::VkQueue, p_label_info: *const $crate::sys::VkDebugUtilsLabelEXT) {
+            <$ty>::queue_begin_debug_utils_label_ext(queue, p_label_info)
+        }
+    };
+    ($ty:ty, queue_end_debug_utils_label_ext) => {
+        #[inline(always)]
+        unsafe fn queue_end_debug_utils_label_ext(queue: $crate::sys::VkQueue) {
+            <$ty>::queue_end_debug_utils_label_ext(queue)
+        }
+    };
+    ($ty:ty, queue_insert_debug_utils_label_ext) => {
+        #[inline(always)]
+        unsafe fn queue_insert_debug_utils_label_ext(queue: $crate::sys::VkQueue, p_label_info: *const $crate::sys::VkDebugUtilsLabelEXT) {
+            <$ty>::queue_insert_debug_utils_label_ext(queue, p_label_info)
+        }
+    };
+    ($ty:ty, cmd_begin_debug_utils_label_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_debug_utils_label_ext(command_buffer: $crate::sys::VkCommandBuffer, p_label_info: *const $crate::sys::VkDebugUtilsLabelEXT) {
+            <$ty>::cmd_begin_debug_utils_label_ext(command_buffer, p_label_info)
+        }
+    };
+    ($ty:ty, cmd_end_debug_utils_label_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_end_debug_utils_label_ext(command_buffer: $crate::sys::VkCommandBuffer) {
+            <$ty>::cmd_end_debug_utils_label_ext(command_buffer)
+        }
+    };
+    ($ty:ty, cmd_insert_debug_utils_label_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_insert_debug_utils_label_ext(command_buffer: $crate::sys::VkCommandBuffer, p_label_info: *const $crate::sys::VkDebugUtilsLabelEXT) {
+            <$ty>::cmd_insert_debug_utils_label_ext(command_buffer, p_label_info)
+        }
+    };
+    ($ty:ty, create_debug_utils_messenger_ext) => {
+        #[inline(always)]
+        unsafe fn create_debug_utils_messenger_ext(instance: $crate::sys::VkInstance, p_create_info: *const $crate::sys::VkDebugUtilsMessengerCreateInfoEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_messenger: *mut $crate::sys::VkDebugUtilsMessengerEXT) -> $crate::sys::VkResult {
+            <$ty>::create_debug_utils_messenger_ext(instance, p_create_info, p_allocator, p_messenger)
+        }
+    };
+    ($ty:ty, destroy_debug_utils_messenger_ext) => {
+        #[inline(always)]
+        unsafe fn destroy_debug_utils_messenger_ext(instance: $crate::sys::VkInstance, messenger: $crate::sys::VkDebugUtilsMessengerEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_debug_utils_messenger_ext(instance, messenger, p_allocator)
+        }
+    };
+    ($ty:ty, submit_debug_utils_message_ext) => {
+        #[inline(always)]
+        unsafe fn submit_debug_utils_message_ext(instance: $crate::sys::VkInstance, message_severity: $crate::sys::VkDebugUtilsMessageSeverityFlagBitsEXT, message_types: $crate::sys::VkDebugUtilsMessageTypeFlagsEXT, p_callback_data: *const $crate::sys::VkDebugUtilsMessengerCallbackDataEXT) {
+            <$ty>::submit_debug_utils_message_ext(instance, message_severity, message_types, p_callback_data)
+        }
+    };
+    ($ty:ty, create_gpa_session_amd) => {
+        #[inline(always)]
+        unsafe fn create_gpa_session_amd(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkGpaSessionCreateInfoAMD, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_gpa_session: *mut $crate::sys::VkGpaSessionAMD) -> $crate::sys::VkResult {
+            <$ty>::create_gpa_session_amd(device, p_create_info, p_allocator, p_gpa_session)
+        }
+    };
+    ($ty:ty, destroy_gpa_session_amd) => {
+        #[inline(always)]
+        unsafe fn destroy_gpa_session_amd(device: $crate::sys::VkDevice, gpa_session: $crate::sys::VkGpaSessionAMD, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_gpa_session_amd(device, gpa_session, p_allocator)
+        }
+    };
+    ($ty:ty, set_gpa_device_clock_mode_amd) => {
+        #[inline(always)]
+        unsafe fn set_gpa_device_clock_mode_amd(device: $crate::sys::VkDevice, p_info: *mut $crate::sys::VkGpaDeviceClockModeInfoAMD) -> $crate::sys::VkResult {
+            <$ty>::set_gpa_device_clock_mode_amd(device, p_info)
+        }
+    };
+    ($ty:ty, get_gpa_device_clock_info_amd) => {
+        #[inline(always)]
+        unsafe fn get_gpa_device_clock_info_amd(device: $crate::sys::VkDevice, p_info: *mut $crate::sys::VkGpaDeviceGetClockInfoAMD) -> $crate::sys::VkResult {
+            <$ty>::get_gpa_device_clock_info_amd(device, p_info)
+        }
+    };
+    ($ty:ty, cmd_begin_gpa_session_amd) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_gpa_session_amd(command_buffer: $crate::sys::VkCommandBuffer, gpa_session: $crate::sys::VkGpaSessionAMD) -> $crate::sys::VkResult {
+            <$ty>::cmd_begin_gpa_session_amd(command_buffer, gpa_session)
+        }
+    };
+    ($ty:ty, cmd_end_gpa_session_amd) => {
+        #[inline(always)]
+        unsafe fn cmd_end_gpa_session_amd(command_buffer: $crate::sys::VkCommandBuffer, gpa_session: $crate::sys::VkGpaSessionAMD) -> $crate::sys::VkResult {
+            <$ty>::cmd_end_gpa_session_amd(command_buffer, gpa_session)
+        }
+    };
+    ($ty:ty, cmd_begin_gpa_sample_amd) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_gpa_sample_amd(command_buffer: $crate::sys::VkCommandBuffer, gpa_session: $crate::sys::VkGpaSessionAMD, p_gpa_sample_begin_info: *const $crate::sys::VkGpaSampleBeginInfoAMD, p_sample_id: *mut u32) -> $crate::sys::VkResult {
+            <$ty>::cmd_begin_gpa_sample_amd(command_buffer, gpa_session, p_gpa_sample_begin_info, p_sample_id)
+        }
+    };
+    ($ty:ty, cmd_end_gpa_sample_amd) => {
+        #[inline(always)]
+        unsafe fn cmd_end_gpa_sample_amd(command_buffer: $crate::sys::VkCommandBuffer, gpa_session: $crate::sys::VkGpaSessionAMD, sample_id: u32) {
+            <$ty>::cmd_end_gpa_sample_amd(command_buffer, gpa_session, sample_id)
+        }
+    };
+    ($ty:ty, get_gpa_session_status_amd) => {
+        #[inline(always)]
+        unsafe fn get_gpa_session_status_amd(device: $crate::sys::VkDevice, gpa_session: $crate::sys::VkGpaSessionAMD) -> $crate::sys::VkResult {
+            <$ty>::get_gpa_session_status_amd(device, gpa_session)
+        }
+    };
+    ($ty:ty, get_gpa_session_results_amd) => {
+        #[inline(always)]
+        unsafe fn get_gpa_session_results_amd(device: $crate::sys::VkDevice, gpa_session: $crate::sys::VkGpaSessionAMD, sample_id: u32, p_size_in_bytes: *mut usize, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_gpa_session_results_amd(device, gpa_session, sample_id, p_size_in_bytes, p_data)
+        }
+    };
+    ($ty:ty, reset_gpa_session_amd) => {
+        #[inline(always)]
+        unsafe fn reset_gpa_session_amd(device: $crate::sys::VkDevice, gpa_session: $crate::sys::VkGpaSessionAMD) -> $crate::sys::VkResult {
+            <$ty>::reset_gpa_session_amd(device, gpa_session)
+        }
+    };
+    ($ty:ty, cmd_copy_gpa_session_results_amd) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_gpa_session_results_amd(command_buffer: $crate::sys::VkCommandBuffer, gpa_session: $crate::sys::VkGpaSessionAMD) {
+            <$ty>::cmd_copy_gpa_session_results_amd(command_buffer, gpa_session)
+        }
+    };
+    ($ty:ty, write_sampler_descriptors_ext) => {
+        #[inline(always)]
+        unsafe fn write_sampler_descriptors_ext(device: $crate::sys::VkDevice, sampler_count: u32, p_samplers: *const $crate::sys::VkSamplerCreateInfo, p_descriptors: *const $crate::sys::VkHostAddressRangeEXT) -> $crate::sys::VkResult {
+            <$ty>::write_sampler_descriptors_ext(device, sampler_count, p_samplers, p_descriptors)
+        }
+    };
+    ($ty:ty, write_resource_descriptors_ext) => {
+        #[inline(always)]
+        unsafe fn write_resource_descriptors_ext(device: $crate::sys::VkDevice, resource_count: u32, p_resources: *const $crate::sys::VkResourceDescriptorInfoEXT, p_descriptors: *const $crate::sys::VkHostAddressRangeEXT) -> $crate::sys::VkResult {
+            <$ty>::write_resource_descriptors_ext(device, resource_count, p_resources, p_descriptors)
+        }
+    };
+    ($ty:ty, cmd_bind_sampler_heap_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_sampler_heap_ext(command_buffer: $crate::sys::VkCommandBuffer, p_bind_info: *const $crate::sys::VkBindHeapInfoEXT) {
+            <$ty>::cmd_bind_sampler_heap_ext(command_buffer, p_bind_info)
+        }
+    };
+    ($ty:ty, cmd_bind_resource_heap_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_resource_heap_ext(command_buffer: $crate::sys::VkCommandBuffer, p_bind_info: *const $crate::sys::VkBindHeapInfoEXT) {
+            <$ty>::cmd_bind_resource_heap_ext(command_buffer, p_bind_info)
+        }
+    };
+    ($ty:ty, cmd_push_data_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_push_data_ext(command_buffer: $crate::sys::VkCommandBuffer, p_push_data_info: *const $crate::sys::VkPushDataInfoEXT) {
+            <$ty>::cmd_push_data_ext(command_buffer, p_push_data_info)
+        }
+    };
+    ($ty:ty, get_image_opaque_capture_data_ext) => {
+        #[inline(always)]
+        unsafe fn get_image_opaque_capture_data_ext(device: $crate::sys::VkDevice, image_count: u32, p_images: *const $crate::sys::VkImage, p_datas: *mut $crate::sys::VkHostAddressRangeEXT) -> $crate::sys::VkResult {
+            <$ty>::get_image_opaque_capture_data_ext(device, image_count, p_images, p_datas)
+        }
+    };
+    ($ty:ty, get_physical_device_descriptor_size_ext) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_descriptor_size_ext(physical_device: $crate::sys::VkPhysicalDevice, descriptor_type: $crate::sys::VkDescriptorType) -> $crate::sys::VkDeviceSize {
+            <$ty>::get_physical_device_descriptor_size_ext(physical_device, descriptor_type)
+        }
+    };
+    ($ty:ty, register_custom_border_color_ext) => {
+        #[inline(always)]
+        unsafe fn register_custom_border_color_ext(device: $crate::sys::VkDevice, p_border_color: *const $crate::sys::VkSamplerCustomBorderColorCreateInfoEXT, request_index: $crate::sys::VkBool32, p_index: *mut u32) -> $crate::sys::VkResult {
+            <$ty>::register_custom_border_color_ext(device, p_border_color, request_index, p_index)
+        }
+    };
+    ($ty:ty, unregister_custom_border_color_ext) => {
+        #[inline(always)]
+        unsafe fn unregister_custom_border_color_ext(device: $crate::sys::VkDevice, index: u32) {
+            <$ty>::unregister_custom_border_color_ext(device, index)
+        }
+    };
+    ($ty:ty, get_tensor_opaque_capture_data_arm) => {
+        #[inline(always)]
+        unsafe fn get_tensor_opaque_capture_data_arm(device: $crate::sys::VkDevice, tensor_count: u32, p_tensors: *const $crate::sys::VkTensorARM, p_datas: *mut $crate::sys::VkHostAddressRangeEXT) -> $crate::sys::VkResult {
+            <$ty>::get_tensor_opaque_capture_data_arm(device, tensor_count, p_tensors, p_datas)
+        }
+    };
+    ($ty:ty, cmd_set_sample_locations_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_sample_locations_ext(command_buffer: $crate::sys::VkCommandBuffer, p_sample_locations_info: *const $crate::sys::VkSampleLocationsInfoEXT) {
+            <$ty>::cmd_set_sample_locations_ext(command_buffer, p_sample_locations_info)
+        }
+    };
+    ($ty:ty, get_physical_device_multisample_properties_ext) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_multisample_properties_ext(physical_device: $crate::sys::VkPhysicalDevice, samples: $crate::sys::VkSampleCountFlagBits, p_multisample_properties: *mut $crate::sys::VkMultisamplePropertiesEXT) {
+            <$ty>::get_physical_device_multisample_properties_ext(physical_device, samples, p_multisample_properties)
+        }
+    };
+    ($ty:ty, get_image_drm_format_modifier_properties_ext) => {
+        #[inline(always)]
+        unsafe fn get_image_drm_format_modifier_properties_ext(device: $crate::sys::VkDevice, image: $crate::sys::VkImage, p_properties: *mut $crate::sys::VkImageDrmFormatModifierPropertiesEXT) -> $crate::sys::VkResult {
+            <$ty>::get_image_drm_format_modifier_properties_ext(device, image, p_properties)
+        }
+    };
+    ($ty:ty, create_validation_cache_ext) => {
+        #[inline(always)]
+        unsafe fn create_validation_cache_ext(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkValidationCacheCreateInfoEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_validation_cache: *mut $crate::sys::VkValidationCacheEXT) -> $crate::sys::VkResult {
+            <$ty>::create_validation_cache_ext(device, p_create_info, p_allocator, p_validation_cache)
+        }
+    };
+    ($ty:ty, destroy_validation_cache_ext) => {
+        #[inline(always)]
+        unsafe fn destroy_validation_cache_ext(device: $crate::sys::VkDevice, validation_cache: $crate::sys::VkValidationCacheEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_validation_cache_ext(device, validation_cache, p_allocator)
+        }
+    };
+    ($ty:ty, merge_validation_caches_ext) => {
+        #[inline(always)]
+        unsafe fn merge_validation_caches_ext(device: $crate::sys::VkDevice, dst_cache: $crate::sys::VkValidationCacheEXT, src_cache_count: u32, p_src_caches: *const $crate::sys::VkValidationCacheEXT) -> $crate::sys::VkResult {
+            <$ty>::merge_validation_caches_ext(device, dst_cache, src_cache_count, p_src_caches)
+        }
+    };
+    ($ty:ty, get_validation_cache_data_ext) => {
+        #[inline(always)]
+        unsafe fn get_validation_cache_data_ext(device: $crate::sys::VkDevice, validation_cache: $crate::sys::VkValidationCacheEXT, p_data_size: *mut usize, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_validation_cache_data_ext(device, validation_cache, p_data_size, p_data)
+        }
+    };
+    ($ty:ty, cmd_bind_shading_rate_image_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_shading_rate_image_nv(command_buffer: $crate::sys::VkCommandBuffer, image_view: $crate::sys::VkImageView, image_layout: $crate::sys::VkImageLayout) {
+            <$ty>::cmd_bind_shading_rate_image_nv(command_buffer, image_view, image_layout)
+        }
+    };
+    ($ty:ty, cmd_set_viewport_shading_rate_palette_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_viewport_shading_rate_palette_nv(command_buffer: $crate::sys::VkCommandBuffer, first_viewport: u32, viewport_count: u32, p_shading_rate_palettes: *const $crate::sys::VkShadingRatePaletteNV) {
+            <$ty>::cmd_set_viewport_shading_rate_palette_nv(command_buffer, first_viewport, viewport_count, p_shading_rate_palettes)
+        }
+    };
+    ($ty:ty, cmd_set_coarse_sample_order_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_coarse_sample_order_nv(command_buffer: $crate::sys::VkCommandBuffer, sample_order_type: $crate::sys::VkCoarseSampleOrderTypeNV, custom_sample_order_count: u32, p_custom_sample_orders: *const $crate::sys::VkCoarseSampleOrderCustomNV) {
+            <$ty>::cmd_set_coarse_sample_order_nv(command_buffer, sample_order_type, custom_sample_order_count, p_custom_sample_orders)
+        }
+    };
+    ($ty:ty, create_acceleration_structure_nv) => {
+        #[inline(always)]
+        unsafe fn create_acceleration_structure_nv(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkAccelerationStructureCreateInfoNV, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_acceleration_structure: *mut $crate::sys::VkAccelerationStructureNV) -> $crate::sys::VkResult {
+            <$ty>::create_acceleration_structure_nv(device, p_create_info, p_allocator, p_acceleration_structure)
+        }
+    };
+    ($ty:ty, destroy_acceleration_structure_nv) => {
+        #[inline(always)]
+        unsafe fn destroy_acceleration_structure_nv(device: $crate::sys::VkDevice, acceleration_structure: $crate::sys::VkAccelerationStructureNV, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_acceleration_structure_nv(device, acceleration_structure, p_allocator)
+        }
+    };
+    ($ty:ty, get_acceleration_structure_memory_requirements_nv) => {
+        #[inline(always)]
+        unsafe fn get_acceleration_structure_memory_requirements_nv(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkAccelerationStructureMemoryRequirementsInfoNV, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements2) {
+            <$ty>::get_acceleration_structure_memory_requirements_nv(device, p_info, p_memory_requirements)
+        }
+    };
+    ($ty:ty, bind_acceleration_structure_memory_nv) => {
+        #[inline(always)]
+        unsafe fn bind_acceleration_structure_memory_nv(device: $crate::sys::VkDevice, bind_info_count: u32, p_bind_infos: *const $crate::sys::VkBindAccelerationStructureMemoryInfoNV) -> $crate::sys::VkResult {
+            <$ty>::bind_acceleration_structure_memory_nv(device, bind_info_count, p_bind_infos)
+        }
+    };
+    ($ty:ty, cmd_build_acceleration_structure_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_build_acceleration_structure_nv(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkAccelerationStructureInfoNV, instance_data: $crate::sys::VkBuffer, instance_offset: $crate::sys::VkDeviceSize, update: $crate::sys::VkBool32, dst: $crate::sys::VkAccelerationStructureNV, src: $crate::sys::VkAccelerationStructureNV, scratch: $crate::sys::VkBuffer, scratch_offset: $crate::sys::VkDeviceSize) {
+            <$ty>::cmd_build_acceleration_structure_nv(command_buffer, p_info, instance_data, instance_offset, update, dst, src, scratch, scratch_offset)
+        }
+    };
+    ($ty:ty, cmd_copy_acceleration_structure_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_acceleration_structure_nv(command_buffer: $crate::sys::VkCommandBuffer, dst: $crate::sys::VkAccelerationStructureNV, src: $crate::sys::VkAccelerationStructureNV, mode: $crate::sys::VkCopyAccelerationStructureModeKHR) {
+            <$ty>::cmd_copy_acceleration_structure_nv(command_buffer, dst, src, mode)
+        }
+    };
+    ($ty:ty, cmd_trace_rays_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_trace_rays_nv(command_buffer: $crate::sys::VkCommandBuffer, raygen_shader_binding_table_buffer: $crate::sys::VkBuffer, raygen_shader_binding_offset: $crate::sys::VkDeviceSize, miss_shader_binding_table_buffer: $crate::sys::VkBuffer, miss_shader_binding_offset: $crate::sys::VkDeviceSize, miss_shader_binding_stride: $crate::sys::VkDeviceSize, hit_shader_binding_table_buffer: $crate::sys::VkBuffer, hit_shader_binding_offset: $crate::sys::VkDeviceSize, hit_shader_binding_stride: $crate::sys::VkDeviceSize, callable_shader_binding_table_buffer: $crate::sys::VkBuffer, callable_shader_binding_offset: $crate::sys::VkDeviceSize, callable_shader_binding_stride: $crate::sys::VkDeviceSize, width: u32, height: u32, depth: u32) {
+            <$ty>::cmd_trace_rays_nv(command_buffer, raygen_shader_binding_table_buffer, raygen_shader_binding_offset, miss_shader_binding_table_buffer, miss_shader_binding_offset, miss_shader_binding_stride, hit_shader_binding_table_buffer, hit_shader_binding_offset, hit_shader_binding_stride, callable_shader_binding_table_buffer, callable_shader_binding_offset, callable_shader_binding_stride, width, height, depth)
+        }
+    };
+    ($ty:ty, create_ray_tracing_pipelines_nv) => {
+        #[inline(always)]
+        unsafe fn create_ray_tracing_pipelines_nv(device: $crate::sys::VkDevice, pipeline_cache: $crate::sys::VkPipelineCache, create_info_count: u32, p_create_infos: *const $crate::sys::VkRayTracingPipelineCreateInfoNV, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_pipelines: *mut $crate::sys::VkPipeline) -> $crate::sys::VkResult {
+            <$ty>::create_ray_tracing_pipelines_nv(device, pipeline_cache, create_info_count, p_create_infos, p_allocator, p_pipelines)
+        }
+    };
+    ($ty:ty, get_ray_tracing_shader_group_handles_khr) => {
+        #[inline(always)]
+        unsafe fn get_ray_tracing_shader_group_handles_khr(device: $crate::sys::VkDevice, pipeline: $crate::sys::VkPipeline, first_group: u32, group_count: u32, data_size: usize, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_ray_tracing_shader_group_handles_khr(device, pipeline, first_group, group_count, data_size, p_data)
+        }
+    };
+    ($ty:ty, get_acceleration_structure_handle_nv) => {
+        #[inline(always)]
+        unsafe fn get_acceleration_structure_handle_nv(device: $crate::sys::VkDevice, acceleration_structure: $crate::sys::VkAccelerationStructureNV, data_size: usize, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_acceleration_structure_handle_nv(device, acceleration_structure, data_size, p_data)
+        }
+    };
+    ($ty:ty, cmd_write_acceleration_structures_properties_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_write_acceleration_structures_properties_nv(command_buffer: $crate::sys::VkCommandBuffer, acceleration_structure_count: u32, p_acceleration_structures: *const $crate::sys::VkAccelerationStructureNV, query_type: $crate::sys::VkQueryType, query_pool: $crate::sys::VkQueryPool, first_query: u32) {
+            <$ty>::cmd_write_acceleration_structures_properties_nv(command_buffer, acceleration_structure_count, p_acceleration_structures, query_type, query_pool, first_query)
+        }
+    };
+    ($ty:ty, compile_deferred_nv) => {
+        #[inline(always)]
+        unsafe fn compile_deferred_nv(device: $crate::sys::VkDevice, pipeline: $crate::sys::VkPipeline, shader: u32) -> $crate::sys::VkResult {
+            <$ty>::compile_deferred_nv(device, pipeline, shader)
+        }
+    };
+    ($ty:ty, get_memory_host_pointer_properties_ext) => {
+        #[inline(always)]
+        unsafe fn get_memory_host_pointer_properties_ext(device: $crate::sys::VkDevice, handle_type: $crate::sys::VkExternalMemoryHandleTypeFlagBits, p_host_pointer: *const core::ffi::c_void, p_memory_host_pointer_properties: *mut $crate::sys::VkMemoryHostPointerPropertiesEXT) -> $crate::sys::VkResult {
+            <$ty>::get_memory_host_pointer_properties_ext(device, handle_type, p_host_pointer, p_memory_host_pointer_properties)
+        }
+    };
+    ($ty:ty, cmd_write_buffer_marker_amd) => {
+        #[inline(always)]
+        unsafe fn cmd_write_buffer_marker_amd(command_buffer: $crate::sys::VkCommandBuffer, pipeline_stage: $crate::sys::VkPipelineStageFlagBits, dst_buffer: $crate::sys::VkBuffer, dst_offset: $crate::sys::VkDeviceSize, marker: u32) {
+            <$ty>::cmd_write_buffer_marker_amd(command_buffer, pipeline_stage, dst_buffer, dst_offset, marker)
+        }
+    };
+    ($ty:ty, cmd_write_buffer_marker2_amd) => {
+        #[inline(always)]
+        unsafe fn cmd_write_buffer_marker2_amd(command_buffer: $crate::sys::VkCommandBuffer, stage: $crate::sys::VkPipelineStageFlags2, dst_buffer: $crate::sys::VkBuffer, dst_offset: $crate::sys::VkDeviceSize, marker: u32) {
+            <$ty>::cmd_write_buffer_marker2_amd(command_buffer, stage, dst_buffer, dst_offset, marker)
+        }
+    };
+    ($ty:ty, cmd_draw_mesh_tasks_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_mesh_tasks_nv(command_buffer: $crate::sys::VkCommandBuffer, task_count: u32, first_task: u32) {
+            <$ty>::cmd_draw_mesh_tasks_nv(command_buffer, task_count, first_task)
+        }
+    };
+    ($ty:ty, cmd_draw_mesh_tasks_indirect_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_mesh_tasks_indirect_nv(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize, draw_count: u32, stride: u32) {
+            <$ty>::cmd_draw_mesh_tasks_indirect_nv(command_buffer, buffer, offset, draw_count, stride)
+        }
+    };
+    ($ty:ty, cmd_draw_mesh_tasks_indirect_count_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_mesh_tasks_indirect_count_nv(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize, count_buffer: $crate::sys::VkBuffer, count_buffer_offset: $crate::sys::VkDeviceSize, max_draw_count: u32, stride: u32) {
+            <$ty>::cmd_draw_mesh_tasks_indirect_count_nv(command_buffer, buffer, offset, count_buffer, count_buffer_offset, max_draw_count, stride)
+        }
+    };
+    ($ty:ty, cmd_set_exclusive_scissor_enable_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_exclusive_scissor_enable_nv(command_buffer: $crate::sys::VkCommandBuffer, first_exclusive_scissor: u32, exclusive_scissor_count: u32, p_exclusive_scissor_enables: *const $crate::sys::VkBool32) {
+            <$ty>::cmd_set_exclusive_scissor_enable_nv(command_buffer, first_exclusive_scissor, exclusive_scissor_count, p_exclusive_scissor_enables)
+        }
+    };
+    ($ty:ty, cmd_set_exclusive_scissor_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_exclusive_scissor_nv(command_buffer: $crate::sys::VkCommandBuffer, first_exclusive_scissor: u32, exclusive_scissor_count: u32, p_exclusive_scissors: *const $crate::sys::VkRect2D) {
+            <$ty>::cmd_set_exclusive_scissor_nv(command_buffer, first_exclusive_scissor, exclusive_scissor_count, p_exclusive_scissors)
+        }
+    };
+    ($ty:ty, cmd_set_checkpoint_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_checkpoint_nv(command_buffer: $crate::sys::VkCommandBuffer, p_checkpoint_marker: *const core::ffi::c_void) {
+            <$ty>::cmd_set_checkpoint_nv(command_buffer, p_checkpoint_marker)
+        }
+    };
+    ($ty:ty, get_queue_checkpoint_data_nv) => {
+        #[inline(always)]
+        unsafe fn get_queue_checkpoint_data_nv(queue: $crate::sys::VkQueue, p_checkpoint_data_count: *mut u32, p_checkpoint_data: *mut $crate::sys::VkCheckpointDataNV) {
+            <$ty>::get_queue_checkpoint_data_nv(queue, p_checkpoint_data_count, p_checkpoint_data)
+        }
+    };
+    ($ty:ty, get_queue_checkpoint_data2_nv) => {
+        #[inline(always)]
+        unsafe fn get_queue_checkpoint_data2_nv(queue: $crate::sys::VkQueue, p_checkpoint_data_count: *mut u32, p_checkpoint_data: *mut $crate::sys::VkCheckpointData2NV) {
+            <$ty>::get_queue_checkpoint_data2_nv(queue, p_checkpoint_data_count, p_checkpoint_data)
+        }
+    };
+    ($ty:ty, set_swapchain_present_timing_queue_size_ext) => {
+        #[inline(always)]
+        unsafe fn set_swapchain_present_timing_queue_size_ext(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, size: u32) -> $crate::sys::VkResult {
+            <$ty>::set_swapchain_present_timing_queue_size_ext(device, swapchain, size)
+        }
+    };
+    ($ty:ty, get_swapchain_timing_properties_ext) => {
+        #[inline(always)]
+        unsafe fn get_swapchain_timing_properties_ext(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, p_swapchain_timing_properties: *mut $crate::sys::VkSwapchainTimingPropertiesEXT, p_swapchain_timing_properties_counter: *mut u64) -> $crate::sys::VkResult {
+            <$ty>::get_swapchain_timing_properties_ext(device, swapchain, p_swapchain_timing_properties, p_swapchain_timing_properties_counter)
+        }
+    };
+    ($ty:ty, get_swapchain_time_domain_properties_ext) => {
+        #[inline(always)]
+        unsafe fn get_swapchain_time_domain_properties_ext(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, p_swapchain_time_domain_properties: *mut $crate::sys::VkSwapchainTimeDomainPropertiesEXT, p_time_domains_counter: *mut u64) -> $crate::sys::VkResult {
+            <$ty>::get_swapchain_time_domain_properties_ext(device, swapchain, p_swapchain_time_domain_properties, p_time_domains_counter)
+        }
+    };
+    ($ty:ty, get_past_presentation_timing_ext) => {
+        #[inline(always)]
+        unsafe fn get_past_presentation_timing_ext(device: $crate::sys::VkDevice, p_past_presentation_timing_info: *const $crate::sys::VkPastPresentationTimingInfoEXT, p_past_presentation_timing_properties: *mut $crate::sys::VkPastPresentationTimingPropertiesEXT) -> $crate::sys::VkResult {
+            <$ty>::get_past_presentation_timing_ext(device, p_past_presentation_timing_info, p_past_presentation_timing_properties)
+        }
+    };
+    ($ty:ty, initialize_performance_api_intel) => {
+        #[inline(always)]
+        unsafe fn initialize_performance_api_intel(device: $crate::sys::VkDevice, p_initialize_info: *const $crate::sys::VkInitializePerformanceApiInfoINTEL) -> $crate::sys::VkResult {
+            <$ty>::initialize_performance_api_intel(device, p_initialize_info)
+        }
+    };
+    ($ty:ty, uninitialize_performance_api_intel) => {
+        #[inline(always)]
+        unsafe fn uninitialize_performance_api_intel(device: $crate::sys::VkDevice) {
+            <$ty>::uninitialize_performance_api_intel(device)
+        }
+    };
+    ($ty:ty, cmd_set_performance_marker_intel) => {
+        #[inline(always)]
+        unsafe fn cmd_set_performance_marker_intel(command_buffer: $crate::sys::VkCommandBuffer, p_marker_info: *const $crate::sys::VkPerformanceMarkerInfoINTEL) -> $crate::sys::VkResult {
+            <$ty>::cmd_set_performance_marker_intel(command_buffer, p_marker_info)
+        }
+    };
+    ($ty:ty, cmd_set_performance_stream_marker_intel) => {
+        #[inline(always)]
+        unsafe fn cmd_set_performance_stream_marker_intel(command_buffer: $crate::sys::VkCommandBuffer, p_marker_info: *const $crate::sys::VkPerformanceStreamMarkerInfoINTEL) -> $crate::sys::VkResult {
+            <$ty>::cmd_set_performance_stream_marker_intel(command_buffer, p_marker_info)
+        }
+    };
+    ($ty:ty, cmd_set_performance_override_intel) => {
+        #[inline(always)]
+        unsafe fn cmd_set_performance_override_intel(command_buffer: $crate::sys::VkCommandBuffer, p_override_info: *const $crate::sys::VkPerformanceOverrideInfoINTEL) -> $crate::sys::VkResult {
+            <$ty>::cmd_set_performance_override_intel(command_buffer, p_override_info)
+        }
+    };
+    ($ty:ty, acquire_performance_configuration_intel) => {
+        #[inline(always)]
+        unsafe fn acquire_performance_configuration_intel(device: $crate::sys::VkDevice, p_acquire_info: *const $crate::sys::VkPerformanceConfigurationAcquireInfoINTEL, p_configuration: *mut $crate::sys::VkPerformanceConfigurationINTEL) -> $crate::sys::VkResult {
+            <$ty>::acquire_performance_configuration_intel(device, p_acquire_info, p_configuration)
+        }
+    };
+    ($ty:ty, release_performance_configuration_intel) => {
+        #[inline(always)]
+        unsafe fn release_performance_configuration_intel(device: $crate::sys::VkDevice, configuration: $crate::sys::VkPerformanceConfigurationINTEL) -> $crate::sys::VkResult {
+            <$ty>::release_performance_configuration_intel(device, configuration)
+        }
+    };
+    ($ty:ty, queue_set_performance_configuration_intel) => {
+        #[inline(always)]
+        unsafe fn queue_set_performance_configuration_intel(queue: $crate::sys::VkQueue, configuration: $crate::sys::VkPerformanceConfigurationINTEL) -> $crate::sys::VkResult {
+            <$ty>::queue_set_performance_configuration_intel(queue, configuration)
+        }
+    };
+    ($ty:ty, get_performance_parameter_intel) => {
+        #[inline(always)]
+        unsafe fn get_performance_parameter_intel(device: $crate::sys::VkDevice, parameter: $crate::sys::VkPerformanceParameterTypeINTEL, p_value: *mut $crate::sys::VkPerformanceValueINTEL) -> $crate::sys::VkResult {
+            <$ty>::get_performance_parameter_intel(device, parameter, p_value)
+        }
+    };
+    ($ty:ty, set_local_dimming_amd) => {
+        #[inline(always)]
+        unsafe fn set_local_dimming_amd(device: $crate::sys::VkDevice, swap_chain: $crate::sys::VkSwapchainKHR, local_dimming_enable: $crate::sys::VkBool32) {
+            <$ty>::set_local_dimming_amd(device, swap_chain, local_dimming_enable)
+        }
+    };
+    ($ty:ty, get_physical_device_cooperative_matrix_properties_nv) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_cooperative_matrix_properties_nv(physical_device: $crate::sys::VkPhysicalDevice, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkCooperativeMatrixPropertiesNV) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_cooperative_matrix_properties_nv(physical_device, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_supported_framebuffer_mixed_samples_combinations_nv) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_supported_framebuffer_mixed_samples_combinations_nv(physical_device: $crate::sys::VkPhysicalDevice, p_combination_count: *mut u32, p_combinations: *mut $crate::sys::VkFramebufferMixedSamplesCombinationNV) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_supported_framebuffer_mixed_samples_combinations_nv(physical_device, p_combination_count, p_combinations)
+        }
+    };
+    ($ty:ty, create_headless_surface_ext) => {
+        #[inline(always)]
+        unsafe fn create_headless_surface_ext(instance: $crate::sys::VkInstance, p_create_info: *const $crate::sys::VkHeadlessSurfaceCreateInfoEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_surface: *mut $crate::sys::VkSurfaceKHR) -> $crate::sys::VkResult {
+            <$ty>::create_headless_surface_ext(instance, p_create_info, p_allocator, p_surface)
+        }
+    };
+    ($ty:ty, get_generated_commands_memory_requirements_nv) => {
+        #[inline(always)]
+        unsafe fn get_generated_commands_memory_requirements_nv(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkGeneratedCommandsMemoryRequirementsInfoNV, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements2) {
+            <$ty>::get_generated_commands_memory_requirements_nv(device, p_info, p_memory_requirements)
+        }
+    };
+    ($ty:ty, cmd_preprocess_generated_commands_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_preprocess_generated_commands_nv(command_buffer: $crate::sys::VkCommandBuffer, p_generated_commands_info: *const $crate::sys::VkGeneratedCommandsInfoNV) {
+            <$ty>::cmd_preprocess_generated_commands_nv(command_buffer, p_generated_commands_info)
+        }
+    };
+    ($ty:ty, cmd_execute_generated_commands_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_execute_generated_commands_nv(command_buffer: $crate::sys::VkCommandBuffer, is_preprocessed: $crate::sys::VkBool32, p_generated_commands_info: *const $crate::sys::VkGeneratedCommandsInfoNV) {
+            <$ty>::cmd_execute_generated_commands_nv(command_buffer, is_preprocessed, p_generated_commands_info)
+        }
+    };
+    ($ty:ty, cmd_bind_pipeline_shader_group_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_pipeline_shader_group_nv(command_buffer: $crate::sys::VkCommandBuffer, pipeline_bind_point: $crate::sys::VkPipelineBindPoint, pipeline: $crate::sys::VkPipeline, group_index: u32) {
+            <$ty>::cmd_bind_pipeline_shader_group_nv(command_buffer, pipeline_bind_point, pipeline, group_index)
+        }
+    };
+    ($ty:ty, create_indirect_commands_layout_nv) => {
+        #[inline(always)]
+        unsafe fn create_indirect_commands_layout_nv(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkIndirectCommandsLayoutCreateInfoNV, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_indirect_commands_layout: *mut $crate::sys::VkIndirectCommandsLayoutNV) -> $crate::sys::VkResult {
+            <$ty>::create_indirect_commands_layout_nv(device, p_create_info, p_allocator, p_indirect_commands_layout)
+        }
+    };
+    ($ty:ty, destroy_indirect_commands_layout_nv) => {
+        #[inline(always)]
+        unsafe fn destroy_indirect_commands_layout_nv(device: $crate::sys::VkDevice, indirect_commands_layout: $crate::sys::VkIndirectCommandsLayoutNV, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_indirect_commands_layout_nv(device, indirect_commands_layout, p_allocator)
+        }
+    };
+    ($ty:ty, cmd_set_depth_bias2_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_bias2_ext(command_buffer: $crate::sys::VkCommandBuffer, p_depth_bias_info: *const $crate::sys::VkDepthBiasInfoEXT) {
+            <$ty>::cmd_set_depth_bias2_ext(command_buffer, p_depth_bias_info)
+        }
+    };
+    ($ty:ty, acquire_drm_display_ext) => {
+        #[inline(always)]
+        unsafe fn acquire_drm_display_ext(physical_device: $crate::sys::VkPhysicalDevice, drm_fd: i32, display: $crate::sys::VkDisplayKHR) -> $crate::sys::VkResult {
+            <$ty>::acquire_drm_display_ext(physical_device, drm_fd, display)
+        }
+    };
+    ($ty:ty, get_drm_display_ext) => {
+        #[inline(always)]
+        unsafe fn get_drm_display_ext(physical_device: $crate::sys::VkPhysicalDevice, drm_fd: i32, connector_id: u32, display: *mut $crate::sys::VkDisplayKHR) -> $crate::sys::VkResult {
+            <$ty>::get_drm_display_ext(physical_device, drm_fd, connector_id, display)
+        }
+    };
+    ($ty:ty, queue_set_perf_hint_qcom) => {
+        #[inline(always)]
+        unsafe fn queue_set_perf_hint_qcom(queue: $crate::sys::VkQueue, p_perf_hint_info: *const $crate::sys::VkPerfHintInfoQCOM) -> $crate::sys::VkResult {
+            <$ty>::queue_set_perf_hint_qcom(queue, p_perf_hint_info)
+        }
+    };
+    ($ty:ty, cmd_dispatch_tile_qcom) => {
+        #[inline(always)]
+        unsafe fn cmd_dispatch_tile_qcom(command_buffer: $crate::sys::VkCommandBuffer, p_dispatch_tile_info: *const $crate::sys::VkDispatchTileInfoQCOM) {
+            <$ty>::cmd_dispatch_tile_qcom(command_buffer, p_dispatch_tile_info)
+        }
+    };
+    ($ty:ty, cmd_begin_per_tile_execution_qcom) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_per_tile_execution_qcom(command_buffer: $crate::sys::VkCommandBuffer, p_per_tile_begin_info: *const $crate::sys::VkPerTileBeginInfoQCOM) {
+            <$ty>::cmd_begin_per_tile_execution_qcom(command_buffer, p_per_tile_begin_info)
+        }
+    };
+    ($ty:ty, cmd_end_per_tile_execution_qcom) => {
+        #[inline(always)]
+        unsafe fn cmd_end_per_tile_execution_qcom(command_buffer: $crate::sys::VkCommandBuffer, p_per_tile_end_info: *const $crate::sys::VkPerTileEndInfoQCOM) {
+            <$ty>::cmd_end_per_tile_execution_qcom(command_buffer, p_per_tile_end_info)
+        }
+    };
+    ($ty:ty, set_latency_sleep_mode_legacy_nv) => {
+        #[inline(always)]
+        unsafe fn set_latency_sleep_mode_legacy_nv(device: $crate::sys::VkDevice, low_latency_mode: $crate::sys::VkBool32, low_latency_boost: $crate::sys::VkBool32, minimum_interval_us: u32) {
+            <$ty>::set_latency_sleep_mode_legacy_nv(device, low_latency_mode, low_latency_boost, minimum_interval_us)
+        }
+    };
+    ($ty:ty, latency_sleep_legacy_nv) => {
+        #[inline(always)]
+        unsafe fn latency_sleep_legacy_nv(device: $crate::sys::VkDevice, signal_semaphore: $crate::sys::VkSemaphore, value: u64) {
+            <$ty>::latency_sleep_legacy_nv(device, signal_semaphore, value)
+        }
+    };
+    ($ty:ty, set_latency_marker_legacy_nv) => {
+        #[inline(always)]
+        unsafe fn set_latency_marker_legacy_nv(device: $crate::sys::VkDevice, frame_id: u64, marker: u32) {
+            <$ty>::set_latency_marker_legacy_nv(device, frame_id, marker)
+        }
+    };
+    ($ty:ty, get_latency_timings_legacy_nv) => {
+        #[inline(always)]
+        unsafe fn get_latency_timings_legacy_nv(device: $crate::sys::VkDevice, p_timings: *mut core::ffi::c_void) {
+            <$ty>::get_latency_timings_legacy_nv(device, p_timings)
+        }
+    };
+    ($ty:ty, queue_notify_out_of_band_legacy_nv) => {
+        #[inline(always)]
+        unsafe fn queue_notify_out_of_band_legacy_nv(queue: $crate::sys::VkQueue, queue_type: u32) {
+            <$ty>::queue_notify_out_of_band_legacy_nv(queue, queue_type)
+        }
+    };
+    ($ty:ty, get_sleep_status_legacy_nv) => {
+        #[inline(always)]
+        unsafe fn get_sleep_status_legacy_nv(device: $crate::sys::VkDevice, p_low_latency_mode: *mut $crate::sys::VkBool32) {
+            <$ty>::get_sleep_status_legacy_nv(device, p_low_latency_mode)
+        }
+    };
+    ($ty:ty, shutdown_latency_device_legacy_nv) => {
+        #[inline(always)]
+        unsafe fn shutdown_latency_device_legacy_nv(device: $crate::sys::VkDevice) {
+            <$ty>::shutdown_latency_device_legacy_nv(device)
+        }
+    };
+    ($ty:ty, get_descriptor_set_layout_size_ext) => {
+        #[inline(always)]
+        unsafe fn get_descriptor_set_layout_size_ext(device: $crate::sys::VkDevice, layout: $crate::sys::VkDescriptorSetLayout, p_layout_size_in_bytes: *mut $crate::sys::VkDeviceSize) {
+            <$ty>::get_descriptor_set_layout_size_ext(device, layout, p_layout_size_in_bytes)
+        }
+    };
+    ($ty:ty, get_descriptor_set_layout_binding_offset_ext) => {
+        #[inline(always)]
+        unsafe fn get_descriptor_set_layout_binding_offset_ext(device: $crate::sys::VkDevice, layout: $crate::sys::VkDescriptorSetLayout, binding: u32, p_offset: *mut $crate::sys::VkDeviceSize) {
+            <$ty>::get_descriptor_set_layout_binding_offset_ext(device, layout, binding, p_offset)
+        }
+    };
+    ($ty:ty, get_descriptor_ext) => {
+        #[inline(always)]
+        unsafe fn get_descriptor_ext(device: $crate::sys::VkDevice, p_descriptor_info: *const $crate::sys::VkDescriptorGetInfoEXT, data_size: usize, p_descriptor: *mut core::ffi::c_void) {
+            <$ty>::get_descriptor_ext(device, p_descriptor_info, data_size, p_descriptor)
+        }
+    };
+    ($ty:ty, cmd_bind_descriptor_buffers_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_descriptor_buffers_ext(command_buffer: $crate::sys::VkCommandBuffer, buffer_count: u32, p_binding_infos: *const $crate::sys::VkDescriptorBufferBindingInfoEXT) {
+            <$ty>::cmd_bind_descriptor_buffers_ext(command_buffer, buffer_count, p_binding_infos)
+        }
+    };
+    ($ty:ty, cmd_set_descriptor_buffer_offsets_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_descriptor_buffer_offsets_ext(command_buffer: $crate::sys::VkCommandBuffer, pipeline_bind_point: $crate::sys::VkPipelineBindPoint, layout: $crate::sys::VkPipelineLayout, first_set: u32, set_count: u32, p_buffer_indices: *const u32, p_offsets: *const $crate::sys::VkDeviceSize) {
+            <$ty>::cmd_set_descriptor_buffer_offsets_ext(command_buffer, pipeline_bind_point, layout, first_set, set_count, p_buffer_indices, p_offsets)
+        }
+    };
+    ($ty:ty, cmd_bind_descriptor_buffer_embedded_samplers_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_descriptor_buffer_embedded_samplers_ext(command_buffer: $crate::sys::VkCommandBuffer, pipeline_bind_point: $crate::sys::VkPipelineBindPoint, layout: $crate::sys::VkPipelineLayout, set: u32) {
+            <$ty>::cmd_bind_descriptor_buffer_embedded_samplers_ext(command_buffer, pipeline_bind_point, layout, set)
+        }
+    };
+    ($ty:ty, get_buffer_opaque_capture_descriptor_data_ext) => {
+        #[inline(always)]
+        unsafe fn get_buffer_opaque_capture_descriptor_data_ext(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkBufferCaptureDescriptorDataInfoEXT, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_buffer_opaque_capture_descriptor_data_ext(device, p_info, p_data)
+        }
+    };
+    ($ty:ty, get_image_opaque_capture_descriptor_data_ext) => {
+        #[inline(always)]
+        unsafe fn get_image_opaque_capture_descriptor_data_ext(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkImageCaptureDescriptorDataInfoEXT, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_image_opaque_capture_descriptor_data_ext(device, p_info, p_data)
+        }
+    };
+    ($ty:ty, get_image_view_opaque_capture_descriptor_data_ext) => {
+        #[inline(always)]
+        unsafe fn get_image_view_opaque_capture_descriptor_data_ext(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkImageViewCaptureDescriptorDataInfoEXT, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_image_view_opaque_capture_descriptor_data_ext(device, p_info, p_data)
+        }
+    };
+    ($ty:ty, get_sampler_opaque_capture_descriptor_data_ext) => {
+        #[inline(always)]
+        unsafe fn get_sampler_opaque_capture_descriptor_data_ext(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkSamplerCaptureDescriptorDataInfoEXT, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_sampler_opaque_capture_descriptor_data_ext(device, p_info, p_data)
+        }
+    };
+    ($ty:ty, get_acceleration_structure_opaque_capture_descriptor_data_ext) => {
+        #[inline(always)]
+        unsafe fn get_acceleration_structure_opaque_capture_descriptor_data_ext(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkAccelerationStructureCaptureDescriptorDataInfoEXT, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_acceleration_structure_opaque_capture_descriptor_data_ext(device, p_info, p_data)
+        }
+    };
+    ($ty:ty, cmd_set_fragment_shading_rate_enum_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_fragment_shading_rate_enum_nv(command_buffer: $crate::sys::VkCommandBuffer, shading_rate: $crate::sys::VkFragmentShadingRateNV, combiner_ops: *const $crate::sys::VkFragmentShadingRateCombinerOpKHR) {
+            <$ty>::cmd_set_fragment_shading_rate_enum_nv(command_buffer, shading_rate, combiner_ops)
+        }
+    };
+    ($ty:ty, get_device_fault_info_ext) => {
+        #[inline(always)]
+        unsafe fn get_device_fault_info_ext(device: $crate::sys::VkDevice, p_fault_counts: *mut $crate::sys::VkDeviceFaultCountsEXT, p_fault_info: *mut $crate::sys::VkDeviceFaultInfoEXT) -> $crate::sys::VkResult {
+            <$ty>::get_device_fault_info_ext(device, p_fault_counts, p_fault_info)
+        }
+    };
+    ($ty:ty, cmd_set_vertex_input_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_vertex_input_ext(command_buffer: $crate::sys::VkCommandBuffer, vertex_binding_description_count: u32, p_vertex_binding_descriptions: *const $crate::sys::VkVertexInputBindingDescription2EXT, vertex_attribute_description_count: u32, p_vertex_attribute_descriptions: *const $crate::sys::VkVertexInputAttributeDescription2EXT) {
+            <$ty>::cmd_set_vertex_input_ext(command_buffer, vertex_binding_description_count, p_vertex_binding_descriptions, vertex_attribute_description_count, p_vertex_attribute_descriptions)
+        }
+    };
+    ($ty:ty, get_device_subpass_shading_max_workgroup_size_huawei) => {
+        #[inline(always)]
+        unsafe fn get_device_subpass_shading_max_workgroup_size_huawei(device: $crate::sys::VkDevice, renderpass: $crate::sys::VkRenderPass, p_max_workgroup_size: *mut $crate::sys::VkExtent2D) -> $crate::sys::VkResult {
+            <$ty>::get_device_subpass_shading_max_workgroup_size_huawei(device, renderpass, p_max_workgroup_size)
+        }
+    };
+    ($ty:ty, cmd_subpass_shading_huawei) => {
+        #[inline(always)]
+        unsafe fn cmd_subpass_shading_huawei(command_buffer: $crate::sys::VkCommandBuffer) {
+            <$ty>::cmd_subpass_shading_huawei(command_buffer)
+        }
+    };
+    ($ty:ty, cmd_bind_invocation_mask_huawei) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_invocation_mask_huawei(command_buffer: $crate::sys::VkCommandBuffer, image_view: $crate::sys::VkImageView, image_layout: $crate::sys::VkImageLayout) {
+            <$ty>::cmd_bind_invocation_mask_huawei(command_buffer, image_view, image_layout)
+        }
+    };
+    ($ty:ty, get_memory_remote_address_nv) => {
+        #[inline(always)]
+        unsafe fn get_memory_remote_address_nv(device: $crate::sys::VkDevice, p_memory_get_remote_address_info: *const $crate::sys::VkMemoryGetRemoteAddressInfoNV, p_address: *mut $crate::sys::VkRemoteAddressNV) -> $crate::sys::VkResult {
+            <$ty>::get_memory_remote_address_nv(device, p_memory_get_remote_address_info, p_address)
+        }
+    };
+    ($ty:ty, get_pipeline_properties_ext) => {
+        #[inline(always)]
+        unsafe fn get_pipeline_properties_ext(device: $crate::sys::VkDevice, p_pipeline_info: *const $crate::sys::VkPipelineInfoKHR, p_pipeline_properties: *mut $crate::sys::VkBaseOutStructure) -> $crate::sys::VkResult {
+            <$ty>::get_pipeline_properties_ext(device, p_pipeline_info, p_pipeline_properties)
+        }
+    };
+    ($ty:ty, cmd_set_patch_control_points_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_patch_control_points_ext(command_buffer: $crate::sys::VkCommandBuffer, patch_control_points: u32) {
+            <$ty>::cmd_set_patch_control_points_ext(command_buffer, patch_control_points)
+        }
+    };
+    ($ty:ty, cmd_set_logic_op_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_logic_op_ext(command_buffer: $crate::sys::VkCommandBuffer, logic_op: $crate::sys::VkLogicOp) {
+            <$ty>::cmd_set_logic_op_ext(command_buffer, logic_op)
+        }
+    };
+    ($ty:ty, cmd_set_color_write_enable_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_color_write_enable_ext(command_buffer: $crate::sys::VkCommandBuffer, attachment_count: u32, p_color_write_enables: *const $crate::sys::VkBool32) {
+            <$ty>::cmd_set_color_write_enable_ext(command_buffer, attachment_count, p_color_write_enables)
+        }
+    };
+    ($ty:ty, cmd_draw_multi_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_multi_ext(command_buffer: $crate::sys::VkCommandBuffer, draw_count: u32, p_vertex_info: *const $crate::sys::VkMultiDrawInfoEXT, instance_count: u32, first_instance: u32, stride: u32) {
+            <$ty>::cmd_draw_multi_ext(command_buffer, draw_count, p_vertex_info, instance_count, first_instance, stride)
+        }
+    };
+    ($ty:ty, cmd_draw_multi_indexed_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_multi_indexed_ext(command_buffer: $crate::sys::VkCommandBuffer, draw_count: u32, p_index_info: *const $crate::sys::VkMultiDrawIndexedInfoEXT, instance_count: u32, first_instance: u32, stride: u32, p_vertex_offset: *const i32) {
+            <$ty>::cmd_draw_multi_indexed_ext(command_buffer, draw_count, p_index_info, instance_count, first_instance, stride, p_vertex_offset)
+        }
+    };
+    ($ty:ty, create_micromap_ext) => {
+        #[inline(always)]
+        unsafe fn create_micromap_ext(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkMicromapCreateInfoEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_micromap: *mut $crate::sys::VkMicromapEXT) -> $crate::sys::VkResult {
+            <$ty>::create_micromap_ext(device, p_create_info, p_allocator, p_micromap)
+        }
+    };
+    ($ty:ty, destroy_micromap_ext) => {
+        #[inline(always)]
+        unsafe fn destroy_micromap_ext(device: $crate::sys::VkDevice, micromap: $crate::sys::VkMicromapEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_micromap_ext(device, micromap, p_allocator)
+        }
+    };
+    ($ty:ty, cmd_build_micromaps_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_build_micromaps_ext(command_buffer: $crate::sys::VkCommandBuffer, info_count: u32, p_infos: *const $crate::sys::VkMicromapBuildInfoEXT) {
+            <$ty>::cmd_build_micromaps_ext(command_buffer, info_count, p_infos)
+        }
+    };
+    ($ty:ty, build_micromaps_ext) => {
+        #[inline(always)]
+        unsafe fn build_micromaps_ext(device: $crate::sys::VkDevice, deferred_operation: $crate::sys::VkDeferredOperationKHR, info_count: u32, p_infos: *const $crate::sys::VkMicromapBuildInfoEXT) -> $crate::sys::VkResult {
+            <$ty>::build_micromaps_ext(device, deferred_operation, info_count, p_infos)
+        }
+    };
+    ($ty:ty, copy_micromap_ext) => {
+        #[inline(always)]
+        unsafe fn copy_micromap_ext(device: $crate::sys::VkDevice, deferred_operation: $crate::sys::VkDeferredOperationKHR, p_info: *const $crate::sys::VkCopyMicromapInfoEXT) -> $crate::sys::VkResult {
+            <$ty>::copy_micromap_ext(device, deferred_operation, p_info)
+        }
+    };
+    ($ty:ty, copy_micromap_to_memory_ext) => {
+        #[inline(always)]
+        unsafe fn copy_micromap_to_memory_ext(device: $crate::sys::VkDevice, deferred_operation: $crate::sys::VkDeferredOperationKHR, p_info: *const $crate::sys::VkCopyMicromapToMemoryInfoEXT) -> $crate::sys::VkResult {
+            <$ty>::copy_micromap_to_memory_ext(device, deferred_operation, p_info)
+        }
+    };
+    ($ty:ty, copy_memory_to_micromap_ext) => {
+        #[inline(always)]
+        unsafe fn copy_memory_to_micromap_ext(device: $crate::sys::VkDevice, deferred_operation: $crate::sys::VkDeferredOperationKHR, p_info: *const $crate::sys::VkCopyMemoryToMicromapInfoEXT) -> $crate::sys::VkResult {
+            <$ty>::copy_memory_to_micromap_ext(device, deferred_operation, p_info)
+        }
+    };
+    ($ty:ty, write_micromaps_properties_ext) => {
+        #[inline(always)]
+        unsafe fn write_micromaps_properties_ext(device: $crate::sys::VkDevice, micromap_count: u32, p_micromaps: *const $crate::sys::VkMicromapEXT, query_type: $crate::sys::VkQueryType, data_size: usize, p_data: *mut core::ffi::c_void, stride: usize) -> $crate::sys::VkResult {
+            <$ty>::write_micromaps_properties_ext(device, micromap_count, p_micromaps, query_type, data_size, p_data, stride)
+        }
+    };
+    ($ty:ty, cmd_copy_micromap_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_micromap_ext(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkCopyMicromapInfoEXT) {
+            <$ty>::cmd_copy_micromap_ext(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_copy_micromap_to_memory_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_micromap_to_memory_ext(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkCopyMicromapToMemoryInfoEXT) {
+            <$ty>::cmd_copy_micromap_to_memory_ext(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_copy_memory_to_micromap_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_memory_to_micromap_ext(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkCopyMemoryToMicromapInfoEXT) {
+            <$ty>::cmd_copy_memory_to_micromap_ext(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_write_micromaps_properties_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_write_micromaps_properties_ext(command_buffer: $crate::sys::VkCommandBuffer, micromap_count: u32, p_micromaps: *const $crate::sys::VkMicromapEXT, query_type: $crate::sys::VkQueryType, query_pool: $crate::sys::VkQueryPool, first_query: u32) {
+            <$ty>::cmd_write_micromaps_properties_ext(command_buffer, micromap_count, p_micromaps, query_type, query_pool, first_query)
+        }
+    };
+    ($ty:ty, get_device_micromap_compatibility_ext) => {
+        #[inline(always)]
+        unsafe fn get_device_micromap_compatibility_ext(device: $crate::sys::VkDevice, p_version_info: *const $crate::sys::VkMicromapVersionInfoEXT, p_compatibility: *mut $crate::sys::VkAccelerationStructureCompatibilityKHR) {
+            <$ty>::get_device_micromap_compatibility_ext(device, p_version_info, p_compatibility)
+        }
+    };
+    ($ty:ty, get_micromap_build_sizes_ext) => {
+        #[inline(always)]
+        unsafe fn get_micromap_build_sizes_ext(device: $crate::sys::VkDevice, build_type: $crate::sys::VkAccelerationStructureBuildTypeKHR, p_build_info: *const $crate::sys::VkMicromapBuildInfoEXT, p_size_info: *mut $crate::sys::VkMicromapBuildSizesInfoEXT) {
+            <$ty>::get_micromap_build_sizes_ext(device, build_type, p_build_info, p_size_info)
+        }
+    };
+    ($ty:ty, cmd_draw_cluster_huawei) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_cluster_huawei(command_buffer: $crate::sys::VkCommandBuffer, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
+            <$ty>::cmd_draw_cluster_huawei(command_buffer, group_count_x, group_count_y, group_count_z)
+        }
+    };
+    ($ty:ty, cmd_draw_cluster_indirect_huawei) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_cluster_indirect_huawei(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize) {
+            <$ty>::cmd_draw_cluster_indirect_huawei(command_buffer, buffer, offset)
+        }
+    };
+    ($ty:ty, set_device_memory_priority_ext) => {
+        #[inline(always)]
+        unsafe fn set_device_memory_priority_ext(device: $crate::sys::VkDevice, memory: $crate::sys::VkDeviceMemory, priority: f32) {
+            <$ty>::set_device_memory_priority_ext(device, memory, priority)
+        }
+    };
+    ($ty:ty, cmd_set_dispatch_parameters_arm) => {
+        #[inline(always)]
+        unsafe fn cmd_set_dispatch_parameters_arm(command_buffer: $crate::sys::VkCommandBuffer, p_dispatch_parameters: *const $crate::sys::VkDispatchParametersARM) {
+            <$ty>::cmd_set_dispatch_parameters_arm(command_buffer, p_dispatch_parameters)
+        }
+    };
+    ($ty:ty, get_descriptor_set_layout_host_mapping_info_valve) => {
+        #[inline(always)]
+        unsafe fn get_descriptor_set_layout_host_mapping_info_valve(device: $crate::sys::VkDevice, p_binding_reference: *const $crate::sys::VkDescriptorSetBindingReferenceVALVE, p_host_mapping: *mut $crate::sys::VkDescriptorSetLayoutHostMappingInfoVALVE) {
+            <$ty>::get_descriptor_set_layout_host_mapping_info_valve(device, p_binding_reference, p_host_mapping)
+        }
+    };
+    ($ty:ty, get_descriptor_set_host_mapping_valve) => {
+        #[inline(always)]
+        unsafe fn get_descriptor_set_host_mapping_valve(device: $crate::sys::VkDevice, descriptor_set: $crate::sys::VkDescriptorSet, pp_data: *mut *mut core::ffi::c_void) {
+            <$ty>::get_descriptor_set_host_mapping_valve(device, descriptor_set, pp_data)
+        }
+    };
+    ($ty:ty, cmd_copy_memory_indirect_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_memory_indirect_nv(command_buffer: $crate::sys::VkCommandBuffer, copy_buffer_address: $crate::sys::VkDeviceAddress, copy_count: u32, stride: u32) {
+            <$ty>::cmd_copy_memory_indirect_nv(command_buffer, copy_buffer_address, copy_count, stride)
+        }
+    };
+    ($ty:ty, cmd_copy_memory_to_image_indirect_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_memory_to_image_indirect_nv(command_buffer: $crate::sys::VkCommandBuffer, copy_buffer_address: $crate::sys::VkDeviceAddress, copy_count: u32, stride: u32, dst_image: $crate::sys::VkImage, dst_image_layout: $crate::sys::VkImageLayout, p_image_subresources: *const $crate::sys::VkImageSubresourceLayers) {
+            <$ty>::cmd_copy_memory_to_image_indirect_nv(command_buffer, copy_buffer_address, copy_count, stride, dst_image, dst_image_layout, p_image_subresources)
+        }
+    };
+    ($ty:ty, cmd_decompress_memory_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_decompress_memory_nv(command_buffer: $crate::sys::VkCommandBuffer, decompress_region_count: u32, p_decompress_memory_regions: *const $crate::sys::VkDecompressMemoryRegionNV) {
+            <$ty>::cmd_decompress_memory_nv(command_buffer, decompress_region_count, p_decompress_memory_regions)
+        }
+    };
+    ($ty:ty, cmd_decompress_memory_indirect_count_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_decompress_memory_indirect_count_nv(command_buffer: $crate::sys::VkCommandBuffer, indirect_commands_address: $crate::sys::VkDeviceAddress, indirect_commands_count_address: $crate::sys::VkDeviceAddress, stride: u32) {
+            <$ty>::cmd_decompress_memory_indirect_count_nv(command_buffer, indirect_commands_address, indirect_commands_count_address, stride)
+        }
+    };
+    ($ty:ty, get_pipeline_indirect_memory_requirements_nv) => {
+        #[inline(always)]
+        unsafe fn get_pipeline_indirect_memory_requirements_nv(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkComputePipelineCreateInfo, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements2) {
+            <$ty>::get_pipeline_indirect_memory_requirements_nv(device, p_create_info, p_memory_requirements)
+        }
+    };
+    ($ty:ty, cmd_update_pipeline_indirect_buffer_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_update_pipeline_indirect_buffer_nv(command_buffer: $crate::sys::VkCommandBuffer, pipeline_bind_point: $crate::sys::VkPipelineBindPoint, pipeline: $crate::sys::VkPipeline) {
+            <$ty>::cmd_update_pipeline_indirect_buffer_nv(command_buffer, pipeline_bind_point, pipeline)
+        }
+    };
+    ($ty:ty, get_pipeline_indirect_device_address_nv) => {
+        #[inline(always)]
+        unsafe fn get_pipeline_indirect_device_address_nv(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkPipelineIndirectDeviceAddressInfoNV) -> $crate::sys::VkDeviceAddress {
+            <$ty>::get_pipeline_indirect_device_address_nv(device, p_info)
+        }
+    };
+    ($ty:ty, cmd_set_depth_clamp_enable_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_clamp_enable_ext(command_buffer: $crate::sys::VkCommandBuffer, depth_clamp_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_depth_clamp_enable_ext(command_buffer, depth_clamp_enable)
+        }
+    };
+    ($ty:ty, cmd_set_polygon_mode_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_polygon_mode_ext(command_buffer: $crate::sys::VkCommandBuffer, polygon_mode: $crate::sys::VkPolygonMode) {
+            <$ty>::cmd_set_polygon_mode_ext(command_buffer, polygon_mode)
+        }
+    };
+    ($ty:ty, cmd_set_rasterization_samples_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_rasterization_samples_ext(command_buffer: $crate::sys::VkCommandBuffer, rasterization_samples: $crate::sys::VkSampleCountFlagBits) {
+            <$ty>::cmd_set_rasterization_samples_ext(command_buffer, rasterization_samples)
+        }
+    };
+    ($ty:ty, cmd_set_sample_mask_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_sample_mask_ext(command_buffer: $crate::sys::VkCommandBuffer, samples: $crate::sys::VkSampleCountFlagBits, p_sample_mask: *const $crate::sys::VkSampleMask) {
+            <$ty>::cmd_set_sample_mask_ext(command_buffer, samples, p_sample_mask)
+        }
+    };
+    ($ty:ty, cmd_set_alpha_to_coverage_enable_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_alpha_to_coverage_enable_ext(command_buffer: $crate::sys::VkCommandBuffer, alpha_to_coverage_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_alpha_to_coverage_enable_ext(command_buffer, alpha_to_coverage_enable)
+        }
+    };
+    ($ty:ty, cmd_set_alpha_to_one_enable_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_alpha_to_one_enable_ext(command_buffer: $crate::sys::VkCommandBuffer, alpha_to_one_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_alpha_to_one_enable_ext(command_buffer, alpha_to_one_enable)
+        }
+    };
+    ($ty:ty, cmd_set_logic_op_enable_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_logic_op_enable_ext(command_buffer: $crate::sys::VkCommandBuffer, logic_op_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_logic_op_enable_ext(command_buffer, logic_op_enable)
+        }
+    };
+    ($ty:ty, cmd_set_color_blend_enable_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_color_blend_enable_ext(command_buffer: $crate::sys::VkCommandBuffer, first_attachment: u32, attachment_count: u32, p_color_blend_enables: *const $crate::sys::VkBool32) {
+            <$ty>::cmd_set_color_blend_enable_ext(command_buffer, first_attachment, attachment_count, p_color_blend_enables)
+        }
+    };
+    ($ty:ty, cmd_set_color_blend_equation_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_color_blend_equation_ext(command_buffer: $crate::sys::VkCommandBuffer, first_attachment: u32, attachment_count: u32, p_color_blend_equations: *const $crate::sys::VkColorBlendEquationEXT) {
+            <$ty>::cmd_set_color_blend_equation_ext(command_buffer, first_attachment, attachment_count, p_color_blend_equations)
+        }
+    };
+    ($ty:ty, cmd_set_color_write_mask_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_color_write_mask_ext(command_buffer: $crate::sys::VkCommandBuffer, first_attachment: u32, attachment_count: u32, p_color_write_masks: *const $crate::sys::VkColorComponentFlags) {
+            <$ty>::cmd_set_color_write_mask_ext(command_buffer, first_attachment, attachment_count, p_color_write_masks)
+        }
+    };
+    ($ty:ty, cmd_set_tessellation_domain_origin_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_tessellation_domain_origin_ext(command_buffer: $crate::sys::VkCommandBuffer, domain_origin: $crate::sys::VkTessellationDomainOrigin) {
+            <$ty>::cmd_set_tessellation_domain_origin_ext(command_buffer, domain_origin)
+        }
+    };
+    ($ty:ty, cmd_set_rasterization_stream_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_rasterization_stream_ext(command_buffer: $crate::sys::VkCommandBuffer, rasterization_stream: u32) {
+            <$ty>::cmd_set_rasterization_stream_ext(command_buffer, rasterization_stream)
+        }
+    };
+    ($ty:ty, cmd_set_conservative_rasterization_mode_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_conservative_rasterization_mode_ext(command_buffer: $crate::sys::VkCommandBuffer, conservative_rasterization_mode: $crate::sys::VkConservativeRasterizationModeEXT) {
+            <$ty>::cmd_set_conservative_rasterization_mode_ext(command_buffer, conservative_rasterization_mode)
+        }
+    };
+    ($ty:ty, cmd_set_extra_primitive_overestimation_size_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_extra_primitive_overestimation_size_ext(command_buffer: $crate::sys::VkCommandBuffer, extra_primitive_overestimation_size: f32) {
+            <$ty>::cmd_set_extra_primitive_overestimation_size_ext(command_buffer, extra_primitive_overestimation_size)
+        }
+    };
+    ($ty:ty, cmd_set_depth_clip_enable_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_clip_enable_ext(command_buffer: $crate::sys::VkCommandBuffer, depth_clip_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_depth_clip_enable_ext(command_buffer, depth_clip_enable)
+        }
+    };
+    ($ty:ty, cmd_set_sample_locations_enable_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_sample_locations_enable_ext(command_buffer: $crate::sys::VkCommandBuffer, sample_locations_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_sample_locations_enable_ext(command_buffer, sample_locations_enable)
+        }
+    };
+    ($ty:ty, cmd_set_color_blend_advanced_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_color_blend_advanced_ext(command_buffer: $crate::sys::VkCommandBuffer, first_attachment: u32, attachment_count: u32, p_color_blend_advanced: *const $crate::sys::VkColorBlendAdvancedEXT) {
+            <$ty>::cmd_set_color_blend_advanced_ext(command_buffer, first_attachment, attachment_count, p_color_blend_advanced)
+        }
+    };
+    ($ty:ty, cmd_set_provoking_vertex_mode_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_provoking_vertex_mode_ext(command_buffer: $crate::sys::VkCommandBuffer, provoking_vertex_mode: $crate::sys::VkProvokingVertexModeEXT) {
+            <$ty>::cmd_set_provoking_vertex_mode_ext(command_buffer, provoking_vertex_mode)
+        }
+    };
+    ($ty:ty, cmd_set_line_rasterization_mode_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_line_rasterization_mode_ext(command_buffer: $crate::sys::VkCommandBuffer, line_rasterization_mode: $crate::sys::VkLineRasterizationModeEXT) {
+            <$ty>::cmd_set_line_rasterization_mode_ext(command_buffer, line_rasterization_mode)
+        }
+    };
+    ($ty:ty, cmd_set_line_stipple_enable_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_line_stipple_enable_ext(command_buffer: $crate::sys::VkCommandBuffer, stippled_line_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_line_stipple_enable_ext(command_buffer, stippled_line_enable)
+        }
+    };
+    ($ty:ty, cmd_set_depth_clip_negative_one_to_one_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_clip_negative_one_to_one_ext(command_buffer: $crate::sys::VkCommandBuffer, negative_one_to_one: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_depth_clip_negative_one_to_one_ext(command_buffer, negative_one_to_one)
+        }
+    };
+    ($ty:ty, cmd_set_viewport_w_scaling_enable_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_viewport_w_scaling_enable_nv(command_buffer: $crate::sys::VkCommandBuffer, viewport_w_scaling_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_viewport_w_scaling_enable_nv(command_buffer, viewport_w_scaling_enable)
+        }
+    };
+    ($ty:ty, cmd_set_viewport_swizzle_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_viewport_swizzle_nv(command_buffer: $crate::sys::VkCommandBuffer, first_viewport: u32, viewport_count: u32, p_viewport_swizzles: *const $crate::sys::VkViewportSwizzleNV) {
+            <$ty>::cmd_set_viewport_swizzle_nv(command_buffer, first_viewport, viewport_count, p_viewport_swizzles)
+        }
+    };
+    ($ty:ty, cmd_set_coverage_to_color_enable_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_coverage_to_color_enable_nv(command_buffer: $crate::sys::VkCommandBuffer, coverage_to_color_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_coverage_to_color_enable_nv(command_buffer, coverage_to_color_enable)
+        }
+    };
+    ($ty:ty, cmd_set_coverage_to_color_location_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_coverage_to_color_location_nv(command_buffer: $crate::sys::VkCommandBuffer, coverage_to_color_location: u32) {
+            <$ty>::cmd_set_coverage_to_color_location_nv(command_buffer, coverage_to_color_location)
+        }
+    };
+    ($ty:ty, cmd_set_coverage_modulation_mode_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_coverage_modulation_mode_nv(command_buffer: $crate::sys::VkCommandBuffer, coverage_modulation_mode: $crate::sys::VkCoverageModulationModeNV) {
+            <$ty>::cmd_set_coverage_modulation_mode_nv(command_buffer, coverage_modulation_mode)
+        }
+    };
+    ($ty:ty, cmd_set_coverage_modulation_table_enable_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_coverage_modulation_table_enable_nv(command_buffer: $crate::sys::VkCommandBuffer, coverage_modulation_table_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_coverage_modulation_table_enable_nv(command_buffer, coverage_modulation_table_enable)
+        }
+    };
+    ($ty:ty, cmd_set_coverage_modulation_table_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_coverage_modulation_table_nv(command_buffer: $crate::sys::VkCommandBuffer, coverage_modulation_table_count: u32, p_coverage_modulation_table: *const f32) {
+            <$ty>::cmd_set_coverage_modulation_table_nv(command_buffer, coverage_modulation_table_count, p_coverage_modulation_table)
+        }
+    };
+    ($ty:ty, cmd_set_shading_rate_image_enable_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_shading_rate_image_enable_nv(command_buffer: $crate::sys::VkCommandBuffer, shading_rate_image_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_shading_rate_image_enable_nv(command_buffer, shading_rate_image_enable)
+        }
+    };
+    ($ty:ty, cmd_set_representative_fragment_test_enable_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_representative_fragment_test_enable_nv(command_buffer: $crate::sys::VkCommandBuffer, representative_fragment_test_enable: $crate::sys::VkBool32) {
+            <$ty>::cmd_set_representative_fragment_test_enable_nv(command_buffer, representative_fragment_test_enable)
+        }
+    };
+    ($ty:ty, cmd_set_coverage_reduction_mode_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_coverage_reduction_mode_nv(command_buffer: $crate::sys::VkCommandBuffer, coverage_reduction_mode: $crate::sys::VkCoverageReductionModeNV) {
+            <$ty>::cmd_set_coverage_reduction_mode_nv(command_buffer, coverage_reduction_mode)
+        }
+    };
+    ($ty:ty, create_tensor_arm) => {
+        #[inline(always)]
+        unsafe fn create_tensor_arm(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkTensorCreateInfoARM, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_tensor: *mut $crate::sys::VkTensorARM) -> $crate::sys::VkResult {
+            <$ty>::create_tensor_arm(device, p_create_info, p_allocator, p_tensor)
+        }
+    };
+    ($ty:ty, destroy_tensor_arm) => {
+        #[inline(always)]
+        unsafe fn destroy_tensor_arm(device: $crate::sys::VkDevice, tensor: $crate::sys::VkTensorARM, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_tensor_arm(device, tensor, p_allocator)
+        }
+    };
+    ($ty:ty, create_tensor_view_arm) => {
+        #[inline(always)]
+        unsafe fn create_tensor_view_arm(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkTensorViewCreateInfoARM, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_view: *mut $crate::sys::VkTensorViewARM) -> $crate::sys::VkResult {
+            <$ty>::create_tensor_view_arm(device, p_create_info, p_allocator, p_view)
+        }
+    };
+    ($ty:ty, destroy_tensor_view_arm) => {
+        #[inline(always)]
+        unsafe fn destroy_tensor_view_arm(device: $crate::sys::VkDevice, tensor_view: $crate::sys::VkTensorViewARM, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_tensor_view_arm(device, tensor_view, p_allocator)
+        }
+    };
+    ($ty:ty, get_tensor_memory_requirements_arm) => {
+        #[inline(always)]
+        unsafe fn get_tensor_memory_requirements_arm(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkTensorMemoryRequirementsInfoARM, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements2) {
+            <$ty>::get_tensor_memory_requirements_arm(device, p_info, p_memory_requirements)
+        }
+    };
+    ($ty:ty, bind_tensor_memory_arm) => {
+        #[inline(always)]
+        unsafe fn bind_tensor_memory_arm(device: $crate::sys::VkDevice, bind_info_count: u32, p_bind_infos: *const $crate::sys::VkBindTensorMemoryInfoARM) -> $crate::sys::VkResult {
+            <$ty>::bind_tensor_memory_arm(device, bind_info_count, p_bind_infos)
+        }
+    };
+    ($ty:ty, get_device_tensor_memory_requirements_arm) => {
+        #[inline(always)]
+        unsafe fn get_device_tensor_memory_requirements_arm(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkDeviceTensorMemoryRequirementsARM, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements2) {
+            <$ty>::get_device_tensor_memory_requirements_arm(device, p_info, p_memory_requirements)
+        }
+    };
+    ($ty:ty, cmd_copy_tensor_arm) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_tensor_arm(command_buffer: $crate::sys::VkCommandBuffer, p_copy_tensor_info: *const $crate::sys::VkCopyTensorInfoARM) {
+            <$ty>::cmd_copy_tensor_arm(command_buffer, p_copy_tensor_info)
+        }
+    };
+    ($ty:ty, get_physical_device_external_tensor_properties_arm) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_external_tensor_properties_arm(physical_device: $crate::sys::VkPhysicalDevice, p_external_tensor_info: *const $crate::sys::VkPhysicalDeviceExternalTensorInfoARM, p_external_tensor_properties: *mut $crate::sys::VkExternalTensorPropertiesARM) {
+            <$ty>::get_physical_device_external_tensor_properties_arm(physical_device, p_external_tensor_info, p_external_tensor_properties)
+        }
+    };
+    ($ty:ty, get_tensor_opaque_capture_descriptor_data_arm) => {
+        #[inline(always)]
+        unsafe fn get_tensor_opaque_capture_descriptor_data_arm(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkTensorCaptureDescriptorDataInfoARM, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_tensor_opaque_capture_descriptor_data_arm(device, p_info, p_data)
+        }
+    };
+    ($ty:ty, get_tensor_view_opaque_capture_descriptor_data_arm) => {
+        #[inline(always)]
+        unsafe fn get_tensor_view_opaque_capture_descriptor_data_arm(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkTensorViewCaptureDescriptorDataInfoARM, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_tensor_view_opaque_capture_descriptor_data_arm(device, p_info, p_data)
+        }
+    };
+    ($ty:ty, get_shader_module_identifier_ext) => {
+        #[inline(always)]
+        unsafe fn get_shader_module_identifier_ext(device: $crate::sys::VkDevice, shader_module: $crate::sys::VkShaderModule, p_identifier: *mut $crate::sys::VkShaderModuleIdentifierEXT) {
+            <$ty>::get_shader_module_identifier_ext(device, shader_module, p_identifier)
+        }
+    };
+    ($ty:ty, get_shader_module_create_info_identifier_ext) => {
+        #[inline(always)]
+        unsafe fn get_shader_module_create_info_identifier_ext(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkShaderModuleCreateInfo, p_identifier: *mut $crate::sys::VkShaderModuleIdentifierEXT) {
+            <$ty>::get_shader_module_create_info_identifier_ext(device, p_create_info, p_identifier)
+        }
+    };
+    ($ty:ty, get_physical_device_optical_flow_image_formats_nv) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_optical_flow_image_formats_nv(physical_device: $crate::sys::VkPhysicalDevice, p_optical_flow_image_format_info: *const $crate::sys::VkOpticalFlowImageFormatInfoNV, p_format_count: *mut u32, p_image_format_properties: *mut $crate::sys::VkOpticalFlowImageFormatPropertiesNV) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_optical_flow_image_formats_nv(physical_device, p_optical_flow_image_format_info, p_format_count, p_image_format_properties)
+        }
+    };
+    ($ty:ty, create_optical_flow_session_nv) => {
+        #[inline(always)]
+        unsafe fn create_optical_flow_session_nv(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkOpticalFlowSessionCreateInfoNV, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_session: *mut $crate::sys::VkOpticalFlowSessionNV) -> $crate::sys::VkResult {
+            <$ty>::create_optical_flow_session_nv(device, p_create_info, p_allocator, p_session)
+        }
+    };
+    ($ty:ty, destroy_optical_flow_session_nv) => {
+        #[inline(always)]
+        unsafe fn destroy_optical_flow_session_nv(device: $crate::sys::VkDevice, session: $crate::sys::VkOpticalFlowSessionNV, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_optical_flow_session_nv(device, session, p_allocator)
+        }
+    };
+    ($ty:ty, bind_optical_flow_session_image_nv) => {
+        #[inline(always)]
+        unsafe fn bind_optical_flow_session_image_nv(device: $crate::sys::VkDevice, session: $crate::sys::VkOpticalFlowSessionNV, binding_point: $crate::sys::VkOpticalFlowSessionBindingPointNV, view: $crate::sys::VkImageView, layout: $crate::sys::VkImageLayout) -> $crate::sys::VkResult {
+            <$ty>::bind_optical_flow_session_image_nv(device, session, binding_point, view, layout)
+        }
+    };
+    ($ty:ty, cmd_optical_flow_execute_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_optical_flow_execute_nv(command_buffer: $crate::sys::VkCommandBuffer, session: $crate::sys::VkOpticalFlowSessionNV, p_execute_info: *const $crate::sys::VkOpticalFlowExecuteInfoNV) {
+            <$ty>::cmd_optical_flow_execute_nv(command_buffer, session, p_execute_info)
+        }
+    };
+    ($ty:ty, anti_lag_update_amd) => {
+        #[inline(always)]
+        unsafe fn anti_lag_update_amd(device: $crate::sys::VkDevice, p_data: *const $crate::sys::VkAntiLagDataAMD) {
+            <$ty>::anti_lag_update_amd(device, p_data)
+        }
+    };
+    ($ty:ty, create_shaders_ext) => {
+        #[inline(always)]
+        unsafe fn create_shaders_ext(device: $crate::sys::VkDevice, create_info_count: u32, p_create_infos: *const $crate::sys::VkShaderCreateInfoEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_shaders: *mut $crate::sys::VkShaderEXT) -> $crate::sys::VkResult {
+            <$ty>::create_shaders_ext(device, create_info_count, p_create_infos, p_allocator, p_shaders)
+        }
+    };
+    ($ty:ty, destroy_shader_ext) => {
+        #[inline(always)]
+        unsafe fn destroy_shader_ext(device: $crate::sys::VkDevice, shader: $crate::sys::VkShaderEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_shader_ext(device, shader, p_allocator)
+        }
+    };
+    ($ty:ty, get_shader_binary_data_ext) => {
+        #[inline(always)]
+        unsafe fn get_shader_binary_data_ext(device: $crate::sys::VkDevice, shader: $crate::sys::VkShaderEXT, p_data_size: *mut usize, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_shader_binary_data_ext(device, shader, p_data_size, p_data)
+        }
+    };
+    ($ty:ty, cmd_bind_shaders_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_shaders_ext(command_buffer: $crate::sys::VkCommandBuffer, stage_count: u32, p_stages: *const $crate::sys::VkShaderStageFlagBits, p_shaders: *const $crate::sys::VkShaderEXT) {
+            <$ty>::cmd_bind_shaders_ext(command_buffer, stage_count, p_stages, p_shaders)
+        }
+    };
+    ($ty:ty, cmd_set_depth_clamp_range_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_depth_clamp_range_ext(command_buffer: $crate::sys::VkCommandBuffer, depth_clamp_mode: $crate::sys::VkDepthClampModeEXT, p_depth_clamp_range: *const $crate::sys::VkDepthClampRangeEXT) {
+            <$ty>::cmd_set_depth_clamp_range_ext(command_buffer, depth_clamp_mode, p_depth_clamp_range)
+        }
+    };
+    ($ty:ty, get_framebuffer_tile_properties_qcom) => {
+        #[inline(always)]
+        unsafe fn get_framebuffer_tile_properties_qcom(device: $crate::sys::VkDevice, framebuffer: $crate::sys::VkFramebuffer, p_properties_count: *mut u32, p_properties: *mut $crate::sys::VkTilePropertiesQCOM) -> $crate::sys::VkResult {
+            <$ty>::get_framebuffer_tile_properties_qcom(device, framebuffer, p_properties_count, p_properties)
+        }
+    };
+    ($ty:ty, get_dynamic_rendering_tile_properties_qcom) => {
+        #[inline(always)]
+        unsafe fn get_dynamic_rendering_tile_properties_qcom(device: $crate::sys::VkDevice, p_rendering_info: *const $crate::sys::VkRenderingInfo, p_properties: *mut $crate::sys::VkTilePropertiesQCOM) -> $crate::sys::VkResult {
+            <$ty>::get_dynamic_rendering_tile_properties_qcom(device, p_rendering_info, p_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_cooperative_vector_properties_nv) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_cooperative_vector_properties_nv(physical_device: $crate::sys::VkPhysicalDevice, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkCooperativeVectorPropertiesNV) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_cooperative_vector_properties_nv(physical_device, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, convert_cooperative_vector_matrix_nv) => {
+        #[inline(always)]
+        unsafe fn convert_cooperative_vector_matrix_nv(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkConvertCooperativeVectorMatrixInfoNV) -> $crate::sys::VkResult {
+            <$ty>::convert_cooperative_vector_matrix_nv(device, p_info)
+        }
+    };
+    ($ty:ty, cmd_convert_cooperative_vector_matrix_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_convert_cooperative_vector_matrix_nv(command_buffer: $crate::sys::VkCommandBuffer, info_count: u32, p_infos: *const $crate::sys::VkConvertCooperativeVectorMatrixInfoNV) {
+            <$ty>::cmd_convert_cooperative_vector_matrix_nv(command_buffer, info_count, p_infos)
+        }
+    };
+    ($ty:ty, set_latency_sleep_mode_nv) => {
+        #[inline(always)]
+        unsafe fn set_latency_sleep_mode_nv(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, p_sleep_mode_info: *const $crate::sys::VkLatencySleepModeInfoNV) -> $crate::sys::VkResult {
+            <$ty>::set_latency_sleep_mode_nv(device, swapchain, p_sleep_mode_info)
+        }
+    };
+    ($ty:ty, latency_sleep_nv) => {
+        #[inline(always)]
+        unsafe fn latency_sleep_nv(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, p_sleep_info: *const $crate::sys::VkLatencySleepInfoNV) -> $crate::sys::VkResult {
+            <$ty>::latency_sleep_nv(device, swapchain, p_sleep_info)
+        }
+    };
+    ($ty:ty, set_latency_marker_nv) => {
+        #[inline(always)]
+        unsafe fn set_latency_marker_nv(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, p_latency_marker_info: *const $crate::sys::VkSetLatencyMarkerInfoNV) {
+            <$ty>::set_latency_marker_nv(device, swapchain, p_latency_marker_info)
+        }
+    };
+    ($ty:ty, get_latency_timings_nv) => {
+        #[inline(always)]
+        unsafe fn get_latency_timings_nv(device: $crate::sys::VkDevice, swapchain: $crate::sys::VkSwapchainKHR, p_latency_marker_info: *mut $crate::sys::VkGetLatencyMarkerInfoNV) {
+            <$ty>::get_latency_timings_nv(device, swapchain, p_latency_marker_info)
+        }
+    };
+    ($ty:ty, queue_notify_out_of_band_nv) => {
+        #[inline(always)]
+        unsafe fn queue_notify_out_of_band_nv(queue: $crate::sys::VkQueue, p_queue_type_info: *const $crate::sys::VkOutOfBandQueueTypeInfoNV) {
+            <$ty>::queue_notify_out_of_band_nv(queue, p_queue_type_info)
+        }
+    };
+    ($ty:ty, create_data_graph_pipelines_arm) => {
+        #[inline(always)]
+        unsafe fn create_data_graph_pipelines_arm(device: $crate::sys::VkDevice, deferred_operation: $crate::sys::VkDeferredOperationKHR, pipeline_cache: $crate::sys::VkPipelineCache, create_info_count: u32, p_create_infos: *const $crate::sys::VkDataGraphPipelineCreateInfoARM, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_pipelines: *mut $crate::sys::VkPipeline) -> $crate::sys::VkResult {
+            <$ty>::create_data_graph_pipelines_arm(device, deferred_operation, pipeline_cache, create_info_count, p_create_infos, p_allocator, p_pipelines)
+        }
+    };
+    ($ty:ty, create_data_graph_pipeline_session_arm) => {
+        #[inline(always)]
+        unsafe fn create_data_graph_pipeline_session_arm(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkDataGraphPipelineSessionCreateInfoARM, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_session: *mut $crate::sys::VkDataGraphPipelineSessionARM) -> $crate::sys::VkResult {
+            <$ty>::create_data_graph_pipeline_session_arm(device, p_create_info, p_allocator, p_session)
+        }
+    };
+    ($ty:ty, get_data_graph_pipeline_session_bind_point_requirements_arm) => {
+        #[inline(always)]
+        unsafe fn get_data_graph_pipeline_session_bind_point_requirements_arm(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkDataGraphPipelineSessionBindPointRequirementsInfoARM, p_bind_point_requirement_count: *mut u32, p_bind_point_requirements: *mut $crate::sys::VkDataGraphPipelineSessionBindPointRequirementARM) -> $crate::sys::VkResult {
+            <$ty>::get_data_graph_pipeline_session_bind_point_requirements_arm(device, p_info, p_bind_point_requirement_count, p_bind_point_requirements)
+        }
+    };
+    ($ty:ty, get_data_graph_pipeline_session_memory_requirements_arm) => {
+        #[inline(always)]
+        unsafe fn get_data_graph_pipeline_session_memory_requirements_arm(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkDataGraphPipelineSessionMemoryRequirementsInfoARM, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements2) {
+            <$ty>::get_data_graph_pipeline_session_memory_requirements_arm(device, p_info, p_memory_requirements)
+        }
+    };
+    ($ty:ty, bind_data_graph_pipeline_session_memory_arm) => {
+        #[inline(always)]
+        unsafe fn bind_data_graph_pipeline_session_memory_arm(device: $crate::sys::VkDevice, bind_info_count: u32, p_bind_infos: *const $crate::sys::VkBindDataGraphPipelineSessionMemoryInfoARM) -> $crate::sys::VkResult {
+            <$ty>::bind_data_graph_pipeline_session_memory_arm(device, bind_info_count, p_bind_infos)
+        }
+    };
+    ($ty:ty, destroy_data_graph_pipeline_session_arm) => {
+        #[inline(always)]
+        unsafe fn destroy_data_graph_pipeline_session_arm(device: $crate::sys::VkDevice, session: $crate::sys::VkDataGraphPipelineSessionARM, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_data_graph_pipeline_session_arm(device, session, p_allocator)
+        }
+    };
+    ($ty:ty, cmd_dispatch_data_graph_arm) => {
+        #[inline(always)]
+        unsafe fn cmd_dispatch_data_graph_arm(command_buffer: $crate::sys::VkCommandBuffer, session: $crate::sys::VkDataGraphPipelineSessionARM, p_info: *const $crate::sys::VkDataGraphPipelineDispatchInfoARM) {
+            <$ty>::cmd_dispatch_data_graph_arm(command_buffer, session, p_info)
+        }
+    };
+    ($ty:ty, get_data_graph_pipeline_available_properties_arm) => {
+        #[inline(always)]
+        unsafe fn get_data_graph_pipeline_available_properties_arm(device: $crate::sys::VkDevice, p_pipeline_info: *const $crate::sys::VkDataGraphPipelineInfoARM, p_properties_count: *mut u32, p_properties: *mut $crate::sys::VkDataGraphPipelinePropertyARM) -> $crate::sys::VkResult {
+            <$ty>::get_data_graph_pipeline_available_properties_arm(device, p_pipeline_info, p_properties_count, p_properties)
+        }
+    };
+    ($ty:ty, get_data_graph_pipeline_properties_arm) => {
+        #[inline(always)]
+        unsafe fn get_data_graph_pipeline_properties_arm(device: $crate::sys::VkDevice, p_pipeline_info: *const $crate::sys::VkDataGraphPipelineInfoARM, properties_count: u32, p_properties: *mut $crate::sys::VkDataGraphPipelinePropertyQueryResultARM) -> $crate::sys::VkResult {
+            <$ty>::get_data_graph_pipeline_properties_arm(device, p_pipeline_info, properties_count, p_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_queue_family_data_graph_properties_arm) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_queue_family_data_graph_properties_arm(physical_device: $crate::sys::VkPhysicalDevice, queue_family_index: u32, p_queue_family_data_graph_property_count: *mut u32, p_queue_family_data_graph_properties: *mut $crate::sys::VkQueueFamilyDataGraphPropertiesARM) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_queue_family_data_graph_properties_arm(physical_device, queue_family_index, p_queue_family_data_graph_property_count, p_queue_family_data_graph_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_queue_family_data_graph_processing_engine_properties_arm) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_queue_family_data_graph_processing_engine_properties_arm(physical_device: $crate::sys::VkPhysicalDevice, p_queue_family_data_graph_processing_engine_info: *const $crate::sys::VkPhysicalDeviceQueueFamilyDataGraphProcessingEngineInfoARM, p_queue_family_data_graph_processing_engine_properties: *mut $crate::sys::VkQueueFamilyDataGraphProcessingEnginePropertiesARM) {
+            <$ty>::get_physical_device_queue_family_data_graph_processing_engine_properties_arm(physical_device, p_queue_family_data_graph_processing_engine_info, p_queue_family_data_graph_processing_engine_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_queue_family_data_graph_engine_operation_properties_arm) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_queue_family_data_graph_engine_operation_properties_arm(physical_device: $crate::sys::VkPhysicalDevice, queue_family_index: u32, p_queue_family_data_graph_properties: *const $crate::sys::VkQueueFamilyDataGraphPropertiesARM, p_properties: *mut $crate::sys::VkBaseOutStructure) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_queue_family_data_graph_engine_operation_properties_arm(physical_device, queue_family_index, p_queue_family_data_graph_properties, p_properties)
+        }
+    };
+    ($ty:ty, cmd_set_attachment_feedback_loop_enable_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_attachment_feedback_loop_enable_ext(command_buffer: $crate::sys::VkCommandBuffer, aspect_mask: $crate::sys::VkImageAspectFlags) {
+            <$ty>::cmd_set_attachment_feedback_loop_enable_ext(command_buffer, aspect_mask)
+        }
+    };
+    ($ty:ty, cmd_bind_tile_memory_qcom) => {
+        #[inline(always)]
+        unsafe fn cmd_bind_tile_memory_qcom(command_buffer: $crate::sys::VkCommandBuffer, p_tile_memory_bind_info: *const $crate::sys::VkTileMemoryBindInfoQCOM) {
+            <$ty>::cmd_bind_tile_memory_qcom(command_buffer, p_tile_memory_bind_info)
+        }
+    };
+    ($ty:ty, cmd_decompress_memory_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_decompress_memory_ext(command_buffer: $crate::sys::VkCommandBuffer, p_decompress_memory_info_ext: *const $crate::sys::VkDecompressMemoryInfoEXT) {
+            <$ty>::cmd_decompress_memory_ext(command_buffer, p_decompress_memory_info_ext)
+        }
+    };
+    ($ty:ty, cmd_decompress_memory_indirect_count_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_decompress_memory_indirect_count_ext(command_buffer: $crate::sys::VkCommandBuffer, decompression_method: $crate::sys::VkMemoryDecompressionMethodFlagsEXT, indirect_commands_address: $crate::sys::VkDeviceAddress, indirect_commands_count_address: $crate::sys::VkDeviceAddress, max_decompression_count: u32, stride: u32) {
+            <$ty>::cmd_decompress_memory_indirect_count_ext(command_buffer, decompression_method, indirect_commands_address, indirect_commands_count_address, max_decompression_count, stride)
+        }
+    };
+    ($ty:ty, create_external_compute_queue_nv) => {
+        #[inline(always)]
+        unsafe fn create_external_compute_queue_nv(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkExternalComputeQueueCreateInfoNV, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_external_queue: *mut $crate::sys::VkExternalComputeQueueNV) -> $crate::sys::VkResult {
+            <$ty>::create_external_compute_queue_nv(device, p_create_info, p_allocator, p_external_queue)
+        }
+    };
+    ($ty:ty, destroy_external_compute_queue_nv) => {
+        #[inline(always)]
+        unsafe fn destroy_external_compute_queue_nv(device: $crate::sys::VkDevice, external_queue: $crate::sys::VkExternalComputeQueueNV, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_external_compute_queue_nv(device, external_queue, p_allocator)
+        }
+    };
+    ($ty:ty, get_external_compute_queue_data_nv) => {
+        #[inline(always)]
+        unsafe fn get_external_compute_queue_data_nv(external_queue: $crate::sys::VkExternalComputeQueueNV, params: *mut $crate::sys::VkExternalComputeQueueDataParamsNV, p_data: *mut core::ffi::c_void) {
+            <$ty>::get_external_compute_queue_data_nv(external_queue, params, p_data)
+        }
+    };
+    ($ty:ty, get_cluster_acceleration_structure_build_sizes_nv) => {
+        #[inline(always)]
+        unsafe fn get_cluster_acceleration_structure_build_sizes_nv(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkClusterAccelerationStructureInputInfoNV, p_size_info: *mut $crate::sys::VkAccelerationStructureBuildSizesInfoKHR) {
+            <$ty>::get_cluster_acceleration_structure_build_sizes_nv(device, p_info, p_size_info)
+        }
+    };
+    ($ty:ty, cmd_build_cluster_acceleration_structure_indirect_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_build_cluster_acceleration_structure_indirect_nv(command_buffer: $crate::sys::VkCommandBuffer, p_command_infos: *const $crate::sys::VkClusterAccelerationStructureCommandsInfoNV) {
+            <$ty>::cmd_build_cluster_acceleration_structure_indirect_nv(command_buffer, p_command_infos)
+        }
+    };
+    ($ty:ty, get_partitioned_acceleration_structures_build_sizes_nv) => {
+        #[inline(always)]
+        unsafe fn get_partitioned_acceleration_structures_build_sizes_nv(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkPartitionedAccelerationStructureInstancesInputNV, p_size_info: *mut $crate::sys::VkAccelerationStructureBuildSizesInfoKHR) {
+            <$ty>::get_partitioned_acceleration_structures_build_sizes_nv(device, p_info, p_size_info)
+        }
+    };
+    ($ty:ty, cmd_build_partitioned_acceleration_structures_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_build_partitioned_acceleration_structures_nv(command_buffer: $crate::sys::VkCommandBuffer, p_build_info: *const $crate::sys::VkBuildPartitionedAccelerationStructureInfoNV) {
+            <$ty>::cmd_build_partitioned_acceleration_structures_nv(command_buffer, p_build_info)
+        }
+    };
+    ($ty:ty, get_generated_commands_memory_requirements_ext) => {
+        #[inline(always)]
+        unsafe fn get_generated_commands_memory_requirements_ext(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkGeneratedCommandsMemoryRequirementsInfoEXT, p_memory_requirements: *mut $crate::sys::VkMemoryRequirements2) {
+            <$ty>::get_generated_commands_memory_requirements_ext(device, p_info, p_memory_requirements)
+        }
+    };
+    ($ty:ty, cmd_preprocess_generated_commands_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_preprocess_generated_commands_ext(command_buffer: $crate::sys::VkCommandBuffer, p_generated_commands_info: *const $crate::sys::VkGeneratedCommandsInfoEXT, state_command_buffer: $crate::sys::VkCommandBuffer) {
+            <$ty>::cmd_preprocess_generated_commands_ext(command_buffer, p_generated_commands_info, state_command_buffer)
+        }
+    };
+    ($ty:ty, cmd_execute_generated_commands_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_execute_generated_commands_ext(command_buffer: $crate::sys::VkCommandBuffer, is_preprocessed: $crate::sys::VkBool32, p_generated_commands_info: *const $crate::sys::VkGeneratedCommandsInfoEXT) {
+            <$ty>::cmd_execute_generated_commands_ext(command_buffer, is_preprocessed, p_generated_commands_info)
+        }
+    };
+    ($ty:ty, create_indirect_commands_layout_ext) => {
+        #[inline(always)]
+        unsafe fn create_indirect_commands_layout_ext(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkIndirectCommandsLayoutCreateInfoEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_indirect_commands_layout: *mut $crate::sys::VkIndirectCommandsLayoutEXT) -> $crate::sys::VkResult {
+            <$ty>::create_indirect_commands_layout_ext(device, p_create_info, p_allocator, p_indirect_commands_layout)
+        }
+    };
+    ($ty:ty, destroy_indirect_commands_layout_ext) => {
+        #[inline(always)]
+        unsafe fn destroy_indirect_commands_layout_ext(device: $crate::sys::VkDevice, indirect_commands_layout: $crate::sys::VkIndirectCommandsLayoutEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_indirect_commands_layout_ext(device, indirect_commands_layout, p_allocator)
+        }
+    };
+    ($ty:ty, create_indirect_execution_set_ext) => {
+        #[inline(always)]
+        unsafe fn create_indirect_execution_set_ext(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkIndirectExecutionSetCreateInfoEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_indirect_execution_set: *mut $crate::sys::VkIndirectExecutionSetEXT) -> $crate::sys::VkResult {
+            <$ty>::create_indirect_execution_set_ext(device, p_create_info, p_allocator, p_indirect_execution_set)
+        }
+    };
+    ($ty:ty, destroy_indirect_execution_set_ext) => {
+        #[inline(always)]
+        unsafe fn destroy_indirect_execution_set_ext(device: $crate::sys::VkDevice, indirect_execution_set: $crate::sys::VkIndirectExecutionSetEXT, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_indirect_execution_set_ext(device, indirect_execution_set, p_allocator)
+        }
+    };
+    ($ty:ty, update_indirect_execution_set_pipeline_ext) => {
+        #[inline(always)]
+        unsafe fn update_indirect_execution_set_pipeline_ext(device: $crate::sys::VkDevice, indirect_execution_set: $crate::sys::VkIndirectExecutionSetEXT, execution_set_write_count: u32, p_execution_set_writes: *const $crate::sys::VkWriteIndirectExecutionSetPipelineEXT) {
+            <$ty>::update_indirect_execution_set_pipeline_ext(device, indirect_execution_set, execution_set_write_count, p_execution_set_writes)
+        }
+    };
+    ($ty:ty, update_indirect_execution_set_shader_ext) => {
+        #[inline(always)]
+        unsafe fn update_indirect_execution_set_shader_ext(device: $crate::sys::VkDevice, indirect_execution_set: $crate::sys::VkIndirectExecutionSetEXT, execution_set_write_count: u32, p_execution_set_writes: *const $crate::sys::VkWriteIndirectExecutionSetShaderEXT) {
+            <$ty>::update_indirect_execution_set_shader_ext(device, indirect_execution_set, execution_set_write_count, p_execution_set_writes)
+        }
+    };
+    ($ty:ty, get_physical_device_cooperative_matrix_flexible_dimensions_properties_nv) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_cooperative_matrix_flexible_dimensions_properties_nv(physical_device: $crate::sys::VkPhysicalDevice, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkCooperativeMatrixFlexibleDimensionsPropertiesNV) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_cooperative_matrix_flexible_dimensions_properties_nv(physical_device, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, enumerate_physical_device_queue_family_performance_counters_by_region_arm) => {
+        #[inline(always)]
+        unsafe fn enumerate_physical_device_queue_family_performance_counters_by_region_arm(physical_device: $crate::sys::VkPhysicalDevice, queue_family_index: u32, p_counter_count: *mut u32, p_counters: *mut $crate::sys::VkPerformanceCounterARM, p_counter_descriptions: *mut $crate::sys::VkPerformanceCounterDescriptionARM) -> $crate::sys::VkResult {
+            <$ty>::enumerate_physical_device_queue_family_performance_counters_by_region_arm(physical_device, queue_family_index, p_counter_count, p_counters, p_counter_descriptions)
+        }
+    };
+    ($ty:ty, enumerate_physical_device_shader_instrumentation_metrics_arm) => {
+        #[inline(always)]
+        unsafe fn enumerate_physical_device_shader_instrumentation_metrics_arm(physical_device: $crate::sys::VkPhysicalDevice, p_description_count: *mut u32, p_descriptions: *mut $crate::sys::VkShaderInstrumentationMetricDescriptionARM) -> $crate::sys::VkResult {
+            <$ty>::enumerate_physical_device_shader_instrumentation_metrics_arm(physical_device, p_description_count, p_descriptions)
+        }
+    };
+    ($ty:ty, create_shader_instrumentation_arm) => {
+        #[inline(always)]
+        unsafe fn create_shader_instrumentation_arm(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkShaderInstrumentationCreateInfoARM, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_instrumentation: *mut $crate::sys::VkShaderInstrumentationARM) -> $crate::sys::VkResult {
+            <$ty>::create_shader_instrumentation_arm(device, p_create_info, p_allocator, p_instrumentation)
+        }
+    };
+    ($ty:ty, destroy_shader_instrumentation_arm) => {
+        #[inline(always)]
+        unsafe fn destroy_shader_instrumentation_arm(device: $crate::sys::VkDevice, instrumentation: $crate::sys::VkShaderInstrumentationARM, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_shader_instrumentation_arm(device, instrumentation, p_allocator)
+        }
+    };
+    ($ty:ty, cmd_begin_shader_instrumentation_arm) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_shader_instrumentation_arm(command_buffer: $crate::sys::VkCommandBuffer, instrumentation: $crate::sys::VkShaderInstrumentationARM) {
+            <$ty>::cmd_begin_shader_instrumentation_arm(command_buffer, instrumentation)
+        }
+    };
+    ($ty:ty, cmd_end_shader_instrumentation_arm) => {
+        #[inline(always)]
+        unsafe fn cmd_end_shader_instrumentation_arm(command_buffer: $crate::sys::VkCommandBuffer) {
+            <$ty>::cmd_end_shader_instrumentation_arm(command_buffer)
+        }
+    };
+    ($ty:ty, get_shader_instrumentation_values_arm) => {
+        #[inline(always)]
+        unsafe fn get_shader_instrumentation_values_arm(device: $crate::sys::VkDevice, instrumentation: $crate::sys::VkShaderInstrumentationARM, p_metric_block_count: *mut u32, p_metric_values: *mut core::ffi::c_void, flags: $crate::sys::VkShaderInstrumentationValuesFlagsARM) -> $crate::sys::VkResult {
+            <$ty>::get_shader_instrumentation_values_arm(device, instrumentation, p_metric_block_count, p_metric_values, flags)
+        }
+    };
+    ($ty:ty, clear_shader_instrumentation_metrics_arm) => {
+        #[inline(always)]
+        unsafe fn clear_shader_instrumentation_metrics_arm(device: $crate::sys::VkDevice, instrumentation: $crate::sys::VkShaderInstrumentationARM) {
+            <$ty>::clear_shader_instrumentation_metrics_arm(device, instrumentation)
+        }
+    };
+    ($ty:ty, cmd_begin_custom_resolve_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_begin_custom_resolve_ext(command_buffer: $crate::sys::VkCommandBuffer, p_begin_custom_resolve_info: *const $crate::sys::VkBeginCustomResolveInfoEXT) {
+            <$ty>::cmd_begin_custom_resolve_ext(command_buffer, p_begin_custom_resolve_info)
+        }
+    };
+    ($ty:ty, get_physical_device_queue_family_data_graph_optical_flow_image_formats_arm) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_queue_family_data_graph_optical_flow_image_formats_arm(physical_device: $crate::sys::VkPhysicalDevice, queue_family_index: u32, p_queue_family_data_graph_properties: *const $crate::sys::VkQueueFamilyDataGraphPropertiesARM, p_optical_flow_image_format_info: *const $crate::sys::VkDataGraphOpticalFlowImageFormatInfoARM, p_format_count: *mut u32, p_image_format_properties: *mut $crate::sys::VkDataGraphOpticalFlowImageFormatPropertiesARM) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_queue_family_data_graph_optical_flow_image_formats_arm(physical_device, queue_family_index, p_queue_family_data_graph_properties, p_optical_flow_image_format_info, p_format_count, p_image_format_properties)
+        }
+    };
+    ($ty:ty, cmd_set_compute_occupancy_priority_nv) => {
+        #[inline(always)]
+        unsafe fn cmd_set_compute_occupancy_priority_nv(command_buffer: $crate::sys::VkCommandBuffer, p_parameters: *const $crate::sys::VkComputeOccupancyPriorityParametersNV) {
+            <$ty>::cmd_set_compute_occupancy_priority_nv(command_buffer, p_parameters)
+        }
+    };
+    ($ty:ty, get_physical_device_cooperative_matrix_properties2_ext) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_cooperative_matrix_properties2_ext(physical_device: $crate::sys::VkPhysicalDevice, p_cooperative_matrix_info: *const $crate::sys::VkPhysicalDeviceCooperativeMatrixInfo2EXT, p_property_count: *mut u32, p_properties: *mut $crate::sys::VkCooperativeMatrixProperties2EXT) -> $crate::sys::VkResult {
+            <$ty>::get_physical_device_cooperative_matrix_properties2_ext(physical_device, p_cooperative_matrix_info, p_property_count, p_properties)
+        }
+    };
+    ($ty:ty, get_physical_device_internal_handle_nv) => {
+        #[inline(always)]
+        unsafe fn get_physical_device_internal_handle_nv(physical_device: $crate::sys::VkPhysicalDevice, p_handle: *mut $crate::sys::VkInternalHandleNV) {
+            <$ty>::get_physical_device_internal_handle_nv(physical_device, p_handle)
+        }
+    };
+    ($ty:ty, get_device_internal_handle_nv) => {
+        #[inline(always)]
+        unsafe fn get_device_internal_handle_nv(device: $crate::sys::VkDevice, p_handle: *mut $crate::sys::VkInternalHandleNV) {
+            <$ty>::get_device_internal_handle_nv(device, p_handle)
+        }
+    };
+    ($ty:ty, get_queue_internal_handle_nv) => {
+        #[inline(always)]
+        unsafe fn get_queue_internal_handle_nv(queue: $crate::sys::VkQueue, p_handle: *mut $crate::sys::VkInternalHandleNV) {
+            <$ty>::get_queue_internal_handle_nv(queue, p_handle)
+        }
+    };
+    ($ty:ty, get_command_buffer_internal_handle_nv) => {
+        #[inline(always)]
+        unsafe fn get_command_buffer_internal_handle_nv(command_buffer: $crate::sys::VkCommandBuffer, p_handle: *mut $crate::sys::VkInternalHandleNV) {
+            <$ty>::get_command_buffer_internal_handle_nv(command_buffer, p_handle)
+        }
+    };
+    ($ty:ty, cmd_set_primitive_restart_index_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_set_primitive_restart_index_ext(command_buffer: $crate::sys::VkCommandBuffer, primitive_restart_index: u32) {
+            <$ty>::cmd_set_primitive_restart_index_ext(command_buffer, primitive_restart_index)
+        }
+    };
+    ($ty:ty, create_acceleration_structure_khr) => {
+        #[inline(always)]
+        unsafe fn create_acceleration_structure_khr(device: $crate::sys::VkDevice, p_create_info: *const $crate::sys::VkAccelerationStructureCreateInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_acceleration_structure: *mut $crate::sys::VkAccelerationStructureKHR) -> $crate::sys::VkResult {
+            <$ty>::create_acceleration_structure_khr(device, p_create_info, p_allocator, p_acceleration_structure)
+        }
+    };
+    ($ty:ty, destroy_acceleration_structure_khr) => {
+        #[inline(always)]
+        unsafe fn destroy_acceleration_structure_khr(device: $crate::sys::VkDevice, acceleration_structure: $crate::sys::VkAccelerationStructureKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks) {
+            <$ty>::destroy_acceleration_structure_khr(device, acceleration_structure, p_allocator)
+        }
+    };
+    ($ty:ty, cmd_build_acceleration_structures_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_build_acceleration_structures_khr(command_buffer: $crate::sys::VkCommandBuffer, info_count: u32, p_infos: *const $crate::sys::VkAccelerationStructureBuildGeometryInfoKHR, pp_build_range_infos: *const *const $crate::sys::VkAccelerationStructureBuildRangeInfoKHR) {
+            <$ty>::cmd_build_acceleration_structures_khr(command_buffer, info_count, p_infos, pp_build_range_infos)
+        }
+    };
+    ($ty:ty, cmd_build_acceleration_structures_indirect_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_build_acceleration_structures_indirect_khr(command_buffer: $crate::sys::VkCommandBuffer, info_count: u32, p_infos: *const $crate::sys::VkAccelerationStructureBuildGeometryInfoKHR, p_indirect_device_addresses: *const $crate::sys::VkDeviceAddress, p_indirect_strides: *const u32, pp_max_primitive_counts: *const *const u32) {
+            <$ty>::cmd_build_acceleration_structures_indirect_khr(command_buffer, info_count, p_infos, p_indirect_device_addresses, p_indirect_strides, pp_max_primitive_counts)
+        }
+    };
+    ($ty:ty, build_acceleration_structures_khr) => {
+        #[inline(always)]
+        unsafe fn build_acceleration_structures_khr(device: $crate::sys::VkDevice, deferred_operation: $crate::sys::VkDeferredOperationKHR, info_count: u32, p_infos: *const $crate::sys::VkAccelerationStructureBuildGeometryInfoKHR, pp_build_range_infos: *const *const $crate::sys::VkAccelerationStructureBuildRangeInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::build_acceleration_structures_khr(device, deferred_operation, info_count, p_infos, pp_build_range_infos)
+        }
+    };
+    ($ty:ty, copy_acceleration_structure_khr) => {
+        #[inline(always)]
+        unsafe fn copy_acceleration_structure_khr(device: $crate::sys::VkDevice, deferred_operation: $crate::sys::VkDeferredOperationKHR, p_info: *const $crate::sys::VkCopyAccelerationStructureInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::copy_acceleration_structure_khr(device, deferred_operation, p_info)
+        }
+    };
+    ($ty:ty, copy_acceleration_structure_to_memory_khr) => {
+        #[inline(always)]
+        unsafe fn copy_acceleration_structure_to_memory_khr(device: $crate::sys::VkDevice, deferred_operation: $crate::sys::VkDeferredOperationKHR, p_info: *const $crate::sys::VkCopyAccelerationStructureToMemoryInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::copy_acceleration_structure_to_memory_khr(device, deferred_operation, p_info)
+        }
+    };
+    ($ty:ty, copy_memory_to_acceleration_structure_khr) => {
+        #[inline(always)]
+        unsafe fn copy_memory_to_acceleration_structure_khr(device: $crate::sys::VkDevice, deferred_operation: $crate::sys::VkDeferredOperationKHR, p_info: *const $crate::sys::VkCopyMemoryToAccelerationStructureInfoKHR) -> $crate::sys::VkResult {
+            <$ty>::copy_memory_to_acceleration_structure_khr(device, deferred_operation, p_info)
+        }
+    };
+    ($ty:ty, write_acceleration_structures_properties_khr) => {
+        #[inline(always)]
+        unsafe fn write_acceleration_structures_properties_khr(device: $crate::sys::VkDevice, acceleration_structure_count: u32, p_acceleration_structures: *const $crate::sys::VkAccelerationStructureKHR, query_type: $crate::sys::VkQueryType, data_size: usize, p_data: *mut core::ffi::c_void, stride: usize) -> $crate::sys::VkResult {
+            <$ty>::write_acceleration_structures_properties_khr(device, acceleration_structure_count, p_acceleration_structures, query_type, data_size, p_data, stride)
+        }
+    };
+    ($ty:ty, cmd_copy_acceleration_structure_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_acceleration_structure_khr(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkCopyAccelerationStructureInfoKHR) {
+            <$ty>::cmd_copy_acceleration_structure_khr(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_copy_acceleration_structure_to_memory_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_acceleration_structure_to_memory_khr(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkCopyAccelerationStructureToMemoryInfoKHR) {
+            <$ty>::cmd_copy_acceleration_structure_to_memory_khr(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, cmd_copy_memory_to_acceleration_structure_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_copy_memory_to_acceleration_structure_khr(command_buffer: $crate::sys::VkCommandBuffer, p_info: *const $crate::sys::VkCopyMemoryToAccelerationStructureInfoKHR) {
+            <$ty>::cmd_copy_memory_to_acceleration_structure_khr(command_buffer, p_info)
+        }
+    };
+    ($ty:ty, get_acceleration_structure_device_address_khr) => {
+        #[inline(always)]
+        unsafe fn get_acceleration_structure_device_address_khr(device: $crate::sys::VkDevice, p_info: *const $crate::sys::VkAccelerationStructureDeviceAddressInfoKHR) -> $crate::sys::VkDeviceAddress {
+            <$ty>::get_acceleration_structure_device_address_khr(device, p_info)
+        }
+    };
+    ($ty:ty, cmd_write_acceleration_structures_properties_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_write_acceleration_structures_properties_khr(command_buffer: $crate::sys::VkCommandBuffer, acceleration_structure_count: u32, p_acceleration_structures: *const $crate::sys::VkAccelerationStructureKHR, query_type: $crate::sys::VkQueryType, query_pool: $crate::sys::VkQueryPool, first_query: u32) {
+            <$ty>::cmd_write_acceleration_structures_properties_khr(command_buffer, acceleration_structure_count, p_acceleration_structures, query_type, query_pool, first_query)
+        }
+    };
+    ($ty:ty, get_device_acceleration_structure_compatibility_khr) => {
+        #[inline(always)]
+        unsafe fn get_device_acceleration_structure_compatibility_khr(device: $crate::sys::VkDevice, p_version_info: *const $crate::sys::VkAccelerationStructureVersionInfoKHR, p_compatibility: *mut $crate::sys::VkAccelerationStructureCompatibilityKHR) {
+            <$ty>::get_device_acceleration_structure_compatibility_khr(device, p_version_info, p_compatibility)
+        }
+    };
+    ($ty:ty, get_acceleration_structure_build_sizes_khr) => {
+        #[inline(always)]
+        unsafe fn get_acceleration_structure_build_sizes_khr(device: $crate::sys::VkDevice, build_type: $crate::sys::VkAccelerationStructureBuildTypeKHR, p_build_info: *const $crate::sys::VkAccelerationStructureBuildGeometryInfoKHR, p_max_primitive_counts: *const u32, p_size_info: *mut $crate::sys::VkAccelerationStructureBuildSizesInfoKHR) {
+            <$ty>::get_acceleration_structure_build_sizes_khr(device, build_type, p_build_info, p_max_primitive_counts, p_size_info)
+        }
+    };
+    ($ty:ty, cmd_trace_rays_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_trace_rays_khr(command_buffer: $crate::sys::VkCommandBuffer, p_raygen_shader_binding_table: *const $crate::sys::VkStridedDeviceAddressRegionKHR, p_miss_shader_binding_table: *const $crate::sys::VkStridedDeviceAddressRegionKHR, p_hit_shader_binding_table: *const $crate::sys::VkStridedDeviceAddressRegionKHR, p_callable_shader_binding_table: *const $crate::sys::VkStridedDeviceAddressRegionKHR, width: u32, height: u32, depth: u32) {
+            <$ty>::cmd_trace_rays_khr(command_buffer, p_raygen_shader_binding_table, p_miss_shader_binding_table, p_hit_shader_binding_table, p_callable_shader_binding_table, width, height, depth)
+        }
+    };
+    ($ty:ty, create_ray_tracing_pipelines_khr) => {
+        #[inline(always)]
+        unsafe fn create_ray_tracing_pipelines_khr(device: $crate::sys::VkDevice, deferred_operation: $crate::sys::VkDeferredOperationKHR, pipeline_cache: $crate::sys::VkPipelineCache, create_info_count: u32, p_create_infos: *const $crate::sys::VkRayTracingPipelineCreateInfoKHR, p_allocator: *const $crate::sys::VkAllocationCallbacks, p_pipelines: *mut $crate::sys::VkPipeline) -> $crate::sys::VkResult {
+            <$ty>::create_ray_tracing_pipelines_khr(device, deferred_operation, pipeline_cache, create_info_count, p_create_infos, p_allocator, p_pipelines)
+        }
+    };
+    ($ty:ty, get_ray_tracing_capture_replay_shader_group_handles_khr) => {
+        #[inline(always)]
+        unsafe fn get_ray_tracing_capture_replay_shader_group_handles_khr(device: $crate::sys::VkDevice, pipeline: $crate::sys::VkPipeline, first_group: u32, group_count: u32, data_size: usize, p_data: *mut core::ffi::c_void) -> $crate::sys::VkResult {
+            <$ty>::get_ray_tracing_capture_replay_shader_group_handles_khr(device, pipeline, first_group, group_count, data_size, p_data)
+        }
+    };
+    ($ty:ty, cmd_trace_rays_indirect_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_trace_rays_indirect_khr(command_buffer: $crate::sys::VkCommandBuffer, p_raygen_shader_binding_table: *const $crate::sys::VkStridedDeviceAddressRegionKHR, p_miss_shader_binding_table: *const $crate::sys::VkStridedDeviceAddressRegionKHR, p_hit_shader_binding_table: *const $crate::sys::VkStridedDeviceAddressRegionKHR, p_callable_shader_binding_table: *const $crate::sys::VkStridedDeviceAddressRegionKHR, indirect_device_address: $crate::sys::VkDeviceAddress) {
+            <$ty>::cmd_trace_rays_indirect_khr(command_buffer, p_raygen_shader_binding_table, p_miss_shader_binding_table, p_hit_shader_binding_table, p_callable_shader_binding_table, indirect_device_address)
+        }
+    };
+    ($ty:ty, get_ray_tracing_shader_group_stack_size_khr) => {
+        #[inline(always)]
+        unsafe fn get_ray_tracing_shader_group_stack_size_khr(device: $crate::sys::VkDevice, pipeline: $crate::sys::VkPipeline, group: u32, group_shader: $crate::sys::VkShaderGroupShaderKHR) -> $crate::sys::VkDeviceSize {
+            <$ty>::get_ray_tracing_shader_group_stack_size_khr(device, pipeline, group, group_shader)
+        }
+    };
+    ($ty:ty, cmd_set_ray_tracing_pipeline_stack_size_khr) => {
+        #[inline(always)]
+        unsafe fn cmd_set_ray_tracing_pipeline_stack_size_khr(command_buffer: $crate::sys::VkCommandBuffer, pipeline_stack_size: u32) {
+            <$ty>::cmd_set_ray_tracing_pipeline_stack_size_khr(command_buffer, pipeline_stack_size)
+        }
+    };
+    ($ty:ty, cmd_draw_mesh_tasks_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_mesh_tasks_ext(command_buffer: $crate::sys::VkCommandBuffer, group_count_x: u32, group_count_y: u32, group_count_z: u32) {
+            <$ty>::cmd_draw_mesh_tasks_ext(command_buffer, group_count_x, group_count_y, group_count_z)
+        }
+    };
+    ($ty:ty, cmd_draw_mesh_tasks_indirect_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_mesh_tasks_indirect_ext(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize, draw_count: u32, stride: u32) {
+            <$ty>::cmd_draw_mesh_tasks_indirect_ext(command_buffer, buffer, offset, draw_count, stride)
+        }
+    };
+    ($ty:ty, cmd_draw_mesh_tasks_indirect_count_ext) => {
+        #[inline(always)]
+        unsafe fn cmd_draw_mesh_tasks_indirect_count_ext(command_buffer: $crate::sys::VkCommandBuffer, buffer: $crate::sys::VkBuffer, offset: $crate::sys::VkDeviceSize, count_buffer: $crate::sys::VkBuffer, count_buffer_offset: $crate::sys::VkDeviceSize, max_draw_count: u32, stride: u32) {
+            <$ty>::cmd_draw_mesh_tasks_indirect_count_ext(command_buffer, buffer, offset, count_buffer, count_buffer_offset, max_draw_count, stride)
+        }
+    };
+}
+
+/// Generate `impl VulkanDriver for $ty` forwarding each listed canonical
+/// Vulkan entrypoint to the inherent `<$ty>::<method>(...)` implementation.
+/// Unlisted commands automatically retain `VulkanDriver`'s default stub.
+#[macro_export]
+macro_rules! delegate_vulkan_driver {
+    ($ty:ty { $( $(#[$meta:meta])* $method:ident ),* $(,)? }) => {
+        #[allow(clippy::too_many_arguments)]
+        impl $crate::dispatch::VulkanDriver for $ty {
+            $(
+                $(#[$meta])*
+                $crate::__delegate_vulkan_driver_method!($ty, $method);
+            )*
+        }
+    };
+}
+
 pub const GENERATED_CANONICAL_COMMAND_COUNT: usize = 678;
 pub const GENERATED_TOTAL_COMMAND_COUNT: usize = 783;

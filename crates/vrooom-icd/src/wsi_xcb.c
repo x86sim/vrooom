@@ -181,7 +181,7 @@ VrooomXcbSwapchain *vrooom_xcb_swapchain_create(
     uint32_t bpp = is_fp16 ? 8u : 4u;
     uint64_t stride64 = (((uint64_t)width * (uint64_t)bpp) + 63ULL) & ~63ULL;
     if (stride64 < 64ULL) stride64 = 64ULL;
-    if (stride64 > (uint64_t)UINT32_MAX || width > 0xFFFFu || height > 0xFFFFu) {
+    if (stride64 > (uint64_t)UINT32_MAX || width > 0x7FFFu || height > 0x7FFFu) {
         return NULL;
     }
 

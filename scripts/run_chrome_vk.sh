@@ -37,6 +37,10 @@
 #   --keep-gpu-sandbox         Do not pass --disable-gpu-sandbox (test default GPU sandbox)
 #   --verbose                  Enable Chrome stderr logging (--enable-logging=stderr --v=1)
 #                              and VK_LOADER_DEBUG=driver,warn,error
+#   --perfetto <path>          Record VROOOM Perfetto .pftrace to <path> (auto-builds --features perfetto)
+#   --perfetto-level <frame|tile|all>
+#                              Perfetto trace detail level (default: tile)
+#   --perfetto-max-mb <N>      Cap Perfetto trace file size in MiB (default: 256)
 #   --dry-run                  Print the environment and command without executing Chrome
 #   -h, --help                 Show this help message
 #
@@ -66,12 +70,15 @@ ENABLE_VULKAN_FROM_ANGLE=0
 SANDBOX_MODE="disable-gpu"
 VERBOSE=0
 DRY_RUN=0
+PERFETTO_FILE=""
+PERFETTO_LEVEL=""
+PERFETTO_MAX_MB=""
 
 EXTRA_ARGS=()
 HAS_URL=0
 
 usage() {
-    sed -n '16,51p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '16,55p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -141,6 +148,21 @@ while [[ $# -gt 0 ]]; do
             SANDBOX_MODE="default"; shift ;;
         --verbose)
             VERBOSE=1; shift ;;
+        --perfetto)
+            [[ $# -ge 2 ]] || die "--perfetto requires an argument"
+            PERFETTO_FILE="$2"; shift 2 ;;
+        --perfetto=*)
+            PERFETTO_FILE="${1#*=}"; shift ;;
+        --perfetto-level)
+            [[ $# -ge 2 ]] || die "--perfetto-level requires an argument"
+            PERFETTO_LEVEL="$2"; shift 2 ;;
+        --perfetto-level=*)
+            PERFETTO_LEVEL="${1#*=}"; shift ;;
+        --perfetto-max-mb)
+            [[ $# -ge 2 ]] || die "--perfetto-max-mb requires an argument"
+            PERFETTO_MAX_MB="$2"; shift 2 ;;
+        --perfetto-max-mb=*)
+            PERFETTO_MAX_MB="${1#*=}"; shift ;;
         --dry-run)
             DRY_RUN=1; shift ;;
         -h|--help)
@@ -198,8 +220,14 @@ if [[ -n "$ICD_OVERRIDE" ]]; then
 elif [[ "$DRIVER" == "vrooom" ]]; then
     if [[ "$DEBUG_ICD" -eq 1 ]]; then
         ICD_JSON="$ROOT/vrooom_icd.json"
+        if [[ -n "$PERFETTO_FILE" && "$DRY_RUN" -eq 0 ]]; then
+            cargo build --manifest-path "$ROOT/Cargo.toml" -p vrooom-icd --features perfetto
+        fi
     else
         ICD_JSON="$ROOT/vrooom_icd_release.json"
+        if [[ -n "$PERFETTO_FILE" && "$DRY_RUN" -eq 0 ]]; then
+            cargo build --manifest-path "$ROOT/Cargo.toml" --release -p vrooom-icd --features perfetto
+        fi
     fi
 else
     # shellcheck source=scripts/common_deps.sh
@@ -287,6 +315,15 @@ if [[ "$DRIVER" == "vrooom" ]]; then
     fi
     if [[ -n "$WAVE_WIDTH" ]]; then
         export VROOOM_WAVE_WIDTH="$WAVE_WIDTH"
+    fi
+    if [[ -n "$PERFETTO_FILE" ]]; then
+        export VROOOM_TRACE_FILE="$PERFETTO_FILE"
+    fi
+    if [[ -n "$PERFETTO_LEVEL" ]]; then
+        export VROOOM_TRACE_LEVEL="$PERFETTO_LEVEL"
+    fi
+    if [[ -n "$PERFETTO_MAX_MB" ]]; then
+        export VROOOM_TRACE_MAX_MB="$PERFETTO_MAX_MB"
     fi
 elif [[ -n "$THREADS" ]]; then
     export LP_NUM_THREADS="$THREADS"

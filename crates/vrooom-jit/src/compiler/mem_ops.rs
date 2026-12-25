@@ -1,0 +1,3262 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! High-level `OpLoad`/`OpStore` lowering, uniform read-only loads, and typed/raw
+//! aggregate memory loads and stores.
+
+use super::*;
+
+impl<'a> WaveLowerer<'a> {
+    pub(super) fn emit_load(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
+        let (res_ty, res_id) = self.inst_result_pair(inst)?;
+        let ptr_id = inst.operands[2];
+        // Vulkan Memory Model (`VK_KHR_vulkan_memory_model`): `MakePointerVisible` (0x10)
+        // requires a memory fence before reading so device/workgroup writes become visible.
+        if inst.operands.get(3).is_some_and(|&m| (m & 0x10) != 0) {
+            self.fb.ins().fence();
+        }
+        let ptr = self.resolve_ptr(ptr_id)?;
+
+        if let PtrVal::UniformConstant {
+            set,
+            binding,
+            dyn_binding,
+            pointee_ty,
+        } = ptr
+        {
+            if matches!(
+                self.spv.types.get(&pointee_ty),
+                Some(SpirvType::AccelerationStructureKHR)
+            ) {
+                let ptrs = if let Some(dv) = dyn_binding {
+                    let dyn_v = self.fb.use_var(dv);
+                    let mut out = Vec::with_capacity(4);
+                    for lane in 0..4u8 {
+                        let b_lane = self.fb.ins().extractlane(dyn_v, lane);
+                        let (base_ptr, _) = self.load_buffer_base_and_size_for_idx(set, b_lane);
+                        out.push(base_ptr);
+                    }
+                    out
+                } else {
+                    let b_c = self.fb.ins().iconst(types::I32, binding as i64);
+                    let (base_ptr, _) = self.load_buffer_base_and_size_for_idx(set, b_c);
+                    vec![base_ptr; 4]
+                };
+                self.define_ssa(res_id, res_ty, SimdVal::Vector(ptrs));
+                return Ok(());
+            }
+            let rval = match self.spv.types.get(&pointee_ty) {
+                Some(SpirvType::SampledImage { image_ty }) => ResourceVal::SampledImage {
+                    img_set: set,
+                    img_binding: binding,
+                    img_dyn_binding: dyn_binding,
+                    samp_set: set,
+                    samp_binding: binding,
+                    samp_dyn_binding: dyn_binding,
+                    image_ty: *image_ty,
+                },
+                Some(SpirvType::Sampler) => ResourceVal::Sampler {
+                    set,
+                    binding,
+                    dyn_binding,
+                },
+                _ => ResourceVal::Image {
+                    set,
+                    binding,
+                    dyn_binding,
+                    image_ty: pointee_ty,
+                },
+            };
+            self.resources.insert(res_id, rval);
+            self.ssa_types.insert(res_id, res_ty);
+            return Ok(());
+        }
+
+        let val = self.load_from_ptr(ptr, res_ty)?;
+        self.define_ssa(res_id, res_ty, val);
+        Ok(())
+    }
+
+    pub(super) fn load_from_ptr(&mut self, ptr: PtrVal, res_ty: u32) -> Result<SimdVal, CompileError> {
+        let val = match ptr {
+            PtrVal::Local {
+                vars,
+                comp_offset,
+                dyn_comp_offset,
+                dyn_stride,
+                dyn_max_offset,
+                ..
+            } => {
+                let comp_tys = self.type_component_types(res_ty);
+                let comp_count = comp_tys.len().max(1);
+                if let Some(dyn_var) = dyn_comp_offset {
+                    let dyn_v = self.fb.use_var(dyn_var);
+                    let mut out: Vec<Value> = comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
+                    let step = if dyn_stride > 0 { dyn_stride } else { comp_count };
+                    let avail_max = vars.len().saturating_sub(comp_offset + comp_count);
+                    let max_k = if dyn_stride > 0 {
+                        dyn_max_offset.min(avail_max)
+                    } else {
+                        avail_max
+                    };
+                    let mut k = 0usize;
+                    while k <= max_k && comp_offset + k + comp_count <= vars.len() {
+                        let cand: Vec<Value> = vars[comp_offset + k..comp_offset + k + comp_count]
+                            .iter()
+                            .map(|&v| self.fb.use_var(v))
+                            .collect();
+                        let types_match = cand
+                            .iter()
+                            .zip(comp_tys.iter())
+                            .all(|(&cv, &et)| self.fb.func.dfg.value_type(cv) == et);
+                        if types_match {
+                            let k_v = self.splat_i32(k as i32);
+                            let eq = self.fb.ins().icmp(IntCC::Equal, dyn_v, k_v);
+                            out = self.masked_select_slice(eq, &cand, &out);
+                        }
+                        k += step;
+                    }
+                    if out.len() == 1 {
+                        SimdVal::Scalar(out[0])
+                    } else {
+                        SimdVal::Vector(out)
+                    }
+                } else if comp_count == 1 {
+                    let v = if comp_offset < vars.len() {
+                        self.use_noted(vars[comp_offset])
+                    } else {
+                        self.zero_vec(comp_tys.first().copied().unwrap_or(types::I32X4))
+                    };
+                    SimdVal::Scalar(v)
+                } else {
+                    SimdVal::Vector(
+                        (0..comp_count)
+                            .map(|i| {
+                                if comp_offset + i < vars.len() {
+                                    self.use_noted(vars[comp_offset + i])
+                                } else {
+                                    self.zero_vec(
+                                        comp_tys.get(i).copied().unwrap_or(types::I32X4),
+                                    )
+                                }
+                            })
+                            .collect(),
+                    )
+                }
+            }
+            PtrVal::StageBlock {
+                struct_ty,
+                base_slot,
+                is_output,
+                flat,
+                no_perspective,
+                centroid,
+            } => {
+                let member_tys = match self.spv.types.get(&struct_ty) {
+                    Some(SpirvType::Struct { member_tys, .. }) => member_tys.clone(),
+                    _ => Vec::new(),
+                };
+                let mut out = Vec::new();
+                for (m, mty) in member_tys.into_iter().enumerate() {
+                    let sub_ptr = if let Some(&bi) = self.spv.member_builtins.get(&(struct_ty, m as u32)) {
+                        let arr_len = match self.spv.types.get(&mty) {
+                            Some(SpirvType::Array { len_const_id, .. }) => {
+                                self.const_u32(*len_const_id).unwrap_or(1) as usize
+                            }
+                            _ => 1,
+                        };
+                        PtrVal::Builtin {
+                            builtin: bi,
+                            is_output,
+                            comp: None,
+                            dyn_comp: None,
+                            arr_len,
+                            pointee_ty: mty,
+                        }
+                    } else {
+                        let slot = stage_io_member_slot(self.spv, struct_ty, m, base_slot);
+                        let m_flat = flat || self.spv.member_flat.contains(&(struct_ty, m as u32));
+                        let m_nopersp = no_perspective
+                            || self.spv.member_no_perspective.contains(&(struct_ty, m as u32));
+                        let m_centroid =
+                            centroid || self.spv.member_centroid.contains(&(struct_ty, m as u32));
+                        match (self.stage, is_output) {
+                            (CompileStage::Vertex, true) => PtrVal::VsOutput {
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                pointee_ty: mty,
+                            },
+                            (CompileStage::Vertex, false) => PtrVal::VsInput {
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                pointee_ty: mty,
+                            },
+                            (CompileStage::Geometry, true) => PtrVal::GsOutput {
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                pointee_ty: mty,
+                            },
+                            _ => PtrVal::FsInput {
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                flat: m_flat,
+                                no_perspective: m_nopersp,
+                                centroid: m_centroid,
+                                pointee_ty: mty,
+                            },
+                        }
+                    };
+                    let sv = self.load_from_ptr(sub_ptr, mty)?;
+                    out.extend(sv.as_components());
+                }
+                if out.len() == 1 {
+                    SimdVal::Scalar(out[0])
+                } else {
+                    SimdVal::Vector(out)
+                }
+            }
+            PtrVal::GsInputArray {
+                builtin,
+                base_slot,
+                array_ty,
+                vert_ty,
+            } => {
+                let len = match self.spv.types.get(&array_ty) {
+                    Some(SpirvType::Array { len_const_id, .. }) => {
+                        self.const_u32(*len_const_id).unwrap_or(1) as usize
+                    }
+                    _ => 1,
+                };
+                let zero_i = self.fb.ins().iconst(types::I32, 0);
+                let one_i = self.fb.ins().iconst(types::I32, 1);
+                let max_idx_raw = self.fb.ins().isub(self.gs_in_vert_count, one_i);
+                let max_idx = self.fb.ins().smax(max_idx_raw, zero_i);
+                let stride = core::mem::size_of::<GsInVertex>() as i64;
+                let mut out = Vec::new();
+                for v_i in 0..len {
+                    let idx_s = self.fb.ins().iconst(types::I32, v_i as i64);
+                    let clamped = self.fb.ins().smin(idx_s, max_idx);
+                    let idx64 = self.fb.ins().uextend(types::I64, clamped);
+                    let bo = self.fb.ins().imul_imm_u(idx64, stride);
+                    let vp = self.fb.ins().iadd(self.gs_in_verts_ptr, bo);
+                    let vp_var = self.new_tracked_var(self.ptr_ty, vp);
+                    let elem_ptr = if let Some(bi) = builtin {
+                        PtrVal::GsInputBuiltin {
+                            vert_ptr: vp_var,
+                            builtin: bi,
+                            comp: None,
+                            dyn_comp: None,
+                            pointee_ty: vert_ty,
+                        }
+                    } else if matches!(
+                        self.spv.types.get(&vert_ty),
+                        Some(SpirvType::Struct { is_block: true, .. })
+                    ) {
+                        PtrVal::GsInputBlock {
+                            vert_ptr: vp_var,
+                            struct_ty: vert_ty,
+                            base_slot,
+                        }
+                    } else {
+                        PtrVal::GsInputVarying {
+                            vert_ptr: vp_var,
+                            scalar_slot: base_slot,
+                            dyn_slot: None,
+                            pointee_ty: vert_ty,
+                        }
+                    };
+                    let sv = self.load_from_ptr(elem_ptr, vert_ty)?;
+                    out.extend(sv.as_components());
+                }
+                if out.len() == 1 {
+                    SimdVal::Scalar(out[0])
+                } else {
+                    SimdVal::Vector(out)
+                }
+            }
+            PtrVal::GsInputBlock {
+                vert_ptr,
+                struct_ty,
+                base_slot,
+            } => {
+                let member_tys = match self.spv.types.get(&struct_ty) {
+                    Some(SpirvType::Struct { member_tys, .. }) => member_tys.clone(),
+                    _ => Vec::new(),
+                };
+                let mut out = Vec::new();
+                for (m, mty) in member_tys.into_iter().enumerate() {
+                    let sub_ptr =
+                        if let Some(&bi) = self.spv.member_builtins.get(&(struct_ty, m as u32)) {
+                            PtrVal::GsInputBuiltin {
+                                vert_ptr,
+                                builtin: bi,
+                                comp: None,
+                                dyn_comp: None,
+                                pointee_ty: mty,
+                            }
+                        } else {
+                            let slot = stage_io_member_slot(self.spv, struct_ty, m, base_slot);
+                            PtrVal::GsInputVarying {
+                                vert_ptr,
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                pointee_ty: mty,
+                            }
+                        };
+                    let sv = self.load_from_ptr(sub_ptr, mty)?;
+                    out.extend(sv.as_components());
+                }
+                if out.len() == 1 {
+                    SimdVal::Scalar(out[0])
+                } else {
+                    SimdVal::Vector(out)
+                }
+            }
+            PtrVal::GsInputBuiltin {
+                vert_ptr,
+                builtin,
+                comp,
+                dyn_comp,
+                ..
+            } => {
+                let vp = self.fb.use_var(vert_ptr);
+                let mf = MemFlagsData::trusted();
+                let (field_off, max_elems) = match builtin {
+                    BuiltIn::Position => (offset_of!(GsInVertex, pos) as i32, 4usize),
+                    BuiltIn::PointSize => (offset_of!(GsInVertex, point_size) as i32, 1usize),
+                    BuiltIn::ClipDistance => (offset_of!(GsInVertex, clip_dist) as i32, 8usize),
+                    BuiltIn::CullDistance => (offset_of!(GsInVertex, cull_dist) as i32, 8usize),
+                    other => {
+                        return Err(CompileError::Unsupported(format!(
+                            "unsupported GS input BuiltIn {other:?}"
+                        )));
+                    }
+                };
+                if let Some(dc_var) = dyn_comp {
+                    let dv = self.fb.use_var(dc_var);
+                    let d0 = self.fb.ins().extractlane(dv, 0);
+                    let base_c = comp.unwrap_or(0) as i64;
+                    let idx_raw = if base_c == 0 {
+                        d0
+                    } else {
+                        self.fb.ins().iadd_imm_u(d0, base_c)
+                    };
+                    let zero_i = self.fb.ins().iconst(types::I32, 0);
+                    let max_i = self.fb.ins().iconst(types::I32, (max_elems - 1) as i64);
+                    let c0 = self.fb.ins().smax(idx_raw, zero_i);
+                    let c = self.fb.ins().smin(c0, max_i);
+                    let c64 = self.fb.ins().uextend(types::I64, c);
+                    let bo = self.fb.ins().ishl_imm_u(c64, 2);
+                    let addr = self.fb.ins().iadd(vp, bo);
+                    let s = self.fb.ins().load(types::F32, mf, addr, field_off);
+                    SimdVal::Scalar(self.fb.ins().splat(types::F32X4, s))
+                } else if let Some(c) = comp {
+                    let cc = c.min(max_elems - 1);
+                    let s = self
+                        .fb
+                        .ins()
+                        .load(types::F32, mf, vp, field_off + (cc * 4) as i32);
+                    SimdVal::Scalar(self.fb.ins().splat(types::F32X4, s))
+                } else {
+                    let n = self.type_component_types(res_ty).len().clamp(1, max_elems);
+                    let mut vs = Vec::with_capacity(n);
+                    for c in 0..n {
+                        let s = self
+                            .fb
+                            .ins()
+                            .load(types::F32, mf, vp, field_off + (c * 4) as i32);
+                        vs.push(self.fb.ins().splat(types::F32X4, s));
+                    }
+                    if vs.len() == 1 {
+                        SimdVal::Scalar(vs[0])
+                    } else {
+                        SimdVal::Vector(vs)
+                    }
+                }
+            }
+            PtrVal::GsInputVarying {
+                vert_ptr,
+                scalar_slot,
+                dyn_slot,
+                ..
+            } => {
+                let vp = self.fb.use_var(vert_ptr);
+                let mf = MemFlagsData::trusted();
+                let attrs_off = offset_of!(GsInVertex, attrs) as i32;
+                let mut leaves = Vec::new();
+                collect_stage_io_leaf_slots(self.spv, res_ty, scalar_slot, &mut leaves);
+                let mut vs = Vec::with_capacity(leaves.len().max(1));
+                let dyn_s0 = dyn_slot.map(|dv| {
+                    let v = self.fb.use_var(dv);
+                    self.fb.ins().extractlane(v, 0)
+                });
+                for (slot, vty) in leaves {
+                    let scalar_ty = if vty == types::F32X4 {
+                        types::F32
+                    } else {
+                        types::I32
+                    };
+                    let s = if let Some(d0) = dyn_s0 {
+                        let raw = if slot == 0 {
+                            d0
+                        } else {
+                            self.fb.ins().iadd_imm_u(d0, slot as i64)
+                        };
+                        let zero_i = self.fb.ins().iconst(types::I32, 0);
+                        let max_i = self
+                            .fb
+                            .ins()
+                            .iconst(types::I32, (MAX_VARYING_SCALARS - 1) as i64);
+                        let c0 = self.fb.ins().smax(raw, zero_i);
+                        let c = self.fb.ins().smin(c0, max_i);
+                        let c64 = self.fb.ins().uextend(types::I64, c);
+                        let bo = self.fb.ins().ishl_imm_u(c64, 2);
+                        let addr = self.fb.ins().iadd(vp, bo);
+                        self.fb.ins().load(scalar_ty, mf, addr, attrs_off)
+                    } else {
+                        let cslot = slot.min(MAX_VARYING_SCALARS - 1);
+                        self.fb
+                            .ins()
+                            .load(scalar_ty, mf, vp, attrs_off + (cslot * 4) as i32)
+                    };
+                    vs.push(self.fb.ins().splat(vty, s));
+                }
+                if vs.len() == 1 {
+                    SimdVal::Scalar(vs[0])
+                } else {
+                    SimdVal::Vector(vs)
+                }
+            }
+            PtrVal::GsOutput {
+                scalar_slot,
+                dyn_slot,
+                ..
+            } => {
+                let mf = MemFlagsData::trusted();
+                let attrs_off = offset_of!(GeometryWaveContext, cur_attrs) as i32;
+                let mut leaves = Vec::new();
+                collect_stage_io_leaf_slots(self.spv, res_ty, scalar_slot, &mut leaves);
+                let mut vs = Vec::with_capacity(leaves.len().max(1));
+                let dyn_s0 = dyn_slot.map(|dv| {
+                    let v = self.fb.use_var(dv);
+                    self.fb.ins().extractlane(v, 0)
+                });
+                for (slot, vty) in leaves {
+                    let scalar_ty = if vty == types::F32X4 {
+                        types::F32
+                    } else {
+                        types::I32
+                    };
+                    let s = if let Some(d0) = dyn_s0 {
+                        let raw = if slot == 0 {
+                            d0
+                        } else {
+                            self.fb.ins().iadd_imm_u(d0, slot as i64)
+                        };
+                        let zero_i = self.fb.ins().iconst(types::I32, 0);
+                        let max_i = self
+                            .fb
+                            .ins()
+                            .iconst(types::I32, (MAX_VARYING_SCALARS - 1) as i64);
+                        let c0 = self.fb.ins().smax(raw, zero_i);
+                        let c = self.fb.ins().smin(c0, max_i);
+                        let c64 = self.fb.ins().uextend(types::I64, c);
+                        let bo = self.fb.ins().ishl_imm_u(c64, 2);
+                        let addr = self.fb.ins().iadd(self.ctx_ptr, bo);
+                        self.fb.ins().load(scalar_ty, mf, addr, attrs_off)
+                    } else {
+                        let cslot = slot.min(MAX_VARYING_SCALARS - 1);
+                        self.fb
+                            .ins()
+                            .load(scalar_ty, mf, self.ctx_ptr, attrs_off + (cslot * 4) as i32)
+                    };
+                    vs.push(self.fb.ins().splat(vty, s));
+                }
+                if vs.len() == 1 {
+                    SimdVal::Scalar(vs[0])
+                } else {
+                    SimdVal::Vector(vs)
+                }
+            }
+            PtrVal::VsInput {
+                scalar_slot,
+                dyn_slot,
+                ..
+            } => {
+                let mut leaves = Vec::new();
+                collect_stage_io_leaf_slots(self.spv, res_ty, scalar_slot, &mut leaves);
+                let base_addr = self.fb.ins().iadd(self.vs_in_attrs_ptr, self.strip_byte_off);
+                let mut vs = Vec::with_capacity(leaves.len().max(1));
+                if let Some(dv) = dyn_slot {
+                    let dyn_v = self.fb.use_var(dv);
+                    let zero_i = self.fb.ins().iconst(types::I32, 0);
+                    let max_i = self
+                        .fb
+                        .ins()
+                        .iconst(types::I32, (MAX_VARYING_SCALARS - 1) as i64);
+                    for (slot, vty) in leaves {
+                        let scalar_ty = if vty == types::F32X4 {
+                            types::F32
+                        } else {
+                            types::I32
+                        };
+                        let mut vec_v = self.zero_vec(vty);
+                        for lane in 0..4u8 {
+                            let d = self.fb.ins().extractlane(dyn_v, lane);
+                            let raw = self.fb.ins().iadd_imm_u(d, slot as i64);
+                            let c0 = self.fb.ins().smax(raw, zero_i);
+                            let c = self.fb.ins().smin(c0, max_i);
+                            let c64 = self.fb.ins().uextend(types::I64, c);
+                            let bo = self.fb.ins().ishl_imm_u(c64, 8);
+                            let addr = self.fb.ins().iadd(base_addr, bo);
+                            let s = self
+                                .fb
+                                .ins()
+                                .load(scalar_ty, MemFlagsData::new(), addr, (lane as i32) * 4);
+                            vec_v = self.fb.ins().insertlane(vec_v, s, lane);
+                        }
+                        vs.push(vec_v);
+                    }
+                } else {
+                    for (slot, vty) in leaves {
+                        let cslot = slot.min(MAX_VARYING_SCALARS - 1);
+                        let v = self.fb.ins().load(
+                            vty,
+                            MemFlagsData::new(),
+                            base_addr,
+                            (cslot * 256) as i32,
+                        );
+                        vs.push(v);
+                    }
+                }
+                if vs.len() == 1 {
+                    SimdVal::Scalar(vs[0])
+                } else {
+                    SimdVal::Vector(vs)
+                }
+            }
+            PtrVal::FsInput {
+                scalar_slot,
+                dyn_slot,
+                flat,
+                no_perspective,
+                centroid,
+                ..
+            } => {
+                let mut leaves = Vec::new();
+                collect_stage_io_leaf_slots(self.spv, res_ty, scalar_slot, &mut leaves);
+                let centroid_bary = if centroid && !flat {
+                    if matches!(
+                        self.fs_variant,
+                        FsVariant::FullAffineNoDepth | FsVariant::FastPerspNoDepth
+                    ) {
+                        None
+                    } else {
+                        Some(self.emit_fs_centroid_bary(no_perspective))
+                    }
+                } else {
+                    None
+                };
+                let mut vs = Vec::with_capacity(leaves.len().max(1));
+                for (slot, vty) in leaves {
+                    let raw_f = if let Some(dv) = dyn_slot {
+                        let dyn_v = self.fb.use_var(dv);
+                        if let Some((w1, w2)) = centroid_bary {
+                            self.emit_fs_pull_varying_dyn_with_bary(slot, dyn_v, flat, w1, w2)
+                        } else {
+                            self.emit_fs_pull_varying_dyn(slot, dyn_v, flat, no_perspective)
+                        }
+                    } else if let Some((w1, w2)) = centroid_bary {
+                        let cslot = slot.min(MAX_VARYING_SCALARS - 1);
+                        self.emit_fs_pull_varying_with_bary(cslot, flat, w1, w2)
+                    } else {
+                        let cslot = slot.min(MAX_VARYING_SCALARS - 1);
+                        self.emit_fs_pull_varying(cslot, flat, no_perspective)
+                    };
+                    let typed_v = if vty == types::I32X4 {
+                        self.fb
+                            .ins()
+                            .bitcast(types::I32X4, MemFlagsData::new(), raw_f)
+                    } else {
+                        raw_f
+                    };
+                    vs.push(typed_v);
+                }
+                if vs.len() == 1 {
+                    SimdVal::Scalar(vs[0])
+                } else {
+                    SimdVal::Vector(vs)
+                }
+            }
+            PtrVal::Builtin {
+                builtin,
+                is_output,
+                comp,
+                dyn_comp,
+                arr_len,
+                ..
+            } => {
+                if self.stage == CompileStage::Geometry
+                    && (is_output
+                        || matches!(
+                            builtin,
+                            BuiltIn::InvocationId
+                                | BuiltIn::PrimitiveId
+                                | BuiltIn::Layer
+                                | BuiltIn::ViewportIndex
+                        ))
+                {
+                    let mf = MemFlagsData::trusted();
+                    match builtin {
+                        BuiltIn::InvocationId => return Ok(SimdVal::Scalar(self.gs_invocation_id_v)),
+                        BuiltIn::PrimitiveId if !is_output => {
+                            return Ok(SimdVal::Scalar(self.gs_in_prim_id_v));
+                        }
+                        BuiltIn::PrimitiveId => {
+                            let s = self.fb.ins().load(
+                                types::I32,
+                                mf,
+                                self.ctx_ptr,
+                                offset_of!(GeometryWaveContext, cur_prim_id) as i32,
+                            );
+                            return Ok(SimdVal::Scalar(self.fb.ins().splat(types::I32X4, s)));
+                        }
+                        BuiltIn::Layer => {
+                            let s = self.fb.ins().load(
+                                types::I32,
+                                mf,
+                                self.ctx_ptr,
+                                offset_of!(GeometryWaveContext, cur_layer) as i32,
+                            );
+                            return Ok(SimdVal::Scalar(self.fb.ins().splat(types::I32X4, s)));
+                        }
+                        BuiltIn::ViewportIndex => {
+                            let s = self.fb.ins().load(
+                                types::I32,
+                                mf,
+                                self.ctx_ptr,
+                                offset_of!(GeometryWaveContext, cur_viewport_index) as i32,
+                            );
+                            return Ok(SimdVal::Scalar(self.fb.ins().splat(types::I32X4, s)));
+                        }
+                        BuiltIn::Position
+                        | BuiltIn::PointSize
+                        | BuiltIn::ClipDistance
+                        | BuiltIn::CullDistance => {
+                            let (field_off, max_elems) = match builtin {
+                                BuiltIn::Position => {
+                                    (offset_of!(GeometryWaveContext, cur_pos) as i32, 4usize)
+                                }
+                                BuiltIn::PointSize => (
+                                    offset_of!(GeometryWaveContext, cur_point_size) as i32,
+                                    1usize,
+                                ),
+                                BuiltIn::ClipDistance => {
+                                    (offset_of!(GeometryWaveContext, cur_clip_dist) as i32, 8usize)
+                                }
+                                _ => {
+                                    (offset_of!(GeometryWaveContext, cur_cull_dist) as i32, 8usize)
+                                }
+                            };
+                            if let Some(dc_var) = dyn_comp {
+                                let dv = self.fb.use_var(dc_var);
+                                let d0 = self.fb.ins().extractlane(dv, 0);
+                                let base_c = comp.unwrap_or(0) as i64;
+                                let idx_raw = if base_c == 0 {
+                                    d0
+                                } else {
+                                    self.fb.ins().iadd_imm_u(d0, base_c)
+                                };
+                                let zero_i = self.fb.ins().iconst(types::I32, 0);
+                                let max_i =
+                                    self.fb.ins().iconst(types::I32, (max_elems - 1) as i64);
+                                let c0 = self.fb.ins().smax(idx_raw, zero_i);
+                                let c = self.fb.ins().smin(c0, max_i);
+                                let c64 = self.fb.ins().uextend(types::I64, c);
+                                let bo = self.fb.ins().ishl_imm_u(c64, 2);
+                                let addr = self.fb.ins().iadd(self.ctx_ptr, bo);
+                                let s = self.fb.ins().load(types::F32, mf, addr, field_off);
+                                return Ok(SimdVal::Scalar(self.fb.ins().splat(types::F32X4, s)));
+                            } else if let Some(c) = comp {
+                                let cc = c.min(max_elems - 1);
+                                let s = self.fb.ins().load(
+                                    types::F32,
+                                    mf,
+                                    self.ctx_ptr,
+                                    field_off + (cc * 4) as i32,
+                                );
+                                return Ok(SimdVal::Scalar(self.fb.ins().splat(types::F32X4, s)));
+                            } else {
+                                let n =
+                                    self.type_component_types(res_ty).len().clamp(1, max_elems);
+                                let mut vs = Vec::with_capacity(n);
+                                for c in 0..n {
+                                    let s = self.fb.ins().load(
+                                        types::F32,
+                                        mf,
+                                        self.ctx_ptr,
+                                        field_off + (c * 4) as i32,
+                                    );
+                                    vs.push(self.fb.ins().splat(types::F32X4, s));
+                                }
+                                return Ok(if vs.len() == 1 {
+                                    SimdVal::Scalar(vs[0])
+                                } else {
+                                    SimdVal::Vector(vs)
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let vals: Vec<Value> = match builtin {
+                    BuiltIn::GlobalInvocationId => self.global_id_v.to_vec(),
+                    BuiltIn::LocalInvocationId => self.local_id_v.to_vec(),
+                    BuiltIn::WorkgroupId => vec![
+                        self.fb.ins().splat(types::I32X4, self.wg_id[0]),
+                        self.fb.ins().splat(types::I32X4, self.wg_id[1]),
+                        self.fb.ins().splat(types::I32X4, self.wg_id[2]),
+                    ],
+                    BuiltIn::NumWorkgroups => vec![
+                        self.fb.ins().splat(types::I32X4, self.num_wg[0]),
+                        self.fb.ins().splat(types::I32X4, self.num_wg[1]),
+                        self.fb.ins().splat(types::I32X4, self.num_wg[2]),
+                    ],
+                    BuiltIn::WorkgroupSize => vec![
+                        self.fb.ins().splat(types::I32X4, self.local_sz[0]),
+                        self.fb.ins().splat(types::I32X4, self.local_sz[1]),
+                        self.fb.ins().splat(types::I32X4, self.local_sz[2]),
+                    ],
+                    BuiltIn::LocalInvocationIndex => vec![self.local_idx_v],
+                    BuiltIn::SubgroupSize | BuiltIn::SubgroupMaxSize => vec![self.splat_i32(4)],
+                    BuiltIn::SubgroupLocalInvocationId => {
+                        let mut v = self.splat_i32(0);
+                        for lane in 0..4u8 {
+                            let c = self.fb.ins().iconst(types::I32, lane as i64);
+                            v = self.fb.ins().insertlane(v, c, lane);
+                        }
+                        vec![v]
+                    }
+                    BuiltIn::SubgroupId => {
+                        if self.stage == CompileStage::Compute {
+                            vec![self.subgroup_id_v]
+                        } else {
+                            vec![self.splat_i32(0)]
+                        }
+                    }
+                    BuiltIn::ViewIndex => {
+                        if self.stage == CompileStage::Compute {
+                            vec![self.splat_i32(0)]
+                        } else {
+                            vec![self.view_index_v]
+                        }
+                    }
+                    BuiltIn::NumSubgroups | BuiltIn::NumEnqueuedSubgroups => {
+                        if self.stage == CompileStage::Compute {
+                            let wg_inv = self.local_size[0]
+                                .saturating_mul(self.local_size[1])
+                                .saturating_mul(self.local_size[2])
+                                .max(1);
+                            vec![self.splat_i32(((wg_inv + 3) / 4) as i32)]
+                        } else {
+                            vec![self.splat_i32(1)]
+                        }
+                    }
+                    BuiltIn::SubgroupEqMask
+                    | BuiltIn::SubgroupLtMask
+                    | BuiltIn::SubgroupLeMask
+                    | BuiltIn::SubgroupGtMask
+                    | BuiltIn::SubgroupGeMask => {
+                        let bits: [i32; 4] = match builtin {
+                            BuiltIn::SubgroupEqMask => [1, 2, 4, 8],
+                            BuiltIn::SubgroupLtMask => [0, 1, 3, 7],
+                            BuiltIn::SubgroupLeMask => [1, 3, 7, 15],
+                            BuiltIn::SubgroupGtMask => [14, 12, 8, 0],
+                            _ => [15, 14, 12, 8],
+                        };
+                        let mut v0 = self.splat_i32(0);
+                        for lane in 0..4u8 {
+                            let c = self.fb.ins().iconst(types::I32, bits[lane as usize] as i64);
+                            v0 = self.fb.ins().insertlane(v0, c, lane);
+                        }
+                        let z = self.splat_i32(0);
+                        vec![v0, z, z, z]
+                    }
+                    BuiltIn::VertexIndex => vec![self.vs_vertex_idx_v],
+                    BuiltIn::InstanceIndex => vec![self.vs_instance_v],
+                    BuiltIn::BaseVertex => vec![self.vs_base_vertex_v],
+                    BuiltIn::BaseInstance => vec![self.vs_base_instance_v],
+                    BuiltIn::DrawIndex => vec![self.vs_draw_index_v],
+                    BuiltIn::DeviceIndex => vec![self.splat_i32(0)],
+                    BuiltIn::Position => {
+                        let base_addr = self.fb.ins().iadd(self.vs_out_pos_ptr, self.strip_byte_off);
+                        let mut pos = Vec::with_capacity(4);
+                        for c in 0..4usize {
+                            pos.push(self.fb.ins().load(
+                                types::F32X4,
+                                MemFlagsData::new(),
+                                base_addr,
+                                (c * 256) as i32,
+                            ));
+                        }
+                        pos
+                    }
+                    BuiltIn::PointSize => {
+                        let non_null = self
+                            .fb
+                            .ins()
+                            .icmp_imm_u(IntCC::NotEqual, self.vs_out_point_size_ptr, 0);
+                        let load_blk = self.fb.create_block();
+                        let def_blk = self.fb.create_block();
+                        let join_blk = self.fb.create_block();
+                        self.fb.append_block_param(join_blk, types::F32X4);
+                        self.fb.ins().brif(non_null, load_blk, &[], def_blk, &[]);
+                        self.fb.switch_to_block(load_blk);
+                        self.fb.seal_block(load_blk);
+                        let addr = self
+                            .fb
+                            .ins()
+                            .iadd(self.vs_out_point_size_ptr, self.strip_byte_off);
+                        let ps = self.fb.ins().load(types::F32X4, MemFlagsData::new(), addr, 0);
+                        self.fb.ins().jump(join_blk, &[ps.into()]);
+                        self.fb.switch_to_block(def_blk);
+                        self.fb.seal_block(def_blk);
+                        let one = self.splat_f32(1.0);
+                        self.fb.ins().jump(join_blk, &[one.into()]);
+                        self.fb.switch_to_block(join_blk);
+                        self.fb.seal_block(join_blk);
+                        vec![self.fb.block_params(join_blk)[0]]
+                    }
+                    BuiltIn::ClipDistance | BuiltIn::CullDistance => {
+                        if self.stage == CompileStage::Fragment && !is_output {
+                            let base_slot = if builtin == BuiltIn::ClipDistance {
+                                CLIP_DIST_VARYING_BASE
+                            } else {
+                                CULL_DIST_VARYING_BASE
+                            };
+                            if dyn_comp.is_none() {
+                                if let Some(c) = comp {
+                                    let slot = base_slot + c.min(7);
+                                    self.max_varying_scalars =
+                                        self.max_varying_scalars.max(slot + 1);
+                                    return Ok(SimdVal::Scalar(
+                                        self.emit_fs_pull_varying(slot, false, false),
+                                    ));
+                                }
+                            }
+                            let n = if comp.is_some() || dyn_comp.is_some() {
+                                arr_len.clamp(1, 8)
+                            } else {
+                                self.type_component_types(res_ty).len().clamp(1, 8)
+                            };
+                            self.max_varying_scalars =
+                                self.max_varying_scalars.max(base_slot + n);
+                            (0..n)
+                                .map(|c| self.emit_fs_pull_varying(base_slot + c, false, false))
+                                .collect()
+                        } else {
+                            let base_ptr = if builtin == BuiltIn::ClipDistance {
+                                self.vs_out_clip_dist_ptr
+                            } else {
+                                self.vs_out_cull_dist_ptr
+                            };
+                            let n = if comp.is_some() || dyn_comp.is_some() {
+                                arr_len.clamp(1, 8)
+                            } else {
+                                self.type_component_types(res_ty).len().clamp(1, 8)
+                            };
+                            let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
+                            let load_blk = self.fb.create_block();
+                            let def_blk = self.fb.create_block();
+                            let join_blk = self.fb.create_block();
+                            for _ in 0..n {
+                                self.fb.append_block_param(join_blk, types::F32X4);
+                            }
+                            self.fb.ins().brif(non_null, load_blk, &[], def_blk, &[]);
+                            self.fb.switch_to_block(load_blk);
+                            self.fb.seal_block(load_blk);
+                            let addr = self.fb.ins().iadd(base_ptr, self.strip_byte_off);
+                            let mut loaded = Vec::with_capacity(n);
+                            for c in 0..n {
+                                loaded.push(
+                                    self.fb
+                                        .ins()
+                                        .load(
+                                            types::F32X4,
+                                            MemFlagsData::new(),
+                                            addr,
+                                            (c * 256) as i32,
+                                        )
+                                        .into(),
+                                );
+                            }
+                            self.fb.ins().jump(join_blk, &loaded);
+                            self.fb.switch_to_block(def_blk);
+                            self.fb.seal_block(def_blk);
+                            let zf = self.splat_f32(0.0);
+                            let zeros: Vec<_> = (0..n).map(|_| zf.into()).collect();
+                            self.fb.ins().jump(join_blk, &zeros);
+                            self.fb.switch_to_block(join_blk);
+                            self.fb.seal_block(join_blk);
+                            self.fb.block_params(join_blk).to_vec()
+                        }
+                    }
+                    BuiltIn::FragCoord => vec![
+                        self.fs_px_v,
+                        self.fs_py_v,
+                        self.fs_frag_z_v,
+                        self.fs_q_v,
+                    ],
+                    BuiltIn::FrontFacing => vec![self.fs_front_facing_v],
+                    BuiltIn::PrimitiveId => vec![self.fs_prim_id_v],
+                    BuiltIn::Layer => vec![self.fs_layer_v],
+                    BuiltIn::ViewportIndex => {
+                        if self.stage == CompileStage::Vertex {
+                            let non_null = self.fb.ins().icmp_imm_u(
+                                IntCC::NotEqual,
+                                self.vs_out_viewport_index_ptr,
+                                0,
+                            );
+                            let load_blk = self.fb.create_block();
+                            let def_blk = self.fb.create_block();
+                            let join_blk = self.fb.create_block();
+                            self.fb.append_block_param(join_blk, types::I32X4);
+                            self.fb.ins().brif(non_null, load_blk, &[], def_blk, &[]);
+                            self.fb.switch_to_block(load_blk);
+                            self.fb.seal_block(load_blk);
+                            let addr = self
+                                .fb
+                                .ins()
+                                .iadd(self.vs_out_viewport_index_ptr, self.strip_byte_off);
+                            let vi = self
+                                .fb
+                                .ins()
+                                .load(types::I32X4, MemFlagsData::new(), addr, 0);
+                            self.fb.ins().jump(join_blk, &[vi.into()]);
+                            self.fb.switch_to_block(def_blk);
+                            self.fb.seal_block(def_blk);
+                            let zero = self.zero_vec(types::I32X4);
+                            self.fb.ins().jump(join_blk, &[zero.into()]);
+                            self.fb.switch_to_block(join_blk);
+                            self.fb.seal_block(join_blk);
+                            vec![self.fb.block_params(join_blk)[0]]
+                        } else {
+                            vec![self.fs_viewport_index_v]
+                        }
+                    }
+                    BuiltIn::HelperInvocation => {
+                        let live = self.fb.use_var(self.fs_live_mask_var);
+                        vec![self.fb.ins().bnot(live)]
+                    }
+                    BuiltIn::SampleId => vec![self.fs_sample_id_v],
+                    BuiltIn::SamplePosition => vec![self.fs_sample_pos_x_v, self.fs_sample_pos_y_v],
+                    BuiltIn::SampleMask => {
+                        let mask_ptr = if is_output {
+                            self.fs_sample_mask_out_ptr
+                        } else {
+                            self.fs_sample_mask_in_ptr
+                        };
+                        let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, mask_ptr, 0);
+                        let load_blk = self.fb.create_block();
+                        let def_blk = self.fb.create_block();
+                        let join_blk = self.fb.create_block();
+                        self.fb.append_block_param(join_blk, types::I32X4);
+                        self.fb.ins().brif(non_null, load_blk, &[], def_blk, &[]);
+                        self.fb.switch_to_block(load_blk);
+                        self.maybe_seal(load_blk);
+                        let addr = self.fb.ins().iadd(mask_ptr, self.strip_byte_off);
+                        let loaded = self.fb.ins().load(types::I32X4, MemFlagsData::trusted(), addr, 0);
+                        self.fb.ins().jump(join_blk, &[loaded.into()]);
+                        self.fb.switch_to_block(def_blk);
+                        self.maybe_seal(def_blk);
+                        let def_v = if is_output {
+                            self.splat_i32(-1)
+                        } else {
+                            let one = self.splat_i32(1);
+                            let sid0 = self.fb.ins().extractlane(self.fs_sample_id_v, 0);
+                            self.fb.ins().ishl(one, sid0)
+                        };
+                        self.fb.ins().jump(join_blk, &[def_v.into()]);
+                        self.fb.switch_to_block(join_blk);
+                        self.maybe_seal(join_blk);
+                        let m0 = self.fb.block_params(join_blk)[0];
+                        vec![m0]
+                    }
+                    BuiltIn::FragStencilRefEXT => {
+                        let non_null = self
+                            .fb
+                            .ins()
+                            .icmp_imm_u(IntCC::NotEqual, self.fs_out_stencil_ref_ptr, 0);
+                        let load_blk = self.fb.create_block();
+                        let def_blk = self.fb.create_block();
+                        let join_blk = self.fb.create_block();
+                        self.fb.append_block_param(join_blk, types::I32X4);
+                        self.fb.ins().brif(non_null, load_blk, &[], def_blk, &[]);
+                        self.fb.switch_to_block(load_blk);
+                        self.maybe_seal(load_blk);
+                        let addr = self
+                            .fb
+                            .ins()
+                            .iadd(self.fs_out_stencil_ref_ptr, self.strip_byte_off);
+                        let loaded = self.fb.ins().load(types::I32X4, MemFlagsData::trusted(), addr, 0);
+                        self.fb.ins().jump(join_blk, &[loaded.into()]);
+                        self.fb.switch_to_block(def_blk);
+                        self.maybe_seal(def_blk);
+                        let def_v = self.splat_i32(0);
+                        self.fb.ins().jump(join_blk, &[def_v.into()]);
+                        self.fb.switch_to_block(join_blk);
+                        self.maybe_seal(join_blk);
+                        let s0 = self.fb.block_params(join_blk)[0];
+                        vec![s0]
+                    }
+                    BuiltIn::PointCoord => {
+                        let dx = self.fb.ins().fsub(self.fs_px_v, self.fs_point_min_x_v);
+                        let dy = self.fb.ins().fsub(self.fs_py_v, self.fs_point_min_y_v);
+                        let u_raw = self.fb.ins().fmul(dx, self.fs_point_inv_size_v);
+                        let v_raw = self.fb.ins().fmul(dy, self.fs_point_inv_size_v);
+                        let zf = self.splat_f32(0.0);
+                        let u = self.masked_select(self.fs_is_point_mask_v, u_raw, zf);
+                        let v = self.masked_select(self.fs_is_point_mask_v, v_raw, zf);
+                        vec![u, v]
+                    }
+                    BuiltIn::FragDepth => {
+                        let addr = self
+                            .fb
+                            .ins()
+                            .iadd(self.fs_out_depth_ptr, self.strip_byte_off);
+                        let d = self
+                            .fb
+                            .ins()
+                            .load(types::F32X4, MemFlagsData::new(), addr, 0);
+                        vec![d]
+                    }
+                    other => {
+                        return Err(CompileError::Unsupported(format!(
+                            "unsupported BuiltIn load {other:?}"
+                        )));
+                    }
+                };
+                if let Some(dc_var) = dyn_comp {
+                    let dv = self.fb.use_var(dc_var);
+                    let base_c = comp.unwrap_or(0);
+                    let mut out = vals[0];
+                    for (k, &v) in vals.iter().enumerate() {
+                        if k >= base_c {
+                            let kv = self.splat_i32((k - base_c) as i32);
+                            let eq = self.fb.ins().icmp(IntCC::Equal, dv, kv);
+                            out = self.masked_select(eq, v, out);
+                        }
+                    }
+                    SimdVal::Scalar(out)
+                } else if let Some(c) = comp {
+                    SimdVal::Scalar(vals[c.min(vals.len() - 1)])
+                } else if vals.len() == 1 {
+                    SimdVal::Scalar(vals[0])
+                } else {
+                    SimdVal::Vector(vals)
+                }
+            }
+            PtrVal::Buffer {
+                set,
+                binding,
+                dyn_binding,
+                is_readonly_ubo,
+                const_offset,
+                byte_offset,
+                matrix_stride,
+                row_major,
+                ..
+            } => {
+                if let Some(dv) = dyn_binding {
+                    let access_bytes = self
+                        .typed_mem_byte_extent(res_ty, matrix_stride, row_major)
+                        .ok_or_else(|| {
+                            CompileError::Unsupported(
+                                "unbounded or overflowing dynamic descriptor load extent".into(),
+                            )
+                        })?
+                        .max(1) as u64;
+                    let raw_vals =
+                        self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, access_bytes);
+                    let mut out = Vec::new();
+                    self.emit_load_typed_raw(
+                        raw_vals,
+                        None,
+                        0,
+                        res_ty,
+                        matrix_stride,
+                        row_major,
+                        &mut out,
+                    );
+                    return Ok(if out.len() == 1 {
+                        SimdVal::Scalar(out[0])
+                    } else {
+                        SimdVal::Vector(out)
+                    });
+                }
+                let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
+                if is_readonly_ubo {
+                    if let Some(base_off) = const_offset {
+                        if let Some(val) = self.try_emit_uniform_ro_load(
+                            base_ptr,
+                            size_u64,
+                            base_off,
+                            res_ty,
+                            matrix_stride,
+                            row_major,
+                        ) {
+                            return Ok(val);
+                        }
+                    }
+                }
+                let bo = self.fb.use_var(byte_offset);
+                self.emit_load_from_mem(
+                    base_ptr,
+                    size_u64,
+                    bo,
+                    res_ty,
+                    matrix_stride,
+                    row_major,
+                )
+            }
+            PtrVal::PushConstant {
+                const_offset,
+                byte_offset,
+                matrix_stride,
+                row_major,
+                ..
+            } => {
+                let size_u64 = self.fb.ins().uextend(types::I64, self.push_const_size);
+                if let Some(base_off) = const_offset {
+                    self.push_load = self.inputs.map(|_| (base_off, self.may_be_address(res_ty)));
+                    let val = self.try_emit_uniform_ro_load(
+                        self.push_const_ptr,
+                        size_u64,
+                        base_off,
+                        res_ty,
+                        matrix_stride,
+                        row_major,
+                    );
+                    self.push_load = None;
+                    if let Some(val) = val {
+                        return Ok(val);
+                    }
+                }
+                let bo = self.fb.use_var(byte_offset);
+                self.emit_load_from_mem(
+                    self.push_const_ptr,
+                    size_u64,
+                    bo,
+                    res_ty,
+                    matrix_stride,
+                    row_major,
+                )
+            }
+            PtrVal::Workgroup {
+                byte_offset,
+                matrix_stride,
+                row_major,
+                ..
+            } => {
+                let bo = self.fb.use_var(byte_offset);
+                self.emit_load_from_mem(
+                    self.workgroup_mem_ptr,
+                    self.workgroup_mem_size_u64,
+                    bo,
+                    res_ty,
+                    matrix_stride,
+                    row_major,
+                )
+            }
+            PtrVal::RawAddr {
+                addrs,
+                bounds,
+                matrix_stride,
+                row_major,
+                ..
+            } => {
+                let raw_vals = [
+                    self.fb.use_var(addrs[0]),
+                    self.fb.use_var(addrs[1]),
+                    self.fb.use_var(addrs[2]),
+                    self.fb.use_var(addrs[3]),
+                ];
+                let bounds_vals = bounds.map(|(bv, ev)| {
+                    (
+                        [
+                            self.fb.use_var(bv[0]),
+                            self.fb.use_var(bv[1]),
+                            self.fb.use_var(bv[2]),
+                            self.fb.use_var(bv[3]),
+                        ],
+                        [
+                            self.fb.use_var(ev[0]),
+                            self.fb.use_var(ev[1]),
+                            self.fb.use_var(ev[2]),
+                            self.fb.use_var(ev[3]),
+                        ],
+                    )
+                });
+                let mut out = Vec::new();
+                self.emit_load_typed_raw(
+                    raw_vals,
+                    bounds_vals,
+                    0,
+                    res_ty,
+                    matrix_stride,
+                    row_major,
+                    &mut out,
+                );
+                if out.len() == 1 {
+                    SimdVal::Scalar(out[0])
+                } else {
+                    SimdVal::Vector(out)
+                }
+            }
+            PtrVal::VsOutput {
+                scalar_slot,
+                dyn_slot,
+                ..
+            } => {
+                let mut leaves = Vec::new();
+                collect_stage_io_leaf_slots(self.spv, res_ty, scalar_slot, &mut leaves);
+                let base_addr = self.fb.ins().iadd(self.vs_out_attrs_ptr, self.strip_byte_off);
+                let mut vs = Vec::with_capacity(leaves.len().max(1));
+                if let Some(dv) = dyn_slot {
+                    let dyn_v = self.fb.use_var(dv);
+                    let zero_i = self.fb.ins().iconst(types::I32, 0);
+                    let max_i = self
+                        .fb
+                        .ins()
+                        .iconst(types::I32, (MAX_VARYING_SCALARS - 1) as i64);
+                    for (slot, vty) in leaves {
+                        let scalar_ty = if vty == types::F32X4 {
+                            types::F32
+                        } else {
+                            types::I32
+                        };
+                        let mut vec_v = self.zero_vec(vty);
+                        for lane in 0..4u8 {
+                            let d = self.fb.ins().extractlane(dyn_v, lane);
+                            let raw = self.fb.ins().iadd_imm_u(d, slot as i64);
+                            let c0 = self.fb.ins().smax(raw, zero_i);
+                            let c = self.fb.ins().smin(c0, max_i);
+                            let c64 = self.fb.ins().uextend(types::I64, c);
+                            let bo = self.fb.ins().ishl_imm_u(c64, 8);
+                            let addr = self.fb.ins().iadd(base_addr, bo);
+                            let s = self
+                                .fb
+                                .ins()
+                                .load(scalar_ty, MemFlagsData::new(), addr, (lane as i32) * 4);
+                            vec_v = self.fb.ins().insertlane(vec_v, s, lane);
+                        }
+                        vs.push(vec_v);
+                    }
+                } else {
+                    for (slot, vty) in leaves {
+                        let cslot = slot.min(MAX_VARYING_SCALARS - 1);
+                        let v = self.fb.ins().load(
+                            vty,
+                            MemFlagsData::new(),
+                            base_addr,
+                            (cslot * 256) as i32,
+                        );
+                        vs.push(v);
+                    }
+                }
+                if vs.len() == 1 {
+                    SimdVal::Scalar(vs[0])
+                } else {
+                    SimdVal::Vector(vs)
+                }
+            }
+            PtrVal::FsOutput {
+                location,
+                comp_offset,
+                dyn_loc,
+                dyn_comp,
+                ..
+            } => {
+                let comp_tys = self.type_component_types(res_ty);
+                let base_addr = self.fb.ins().iadd(self.fs_out_color_ptr, self.strip_byte_off);
+                let mut vs = Vec::with_capacity(comp_tys.len().max(1));
+                if dyn_loc.is_some() || dyn_comp.is_some() {
+                    let loc_v = if let Some(dl) = dyn_loc {
+                        let d = self.fb.use_var(dl);
+                        let b = self.splat_i32(location as i32);
+                        self.fb.ins().iadd(d, b)
+                    } else {
+                        self.splat_i32(location as i32)
+                    };
+                    let comp_v = if let Some(dc) = dyn_comp {
+                        let d = self.fb.use_var(dc);
+                        let b = self.splat_i32(comp_offset as i32);
+                        self.fb.ins().iadd(d, b)
+                    } else {
+                        self.splat_i32(comp_offset as i32)
+                    };
+                    let zero_i = self.fb.ins().iconst(types::I32, 0);
+                    let max_loc = self.fb.ins().iconst(types::I32, 8);
+                    let max_comp = self.fb.ins().iconst(types::I32, 3);
+                    for (i, vty) in comp_tys.into_iter().enumerate() {
+                        let scalar_ty = if vty == types::F32X4 {
+                            types::F32
+                        } else {
+                            types::I32
+                        };
+                        let mut acc = self.zero_vec(vty);
+                        for lane in 0..4u8 {
+                            let ll = self.fb.ins().extractlane(loc_v, lane);
+                            let lc0 = self.fb.ins().smax(ll, zero_i);
+                            let lc = self.fb.ins().smin(lc0, max_loc);
+                            let cc_raw = self.fb.ins().extractlane(comp_v, lane);
+                            let cc_i = if i == 0 {
+                                cc_raw
+                            } else {
+                                self.fb.ins().iadd_imm_u(cc_raw, i as i64)
+                            };
+                            let cc0 = self.fb.ins().smax(cc_i, zero_i);
+                            let cc = self.fb.ins().smin(cc0, max_comp);
+                            let lc64 = self.fb.ins().uextend(types::I64, lc);
+                            let cc64 = self.fb.ins().uextend(types::I64, cc);
+                            let loc_off = self.fb.ins().ishl_imm_u(lc64, 10);
+                            let comp_off = self.fb.ins().ishl_imm_u(cc64, 8);
+                            let off = self.fb.ins().iadd(loc_off, comp_off);
+                            let addr = self.fb.ins().iadd(base_addr, off);
+                            let s = self.fb.ins().load(
+                                scalar_ty,
+                                MemFlagsData::new(),
+                                addr,
+                                (lane as i32) * 4,
+                            );
+                            acc = self.fb.ins().insertlane(acc, s, lane);
+                        }
+                        vs.push(acc);
+                    }
+                } else {
+                    for (i, vty) in comp_tys.into_iter().enumerate() {
+                        let c = (comp_offset + i).min(3);
+                        let byte_off = ((location.min(8) * 4 + c) * 256) as i32;
+                        let v = self
+                            .fb
+                            .ins()
+                            .load(vty, MemFlagsData::new(), base_addr, byte_off);
+                        vs.push(v);
+                    }
+                }
+                if vs.len() == 1 {
+                    SimdVal::Scalar(vs[0])
+                } else {
+                    SimdVal::Vector(vs)
+                }
+            }
+            _ => {
+                return Err(CompileError::Unsupported(
+                    "OpLoad from unsupported pointer kind".into(),
+                ));
+            }
+        };
+        Ok(val)
+    }
+
+    pub(super) fn typed_mem_byte_extent(
+        &self,
+        ty_id: u32,
+        matrix_stride: u32,
+        row_major: bool,
+    ) -> Option<u32> {
+        match self.spv.types.get(&ty_id) {
+            Some(SpirvType::Struct {
+                member_tys,
+                member_offsets,
+                ..
+            }) => {
+                let mut max_end = 0u32;
+                for (m, &mty) in member_tys.iter().enumerate() {
+                    let moff = member_offsets.get(m).copied().unwrap_or(0);
+                    let ms = self
+                        .spv
+                        .member_matrix_strides
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(0);
+                    let rm = self
+                        .spv
+                        .member_row_major
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(false);
+                    let ext = self.typed_mem_byte_extent(mty, ms, rm)?;
+                    max_end = max_end.max(moff.checked_add(ext)?);
+                }
+                Some(max_end)
+            }
+            Some(SpirvType::Matrix { col_ty, col_count }) => {
+                let (elem_ty, rows) = match self.spv.types.get(col_ty) {
+                    Some(SpirvType::Vector { elem_ty, count }) => (*elem_ty, *count),
+                    _ => (*col_ty, 1),
+                };
+                let (_, esz) = self.mem_elem_kind(elem_ty);
+                let cols = *col_count;
+                let stride = if matrix_stride != 0 {
+                    matrix_stride
+                } else if row_major {
+                    cols.checked_mul(esz)?
+                } else {
+                    rows.checked_mul(esz)?
+                };
+                if cols == 0 || rows == 0 {
+                    return Some(0);
+                }
+                let last_off = if row_major {
+                    (rows - 1)
+                        .checked_mul(stride)?
+                        .checked_add((cols - 1).checked_mul(esz)?)?
+                } else {
+                    (cols - 1)
+                        .checked_mul(stride)?
+                        .checked_add((rows - 1).checked_mul(esz)?)?
+                };
+                last_off.checked_add(esz)
+            }
+            Some(SpirvType::Array {
+                elem_ty,
+                len_const_id,
+                stride,
+            }) => {
+                let len = self.const_u32(*len_const_id)?;
+                if len == 0 {
+                    return Some(0);
+                }
+                let actual_stride = if *stride != 0 {
+                    *stride
+                } else {
+                    self.spv.type_byte_size(*elem_ty)
+                };
+                let elem_ext = self.typed_mem_byte_extent(*elem_ty, matrix_stride, row_major)?;
+                (len - 1).checked_mul(actual_stride)?.checked_add(elem_ext)
+            }
+            Some(SpirvType::RuntimeArray { .. }) => None,
+            Some(SpirvType::Vector { elem_ty, count }) => {
+                let (_, esz) = self.mem_elem_kind(*elem_ty);
+                if *count == 0 {
+                    return Some(0);
+                }
+                let step = if row_major && matrix_stride != 0 {
+                    matrix_stride
+                } else {
+                    esz
+                };
+                (*count - 1).checked_mul(step)?.checked_add(esz)
+            }
+            _ => {
+                let (_, esz) = self.mem_elem_kind(ty_id);
+                Some(esz)
+            }
+        }
+    }
+
+    pub(super) fn emit_uniform_ro_load_elem(
+        &mut self,
+        safe_ptr: Value,
+        delta: u32,
+        kind: MemElemKind,
+        out: &mut Vec<Value>,
+    ) {
+        let len = kind.bytes();
+        if let Some((at, false)) = self.push_load {
+            if let Some(v) = self.built_in(Input::Push { offset: at + delta, len }, kind) {
+                out.extend(v);
+                return;
+            }
+        }
+        let first = out.len();
+        self.emit_uniform_ro_load_at(safe_ptr, delta, kind, out);
+        if let Some((at, true)) = self.push_load {
+            self.pushed.extend(out[first..].iter().map(|&v| (v, (at + delta, len))));
+        }
+    }
+
+    /// Whether a value of this type is an address: 64 bits, or two times 32.
+    fn may_be_address(&self, ty_id: u32) -> bool {
+        match self.spv.types.get(&ty_id) {
+            Some(SpirvType::Vector { elem_ty, count: 2 }) => {
+                matches!(self.spv.types.get(elem_ty), Some(SpirvType::Int { width: 32, .. }))
+            }
+            Some(SpirvType::Int { width: 64, .. } | SpirvType::Pointer { .. }) => true,
+            _ => false,
+        }
+    }
+
+    fn emit_uniform_ro_load_at(
+        &mut self,
+        safe_ptr: Value,
+        delta: u32,
+        kind: MemElemKind,
+        out: &mut Vec<Value>,
+    ) {
+        // Pure read-only load (unaligned-safe, notrap, readonly, can_move) so egraph LICM hoists
+        // uniform UBO/PushConstant loads once per 64-lane wave instead of per-lane inside the strip loop.
+        let mf = MemFlagsData::new()
+            .with_notrap()
+            .with_readonly()
+            .with_can_move();
+        let off = delta as i32;
+        match kind {
+            MemElemKind::U8 => {
+                let b = self.fb.ins().load(types::I8, mf, safe_ptr, off);
+                let s = self.fb.ins().uextend(types::I32, b);
+                out.push(self.fb.ins().splat(types::I32X4, s));
+            }
+            MemElemKind::I8 => {
+                let b = self.fb.ins().load(types::I8, mf, safe_ptr, off);
+                let s = self.fb.ins().sextend(types::I32, b);
+                out.push(self.fb.ins().splat(types::I32X4, s));
+            }
+            MemElemKind::U16 => {
+                let h = self.fb.ins().load(types::I16, mf, safe_ptr, off);
+                let s = self.fb.ins().uextend(types::I32, h);
+                out.push(self.fb.ins().splat(types::I32X4, s));
+            }
+            MemElemKind::I16 => {
+                let h = self.fb.ins().load(types::I16, mf, safe_ptr, off);
+                let s = self.fb.ins().sextend(types::I32, h);
+                out.push(self.fb.ins().splat(types::I32X4, s));
+            }
+            MemElemKind::F16 => {
+                let h = self.fb.ins().load(types::I16, mf, safe_ptr, off);
+                let f = self.emit_f16_to_f32(h);
+                out.push(self.fb.ins().splat(types::F32X4, f));
+            }
+            MemElemKind::I32 => {
+                let s = self.fb.ins().load(types::I32, mf, safe_ptr, off);
+                out.push(self.fb.ins().splat(types::I32X4, s));
+            }
+            MemElemKind::F32 => {
+                let s = self.fb.ins().load(types::F32, mf, safe_ptr, off);
+                out.push(self.fb.ins().splat(types::F32X4, s));
+            }
+            MemElemKind::I64 => {
+                let s = self.fb.ins().load(types::I64, mf, safe_ptr, off);
+                out.extend_from_slice(&[s, s, s, s]);
+            }
+        }
+    }
+
+    pub(super) fn emit_uniform_ro_load_typed(
+        &mut self,
+        safe_ptr: Value,
+        delta: u32,
+        ty_id: u32,
+        matrix_stride: u32,
+        row_major: bool,
+        out: &mut Vec<Value>,
+    ) {
+        match self.spv.types.get(&ty_id).cloned() {
+            Some(SpirvType::Struct {
+                member_tys,
+                member_offsets,
+                ..
+            }) => {
+                for (m, &mty) in member_tys.iter().enumerate() {
+                    let moff = member_offsets.get(m).copied().unwrap_or(0);
+                    let ms = self
+                        .spv
+                        .member_matrix_strides
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(0);
+                    let rm = self
+                        .spv
+                        .member_row_major
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(false);
+                    self.emit_uniform_ro_load_typed(safe_ptr, delta + moff, mty, ms, rm, out);
+                }
+            }
+            Some(SpirvType::Matrix { col_ty, col_count }) => {
+                let (elem_ty, rows) = match self.spv.types.get(&col_ty).cloned() {
+                    Some(SpirvType::Vector { elem_ty, count }) => (elem_ty, count as usize),
+                    _ => (col_ty, 1),
+                };
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let cols = col_count as usize;
+                let stride = if matrix_stride != 0 {
+                    matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
+                } else {
+                    rows * (esz as usize)
+                };
+                for c in 0..cols {
+                    for r in 0..rows {
+                        let elem_delta = if row_major {
+                            r * stride + c * (esz as usize)
+                        } else {
+                            c * stride + r * (esz as usize)
+                        };
+                        self.emit_uniform_ro_load_elem(
+                            safe_ptr,
+                            delta + elem_delta as u32,
+                            kind,
+                            out,
+                        );
+                    }
+                }
+            }
+            Some(SpirvType::Array {
+                elem_ty,
+                len_const_id,
+                stride,
+            }) => {
+                let len = self.const_u32(len_const_id).unwrap_or(1) as usize;
+                let actual_stride = if stride != 0 {
+                    stride
+                } else {
+                    self.spv.type_byte_size(elem_ty)
+                };
+                for i in 0..len {
+                    self.emit_uniform_ro_load_typed(
+                        safe_ptr,
+                        delta + (i as u32) * actual_stride,
+                        elem_ty,
+                        matrix_stride,
+                        row_major,
+                        out,
+                    );
+                }
+            }
+            Some(SpirvType::Vector { elem_ty, count }) => {
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let step = if row_major && matrix_stride != 0 {
+                    matrix_stride
+                } else {
+                    esz
+                };
+                for i in 0..count {
+                    self.emit_uniform_ro_load_elem(safe_ptr, delta + i * step, kind, out);
+                }
+            }
+            _ => {
+                let (kind, _) = self.mem_elem_kind(ty_id);
+                self.emit_uniform_ro_load_elem(safe_ptr, delta, kind, out);
+            }
+        }
+    }
+
+    pub(super) fn try_emit_uniform_ro_load(
+        &mut self,
+        base_ptr: Value,
+        size_u64: Value,
+        base_off: u32,
+        res_ty: u32,
+        matrix_stride: u32,
+        row_major: bool,
+    ) -> Option<SimdVal> {
+        let extent = self.typed_mem_byte_extent(res_ty, matrix_stride, row_major)?;
+        if extent == 0 || extent > ZERO_UBO_PAGE.0.len() as u32 {
+            return None;
+        }
+        let end_u64 = (base_off as u64).checked_add(extent as u64)?;
+        if end_u64 > i64::MAX as u64 {
+            return None;
+        }
+        let in_bounds = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, size_u64, end_u64 as i64);
+        let ptr_non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
+        let ok = self.fb.ins().band(in_bounds, ptr_non_null);
+        let elem_base = if base_off == 0 {
+            base_ptr
+        } else {
+            self.fb.ins().iadd_imm_u(base_ptr, base_off as i64)
+        };
+        let zero_page_ptr = self
+            .fb
+            .ins()
+            .symbol_value(self.ptr_ty, self.math.zero_page);
+        let safe_ptr = self.fb.ins().select(ok, elem_base, zero_page_ptr);
+
+        let mut out = Vec::new();
+        self.emit_uniform_ro_load_typed(safe_ptr, 0, res_ty, matrix_stride, row_major, &mut out);
+        if out.len() == 1 {
+            Some(SimdVal::Scalar(out[0]))
+        } else {
+            Some(SimdVal::Vector(out))
+        }
+    }
+
+    pub(super) fn emit_load_typed_mem(
+        &mut self,
+        base_ptr: Value,
+        size_u64: Value,
+        byte_offset: Value,
+        ty_id: u32,
+        matrix_stride: u32,
+        row_major: bool,
+        out: &mut Vec<Value>,
+    ) {
+        match self.spv.types.get(&ty_id).cloned() {
+            Some(SpirvType::Struct {
+                member_tys,
+                member_offsets,
+                ..
+            }) => {
+                for (m, &mty) in member_tys.iter().enumerate() {
+                    let moff = member_offsets.get(m).copied().unwrap_or(0) as i32;
+                    let off = if moff == 0 {
+                        byte_offset
+                    } else {
+                        let d = self.splat_i32(moff);
+                        self.fb.ins().iadd(byte_offset, d)
+                    };
+                    let ms = self
+                        .spv
+                        .member_matrix_strides
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(0);
+                    let rm = self
+                        .spv
+                        .member_row_major
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(false);
+                    self.emit_load_typed_mem(base_ptr, size_u64, off, mty, ms, rm, out);
+                }
+            }
+            Some(SpirvType::Matrix { col_ty, col_count }) => {
+                let (elem_ty, rows) = match self.spv.types.get(&col_ty).cloned() {
+                    Some(SpirvType::Vector { elem_ty, count }) => (elem_ty, count as usize),
+                    _ => (col_ty, 1),
+                };
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let cols = col_count as usize;
+                let stride = if matrix_stride != 0 {
+                    matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
+                } else {
+                    rows * (esz as usize)
+                };
+                for c in 0..cols {
+                    for r in 0..rows {
+                        let elem_delta = if row_major {
+                            r * stride + c * (esz as usize)
+                        } else {
+                            c * stride + r * (esz as usize)
+                        };
+                        let off = if elem_delta == 0 {
+                            byte_offset
+                        } else {
+                            let d = self.splat_i32(elem_delta as i32);
+                            self.fb.ins().iadd(byte_offset, d)
+                        };
+                        self.emit_masked_load_elem(base_ptr, size_u64, off, kind, esz, out);
+                    }
+                }
+            }
+            Some(SpirvType::Array {
+                elem_ty,
+                len_const_id,
+                stride,
+            }) => {
+                let len = self.const_u32(len_const_id).unwrap_or(1) as usize;
+                let actual_stride = if stride != 0 {
+                    stride as usize
+                } else {
+                    self.spv.type_byte_size(elem_ty) as usize
+                };
+                for i in 0..len {
+                    let off = if i == 0 {
+                        byte_offset
+                    } else {
+                        let d = self.splat_i32((i * actual_stride) as i32);
+                        self.fb.ins().iadd(byte_offset, d)
+                    };
+                    self.emit_load_typed_mem(
+                        base_ptr,
+                        size_u64,
+                        off,
+                        elem_ty,
+                        matrix_stride,
+                        row_major,
+                        out,
+                    );
+                }
+            }
+            Some(SpirvType::Vector { elem_ty, count }) => {
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let elem_step = if row_major && matrix_stride != 0 {
+                    matrix_stride as usize
+                } else {
+                    esz as usize
+                };
+                for i in 0..(count as usize) {
+                    let off = if i == 0 {
+                        byte_offset
+                    } else {
+                        let d = self.splat_i32((i * elem_step) as i32);
+                        self.fb.ins().iadd(byte_offset, d)
+                    };
+                    self.emit_masked_load_elem(base_ptr, size_u64, off, kind, esz, out);
+                }
+            }
+            _ => {
+                let (kind, esz) = self.mem_elem_kind(ty_id);
+                self.emit_masked_load_elem(base_ptr, size_u64, byte_offset, kind, esz, out);
+            }
+        }
+    }
+
+    pub(super) fn emit_load_from_mem(
+        &mut self,
+        base_ptr: Value,
+        size_u64: Value,
+        byte_offset: Value,
+        res_ty: u32,
+        matrix_stride: u32,
+        row_major: bool,
+    ) -> SimdVal {
+        let mut out = Vec::new();
+        self.emit_load_typed_mem(
+            base_ptr,
+            size_u64,
+            byte_offset,
+            res_ty,
+            matrix_stride,
+            row_major,
+            &mut out,
+        );
+        if out.len() == 1 {
+            SimdVal::Scalar(out[0])
+        } else {
+            SimdVal::Vector(out)
+        }
+    }
+
+    pub(super) fn emit_store_typed_mem(
+        &mut self,
+        base_ptr: Value,
+        size_u64: Value,
+        byte_offset: Value,
+        ty_id: u32,
+        matrix_stride: u32,
+        row_major: bool,
+        comps: &[Value],
+        cursor: &mut usize,
+    ) {
+        match self.spv.types.get(&ty_id).cloned() {
+            Some(SpirvType::Struct {
+                member_tys,
+                member_offsets,
+                ..
+            }) => {
+                for (m, &mty) in member_tys.iter().enumerate() {
+                    let moff = member_offsets.get(m).copied().unwrap_or(0) as i32;
+                    let off = if moff == 0 {
+                        byte_offset
+                    } else {
+                        let d = self.splat_i32(moff);
+                        self.fb.ins().iadd(byte_offset, d)
+                    };
+                    let ms = self
+                        .spv
+                        .member_matrix_strides
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(0);
+                    let rm = self
+                        .spv
+                        .member_row_major
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(false);
+                    self.emit_store_typed_mem(base_ptr, size_u64, off, mty, ms, rm, comps, cursor);
+                }
+            }
+            Some(SpirvType::Matrix { col_ty, col_count }) => {
+                let (elem_ty, rows) = match self.spv.types.get(&col_ty).cloned() {
+                    Some(SpirvType::Vector { elem_ty, count }) => (elem_ty, count as usize),
+                    _ => (col_ty, 1),
+                };
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let step = if kind == MemElemKind::I64 { 4 } else { 1 };
+                let cols = col_count as usize;
+                let stride = if matrix_stride != 0 {
+                    matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
+                } else {
+                    rows * (esz as usize)
+                };
+                for c in 0..cols {
+                    for r in 0..rows {
+                        let elem_delta = if row_major {
+                            r * stride + c * (esz as usize)
+                        } else {
+                            c * stride + r * (esz as usize)
+                        };
+                        let off = if elem_delta == 0 {
+                            byte_offset
+                        } else {
+                            let d = self.splat_i32(elem_delta as i32);
+                            self.fb.ins().iadd(byte_offset, d)
+                        };
+                        if cursor.saturating_add(step) > comps.len() {
+                            return;
+                        }
+                        self.emit_masked_store_elem(
+                            base_ptr,
+                            size_u64,
+                            off,
+                            kind,
+                            esz,
+                            &comps[*cursor..*cursor + step],
+                        );
+                        *cursor += step;
+                    }
+                }
+            }
+            Some(SpirvType::Array {
+                elem_ty,
+                len_const_id,
+                stride,
+            }) => {
+                let len = self.const_u32(len_const_id).unwrap_or(1) as usize;
+                let actual_stride = if stride != 0 {
+                    stride as usize
+                } else {
+                    self.spv.type_byte_size(elem_ty) as usize
+                };
+                for i in 0..len {
+                    let off = if i == 0 {
+                        byte_offset
+                    } else {
+                        let d = self.splat_i32((i * actual_stride) as i32);
+                        self.fb.ins().iadd(byte_offset, d)
+                    };
+                    self.emit_store_typed_mem(
+                        base_ptr,
+                        size_u64,
+                        off,
+                        elem_ty,
+                        matrix_stride,
+                        row_major,
+                        comps,
+                        cursor,
+                    );
+                }
+            }
+            Some(SpirvType::Vector { elem_ty, count }) => {
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let step = if kind == MemElemKind::I64 { 4 } else { 1 };
+                let elem_step = if row_major && matrix_stride != 0 {
+                    matrix_stride as usize
+                } else {
+                    esz as usize
+                };
+                for i in 0..(count as usize) {
+                    let off = if i == 0 {
+                        byte_offset
+                    } else {
+                        let d = self.splat_i32((i * elem_step) as i32);
+                        self.fb.ins().iadd(byte_offset, d)
+                    };
+                    if cursor.saturating_add(step) > comps.len() {
+                        return;
+                    }
+                    self.emit_masked_store_elem(
+                        base_ptr,
+                        size_u64,
+                        off,
+                        kind,
+                        esz,
+                        &comps[*cursor..*cursor + step],
+                    );
+                    *cursor += step;
+                }
+            }
+            _ => {
+                let (kind, esz) = self.mem_elem_kind(ty_id);
+                let step = if kind == MemElemKind::I64 { 4 } else { 1 };
+                if cursor.saturating_add(step) > comps.len() {
+                    return;
+                }
+                self.emit_masked_store_elem(
+                    base_ptr,
+                    size_u64,
+                    byte_offset,
+                    kind,
+                    esz,
+                    &comps[*cursor..*cursor + step],
+                );
+                *cursor += step;
+            }
+        }
+    }
+
+    pub(super) fn emit_load_typed_raw(
+        &mut self,
+        addrs: [Value; 4],
+        bounds: Option<([Value; 4], [Value; 4])>,
+        base_delta: u32,
+        ty_id: u32,
+        matrix_stride: u32,
+        row_major: bool,
+        out: &mut Vec<Value>,
+    ) {
+        match self.spv.types.get(&ty_id).cloned() {
+            Some(SpirvType::Struct {
+                member_tys,
+                member_offsets,
+                ..
+            }) => {
+                for (m, &mty) in member_tys.iter().enumerate() {
+                    let moff = member_offsets.get(m).copied().unwrap_or(0);
+                    let ms = self
+                        .spv
+                        .member_matrix_strides
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(0);
+                    let rm = self
+                        .spv
+                        .member_row_major
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(false);
+                    self.emit_load_typed_raw(addrs, bounds, base_delta + moff, mty, ms, rm, out);
+                }
+            }
+            Some(SpirvType::Matrix { col_ty, col_count }) => {
+                let (elem_ty, rows) = match self.spv.types.get(&col_ty).cloned() {
+                    Some(SpirvType::Vector { elem_ty, count }) => (elem_ty, count as usize),
+                    _ => (col_ty, 1),
+                };
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let cols = col_count as usize;
+                let stride = if matrix_stride != 0 {
+                    matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
+                } else {
+                    rows * (esz as usize)
+                };
+                for c in 0..cols {
+                    for r in 0..rows {
+                        let elem_delta = if row_major {
+                            r * stride + c * (esz as usize)
+                        } else {
+                            c * stride + r * (esz as usize)
+                        };
+                        self.emit_raw_load_elem(
+                            addrs,
+                            bounds,
+                            base_delta + elem_delta as u32,
+                            kind,
+                            out,
+                        );
+                    }
+                }
+            }
+            Some(SpirvType::Array {
+                elem_ty,
+                len_const_id,
+                stride,
+            }) => {
+                let len = self.const_u32(len_const_id).unwrap_or(1) as usize;
+                let actual_stride = if stride != 0 {
+                    stride
+                } else {
+                    self.spv.type_byte_size(elem_ty)
+                };
+                for i in 0..len {
+                    self.emit_load_typed_raw(
+                        addrs,
+                        bounds,
+                        base_delta + (i as u32) * actual_stride,
+                        elem_ty,
+                        matrix_stride,
+                        row_major,
+                        out,
+                    );
+                }
+            }
+            Some(SpirvType::Vector { elem_ty, count }) => {
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let step = if row_major && matrix_stride != 0 {
+                    matrix_stride
+                } else {
+                    esz
+                };
+                for i in 0..count {
+                    self.emit_raw_load_elem(addrs, bounds, base_delta + i * step, kind, out);
+                }
+            }
+            _ => {
+                let (kind, _) = self.mem_elem_kind(ty_id);
+                self.emit_raw_load_elem(addrs, bounds, base_delta, kind, out);
+            }
+        }
+    }
+
+    pub(super) fn emit_store_typed_raw(
+        &mut self,
+        addrs: [Value; 4],
+        bounds: Option<([Value; 4], [Value; 4])>,
+        base_delta: u32,
+        ty_id: u32,
+        matrix_stride: u32,
+        row_major: bool,
+        comps: &[Value],
+        cursor: &mut usize,
+    ) {
+        match self.spv.types.get(&ty_id).cloned() {
+            Some(SpirvType::Struct {
+                member_tys,
+                member_offsets,
+                ..
+            }) => {
+                for (m, &mty) in member_tys.iter().enumerate() {
+                    let moff = member_offsets.get(m).copied().unwrap_or(0);
+                    let ms = self
+                        .spv
+                        .member_matrix_strides
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(0);
+                    let rm = self
+                        .spv
+                        .member_row_major
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(false);
+                    self.emit_store_typed_raw(
+                        addrs,
+                        bounds,
+                        base_delta + moff,
+                        mty,
+                        ms,
+                        rm,
+                        comps,
+                        cursor,
+                    );
+                }
+            }
+            Some(SpirvType::Matrix { col_ty, col_count }) => {
+                let (elem_ty, rows) = match self.spv.types.get(&col_ty).cloned() {
+                    Some(SpirvType::Vector { elem_ty, count }) => (elem_ty, count as usize),
+                    _ => (col_ty, 1),
+                };
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let step = if kind == MemElemKind::I64 { 4 } else { 1 };
+                let cols = col_count as usize;
+                let stride = if matrix_stride != 0 {
+                    matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
+                } else {
+                    rows * (esz as usize)
+                };
+                for c in 0..cols {
+                    for r in 0..rows {
+                        if cursor.saturating_add(step) > comps.len() {
+                            return;
+                        }
+                        let elem_delta = if row_major {
+                            r * stride + c * (esz as usize)
+                        } else {
+                            c * stride + r * (esz as usize)
+                        };
+                        self.emit_raw_store_elem(
+                            addrs,
+                            bounds,
+                            base_delta + elem_delta as u32,
+                            kind,
+                            &comps[*cursor..*cursor + step],
+                        );
+                        *cursor += step;
+                    }
+                }
+            }
+            Some(SpirvType::Array {
+                elem_ty,
+                len_const_id,
+                stride,
+            }) => {
+                let len = self.const_u32(len_const_id).unwrap_or(1) as usize;
+                let actual_stride = if stride != 0 {
+                    stride
+                } else {
+                    self.spv.type_byte_size(elem_ty)
+                };
+                for i in 0..len {
+                    self.emit_store_typed_raw(
+                        addrs,
+                        bounds,
+                        base_delta + (i as u32) * actual_stride,
+                        elem_ty,
+                        matrix_stride,
+                        row_major,
+                        comps,
+                        cursor,
+                    );
+                }
+            }
+            Some(SpirvType::Vector { elem_ty, count }) => {
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let step = if kind == MemElemKind::I64 { 4 } else { 1 };
+                let elem_step = if row_major && matrix_stride != 0 {
+                    matrix_stride
+                } else {
+                    esz
+                };
+                for i in 0..count {
+                    if cursor.saturating_add(step) > comps.len() {
+                        return;
+                    }
+                    self.emit_raw_store_elem(
+                        addrs,
+                        bounds,
+                        base_delta + i * elem_step,
+                        kind,
+                        &comps[*cursor..*cursor + step],
+                    );
+                    *cursor += step;
+                }
+            }
+            _ => {
+                let (kind, _) = self.mem_elem_kind(ty_id);
+                let step = if kind == MemElemKind::I64 { 4 } else { 1 };
+                if cursor.saturating_add(step) > comps.len() {
+                    return;
+                }
+                self.emit_raw_store_elem(
+                    addrs,
+                    bounds,
+                    base_delta,
+                    kind,
+                    &comps[*cursor..*cursor + step],
+                );
+                *cursor += step;
+            }
+        }
+    }
+
+    pub(super) fn emit_store(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
+        let ptr_id = inst.operands[0];
+        let val_id = inst.operands[1];
+        let ptr = self.resolve_ptr(ptr_id)?;
+        let val = self.eval_val(val_id)?;
+        let comps = val.as_components();
+        self.emit_store_to_ptr(ptr, &comps)?;
+        // Vulkan Memory Model: `MakePointerAvailable` (0x08) requires a memory fence after storing.
+        if inst.operands.get(2).is_some_and(|&m| (m & 0x08) != 0) {
+            self.fb.ins().fence();
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_store_to_ptr(&mut self, ptr: PtrVal, comps: &[Value]) -> Result<(), CompileError> {
+        match ptr {
+            PtrVal::Local {
+                vars,
+                comp_offset,
+                dyn_comp_offset,
+                dyn_stride,
+                dyn_max_offset,
+                ..
+            } => {
+                let mask = self.fb.use_var(self.exec_mask_var);
+                if let Some(dyn_var) = dyn_comp_offset {
+                    let dyn_v = self.fb.use_var(dyn_var);
+                    let len = comps.len().max(1);
+                    let step = if dyn_stride > 0 { dyn_stride } else { len };
+                    let avail_max = vars.len().saturating_sub(comp_offset + len);
+                    let max_k = if dyn_stride > 0 {
+                        dyn_max_offset.min(avail_max)
+                    } else {
+                        avail_max
+                    };
+                    let mut k = 0usize;
+                    while k <= max_k && comp_offset + k + len <= vars.len() {
+                        let old_vals: Vec<Value> = vars[comp_offset + k..comp_offset + k + len]
+                            .iter()
+                            .map(|&v| self.fb.use_var(v))
+                            .collect();
+                        let types_match = old_vals
+                            .iter()
+                            .zip(comps.iter())
+                            .all(|(&ov, &cv)| {
+                                self.fb.func.dfg.value_type(ov) == self.fb.func.dfg.value_type(cv)
+                            });
+                        if types_match {
+                            let k_v = self.splat_i32(k as i32);
+                            let eq = self.fb.ins().icmp(IntCC::Equal, dyn_v, k_v);
+                            let lane_m = self.fb.ins().band(mask, eq);
+                            let blended = self.masked_select_slice(lane_m, comps, &old_vals);
+                            for (i, &bv) in blended.iter().enumerate() {
+                                self.fb.def_var(vars[comp_offset + k + i], bv);
+                                self.note_def(vars[comp_offset + k + i], bv);
+                            }
+                        }
+                        k += step;
+                    }
+                } else if self.is_uncond_local_lane() {
+                    for (i, &cv) in comps.iter().enumerate() {
+                        if comp_offset + i < vars.len() {
+                            self.fb.def_var(vars[comp_offset + i], cv);
+                            self.note_def(vars[comp_offset + i], cv);
+                        }
+                    }
+                } else {
+                    let avail = vars.len().saturating_sub(comp_offset).min(comps.len());
+                    let old_vals: Vec<Value> = vars[comp_offset..comp_offset + avail]
+                        .iter()
+                        .map(|&v| self.fb.use_var(v))
+                        .collect();
+                    for (ci, (&cv, &ov)) in comps[..avail].iter().zip(old_vals.iter()).enumerate() {
+                        let ct = self.fb.func.dfg.value_type(cv);
+                        let ot = self.fb.func.dfg.value_type(ov);
+                        if ct != ot {
+                            eprintln!("[vrooom-jit] emit_store_to_ptr(Local) comp {ci} (off={comp_offset}): var={ot} vs val={ct}");
+                        }
+                    }
+                    let blended = self.masked_select_slice(mask, &comps[..avail], &old_vals);
+                    for (i, &bv) in blended.iter().enumerate() {
+                        self.fb.def_var(vars[comp_offset + i], bv);
+                        self.note_def(vars[comp_offset + i], bv);
+                    }
+                }
+            }
+            PtrVal::StageBlock {
+                struct_ty,
+                base_slot,
+                is_output,
+                flat,
+                no_perspective,
+                centroid,
+            } => {
+                let member_tys = match self.spv.types.get(&struct_ty) {
+                    Some(SpirvType::Struct { member_tys, .. }) => member_tys.clone(),
+                    _ => Vec::new(),
+                };
+                let mut cursor = 0usize;
+                for (m, mty) in member_tys.into_iter().enumerate() {
+                    let count = self.type_component_types(mty).len();
+                    let slice = &comps[cursor..(cursor + count).min(comps.len())];
+                    cursor += count;
+                    let sub_ptr = if let Some(&bi) =
+                        self.spv.member_builtins.get(&(struct_ty, m as u32))
+                    {
+                        let arr_len = match self.spv.types.get(&mty) {
+                            Some(SpirvType::Array { len_const_id, .. }) => {
+                                self.const_u32(*len_const_id).unwrap_or(1) as usize
+                            }
+                            _ => 1,
+                        };
+                        PtrVal::Builtin {
+                            builtin: bi,
+                            is_output,
+                            comp: None,
+                            dyn_comp: None,
+                            arr_len,
+                            pointee_ty: mty,
+                        }
+                    } else {
+                        let slot = stage_io_member_slot(self.spv, struct_ty, m, base_slot);
+                        let m_flat = flat || self.spv.member_flat.contains(&(struct_ty, m as u32));
+                        let m_nopersp = no_perspective
+                            || self.spv.member_no_perspective.contains(&(struct_ty, m as u32));
+                        let m_centroid =
+                            centroid || self.spv.member_centroid.contains(&(struct_ty, m as u32));
+                        match self.stage {
+                            CompileStage::Vertex => PtrVal::VsOutput {
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                pointee_ty: mty,
+                            },
+                            CompileStage::Geometry => PtrVal::GsOutput {
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                pointee_ty: mty,
+                            },
+                            _ => PtrVal::FsInput {
+                                scalar_slot: slot,
+                                dyn_slot: None,
+                                flat: m_flat,
+                                no_perspective: m_nopersp,
+                                centroid: m_centroid,
+                                pointee_ty: mty,
+                            },
+                        }
+                    };
+                    self.emit_store_to_ptr(sub_ptr, slice)?;
+                }
+            }
+            PtrVal::GsOutput {
+                scalar_slot,
+                dyn_slot,
+                pointee_ty,
+            } => {
+                let mut leaves = Vec::new();
+                collect_stage_io_leaf_slots(self.spv, pointee_ty, scalar_slot, &mut leaves);
+                for &(slot, _) in &leaves {
+                    if slot < MAX_VARYING_SCALARS {
+                        self.max_varying_scalars = self.max_varying_scalars.max(slot + 1);
+                    }
+                }
+                let attrs_off = offset_of!(GeometryWaveContext, cur_attrs) as i32;
+                let comps_vec: Vec<Value> = comps.to_vec();
+                self.emit_gs_lane0_guarded(|this| {
+                    let mf = MemFlagsData::trusted();
+                    let dyn_s0 = dyn_slot.map(|dv| {
+                        let v = this.fb.use_var(dv);
+                        this.fb.ins().extractlane(v, 0)
+                    });
+                    for ((slot, _), &v) in leaves.iter().zip(comps_vec.iter()) {
+                        let s = this.fb.ins().extractlane(v, 0);
+                        if let Some(d0) = dyn_s0 {
+                            let raw = if *slot == 0 {
+                                d0
+                            } else {
+                                this.fb.ins().iadd_imm_u(d0, *slot as i64)
+                            };
+                            let zero_i = this.fb.ins().iconst(types::I32, 0);
+                            let max_i = this
+                                .fb
+                                .ins()
+                                .iconst(types::I32, (MAX_VARYING_SCALARS - 1) as i64);
+                            let c0 = this.fb.ins().smax(raw, zero_i);
+                            let c = this.fb.ins().smin(c0, max_i);
+                            let c64 = this.fb.ins().uextend(types::I64, c);
+                            let bo = this.fb.ins().ishl_imm_u(c64, 2);
+                            let addr = this.fb.ins().iadd(this.ctx_ptr, bo);
+                            this.fb.ins().store(mf, s, addr, attrs_off);
+                        } else if *slot < MAX_VARYING_SCALARS {
+                            this.fb.ins().store(
+                                mf,
+                                s,
+                                this.ctx_ptr,
+                                attrs_off + (*slot * 4) as i32,
+                            );
+                        }
+                    }
+                });
+            }
+            PtrVal::Builtin {
+                builtin,
+                comp,
+                dyn_comp,
+                arr_len,
+                ..
+            } if self.stage == CompileStage::Geometry => {
+                let comps_vec: Vec<Value> = comps.to_vec();
+                match builtin {
+                    BuiltIn::Position => {
+                        let start = comp.unwrap_or(0);
+                        let field_off = offset_of!(GeometryWaveContext, cur_pos) as i32;
+                        self.emit_gs_lane0_guarded(|this| {
+                            let mf = MemFlagsData::trusted();
+                            if let Some(dc_var) = dyn_comp {
+                                let dv = this.fb.use_var(dc_var);
+                                let d0 = this.fb.ins().extractlane(dv, 0);
+                                let raw = if start == 0 {
+                                    d0
+                                } else {
+                                    this.fb.ins().iadd_imm_u(d0, start as i64)
+                                };
+                                let zero_i = this.fb.ins().iconst(types::I32, 0);
+                                let max_i = this.fb.ins().iconst(types::I32, 3);
+                                let c0 = this.fb.ins().smax(raw, zero_i);
+                                let c = this.fb.ins().smin(c0, max_i);
+                                let c64 = this.fb.ins().uextend(types::I64, c);
+                                let bo = this.fb.ins().ishl_imm_u(c64, 2);
+                                let addr = this.fb.ins().iadd(this.ctx_ptr, bo);
+                                let s = this.fb.ins().extractlane(comps_vec[0], 0);
+                                this.fb.ins().store(mf, s, addr, field_off);
+                            } else {
+                                for (i, &v) in comps_vec.iter().enumerate() {
+                                    let c = start + i;
+                                    if c < 4 {
+                                        let s = this.fb.ins().extractlane(v, 0);
+                                        this.fb.ins().store(
+                                            mf,
+                                            s,
+                                            this.ctx_ptr,
+                                            field_off + (c * 4) as i32,
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    BuiltIn::PointSize => {
+                        let field_off = offset_of!(GeometryWaveContext, cur_point_size) as i32;
+                        self.emit_gs_lane0_guarded(|this| {
+                            let s = this.fb.ins().extractlane(comps_vec[0], 0);
+                            this.fb
+                                .ins()
+                                .store(MemFlagsData::trusted(), s, this.ctx_ptr, field_off);
+                        });
+                    }
+                    BuiltIn::ClipDistance | BuiltIn::CullDistance => {
+                        let is_clip = builtin == BuiltIn::ClipDistance;
+                        let start = comp.unwrap_or(0);
+                        let field_off = if is_clip {
+                            offset_of!(GeometryWaveContext, cur_clip_dist) as i32
+                        } else {
+                            offset_of!(GeometryWaveContext, cur_cull_dist) as i32
+                        };
+                        if dyn_comp.is_some() {
+                            let cnt = arr_len.clamp(1, 8);
+                            if is_clip {
+                                self.vs_clip_dist_count = self.vs_clip_dist_count.max(cnt);
+                            } else {
+                                self.vs_cull_dist_count = self.vs_cull_dist_count.max(cnt);
+                            }
+                        } else {
+                            for i in 0..comps_vec.len() {
+                                let c = start + i;
+                                if c < 8 {
+                                    if is_clip {
+                                        self.vs_clip_dist_count =
+                                            self.vs_clip_dist_count.max(c + 1);
+                                    } else {
+                                        self.vs_cull_dist_count =
+                                            self.vs_cull_dist_count.max(c + 1);
+                                    }
+                                }
+                            }
+                        }
+                        self.emit_gs_lane0_guarded(|this| {
+                            let mf = MemFlagsData::trusted();
+                            if let Some(dc_var) = dyn_comp {
+                                let dv = this.fb.use_var(dc_var);
+                                let d0 = this.fb.ins().extractlane(dv, 0);
+                                let raw = if start == 0 {
+                                    d0
+                                } else {
+                                    this.fb.ins().iadd_imm_u(d0, start as i64)
+                                };
+                                let zero_i = this.fb.ins().iconst(types::I32, 0);
+                                let max_i = this.fb.ins().iconst(types::I32, 7);
+                                let c0 = this.fb.ins().smax(raw, zero_i);
+                                let c = this.fb.ins().smin(c0, max_i);
+                                let c64 = this.fb.ins().uextend(types::I64, c);
+                                let bo = this.fb.ins().ishl_imm_u(c64, 2);
+                                let addr = this.fb.ins().iadd(this.ctx_ptr, bo);
+                                let s = this.fb.ins().extractlane(comps_vec[0], 0);
+                                this.fb.ins().store(mf, s, addr, field_off);
+                            } else {
+                                for (i, &v) in comps_vec.iter().enumerate() {
+                                    let c = start + i;
+                                    if c < 8 {
+                                        let s = this.fb.ins().extractlane(v, 0);
+                                        this.fb.ins().store(
+                                            mf,
+                                            s,
+                                            this.ctx_ptr,
+                                            field_off + (c * 4) as i32,
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    BuiltIn::PrimitiveId => {
+                        self.gs_writes_prim_id = true;
+                        let field_off = offset_of!(GeometryWaveContext, cur_prim_id) as i32;
+                        self.emit_gs_lane0_guarded(|this| {
+                            let s = this.fb.ins().extractlane(comps_vec[0], 0);
+                            this.fb
+                                .ins()
+                                .store(MemFlagsData::trusted(), s, this.ctx_ptr, field_off);
+                        });
+                    }
+                    BuiltIn::Layer => {
+                        self.gs_writes_layer = true;
+                        let field_off = offset_of!(GeometryWaveContext, cur_layer) as i32;
+                        self.emit_gs_lane0_guarded(|this| {
+                            let s = this.fb.ins().extractlane(comps_vec[0], 0);
+                            this.fb
+                                .ins()
+                                .store(MemFlagsData::trusted(), s, this.ctx_ptr, field_off);
+                        });
+                    }
+                    BuiltIn::ViewportIndex => {
+                        self.gs_writes_viewport_index = true;
+                        let field_off = offset_of!(GeometryWaveContext, cur_viewport_index) as i32;
+                        self.emit_gs_lane0_guarded(|this| {
+                            let s = this.fb.ins().extractlane(comps_vec[0], 0);
+                            this.fb
+                                .ins()
+                                .store(MemFlagsData::trusted(), s, this.ctx_ptr, field_off);
+                        });
+                    }
+                    other => {
+                        return Err(CompileError::Unsupported(format!(
+                            "unsupported GS output BuiltIn store {other:?}"
+                        )));
+                    }
+                }
+            }
+            PtrVal::Builtin {
+                builtin: BuiltIn::Position,
+                comp,
+                dyn_comp,
+                ..
+            } => {
+                let base_addr = self.fb.ins().iadd(self.vs_out_pos_ptr, self.strip_byte_off);
+                let mask = self.fb.use_var(self.exec_mask_var);
+                let start = comp.unwrap_or(0);
+                if let Some(dc_var) = dyn_comp {
+                    let dv = self.fb.use_var(dc_var);
+                    let zero_i = self.fb.ins().iconst(types::I32, 0);
+                    let max_i = self.fb.ins().iconst(types::I32, 3);
+                    for lane in 0..4u8 {
+                        let m_lane = self.fb.ins().extractlane(mask, lane);
+                        let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
+                        let st_blk = self.fb.create_block();
+                        let jn_blk = self.fb.create_block();
+                        self.fb.ins().brif(active, st_blk, &[], jn_blk, &[]);
+                        self.fb.switch_to_block(st_blk);
+                        self.fb.seal_block(st_blk);
+                        let d = self.fb.ins().extractlane(dv, lane);
+                        let raw = self.fb.ins().iadd_imm_u(d, start as i64);
+                        let c0 = self.fb.ins().smax(raw, zero_i);
+                        let c = self.fb.ins().smin(c0, max_i);
+                        let c64 = self.fb.ins().uextend(types::I64, c);
+                        let bo = self.fb.ins().ishl_imm_u(c64, 8);
+                        let addr = self.fb.ins().iadd(base_addr, bo);
+                        let s = self.fb.ins().extractlane(comps[0], lane);
+                        self.fb
+                            .ins()
+                            .store(MemFlagsData::new(), s, addr, (lane as i32) * 4);
+                        self.fb.ins().jump(jn_blk, &[]);
+                        self.fb.switch_to_block(jn_blk);
+                        self.fb.seal_block(jn_blk);
+                    }
+                } else {
+                    for (i, &v) in comps.iter().enumerate() {
+                        let c = start + i;
+                        if c < 4 {
+                            let off = (c * 256) as i32;
+                            let vty = self.fb.func.dfg.value_type(v);
+                            let old = self.fb.ins().load(vty, MemFlagsData::new(), base_addr, off);
+                            let blended = self.masked_select(mask, v, old);
+                            self.fb.ins().store(MemFlagsData::new(), blended, base_addr, off);
+                        }
+                    }
+                }
+            }
+            PtrVal::Builtin {
+                builtin: BuiltIn::FragDepth,
+                ..
+            } => {
+                self.writes_depth = true;
+                let addr = self.fb.ins().iadd(self.fs_out_depth_ptr, self.strip_byte_off);
+                let is_uncond_top =
+                    self.cf_depth == 0 && !self.any_lane_killed_or_returned && self.call_depth == 0;
+                if is_uncond_top {
+                    self.fb
+                        .ins()
+                        .store(MemFlagsData::trusted(), comps[0], addr, 0);
+                } else {
+                    let old_d = self.fb.ins().load(types::F32X4, MemFlagsData::new(), addr, 0);
+                    let mask = self.fb.use_var(self.exec_mask_var);
+                    let blended = self.masked_select(mask, comps[0], old_d);
+                    self.fb.ins().store(MemFlagsData::new(), blended, addr, 0);
+                }
+            }
+            PtrVal::Builtin {
+                builtin: BuiltIn::FragStencilRefEXT,
+                ..
+            } => {
+                let non_null = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.fs_out_stencil_ref_ptr, 0);
+                let store_blk = self.fb.create_block();
+                let join_blk = self.fb.create_block();
+                self.fb.ins().brif(non_null, store_blk, &[], join_blk, &[]);
+                self.fb.switch_to_block(store_blk);
+                self.maybe_seal(store_blk);
+                let addr = self
+                    .fb
+                    .ins()
+                    .iadd(self.fs_out_stencil_ref_ptr, self.strip_byte_off);
+                let sv = if self.fb.func.dfg.value_type(comps[0]) == types::I32X4 {
+                    comps[0]
+                } else {
+                    self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), comps[0])
+                };
+                let is_uncond_top =
+                    self.cf_depth == 0 && !self.any_lane_killed_or_returned && self.call_depth == 0;
+                if is_uncond_top {
+                    self.fb.ins().store(MemFlagsData::trusted(), sv, addr, 0);
+                } else {
+                    let old_s = self.fb.ins().load(types::I32X4, MemFlagsData::trusted(), addr, 0);
+                    let mask = self.fb.use_var(self.exec_mask_var);
+                    let blended = self.masked_select(mask, sv, old_s);
+                    self.fb.ins().store(MemFlagsData::trusted(), blended, addr, 0);
+                }
+                self.fb.ins().jump(join_blk, &[]);
+                self.fb.switch_to_block(join_blk);
+                self.maybe_seal(join_blk);
+            }
+            PtrVal::Builtin {
+                builtin: BuiltIn::SampleMask,
+                comp,
+                dyn_comp,
+                ..
+            } => {
+                if comp.unwrap_or(0) == 0 {
+                    let non_null = self
+                        .fb
+                        .ins()
+                        .icmp_imm_u(IntCC::NotEqual, self.fs_sample_mask_out_ptr, 0);
+                    let store_blk = self.fb.create_block();
+                    let join_blk = self.fb.create_block();
+                    self.fb.ins().brif(non_null, store_blk, &[], join_blk, &[]);
+                    self.fb.switch_to_block(store_blk);
+                    self.maybe_seal(store_blk);
+                    let addr = self
+                        .fb
+                        .ins()
+                        .iadd(self.fs_sample_mask_out_ptr, self.strip_byte_off);
+                    let mut mask = self.fb.use_var(self.exec_mask_var);
+                    if let Some(dc) = dyn_comp {
+                        let dv = self.fb.use_var(dc);
+                        let z = self.splat_i32(0);
+                        let is0 = self.fb.ins().icmp(IntCC::Equal, dv, z);
+                        mask = self.fb.ins().band(mask, is0);
+                    }
+                    let old_m = self.fb.ins().load(types::I32X4, MemFlagsData::trusted(), addr, 0);
+                    let blended = self.masked_select(mask, comps[0], old_m);
+                    self.fb.ins().store(MemFlagsData::trusted(), blended, addr, 0);
+                    self.fb.ins().jump(join_blk, &[]);
+                    self.fb.switch_to_block(join_blk);
+                    self.maybe_seal(join_blk);
+                }
+            }
+            PtrVal::Builtin {
+                builtin: BuiltIn::PointSize,
+                ..
+            } => {
+                let non_null = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.vs_out_point_size_ptr, 0);
+                let mask = self.fb.use_var(self.exec_mask_var);
+                let store_blk = self.fb.create_block();
+                let join_blk = self.fb.create_block();
+                self.fb.ins().brif(non_null, store_blk, &[], join_blk, &[]);
+                self.fb.switch_to_block(store_blk);
+                self.fb.seal_block(store_blk);
+                let addr = self
+                    .fb
+                    .ins()
+                    .iadd(self.vs_out_point_size_ptr, self.strip_byte_off);
+                let old = self.fb.ins().load(types::F32X4, MemFlagsData::new(), addr, 0);
+                let blended = self.masked_select(mask, comps[0], old);
+                self.fb.ins().store(MemFlagsData::new(), blended, addr, 0);
+                self.fb.ins().jump(join_blk, &[]);
+                self.fb.switch_to_block(join_blk);
+                self.fb.seal_block(join_blk);
+            }
+            PtrVal::Builtin {
+                builtin: BuiltIn::ViewportIndex,
+                ..
+            } => {
+                self.gs_writes_viewport_index = true;
+                let non_null = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.vs_out_viewport_index_ptr, 0);
+                let mask = self.fb.use_var(self.exec_mask_var);
+                let store_blk = self.fb.create_block();
+                let join_blk = self.fb.create_block();
+                self.fb.ins().brif(non_null, store_blk, &[], join_blk, &[]);
+                self.fb.switch_to_block(store_blk);
+                self.fb.seal_block(store_blk);
+                let addr = self
+                    .fb
+                    .ins()
+                    .iadd(self.vs_out_viewport_index_ptr, self.strip_byte_off);
+                let old = self.fb.ins().load(types::I32X4, MemFlagsData::new(), addr, 0);
+                let blended = self.masked_select(mask, comps[0], old);
+                self.fb.ins().store(MemFlagsData::new(), blended, addr, 0);
+                self.fb.ins().jump(join_blk, &[]);
+                self.fb.switch_to_block(join_blk);
+                self.fb.seal_block(join_blk);
+            }
+            PtrVal::Builtin {
+                builtin: BuiltIn::ClipDistance,
+                comp,
+                dyn_comp,
+                arr_len,
+                ..
+            } => {
+                let start = comp.unwrap_or(0);
+                let non_null = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.vs_out_clip_dist_ptr, 0);
+                let mask = self.fb.use_var(self.exec_mask_var);
+                let store_blk = self.fb.create_block();
+                let join_blk = self.fb.create_block();
+                self.fb.ins().brif(non_null, store_blk, &[], join_blk, &[]);
+                self.fb.switch_to_block(store_blk);
+                self.fb.seal_block(store_blk);
+                let base = self
+                    .fb
+                    .ins()
+                    .iadd(self.vs_out_clip_dist_ptr, self.strip_byte_off);
+                if let Some(dc_var) = dyn_comp {
+                    self.vs_clip_dist_count = self.vs_clip_dist_count.max(arr_len.clamp(1, 8));
+                    let dv = self.fb.use_var(dc_var);
+                    let zero_i = self.fb.ins().iconst(types::I32, 0);
+                    let max_i = self.fb.ins().iconst(types::I32, 7);
+                    for lane in 0..4u8 {
+                        let m_lane = self.fb.ins().extractlane(mask, lane);
+                        let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
+                        let st_blk = self.fb.create_block();
+                        let jn_blk = self.fb.create_block();
+                        self.fb.ins().brif(active, st_blk, &[], jn_blk, &[]);
+                        self.fb.switch_to_block(st_blk);
+                        self.fb.seal_block(st_blk);
+                        let d = self.fb.ins().extractlane(dv, lane);
+                        let raw = self.fb.ins().iadd_imm_u(d, start as i64);
+                        let c0 = self.fb.ins().smax(raw, zero_i);
+                        let c = self.fb.ins().smin(c0, max_i);
+                        let c64 = self.fb.ins().uextend(types::I64, c);
+                        let bo = self.fb.ins().ishl_imm_u(c64, 8);
+                        let addr = self.fb.ins().iadd(base, bo);
+                        let s = self.fb.ins().extractlane(comps[0], lane);
+                        self.fb
+                            .ins()
+                            .store(MemFlagsData::new(), s, addr, (lane as i32) * 4);
+                        self.fb.ins().jump(jn_blk, &[]);
+                        self.fb.switch_to_block(jn_blk);
+                        self.fb.seal_block(jn_blk);
+                    }
+                } else {
+                    for (i, &v) in comps.iter().enumerate() {
+                        let c = start + i;
+                        if c < 8 {
+                            self.vs_clip_dist_count = self.vs_clip_dist_count.max(c + 1);
+                            let off = (c * 256) as i32;
+                            let old = self.fb.ins().load(types::F32X4, MemFlagsData::new(), base, off);
+                            let blended = self.masked_select(mask, v, old);
+                            self.fb.ins().store(MemFlagsData::new(), blended, base, off);
+                        }
+                    }
+                }
+                self.fb.ins().jump(join_blk, &[]);
+                self.fb.switch_to_block(join_blk);
+                self.fb.seal_block(join_blk);
+            }
+            PtrVal::Builtin {
+                builtin: BuiltIn::CullDistance,
+                comp,
+                dyn_comp,
+                arr_len,
+                ..
+            } => {
+                let start = comp.unwrap_or(0);
+                let non_null = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.vs_out_cull_dist_ptr, 0);
+                let mask = self.fb.use_var(self.exec_mask_var);
+                let store_blk = self.fb.create_block();
+                let join_blk = self.fb.create_block();
+                self.fb.ins().brif(non_null, store_blk, &[], join_blk, &[]);
+                self.fb.switch_to_block(store_blk);
+                self.fb.seal_block(store_blk);
+                let base = self
+                    .fb
+                    .ins()
+                    .iadd(self.vs_out_cull_dist_ptr, self.strip_byte_off);
+                if let Some(dc_var) = dyn_comp {
+                    self.vs_cull_dist_count = self.vs_cull_dist_count.max(arr_len.clamp(1, 8));
+                    let dv = self.fb.use_var(dc_var);
+                    let zero_i = self.fb.ins().iconst(types::I32, 0);
+                    let max_i = self.fb.ins().iconst(types::I32, 7);
+                    for lane in 0..4u8 {
+                        let m_lane = self.fb.ins().extractlane(mask, lane);
+                        let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
+                        let st_blk = self.fb.create_block();
+                        let jn_blk = self.fb.create_block();
+                        self.fb.ins().brif(active, st_blk, &[], jn_blk, &[]);
+                        self.fb.switch_to_block(st_blk);
+                        self.fb.seal_block(st_blk);
+                        let d = self.fb.ins().extractlane(dv, lane);
+                        let raw = self.fb.ins().iadd_imm_u(d, start as i64);
+                        let c0 = self.fb.ins().smax(raw, zero_i);
+                        let c = self.fb.ins().smin(c0, max_i);
+                        let c64 = self.fb.ins().uextend(types::I64, c);
+                        let bo = self.fb.ins().ishl_imm_u(c64, 8);
+                        let addr = self.fb.ins().iadd(base, bo);
+                        let s = self.fb.ins().extractlane(comps[0], lane);
+                        self.fb
+                            .ins()
+                            .store(MemFlagsData::new(), s, addr, (lane as i32) * 4);
+                        self.fb.ins().jump(jn_blk, &[]);
+                        self.fb.switch_to_block(jn_blk);
+                        self.fb.seal_block(jn_blk);
+                    }
+                } else {
+                    for (i, &v) in comps.iter().enumerate() {
+                        let c = start + i;
+                        if c < 8 {
+                            self.vs_cull_dist_count = self.vs_cull_dist_count.max(c + 1);
+                            let off = (c * 256) as i32;
+                            let old = self.fb.ins().load(types::F32X4, MemFlagsData::new(), base, off);
+                            let blended = self.masked_select(mask, v, old);
+                            self.fb.ins().store(MemFlagsData::new(), blended, base, off);
+                        }
+                    }
+                }
+                self.fb.ins().jump(join_blk, &[]);
+                self.fb.switch_to_block(join_blk);
+                self.fb.seal_block(join_blk);
+            }
+            PtrVal::VsOutput {
+                scalar_slot,
+                dyn_slot,
+                pointee_ty,
+            } => {
+                let mut leaves = Vec::new();
+                collect_stage_io_leaf_slots(self.spv, pointee_ty, scalar_slot, &mut leaves);
+                let base_addr = self.fb.ins().iadd(self.vs_out_attrs_ptr, self.strip_byte_off);
+                let mask = self.fb.use_var(self.exec_mask_var);
+                if let Some(dv) = dyn_slot {
+                    let dyn_v = self.fb.use_var(dv);
+                    let zero_i = self.fb.ins().iconst(types::I32, 0);
+                    let max_i = self
+                        .fb
+                        .ins()
+                        .iconst(types::I32, (MAX_VARYING_SCALARS - 1) as i64);
+                    for ((slot, _), &v) in leaves.iter().zip(comps.iter()) {
+                        for lane in 0..4u8 {
+                            let m_lane = self.fb.ins().extractlane(mask, lane);
+                            let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
+                            let st_blk = self.fb.create_block();
+                            let jn_blk = self.fb.create_block();
+                            self.fb.ins().brif(active, st_blk, &[], jn_blk, &[]);
+                            self.fb.switch_to_block(st_blk);
+                            self.fb.seal_block(st_blk);
+                            let d = self.fb.ins().extractlane(dyn_v, lane);
+                            let raw = self.fb.ins().iadd_imm_u(d, *slot as i64);
+                            let c0 = self.fb.ins().smax(raw, zero_i);
+                            let c = self.fb.ins().smin(c0, max_i);
+                            let c64 = self.fb.ins().uextend(types::I64, c);
+                            let bo = self.fb.ins().ishl_imm_u(c64, 8);
+                            let addr = self.fb.ins().iadd(base_addr, bo);
+                            let s = self.fb.ins().extractlane(v, lane);
+                            self.fb
+                                .ins()
+                                .store(MemFlagsData::new(), s, addr, (lane as i32) * 4);
+                            self.fb.ins().jump(jn_blk, &[]);
+                            self.fb.switch_to_block(jn_blk);
+                            self.fb.seal_block(jn_blk);
+                        }
+                    }
+                } else {
+                    for ((slot, _), &v) in leaves.iter().zip(comps.iter()) {
+                        let slot = *slot;
+                        if slot < MAX_VARYING_SCALARS {
+                            self.max_varying_scalars = self.max_varying_scalars.max(slot + 1);
+                            let off = (slot * 256) as i32;
+                            let vty = self.fb.func.dfg.value_type(v);
+                            let old = self.fb.ins().load(vty, MemFlagsData::new(), base_addr, off);
+                            let blended = self.masked_select(mask, v, old);
+                            self.fb.ins().store(MemFlagsData::new(), blended, base_addr, off);
+                        }
+                    }
+                }
+            }
+            PtrVal::FsOutput {
+                location,
+                comp_offset,
+                dyn_loc,
+                dyn_comp,
+                pointee_ty,
+            } => {
+                let base_addr =
+                    self.fb.ins().iadd(self.fs_out_color_ptr, self.strip_byte_off);
+                let is_uncond_top = self.cf_depth == 0
+                    && !self.any_lane_killed_or_returned
+                    && self.call_depth == 0;
+                let mask = if is_uncond_top {
+                    None
+                } else {
+                    Some(self.fb.use_var(self.exec_mask_var))
+                };
+                if dyn_loc.is_some() || dyn_comp.is_some() {
+                    if dyn_loc.is_some() {
+                        for l in location..8 {
+                            self.fs_color_output_mask |= 1u8 << (l as u8);
+                        }
+                    } else if location == 8 {
+                        self.fs_writes_dual_src = true;
+                    } else if location < 8 {
+                        self.fs_color_output_mask |= 1u8 << (location as u8);
+                    }
+                    let loc_v = if let Some(dl) = dyn_loc {
+                        let d = self.fb.use_var(dl);
+                        let b = self.splat_i32(location as i32);
+                        self.fb.ins().iadd(d, b)
+                    } else {
+                        self.splat_i32(location as i32)
+                    };
+                    let comp_v = if let Some(dc) = dyn_comp {
+                        let d = self.fb.use_var(dc);
+                        let b = self.splat_i32(comp_offset as i32);
+                        self.fb.ins().iadd(d, b)
+                    } else {
+                        self.splat_i32(comp_offset as i32)
+                    };
+                    let elem_stride = match self.spv.types.get(&pointee_ty) {
+                        Some(SpirvType::Array { elem_ty, .. }) => {
+                            self.type_component_types(*elem_ty).len().max(1)
+                        }
+                        _ => comps.len().max(4),
+                    };
+                    let eff_mask = mask.unwrap_or_else(|| self.fb.use_var(self.exec_mask_var));
+                    for (i, &raw_v) in comps.iter().enumerate() {
+                        let v = if self.fb.func.dfg.value_type(raw_v) == types::F32X4 {
+                            raw_v
+                        } else {
+                            self.fb
+                                .ins()
+                                .bitcast(types::F32X4, MemFlagsData::new(), raw_v)
+                        };
+                        let loc_add = (i / elem_stride) as i64;
+                        let comp_add = (i % elem_stride) as i64;
+                        for lane in 0..4u8 {
+                            let m_lane = self.fb.ins().extractlane(eff_mask, lane);
+                            let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
+                            let l0 = self.fb.ins().extractlane(loc_v, lane);
+                            let ll = if loc_add == 0 {
+                                l0
+                            } else {
+                                self.fb.ins().iadd_imm_u(l0, loc_add)
+                            };
+                            let c0 = self.fb.ins().extractlane(comp_v, lane);
+                            let cc = if comp_add == 0 {
+                                c0
+                            } else {
+                                self.fb.ins().iadd_imm_u(c0, comp_add)
+                            };
+                            let l_ok = self.fb.ins().icmp_imm_u(IntCC::UnsignedLessThan, ll, 9);
+                            let c_ok = self.fb.ins().icmp_imm_u(IntCC::UnsignedLessThan, cc, 4);
+                            let ok0 = self.fb.ins().band(active, l_ok);
+                            let ok = self.fb.ins().band(ok0, c_ok);
+                            let st_blk = self.fb.create_block();
+                            let jn_blk = self.fb.create_block();
+                            self.fb.ins().brif(ok, st_blk, &[], jn_blk, &[]);
+                            self.fb.switch_to_block(st_blk);
+                            self.fb.seal_block(st_blk);
+                            let l64 = self.fb.ins().uextend(types::I64, ll);
+                            let c64 = self.fb.ins().uextend(types::I64, cc);
+                            let loc_off = self.fb.ins().ishl_imm_u(l64, 10);
+                            let comp_off = self.fb.ins().ishl_imm_u(c64, 8);
+                            let off = self.fb.ins().iadd(loc_off, comp_off);
+                            let addr = self.fb.ins().iadd(base_addr, off);
+                            let sv = self.fb.ins().extractlane(v, lane);
+                            self.fb.ins().store(
+                                MemFlagsData::new(),
+                                sv,
+                                addr,
+                                (lane as i32) * 4,
+                            );
+                            self.fb.ins().jump(jn_blk, &[]);
+                            self.fb.switch_to_block(jn_blk);
+                            self.fb.seal_block(jn_blk);
+                        }
+                    }
+                    return Ok(());
+                }
+                let elem_stride = match self.spv.types.get(&pointee_ty) {
+                    Some(SpirvType::Array { elem_ty, .. }) => {
+                        self.type_component_types(*elem_ty).len().max(1)
+                    }
+                    _ => comps.len().max(4),
+                };
+                for (i, &raw_v) in comps.iter().enumerate() {
+                    let eff_loc = location + (i / elem_stride);
+                    let c = comp_offset + (i % elem_stride);
+                    if eff_loc < 9 && c < 4 {
+                        if eff_loc == 8 {
+                            self.fs_writes_dual_src = true;
+                        } else {
+                            self.fs_color_output_mask |= 1u8 << (eff_loc as u8);
+                        }
+                        let v = if self.fb.func.dfg.value_type(raw_v) == types::F32X4 {
+                            raw_v
+                        } else {
+                            self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), raw_v)
+                        };
+                        let byte_off = (eff_loc * 1024 + c * 256) as i32;
+                        if let Some(m) = mask {
+                            let old_v = self.fb.ins().load(
+                                types::F32X4,
+                                MemFlagsData::new(),
+                                base_addr,
+                                byte_off,
+                            );
+                            let blended = self.masked_select(m, v, old_v);
+                            self.fb.ins().store(
+                                MemFlagsData::new(),
+                                blended,
+                                base_addr,
+                                byte_off,
+                            );
+                        } else {
+                            self.fs_uncond_color_comp_mask[eff_loc] |= 1u8 << (c as u8);
+                            self.fb.ins().store(
+                                MemFlagsData::trusted(),
+                                v,
+                                base_addr,
+                                byte_off,
+                            );
+                        }
+                    }
+                }
+            }
+            PtrVal::Buffer {
+                set,
+                binding,
+                dyn_binding,
+                byte_offset,
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                ..
+            } => {
+                if let Some(dv) = dyn_binding {
+                    let access_bytes = self
+                        .typed_mem_byte_extent(pointee_ty, matrix_stride, row_major)
+                        .ok_or_else(|| {
+                            CompileError::Unsupported(
+                                "unbounded or overflowing dynamic descriptor store extent".into(),
+                            )
+                        })?
+                        .max(1) as u64;
+                    let raw_vals =
+                        self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, access_bytes);
+                    let mut cursor = 0usize;
+                    self.emit_store_typed_raw(
+                        raw_vals,
+                        None,
+                        0,
+                        pointee_ty,
+                        matrix_stride,
+                        row_major,
+                        comps,
+                        &mut cursor,
+                    );
+                } else {
+                    let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
+                    let bo = self.fb.use_var(byte_offset);
+                    let mut cursor = 0usize;
+                    self.emit_store_typed_mem(
+                        base_ptr,
+                        size_u64,
+                        bo,
+                        pointee_ty,
+                        matrix_stride,
+                        row_major,
+                        comps,
+                        &mut cursor,
+                    );
+                }
+            }
+            PtrVal::Workgroup {
+                byte_offset,
+                pointee_ty,
+                matrix_stride,
+                row_major,
+            } => {
+                let bo = self.fb.use_var(byte_offset);
+                let mut cursor = 0usize;
+                self.emit_store_typed_mem(
+                    self.workgroup_mem_ptr,
+                    self.workgroup_mem_size_u64,
+                    bo,
+                    pointee_ty,
+                    matrix_stride,
+                    row_major,
+                    comps,
+                    &mut cursor,
+                );
+            }
+            PtrVal::RawAddr {
+                addrs,
+                bounds,
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                is_image: _,
+            } => {
+                let raw_vals = [
+                    self.fb.use_var(addrs[0]),
+                    self.fb.use_var(addrs[1]),
+                    self.fb.use_var(addrs[2]),
+                    self.fb.use_var(addrs[3]),
+                ];
+                let bounds_vals = bounds.map(|(bv, ev)| {
+                    (
+                        [
+                            self.fb.use_var(bv[0]),
+                            self.fb.use_var(bv[1]),
+                            self.fb.use_var(bv[2]),
+                            self.fb.use_var(bv[3]),
+                        ],
+                        [
+                            self.fb.use_var(ev[0]),
+                            self.fb.use_var(ev[1]),
+                            self.fb.use_var(ev[2]),
+                            self.fb.use_var(ev[3]),
+                        ],
+                    )
+                });
+                let mut cursor = 0usize;
+                self.emit_store_typed_raw(
+                    raw_vals,
+                    bounds_vals,
+                    0,
+                    pointee_ty,
+                    matrix_stride,
+                    row_major,
+                    comps,
+                    &mut cursor,
+                );
+            }
+            _ => {
+                return Err(CompileError::Unsupported(
+                    "OpStore to non-writable pointer".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+}

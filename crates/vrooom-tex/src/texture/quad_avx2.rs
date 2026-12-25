@@ -17,14 +17,12 @@
 //! follows the general sampler's rules (`sample_2d_quad_resolved`), each lane with its own LOD, and
 //! leaves to it whatever `sample_quad` doesn't take.
 
-use crate::runtime::{
+use crate::abi::{
     DescriptorImageBinding, DescriptorSamplerBinding, IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_LINEAR,
     MAX_MIP_LEVELS,
 };
-use crate::texture::{
-    border_color_for_image, is_identity_swizzle, mip_dim, wrap_texel_coord,
-    SAMPLE_FLAG_BIAS, SAMPLE_FLAG_EXPLICIT_LOD,
-};
+use super::formats::{border_color_for_image, is_identity_swizzle, mip_dim, wrap_texel_coord};
+use super::{SAMPLE_FLAG_BIAS, SAMPLE_FLAG_EXPLICIT_LOD};
 use core::arch::x86_64::*;
 
 const FILTER_LINEAR: u32 = 1;
@@ -479,7 +477,7 @@ unsafe fn log2(x: __m128) -> __m128 {
 /// Sample one quad into `out_rgba4` (`[r; 4], [g; 4], [b; 4], [a; 4]`). False, with nothing written:
 /// a sample for the general path.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(crate) unsafe fn sample_quad(
+pub unsafe fn sample_quad(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
     u4: *const f32,
@@ -529,7 +527,7 @@ fn kernel<'a>(
 /// A sample instruction's image and sampler with their kernel, kept by a shader for the quads of
 /// its wave. The shader sets `flags` to `NO_TEX_PLAN` when it starts.
 #[repr(C)]
-pub(crate) struct Plan {
+pub struct Plan {
     flags: u32,
     img_sb: u32,
     samp_sb: u32,
@@ -538,13 +536,13 @@ pub(crate) struct Plan {
 
 impl Plan {
     #[inline]
-    pub(crate) fn is_for(&self, img_sb: u32, samp_sb: u32, flags: u32) -> bool {
+    pub fn is_for(&self, img_sb: u32, samp_sb: u32, flags: u32) -> bool {
         self.flags == flags && self.img_sb == img_sb && self.samp_sb == samp_sb
     }
 
     /// # Safety
     /// The CPU has AVX2, FMA and F16C.
-    pub(crate) unsafe fn new(
+    pub unsafe fn new(
         found: Option<(&'static DescriptorImageBinding, &'static DescriptorSamplerBinding)>,
         img_sb: u32,
         samp_sb: u32,
@@ -556,7 +554,7 @@ impl Plan {
 
     /// `sample_quad` with this plan.
     #[inline]
-    pub(crate) unsafe fn sample(
+    pub unsafe fn sample(
         &self,
         u4: *const f32,
         v4: *const f32,
@@ -719,7 +717,7 @@ unsafe fn minified<F: Format>(s: &Setup, u: __m128, v: __m128, lambda: __m128) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::texture::{has_avx2_fma_f16c, sample_2d_quad_resolved};
+    use super::super::scalar_ops::{has_avx2_fma_f16c, sample_2d_quad_resolved};
 
     struct Rng(u32);
 

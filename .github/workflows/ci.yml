@@ -53,7 +53,7 @@ jobs:
               echo "Missing Apache 2.0 license header: $f" >&2
               missing=$((missing + 1))
             fi
-          done < <(git ls-files 'crates/*.rs' 'crates/*.c' 'crates/*.h' 'tests/*.c' 'scripts/*.sh' 'scripts/*.py' 'android/*.c')
+          done < <(git ls-files 'crates/*.rs' 'crates/*.c' 'crates/*.h' 'tests/*.c' 'tools/*.c' 'scripts/*.sh' 'scripts/*.py' 'android/*.c')
           if [[ "$missing" -ne 0 ]]; then
             echo "ERROR: $missing source file(s) missing Apache 2.0 license headers." >&2
             exit 1
@@ -110,8 +110,21 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo check --workspace --all-targets --all-features
 
-      - name: Run Rust workspace unit tests (release)
-        run: cargo test --release --workspace
+      - name: Run Rust debug unit tests (fast crates, checks alignment/overflow asserts)
+        run: cargo test -p vrooom-vk -p vrooom-spirv -p vrooom-sched -p vrooom-cmd -p vrooom-rast -p vrooom-rop -p vrooom-tex
+
+      - name: Compile compatibility layer with -Werror
+        run: |
+          cc -shared -fPIC -O2 -Wall -Wextra -Werror \
+            -Ithird_party/Vulkan-Headers/include \
+            tools/vrooom_compat_layer/vrooom_compat_layer.c \
+            -o /tmp/libVkLayer_vrooom_compat.so
+          rm -f /tmp/libVkLayer_vrooom_compat.so
+
+      - name: Run Rust workspace unit tests (release, default + all-features)
+        run: |
+          cargo test --release --workspace
+          cargo test --release --workspace --all-features
 
       - name: Build release ICD & generate manifest
         run: |
@@ -130,3 +143,16 @@ jobs:
 
       - name: Run headless C E2E Vulkan smoke suite (wave=16)
         run: ./scripts/run_vk_tests.sh --driver vrooom --suite local --wave-width 16
+
+      - name: Run headless C E2E Vulkan smoke suite (wave=4)
+        run: ./scripts/run_vk_tests.sh --driver vrooom --suite local --wave-width 4
+
+      - name: Run headless C E2E Vulkan smoke suite (super_tile=64)
+        env:
+          VROOOM_SUPER_TILE: "64"
+        run: ./scripts/run_vk_tests.sh --driver vrooom --suite local
+
+      - name: Build & smoke-test hardened + perfetto ICD
+        run: |
+          cargo build --release -p vrooom-icd --features hardened,perfetto
+          ./scripts/run_vk_tests.sh --driver vrooom --suite local

@@ -19,4 +19,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+fearless_simd = "1.4"
 vrooom-sched = { path = "../vrooom-sched" }

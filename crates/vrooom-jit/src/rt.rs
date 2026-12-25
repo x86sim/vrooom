@@ -205,7 +205,10 @@ const _: () = assert!(size_of::<VkAsInstanceRaw>() == 64);
 
 #[inline]
 pub const fn align_up_u64(v: u64, align: u64) -> u64 {
-    (v + align - 1) & !(align - 1)
+    if align <= 1 {
+        return v;
+    }
+    v.saturating_add(align - 1) & !(align - 1)
 }
 
 /// Compute exact conservative buffer & scratch sizes for `vkGetAccelerationStructureBuildSizesKHR`.
@@ -732,9 +735,25 @@ pub unsafe fn build_blas(
     build_flags: u32,
     geoms: &[BlasGeomInput],
 ) {
+    build_blas_ext(dst_ptr, dst_size, build_flags, geoms, true);
+}
+
+/// Build a BLAS from `geoms` and write its flat self-contained BVH directly into `dst_ptr[..dst_size]`.
+/// When `is_host == false` (device `vkCmdBuildAccelerationStructuresKHR`), all input buffer
+/// addresses are validated against registered device memory ranges under `--features hardened`.
+pub unsafe fn build_blas_ext(
+    dst_ptr: *mut u8,
+    dst_size: u64,
+    build_flags: u32,
+    geoms: &[BlasGeomInput],
+    is_host: bool,
+) {
     if dst_ptr.is_null() || (dst_size as usize) < size_of::<AsHeader>() {
         return;
     }
+    let check_addr = |addr: u64, sz: u64| -> bool {
+        is_host || crate::runtime::validate_device_addr_range(addr, sz)
+    };
 
     let mut raw_prims: Vec<BlasPrim> = Vec::new();
     let mut metas: Vec<BuildPrimMeta> = Vec::new();
@@ -747,7 +766,7 @@ pub unsafe fn build_blas(
                 vertex_format,
                 vertex_data,
                 vertex_stride,
-                max_vertex: _,
+                max_vertex,
                 index_type,
                 index_data,
                 transform_data,
@@ -759,11 +778,16 @@ pub unsafe fn build_blas(
                 if primitive_count == 0 || vertex_data == 0 {
                     continue;
                 }
-                let vbase = vertex_data as *const u8;
                 let stride = vertex_stride as usize;
+                let vert_elem_bytes: u64 = 16; // conservative upper bound for read_vertex_pos
                 let xform: Option<[[f32; 4]; 3]> = if transform_data != 0 {
-                    let tp = (transform_data as *const u8).add(transform_offset as usize)
-                        as *const [[f32; 4]; 3];
+                    let Some(t_addr) = transform_data.checked_add(transform_offset as u64) else {
+                        continue;
+                    };
+                    if !check_addr(t_addr, 48) {
+                        continue;
+                    }
+                    let tp = t_addr as *const [[f32; 4]; 3];
                     Some(core::ptr::read_unaligned(tp))
                 } else {
                     None
@@ -778,71 +802,140 @@ pub unsafe fn build_blas(
 
                 // VkIndexType: UINT16 = 0, UINT32 = 1, NONE_KHR = 1000165000, UINT8 = 1000265000
                 let has_indices = index_data != 0 && index_type != 1000165000;
+                let idx_elem_bytes: u64 = match index_type {
+                    0 => 2,
+                    1000265000 => 1,
+                    _ => 4,
+                };
+                if has_indices {
+                    let Some(idx_bytes) = (primitive_count as u64)
+                        .checked_mul(3)
+                        .and_then(|n| n.checked_mul(idx_elem_bytes))
+                    else {
+                        continue;
+                    };
+                    let Some(i_addr) = index_data.checked_add(primitive_offset as u64) else {
+                        continue;
+                    };
+                    if !check_addr(i_addr, idx_bytes) {
+                        continue;
+                    }
+                }
+                let vbase_addr = if !has_indices {
+                    let Some(va) = vertex_data.checked_add(primitive_offset as u64) else {
+                        continue;
+                    };
+                    va
+                } else {
+                    vertex_data
+                };
                 let ibase = if has_indices {
                     (index_data as *const u8).add(primitive_offset as usize)
                 } else {
                     core::ptr::null()
                 };
-                let vbase_unindexed = if !has_indices {
-                    vbase.add(primitive_offset as usize)
-                } else {
-                    vbase
-                };
+                let vbase_unindexed = vbase_addr as *const u8;
+                // Validate full declared vertex span `[0 ..= max_vertex]` when building on device.
+                let v_span_bytes = (max_vertex as u64)
+                    .saturating_mul(stride as u64)
+                    .saturating_add(vert_elem_bytes);
+                let bulk_verts_ok = !is_host && check_addr(vbase_addr, v_span_bytes);
 
-                raw_prims.reserve(primitive_count as usize);
-                metas.reserve(primitive_count as usize);
+                const MAX_AS_PRIMS: u32 = 1 << 24;
+                let prim_count = primitive_count.min(MAX_AS_PRIMS);
+                let cap_prims = prim_count as usize;
+                if raw_prims.try_reserve(cap_prims).is_err()
+                    || metas.try_reserve(cap_prims).is_err()
+                {
+                    continue;
+                }
 
-                for prim_idx in 0..primitive_count {
+                for prim_idx in 0..prim_count {
                     let (i0, i1, i2) = if has_indices {
                         let base_i = (prim_idx as usize) * 3;
-                        match index_type {
+                        let (r0, r1, r2) = match index_type {
                             0 => {
                                 // VK_INDEX_TYPE_UINT16
                                 let p = ibase.add(base_i * 2) as *const u16;
                                 (
-                                    core::ptr::read_unaligned(p) as u32 + first_vertex,
-                                    core::ptr::read_unaligned(p.add(1)) as u32 + first_vertex,
-                                    core::ptr::read_unaligned(p.add(2)) as u32 + first_vertex,
+                                    core::ptr::read_unaligned(p) as u32,
+                                    core::ptr::read_unaligned(p.add(1)) as u32,
+                                    core::ptr::read_unaligned(p.add(2)) as u32,
                                 )
                             }
                             1 => {
                                 // VK_INDEX_TYPE_UINT32
                                 let p = ibase.add(base_i * 4) as *const u32;
                                 (
-                                    core::ptr::read_unaligned(p) + first_vertex,
-                                    core::ptr::read_unaligned(p.add(1)) + first_vertex,
-                                    core::ptr::read_unaligned(p.add(2)) + first_vertex,
+                                    core::ptr::read_unaligned(p),
+                                    core::ptr::read_unaligned(p.add(1)),
+                                    core::ptr::read_unaligned(p.add(2)),
                                 )
                             }
                             1000265000 => {
                                 // VK_INDEX_TYPE_UINT8
                                 let p = ibase.add(base_i);
-                                (
-                                    (*p) as u32 + first_vertex,
-                                    (*p.add(1)) as u32 + first_vertex,
-                                    (*p.add(2)) as u32 + first_vertex,
-                                )
+                                ((*p) as u32, (*p.add(1)) as u32, (*p.add(2)) as u32)
                             }
                             _ => {
                                 let p = ibase.add(base_i * 4) as *const u32;
                                 (
-                                    core::ptr::read_unaligned(p) + first_vertex,
-                                    core::ptr::read_unaligned(p.add(1)) + first_vertex,
-                                    core::ptr::read_unaligned(p.add(2)) + first_vertex,
+                                    core::ptr::read_unaligned(p),
+                                    core::ptr::read_unaligned(p.add(1)),
+                                    core::ptr::read_unaligned(p.add(2)),
                                 )
                             }
-                        }
+                        };
+                        let (Some(a0), Some(a1), Some(a2)) = (
+                            r0.checked_add(first_vertex),
+                            r1.checked_add(first_vertex),
+                            r2.checked_add(first_vertex),
+                        ) else {
+                            continue;
+                        };
+                        (a0, a1, a2)
                     } else {
-                        let b = first_vertex + prim_idx * 3;
-                        (b, b + 1, b + 2)
+                        let Some(b) = prim_idx
+                            .checked_mul(3)
+                            .and_then(|v| v.checked_add(first_vertex))
+                        else {
+                            continue;
+                        };
+                        let (Some(b1), Some(b2)) = (b.checked_add(1), b.checked_add(2)) else {
+                            continue;
+                        };
+                        (b, b1, b2)
                     };
 
-                    let mut p0 =
-                        read_vertex_pos(vbase_unindexed.add((i0 as usize) * stride), vertex_format);
-                    let mut p1 =
-                        read_vertex_pos(vbase_unindexed.add((i1 as usize) * stride), vertex_format);
-                    let mut p2 =
-                        read_vertex_pos(vbase_unindexed.add((i2 as usize) * stride), vertex_format);
+                    if i0 > max_vertex || i1 > max_vertex || i2 > max_vertex {
+                        continue;
+                    }
+                    let (Some(o0), Some(o1), Some(o2)) = (
+                        (i0 as u64).checked_mul(stride as u64),
+                        (i1 as u64).checked_mul(stride as u64),
+                        (i2 as u64).checked_mul(stride as u64),
+                    ) else {
+                        continue;
+                    };
+                    if !is_host && !bulk_verts_ok {
+                        let (Some(a0), Some(a1), Some(a2)) = (
+                            vbase_addr.checked_add(o0),
+                            vbase_addr.checked_add(o1),
+                            vbase_addr.checked_add(o2),
+                        ) else {
+                            continue;
+                        };
+                        if !check_addr(a0, vert_elem_bytes)
+                            || !check_addr(a1, vert_elem_bytes)
+                            || !check_addr(a2, vert_elem_bytes)
+                        {
+                            continue;
+                        }
+                    }
+
+                    let mut p0 = read_vertex_pos(vbase_unindexed.add(o0 as usize), vertex_format);
+                    let mut p1 = read_vertex_pos(vbase_unindexed.add(o1 as usize), vertex_format);
+                    let mut p2 = read_vertex_pos(vbase_unindexed.add(o2 as usize), vertex_format);
 
                     // Vulkan spec §38.2.1: NaN in any vertex position marks the triangle inactive.
                     if p0[0].is_nan()
@@ -906,8 +999,21 @@ pub unsafe fn build_blas(
                 if primitive_count == 0 || data == 0 {
                     continue;
                 }
-                let base = (data as *const u8).add(primitive_offset as usize);
+                let Some(aabb_base_addr) = data.checked_add(primitive_offset as u64) else {
+                    continue;
+                };
                 let step = (stride as usize).max(24);
+                let Some(aabb_span) = (primitive_count as u64)
+                    .checked_sub(1)
+                    .and_then(|n| n.checked_mul(step as u64))
+                    .and_then(|b| b.checked_add(24))
+                else {
+                    continue;
+                };
+                if !check_addr(aabb_base_addr, aabb_span) {
+                    continue;
+                }
+                let base = aabb_base_addr as *const u8;
                 let mut pflags = PRIM_FLAG_AABB;
                 if (geometry_flags & GEOM_FLAG_OPAQUE) != 0 {
                     pflags |= PRIM_FLAG_OPAQUE;
@@ -916,10 +1022,16 @@ pub unsafe fn build_blas(
                     pflags |= PRIM_FLAG_NO_DUPLICATE_ANY_HIT;
                 }
 
-                raw_prims.reserve(primitive_count as usize);
-                metas.reserve(primitive_count as usize);
+                const MAX_AS_PRIMS: u32 = 1 << 24;
+                let prim_count = primitive_count.min(MAX_AS_PRIMS);
+                let cap_prims = prim_count as usize;
+                if raw_prims.try_reserve(cap_prims).is_err()
+                    || metas.try_reserve(cap_prims).is_err()
+                {
+                    continue;
+                }
 
-                for prim_idx in 0..primitive_count {
+                for prim_idx in 0..prim_count {
                     let p = base.add((prim_idx as usize) * step) as *const f32;
                     let bmin = [
                         core::ptr::read_unaligned(p),
@@ -1037,9 +1149,25 @@ pub unsafe fn build_tlas(
     build_flags: u32,
     inst_geoms: &[TlasGeomInput],
 ) {
+    build_tlas_ext(dst_ptr, dst_size, build_flags, inst_geoms, true);
+}
+
+/// Build a TLAS from `inst_geoms` and write its flat self-contained BVH directly into `dst_ptr[..dst_size]`.
+/// When `is_host == false` (device build), instance buffer addresses and referenced BLAS pointers
+/// are validated against registered ranges under `--features hardened`.
+pub unsafe fn build_tlas_ext(
+    dst_ptr: *mut u8,
+    dst_size: u64,
+    build_flags: u32,
+    inst_geoms: &[TlasGeomInput],
+    is_host: bool,
+) {
     if dst_ptr.is_null() || (dst_size as usize) < size_of::<AsHeader>() {
         return;
     }
+    let check_addr = |addr: u64, sz: u64| -> bool {
+        is_host || crate::runtime::validate_device_addr_range(addr, sz)
+    };
 
     let mut raw_insts: Vec<TlasInst> = Vec::new();
     let mut metas: Vec<BuildPrimMeta> = Vec::new();
@@ -1049,18 +1177,36 @@ pub unsafe fn build_tlas(
         if geom.primitive_count == 0 || geom.data == 0 {
             continue;
         }
-        let base = (geom.data as *const u8).add(geom.primitive_offset as usize);
-        raw_insts.reserve(geom.primitive_count as usize);
-        metas.reserve(geom.primitive_count as usize);
+        let Some(base_addr) = geom.data.checked_add(geom.primitive_offset as u64) else {
+            continue;
+        };
+        let entry_sz = if geom.array_of_pointers {
+            8u64
+        } else {
+            size_of::<VkAsInstanceRaw>() as u64
+        };
+        let Some(span) = (geom.primitive_count as u64).checked_mul(entry_sz) else {
+            continue;
+        };
+        if !check_addr(base_addr, span) {
+            continue;
+        }
+        let base = base_addr as *const u8;
+        const MAX_AS_PRIMS: u32 = 1 << 24;
+        let prim_count = geom.primitive_count.min(MAX_AS_PRIMS);
+        let cap = prim_count as usize;
+        if raw_insts.try_reserve(cap).is_err() || metas.try_reserve(cap).is_err() {
+            continue;
+        }
 
-        for idx in 0..geom.primitive_count {
+        for idx in 0..prim_count {
             let inst_id = global_inst_id;
             global_inst_id += 1;
 
             let raw = if geom.array_of_pointers {
                 let ptr_loc = base.add((idx as usize) * 8) as *const u64;
                 let inst_addr = core::ptr::read_unaligned(ptr_loc);
-                if inst_addr == 0 {
+                if inst_addr == 0 || !check_addr(inst_addr, size_of::<VkAsInstanceRaw>() as u64) {
                     continue;
                 }
                 core::ptr::read_unaligned(inst_addr as *const VkAsInstanceRaw)
@@ -1074,6 +1220,14 @@ pub unsafe fn build_tlas(
             let blas_ptr = raw.acceleration_structure_reference;
             if blas_ptr == 0 || (raw.custom_index_and_mask >> 24) == 0 {
                 continue;
+            }
+            if !is_host {
+                let Some(blas_sz) = crate::runtime::validate_as_ptr(blas_ptr) else {
+                    continue;
+                };
+                if (blas_sz as usize) < size_of::<AsHeader>() {
+                    continue;
+                }
             }
             let blas_hdr = core::ptr::read_unaligned(blas_ptr as *const AsHeader);
             if blas_hdr.magic != AS_MAGIC_BLAS || blas_hdr.prim_count == 0 || blas_hdr.node_count == 0
@@ -1202,63 +1356,113 @@ pub unsafe fn query_compacted_size(as_ptr: *const u8) -> u64 {
     }
 }
 
-/// Collect distinct non-zero BLAS pointers referenced by a TLAS in first-appearance order.
-unsafe fn collect_unique_tlas_blas_handles(as_ptr: *const u8, hdr: &AsHeader) -> Vec<u64> {
+/// Collect all active (non-zero) BLAS pointers referenced by a TLAS in instance order
+/// (preserving duplicates so serialized header handleCount matches per-instance BLAS addresses).
+unsafe fn collect_tlas_blas_handles(as_ptr: *const u8, max_bytes: u64, hdr: &AsHeader) -> Vec<u64> {
     let mut handles: Vec<u64> = Vec::new();
     if hdr.magic != AS_MAGIC_TLAS || hdr.prim_count == 0 {
+        return handles;
+    }
+    let inst_end = (hdr.prims_offset as u64)
+        .saturating_add((hdr.prim_count as u64).saturating_mul(size_of::<TlasInst>() as u64));
+    if inst_end > max_bytes {
         return handles;
     }
     let insts = as_ptr.add(hdr.prims_offset as usize) as *const TlasInst;
     for i in 0..hdr.prim_count as usize {
         let inst = core::ptr::read_unaligned(insts.add(i));
-        if inst.blas_ptr != 0 && !handles.contains(&inst.blas_ptr) {
+        if inst.blas_ptr != 0 {
             handles.push(inst.blas_ptr);
         }
     }
     handles
 }
 
-/// Read serialized byte size of a built AS (including 56-byte Vulkan header + unique TLAS handle list).
-pub unsafe fn query_serialization_size(as_ptr: *const u8) -> u64 {
-    if as_ptr.is_null() {
+/// Read serialized byte size of a built AS (including 56-byte Vulkan header + TLAS handle list),
+/// bounded to `src_size` bytes of valid AS storage.
+pub unsafe fn query_serialization_size_bounded(as_ptr: *const u8, src_size: u64) -> u64 {
+    if as_ptr.is_null() || (src_size as usize) < size_of::<AsHeader>() {
         return AS_SERIALIZED_HEADER_BYTES as u64;
     }
     let hdr = core::ptr::read_unaligned(as_ptr as *const AsHeader);
-    let body = hdr.used_bytes.max(size_of::<AsHeader>() as u64);
-    let blas_handles = collect_unique_tlas_blas_handles(as_ptr, &hdr).len() as u64;
-    (AS_SERIALIZED_HEADER_BYTES as u64) + blas_handles * 8 + body
+    let body = hdr
+        .used_bytes
+        .max(size_of::<AsHeader>() as u64)
+        .min(src_size);
+    let blas_handles = collect_tlas_blas_handles(as_ptr, src_size, &hdr).len() as u64;
+    (AS_SERIALIZED_HEADER_BYTES as u64)
+        .saturating_add(blas_handles.saturating_mul(8))
+        .saturating_add(body)
 }
 
-/// Number of unique bottom-level AS pointers referenced by a TLAS (`0` for a BLAS).
-pub unsafe fn query_serialization_blas_pointers(as_ptr: *const u8) -> u64 {
-    if as_ptr.is_null() {
+pub unsafe fn query_serialization_size(as_ptr: *const u8) -> u64 {
+    query_serialization_size_bounded(as_ptr, u64::MAX)
+}
+
+/// Number of bottom-level AS pointers referenced by a TLAS (`0` for a BLAS).
+pub unsafe fn query_serialization_blas_pointers_bounded(as_ptr: *const u8, src_size: u64) -> u64 {
+    if as_ptr.is_null() || (src_size as usize) < size_of::<AsHeader>() {
         return 0;
     }
     let hdr = core::ptr::read_unaligned(as_ptr as *const AsHeader);
-    collect_unique_tlas_blas_handles(as_ptr, &hdr).len() as u64
+    collect_tlas_blas_handles(as_ptr, src_size, &hdr).len() as u64
 }
 
-/// Copy (`CLONE` or `COMPACT`) an acceleration structure.
-pub unsafe fn copy_as(src_ptr: *const u8, dst_ptr: *mut u8, dst_size: u64) {
-    if src_ptr.is_null() || dst_ptr.is_null() || src_ptr == dst_ptr {
+pub unsafe fn query_serialization_blas_pointers(as_ptr: *const u8) -> u64 {
+    query_serialization_blas_pointers_bounded(as_ptr, u64::MAX)
+}
+
+/// Copy (`CLONE` or `COMPACT`) an acceleration structure with explicit source & dest bounds.
+pub unsafe fn copy_as_bounded(src_ptr: *const u8, src_size: u64, dst_ptr: *mut u8, dst_size: u64) {
+    if src_ptr.is_null()
+        || dst_ptr.is_null()
+        || src_ptr == dst_ptr
+        || (src_size as usize) < size_of::<AsHeader>()
+        || (dst_size as usize) < size_of::<AsHeader>()
+    {
         return;
     }
-    let bytes = query_compacted_size(src_ptr).min(dst_size) as usize;
+    let bytes = query_compacted_size(src_ptr).min(src_size).min(dst_size) as usize;
     if bytes > 0 {
         core::ptr::copy(src_ptr, dst_ptr, bytes);
     }
 }
 
-/// Serialize an acceleration structure to raw memory (per Vulkan `VK_KHR_acceleration_structure` §38.7.2).
-pub unsafe fn serialize_as(src_ptr: *const u8, dst_ptr: *mut u8) {
-    if src_ptr.is_null() || dst_ptr.is_null() {
+pub unsafe fn copy_as(src_ptr: *const u8, dst_ptr: *mut u8, dst_size: u64) {
+    copy_as_bounded(src_ptr, dst_size, dst_ptr, dst_size);
+}
+
+/// Serialize an acceleration structure to raw memory (per Vulkan `VK_KHR_acceleration_structure` §38.7.2),
+/// clamping reads to `src_size` and writes to `dst_max_bytes`.
+pub unsafe fn serialize_as_bounded(
+    src_ptr: *const u8,
+    src_size: u64,
+    dst_ptr: *mut u8,
+    dst_max_bytes: u64,
+) {
+    if src_ptr.is_null()
+        || dst_ptr.is_null()
+        || (src_size as usize) < size_of::<AsHeader>()
+        || (dst_max_bytes as usize) < AS_SERIALIZED_HEADER_BYTES
+    {
         return;
     }
     let hdr = core::ptr::read_unaligned(src_ptr as *const AsHeader);
-    let body_size = hdr.used_bytes.max(size_of::<AsHeader>() as u64);
-    let unique_handles = collect_unique_tlas_blas_handles(src_ptr, &hdr);
-    let blas_count = unique_handles.len() as u64;
-    let total_size = (AS_SERIALIZED_HEADER_BYTES as u64) + blas_count * 8 + body_size;
+    let body_size = hdr
+        .used_bytes
+        .max(size_of::<AsHeader>() as u64)
+        .min(src_size);
+    let blas_handles = collect_tlas_blas_handles(src_ptr, src_size, &hdr);
+    let blas_count = blas_handles.len() as u64;
+    let Some(total_size) = (AS_SERIALIZED_HEADER_BYTES as u64)
+        .checked_add(blas_count.saturating_mul(8))
+        .and_then(|v| v.checked_add(body_size))
+    else {
+        return;
+    };
+    if total_size > dst_max_bytes {
+        return;
+    }
 
     core::ptr::copy_nonoverlapping(VROOOM_AS_DRIVER_UUID.as_ptr(), dst_ptr, 16);
     core::ptr::copy_nonoverlapping(VROOOM_AS_COMPAT_UUID.as_ptr(), dst_ptr.add(16), 16);
@@ -1267,55 +1471,91 @@ pub unsafe fn serialize_as(src_ptr: *const u8, dst_ptr: *mut u8) {
     core::ptr::write_unaligned(dst_ptr.add(48) as *mut u64, blas_count);
 
     let mut cur = dst_ptr.add(AS_SERIALIZED_HEADER_BYTES);
-    for &h in &unique_handles {
+    for &h in &blas_handles {
         core::ptr::write_unaligned(cur as *mut u64, h);
         cur = cur.add(8);
     }
     core::ptr::copy_nonoverlapping(src_ptr, cur, body_size as usize);
     if hdr.magic == AS_MAGIC_TLAS && hdr.prim_count > 0 {
-        let dst_insts = cur.add(hdr.prims_offset as usize) as *mut TlasInst;
-        for i in 0..hdr.prim_count as usize {
-            let mut inst = core::ptr::read_unaligned(dst_insts.add(i));
-            inst.blas_ptr = if inst.blas_ptr == 0 {
-                u64::MAX
-            } else {
-                unique_handles
-                    .iter()
-                    .position(|&h| h == inst.blas_ptr)
-                    .map(|idx| idx as u64)
-                    .unwrap_or(u64::MAX)
-            };
-            core::ptr::write_unaligned(dst_insts.add(i), inst);
+        let inst_end = (hdr.prims_offset as u64)
+            .saturating_add((hdr.prim_count as u64).saturating_mul(size_of::<TlasInst>() as u64));
+        if inst_end <= body_size {
+            let dst_insts = cur.add(hdr.prims_offset as usize) as *mut TlasInst;
+            let mut slot = 0u64;
+            for i in 0..hdr.prim_count as usize {
+                let mut inst = core::ptr::read_unaligned(dst_insts.add(i));
+                inst.blas_ptr = if inst.blas_ptr == 0 {
+                    u64::MAX
+                } else {
+                    let idx = slot;
+                    slot += 1;
+                    idx
+                };
+                core::ptr::write_unaligned(dst_insts.add(i), inst);
+            }
         }
     }
 }
 
+pub unsafe fn serialize_as(src_ptr: *const u8, dst_ptr: *mut u8) {
+    serialize_as_bounded(src_ptr, u64::MAX, dst_ptr, u64::MAX);
+}
+
 /// Deserialize an acceleration structure from raw memory back into `dst_ptr[..dst_size]`,
 /// remapping TLAS instance BLAS pointers from the (possibly updated) header handle table.
-pub unsafe fn deserialize_as(src_ptr: *const u8, dst_ptr: *mut u8, dst_size: u64) {
+/// When `is_host == false` (device copy), validates the full serialized span `[src_ptr .. +total]`
+/// against registered device memory before dereferencing the handle table or AS body.
+pub unsafe fn deserialize_as_ext(
+    src_ptr: *const u8,
+    dst_ptr: *mut u8,
+    dst_size: u64,
+    is_host: bool,
+) {
     if src_ptr.is_null() || dst_ptr.is_null() || (dst_size as usize) < size_of::<AsHeader>() {
+        return;
+    }
+    if !is_host
+        && !crate::runtime::validate_device_addr_range(
+            src_ptr as u64,
+            AS_SERIALIZED_HEADER_BYTES as u64,
+        )
+    {
         return;
     }
     if !is_version_compatible(src_ptr) {
         return;
     }
+    let total_size = core::ptr::read_unaligned(src_ptr.add(32) as *const u64);
     let body_size = core::ptr::read_unaligned(src_ptr.add(40) as *const u64);
     let blas_count = core::ptr::read_unaligned(src_ptr.add(48) as *const u64);
     if body_size < size_of::<AsHeader>() as u64 || blas_count > (1u64 << 24) {
         return;
     }
-    let Some(table_bytes) = (blas_count as usize).checked_mul(8) else {
+    let Some(table_bytes) = blas_count.checked_mul(8) else {
         return;
     };
-    let Some(body_off) = AS_SERIALIZED_HEADER_BYTES.checked_add(table_bytes) else {
+    let Some(body_off_u64) = (AS_SERIALIZED_HEADER_BYTES as u64).checked_add(table_bytes) else {
         return;
     };
-    let body_src = src_ptr.add(body_off);
+    let Some(req_total) = body_off_u64.checked_add(body_size) else {
+        return;
+    };
+    if req_total > total_size {
+        return;
+    }
+    let copy_len = body_size.min(dst_size);
+    let Some(read_end) = body_off_u64.checked_add(copy_len) else {
+        return;
+    };
+    if !is_host && !crate::runtime::validate_device_addr_range(src_ptr as u64, read_end) {
+        return;
+    }
+    let body_src = src_ptr.add(body_off_u64 as usize);
     let hdr = core::ptr::read_unaligned(body_src as *const AsHeader);
     if hdr.magic != AS_MAGIC_BLAS && hdr.magic != AS_MAGIC_TLAS {
         return;
     }
-    let copy_len = body_size.min(dst_size) as usize;
+    let copy_len = copy_len as usize;
     core::ptr::copy(body_src, dst_ptr, copy_len);
     if hdr.magic == AS_MAGIC_TLAS && hdr.prim_count > 0 {
         let handles_ptr = src_ptr.add(AS_SERIALIZED_HEADER_BYTES) as *const u64;
@@ -1328,13 +1568,19 @@ pub unsafe fn deserialize_as(src_ptr: *const u8, dst_ptr: *mut u8, dst_size: u64
                 if inst.blas_ptr < blas_count {
                     inst.blas_ptr =
                         core::ptr::read_unaligned(handles_ptr.add(inst.blas_ptr as usize));
-                } else if inst.blas_ptr == u64::MAX {
+                } else {
+                    // Always clear out-of-range/sentinel handle indices so crafted serialized
+                    // blobs can never smuggle raw host addresses into `blas_ptr`.
                     inst.blas_ptr = 0;
                 }
                 core::ptr::write_unaligned(dst_insts.add(i), inst);
             }
         }
     }
+}
+
+pub unsafe fn deserialize_as(src_ptr: *const u8, dst_ptr: *mut u8, dst_size: u64) {
+    deserialize_as_ext(src_ptr, dst_ptr, dst_size, true);
 }
 
 /// Check compatibility of a serialized 32-byte UUID header (`driverUUID[16] || compatUUID[16]`).
@@ -1666,6 +1912,9 @@ fn resolve_opaque(prim_flags: u32, inst_flags: u32, ray_flags: u32) -> bool {
 /// Actually: even simpler — runs whenever `(ray_flags & (RAY_FLAG_OPAQUE | RAY_FLAG_CULL_NON_OPAQUE)) != 0`
 /// and no AABB primitive is encountered; if an AABB is encountered on a non-SkipAABBs ray,
 /// caller uses the general resumable path!
+#[cfg(feature = "hardened")]
+const MAX_BVH_STEPS: u32 = 65536;
+
 #[inline]
 unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
     let tlas_ptr = lane.tlas_ptr as *const u8;
@@ -1673,10 +1922,31 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
         lane.state_flags |= RQ_STATE_DONE;
         return false;
     }
-    let tlas_hdr = &*(tlas_ptr as *const AsHeader);
+    #[cfg(feature = "hardened")]
+    let Some(tlas_reg_size) = crate::runtime::validate_as_ptr(tlas_ptr as u64) else {
+        lane.state_flags |= RQ_STATE_DONE;
+        return false;
+    };
+    #[cfg(feature = "hardened")]
+    if (tlas_reg_size as usize) < size_of::<AsHeader>() {
+        lane.state_flags |= RQ_STATE_DONE;
+        return false;
+    }
+    let tlas_hdr = core::ptr::read_unaligned(tlas_ptr as *const AsHeader);
     if tlas_hdr.magic != AS_MAGIC_TLAS || tlas_hdr.node_count == 0 || tlas_hdr.prim_count == 0 {
         lane.state_flags |= RQ_STATE_DONE;
         return false;
+    }
+    #[cfg(feature = "hardened")]
+    {
+        let nodes_end = (tlas_hdr.nodes_offset as u64)
+            .saturating_add((tlas_hdr.node_count as u64).saturating_mul(size_of::<BvhNode>() as u64));
+        let prims_end = (tlas_hdr.prims_offset as u64)
+            .saturating_add((tlas_hdr.prim_count as u64).saturating_mul(size_of::<TlasInst>() as u64));
+        if nodes_end > tlas_reg_size || prims_end > tlas_reg_size {
+            lane.state_flags |= RQ_STATE_DONE;
+            return false;
+        }
     }
     let tlas_nodes = tlas_ptr.add(tlas_hdr.nodes_offset as usize) as *const BvhNode;
     let tlas_insts = tlas_ptr.add(tlas_hdr.prims_offset as usize) as *const TlasInst;
@@ -1696,7 +1966,7 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
         return false;
     }
 
-    let root = &*tlas_nodes;
+    let root = core::ptr::read_unaligned(tlas_nodes);
     if intersect_aabb(
         [root.min_x, root.min_y, root.min_z],
         [root.max_x, root.max_y, root.max_z],
@@ -1716,13 +1986,32 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
 
     let mut b_stack = [0u32; BVH_STACK_CAP];
 
+    #[cfg(feature = "hardened")]
+    let mut bvh_steps = 0u32;
+
     'tlas_loop: loop {
-        let tn = &*tlas_nodes.add(cur_t as usize);
+        #[cfg(feature = "hardened")]
+        {
+            bvh_steps += 1;
+            if bvh_steps > MAX_BVH_STEPS || cur_t >= tlas_hdr.node_count {
+                break 'tlas_loop;
+            }
+        }
+        let tn = core::ptr::read_unaligned(tlas_nodes.add(cur_t as usize));
         if tn.count == 0 {
             let l_idx = tn.left_or_first;
-            let r_idx = l_idx + 1;
-            let ln = &*tlas_nodes.add(l_idx as usize);
-            let rn = &*tlas_nodes.add(r_idx as usize);
+            let r_idx = l_idx.wrapping_add(1);
+            #[cfg(feature = "hardened")]
+            if l_idx >= tlas_hdr.node_count || r_idx >= tlas_hdr.node_count {
+                if t_sp == 0 {
+                    break 'tlas_loop;
+                }
+                t_sp -= 1;
+                cur_t = t_stack[t_sp];
+                continue;
+            }
+            let ln = core::ptr::read_unaligned(tlas_nodes.add(l_idx as usize));
+            let rn = core::ptr::read_unaligned(tlas_nodes.add(r_idx as usize));
             let dl = intersect_aabb(
                 [ln.min_x, ln.min_y, ln.min_z],
                 [ln.max_x, ln.max_y, ln.max_z],
@@ -1762,9 +2051,9 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
 
         // TLAS leaf: iterate instances.
         let first_i = tn.left_or_first as usize;
-        let end_i = first_i + (tn.count as usize);
+        let end_i = first_i.saturating_add(tn.count as usize).min(tlas_hdr.prim_count as usize);
         for ii in first_i..end_i {
-            let inst = &*tlas_insts.add(ii);
+            let inst = core::ptr::read_unaligned(tlas_insts.add(ii));
             let inst_mask = inst.custom_index_and_mask >> 24;
             if (inst_mask & cull_mask) == 0 {
                 continue;
@@ -1775,9 +2064,29 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
             if blas_ptr.is_null() {
                 continue;
             }
-            let blas_hdr = &*(blas_ptr as *const AsHeader);
+            #[cfg(feature = "hardened")]
+            let Some(blas_reg_size) = crate::runtime::validate_as_ptr(blas_ptr as u64) else {
+                continue;
+            };
+            #[cfg(feature = "hardened")]
+            if (blas_reg_size as usize) < size_of::<AsHeader>() {
+                continue;
+            }
+            let blas_hdr = core::ptr::read_unaligned(blas_ptr as *const AsHeader);
             if blas_hdr.magic != AS_MAGIC_BLAS || blas_hdr.node_count == 0 {
                 continue;
+            }
+            #[cfg(feature = "hardened")]
+            {
+                let b_nodes_end = (blas_hdr.nodes_offset as u64).saturating_add(
+                    (blas_hdr.node_count as u64).saturating_mul(size_of::<BvhNode>() as u64),
+                );
+                let b_prims_end = (blas_hdr.prims_offset as u64).saturating_add(
+                    (blas_hdr.prim_count as u64).saturating_mul(size_of::<BlasPrim>() as u64),
+                );
+                if b_nodes_end > blas_reg_size || b_prims_end > blas_reg_size {
+                    continue;
+                }
             }
 
             let obj_orig = xform_point(&inst.world_to_obj, orig);
@@ -1788,7 +2097,7 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
             let b_nodes = blas_ptr.add(blas_hdr.nodes_offset as usize) as *const BvhNode;
             let b_prims = blas_ptr.add(blas_hdr.prims_offset as usize) as *const BlasPrim;
 
-            let broot = &*b_nodes;
+            let broot = core::ptr::read_unaligned(b_nodes);
             if intersect_aabb(
                 [broot.min_x, broot.min_y, broot.min_z],
                 [broot.max_x, broot.max_y, broot.max_z],
@@ -1804,12 +2113,28 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
             let mut b_sp = 0usize;
             let mut cur_b = 0u32;
             loop {
-                let bn = &*b_nodes.add(cur_b as usize);
+                #[cfg(feature = "hardened")]
+                {
+                    bvh_steps += 1;
+                    if bvh_steps > MAX_BVH_STEPS || cur_b >= blas_hdr.node_count {
+                        break;
+                    }
+                }
+                let bn = core::ptr::read_unaligned(b_nodes.add(cur_b as usize));
                 if bn.count == 0 {
                     let l_idx = bn.left_or_first;
-                    let r_idx = l_idx + 1;
-                    let ln = &*b_nodes.add(l_idx as usize);
-                    let rn = &*b_nodes.add(r_idx as usize);
+                    let r_idx = l_idx.wrapping_add(1);
+                    #[cfg(feature = "hardened")]
+                    if l_idx >= blas_hdr.node_count || r_idx >= blas_hdr.node_count {
+                        if b_sp == 0 {
+                            break;
+                        }
+                        b_sp -= 1;
+                        cur_b = b_stack[b_sp];
+                        continue;
+                    }
+                    let ln = core::ptr::read_unaligned(b_nodes.add(l_idx as usize));
+                    let rn = core::ptr::read_unaligned(b_nodes.add(r_idx as usize));
                     let dl = intersect_aabb(
                         [ln.min_x, ln.min_y, ln.min_z],
                         [ln.max_x, ln.max_y, ln.max_z],
@@ -1848,9 +2173,9 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
                 }
 
                 let p0 = bn.left_or_first as usize;
-                let p1 = p0 + (bn.count as usize);
+                let p1 = p0.saturating_add(bn.count as usize).min(blas_hdr.prim_count as usize);
                 for pi in p0..p1 {
-                    let prim = &*b_prims.add(pi);
+                    let prim = core::ptr::read_unaligned(b_prims.add(pi));
                     if (prim.flags & PRIM_FLAG_AABB) != 0 {
                         continue;
                     }
@@ -1862,7 +2187,7 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
                         continue;
                     }
                     if let Some((t, u, v, front_face)) = intersect_triangle(
-                        prim,
+                        &prim,
                         obj_orig,
                         obj_wbw,
                         t_min,
@@ -1876,7 +2201,7 @@ unsafe fn traverse_opaque_only(lane: &mut RayQueryLane) -> bool {
                         lane.comm_type = COMMITTED_TRIANGLE;
                         lane.comm_t = t;
                         lane.comm_bary = [u, v];
-                        lane.comm_inst_ptr = inst as *const TlasInst as u64;
+                        lane.comm_inst_ptr = tlas_insts.add(ii) as u64;
                         lane.comm_geom_idx = prim.geometry_index;
                         lane.comm_prim_idx = prim.primitive_index;
                         lane.comm_front_face = u32::from(front_face);
@@ -1939,10 +2264,31 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
         lane.state_flags |= RQ_STATE_DONE;
         return false;
     }
-    let tlas_hdr = &*(tlas_ptr as *const AsHeader);
+    #[cfg(feature = "hardened")]
+    let Some(tlas_reg_size) = crate::runtime::validate_as_ptr(tlas_ptr as u64) else {
+        lane.state_flags |= RQ_STATE_DONE;
+        return false;
+    };
+    #[cfg(feature = "hardened")]
+    if (tlas_reg_size as usize) < size_of::<AsHeader>() {
+        lane.state_flags |= RQ_STATE_DONE;
+        return false;
+    }
+    let tlas_hdr = core::ptr::read_unaligned(tlas_ptr as *const AsHeader);
     if tlas_hdr.magic != AS_MAGIC_TLAS || tlas_hdr.node_count == 0 || tlas_hdr.prim_count == 0 {
         lane.state_flags |= RQ_STATE_DONE;
         return false;
+    }
+    #[cfg(feature = "hardened")]
+    {
+        let nodes_end = (tlas_hdr.nodes_offset as u64)
+            .saturating_add((tlas_hdr.node_count as u64).saturating_mul(size_of::<BvhNode>() as u64));
+        let prims_end = (tlas_hdr.prims_offset as u64)
+            .saturating_add((tlas_hdr.prim_count as u64).saturating_mul(size_of::<TlasInst>() as u64));
+        if nodes_end > tlas_reg_size || prims_end > tlas_reg_size {
+            lane.state_flags |= RQ_STATE_DONE;
+            return false;
+        }
     }
 
     if (lane.state_flags & RQ_STATE_IN_BLAS) == 0
@@ -1967,27 +2313,85 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
     let skip_tris = (ray_flags & RAY_FLAG_SKIP_TRIANGLES) != 0;
     let skip_aabbs = (ray_flags & RAY_FLAG_SKIP_AABBS) != 0;
 
+    #[cfg(feature = "hardened")]
+    let mut bvh_steps = 0u32;
+
     loop {
+        #[cfg(feature = "hardened")]
+        {
+            bvh_steps += 1;
+            if bvh_steps > MAX_BVH_STEPS {
+                lane.state_flags |= RQ_STATE_DONE;
+                return false;
+            }
+        }
         // 1. If currently inside a BLAS, finish remaining primitives in current leaf & BLAS stack.
         if (lane.state_flags & RQ_STATE_IN_BLAS) != 0 {
-            let inst = &*(lane.cur_inst_ptr as *const TlasInst);
+            let inst_lo = tlas_insts as u64;
+            let inst_hi = inst_lo
+                .saturating_add((tlas_hdr.prim_count as u64).saturating_mul(size_of::<TlasInst>() as u64));
+            if lane.cur_inst_ptr < inst_lo
+                || lane.cur_inst_ptr.saturating_add(size_of::<TlasInst>() as u64) > inst_hi
+            {
+                lane.state_flags &= !RQ_STATE_IN_BLAS;
+                continue;
+            }
+            let inst = core::ptr::read_unaligned(lane.cur_inst_ptr as *const TlasInst);
             let inst_flags = inst.sbt_offset_and_flags >> 24;
             let inst_neg_det = (inst.extra_flags & 1) != 0;
             let blas_ptr = lane.cur_blas_ptr as *const u8;
-            let blas_hdr = &*(blas_ptr as *const AsHeader);
+            #[cfg(feature = "hardened")]
+            let Some(blas_reg_size) = crate::runtime::validate_as_ptr(blas_ptr as u64) else {
+                lane.state_flags &= !RQ_STATE_IN_BLAS;
+                continue;
+            };
+            #[cfg(feature = "hardened")]
+            if (blas_reg_size as usize) < size_of::<AsHeader>() {
+                lane.state_flags &= !RQ_STATE_IN_BLAS;
+                continue;
+            }
+            let blas_hdr = core::ptr::read_unaligned(blas_ptr as *const AsHeader);
+            #[cfg(feature = "hardened")]
+            {
+                let b_nodes_end = (blas_hdr.nodes_offset as u64).saturating_add(
+                    (blas_hdr.node_count as u64).saturating_mul(size_of::<BvhNode>() as u64),
+                );
+                let b_prims_end = (blas_hdr.prims_offset as u64).saturating_add(
+                    (blas_hdr.prim_count as u64).saturating_mul(size_of::<BlasPrim>() as u64),
+                );
+                if blas_hdr.magic != AS_MAGIC_BLAS
+                    || b_nodes_end > blas_reg_size
+                    || b_prims_end > blas_reg_size
+                {
+                    lane.state_flags &= !RQ_STATE_IN_BLAS;
+                    continue;
+                }
+            }
             let b_nodes = blas_ptr.add(blas_hdr.nodes_offset as usize) as *const BvhNode;
             let b_prims = blas_ptr.add(blas_hdr.prims_offset as usize) as *const BlasPrim;
+            // Re-clamp resumed leaf cursors against the freshly read `blas_hdr.prim_count`
+            // so a concurrent mutation to the BLAS header cannot cause OOB primitive reads.
+            lane.cur_blas_prim_end = lane.cur_blas_prim_end.min(blas_hdr.prim_count);
+            lane.cur_blas_prim_cursor = lane.cur_blas_prim_cursor.min(lane.cur_blas_prim_end);
             let obj_orig = lane.cur_obj_origin;
             let obj_dir = lane.cur_obj_dir;
             let obj_inv_dir = safe_inv_dir(obj_dir);
             let obj_wbw = prepare_wbw_ray(obj_dir);
 
             loop {
+                #[cfg(feature = "hardened")]
+                {
+                    bvh_steps += 1;
+                    if bvh_steps > MAX_BVH_STEPS {
+                        lane.state_flags |= RQ_STATE_DONE;
+                        return false;
+                    }
+                }
                 // Drain current BLAS leaf primitives first.
                 while lane.cur_blas_prim_cursor < lane.cur_blas_prim_end {
                     let pi = lane.cur_blas_prim_cursor as usize;
                     lane.cur_blas_prim_cursor += 1;
-                    let prim = &*b_prims.add(pi);
+                    let prim = core::ptr::read_unaligned(b_prims.add(pi));
                     let is_aabb = (prim.flags & PRIM_FLAG_AABB) != 0;
 
                     if is_aabb {
@@ -2034,7 +2438,7 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                             continue;
                         }
                         if let Some((t, u, v, front_face)) = intersect_triangle(
-                            prim,
+                            &prim,
                             obj_orig,
                             obj_wbw,
                             t_min,
@@ -2088,7 +2492,11 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                 }
                 lane.blas_sp -= 1;
                 let cur_b = lane.blas_stack[lane.blas_sp as usize];
-                let bn = &*b_nodes.add(cur_b as usize);
+                #[cfg(feature = "hardened")]
+                if cur_b >= blas_hdr.node_count {
+                    continue;
+                }
+                let bn = core::ptr::read_unaligned(b_nodes.add(cur_b as usize));
                 if intersect_aabb(
                     [bn.min_x, bn.min_y, bn.min_z],
                     [bn.max_x, bn.max_y, bn.max_z],
@@ -2102,9 +2510,13 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                 }
                 if bn.count == 0 {
                     let l_idx = bn.left_or_first;
-                    let r_idx = l_idx + 1;
-                    let ln = &*b_nodes.add(l_idx as usize);
-                    let rn = &*b_nodes.add(r_idx as usize);
+                    let r_idx = l_idx.wrapping_add(1);
+                    #[cfg(feature = "hardened")]
+                    if l_idx >= blas_hdr.node_count || r_idx >= blas_hdr.node_count {
+                        continue;
+                    }
+                    let ln = core::ptr::read_unaligned(b_nodes.add(l_idx as usize));
+                    let rn = core::ptr::read_unaligned(b_nodes.add(r_idx as usize));
                     let dl = intersect_aabb(
                         [ln.min_x, ln.min_y, ln.min_z],
                         [ln.max_x, ln.max_y, ln.max_z],
@@ -2135,17 +2547,24 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                         lane.blas_sp += 1;
                     }
                 } else {
-                    lane.cur_blas_prim_cursor = bn.left_or_first;
-                    lane.cur_blas_prim_end = bn.left_or_first + bn.count;
+                    lane.cur_blas_prim_cursor = bn.left_or_first.min(blas_hdr.prim_count);
+                    lane.cur_blas_prim_end = bn
+                        .left_or_first
+                        .saturating_add(bn.count)
+                        .min(blas_hdr.prim_count);
                 }
             }
         }
 
-        // 2. Advance through current TLAS leaf instances.
+        // 2. Advance through current TLAS leaf instances (re-clamping resumed cursors against
+        //    the freshly read `tlas_hdr.prim_count` to prevent TOCTOU OOB reads).
+        lane.cur_tlas_inst_end = lane.cur_tlas_inst_end.min(tlas_hdr.prim_count);
+        lane.cur_tlas_inst_cursor = lane.cur_tlas_inst_cursor.min(lane.cur_tlas_inst_end);
         while lane.cur_tlas_inst_cursor < lane.cur_tlas_inst_end {
             let ii = lane.cur_tlas_inst_cursor as usize;
             lane.cur_tlas_inst_cursor += 1;
-            let inst = &*tlas_insts.add(ii);
+            let inst_raw_ptr = tlas_insts.add(ii);
+            let inst = core::ptr::read_unaligned(inst_raw_ptr);
             let inst_mask = inst.custom_index_and_mask >> 24;
             if (inst_mask & cull_mask) == 0 {
                 continue;
@@ -2154,14 +2573,36 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
             if blas_ptr.is_null() {
                 continue;
             }
-            let blas_hdr = &*(blas_ptr as *const AsHeader);
+            #[cfg(feature = "hardened")]
+            let Some(blas_reg_size) = crate::runtime::validate_as_ptr(blas_ptr as u64) else {
+                continue;
+            };
+            #[cfg(feature = "hardened")]
+            if (blas_reg_size as usize) < size_of::<AsHeader>() {
+                continue;
+            }
+            let blas_hdr = core::ptr::read_unaligned(blas_ptr as *const AsHeader);
             if blas_hdr.magic != AS_MAGIC_BLAS || blas_hdr.node_count == 0 {
                 continue;
+            }
+            #[cfg(feature = "hardened")]
+            {
+                let b_nodes_end = (blas_hdr.nodes_offset as u64).saturating_add(
+                    (blas_hdr.node_count as u64).saturating_mul(size_of::<BvhNode>() as u64),
+                );
+                let b_prims_end = (blas_hdr.prims_offset as u64).saturating_add(
+                    (blas_hdr.prim_count as u64).saturating_mul(size_of::<BlasPrim>() as u64),
+                );
+                if b_nodes_end > blas_reg_size || b_prims_end > blas_reg_size {
+                    continue;
+                }
             }
             let obj_orig = xform_point(&inst.world_to_obj, orig);
             let obj_dir = xform_dir(&inst.world_to_obj, dir);
             let obj_inv_dir = safe_inv_dir(obj_dir);
-            let broot = &*(blas_ptr.add(blas_hdr.nodes_offset as usize) as *const BvhNode);
+            let broot = core::ptr::read_unaligned(
+                blas_ptr.add(blas_hdr.nodes_offset as usize) as *const BvhNode,
+            );
             if intersect_aabb(
                 [broot.min_x, broot.min_y, broot.min_z],
                 [broot.max_x, broot.max_y, broot.max_z],
@@ -2173,7 +2614,7 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
             {
                 continue;
             }
-            lane.cur_inst_ptr = inst as *const TlasInst as u64;
+            lane.cur_inst_ptr = inst_raw_ptr as u64;
             lane.cur_blas_ptr = inst.blas_ptr;
             lane.cur_obj_origin = obj_orig;
             lane.cur_obj_dir = obj_dir;
@@ -2195,7 +2636,11 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
         }
         lane.tlas_sp -= 1;
         let cur_t = lane.tlas_stack[lane.tlas_sp as usize];
-        let tn = &*tlas_nodes.add(cur_t as usize);
+        #[cfg(feature = "hardened")]
+        if cur_t >= tlas_hdr.node_count {
+            continue;
+        }
+        let tn = core::ptr::read_unaligned(tlas_nodes.add(cur_t as usize));
         if intersect_aabb(
             [tn.min_x, tn.min_y, tn.min_z],
             [tn.max_x, tn.max_y, tn.max_z],
@@ -2209,9 +2654,13 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
         }
         if tn.count == 0 {
             let l_idx = tn.left_or_first;
-            let r_idx = l_idx + 1;
-            let ln = &*tlas_nodes.add(l_idx as usize);
-            let rn = &*tlas_nodes.add(r_idx as usize);
+            let r_idx = l_idx.wrapping_add(1);
+            #[cfg(feature = "hardened")]
+            if l_idx >= tlas_hdr.node_count || r_idx >= tlas_hdr.node_count {
+                continue;
+            }
+            let ln = core::ptr::read_unaligned(tlas_nodes.add(l_idx as usize));
+            let rn = core::ptr::read_unaligned(tlas_nodes.add(r_idx as usize));
             let dl = intersect_aabb(
                 [ln.min_x, ln.min_y, ln.min_z],
                 [ln.max_x, ln.max_y, ln.max_z],
@@ -2242,8 +2691,11 @@ unsafe fn proceed_lane(lane: &mut RayQueryLane) -> bool {
                 lane.tlas_sp += 1;
             }
         } else {
-            lane.cur_tlas_inst_cursor = tn.left_or_first;
-            lane.cur_tlas_inst_end = tn.left_or_first + tn.count;
+            lane.cur_tlas_inst_cursor = tn.left_or_first.min(tlas_hdr.prim_count);
+            lane.cur_tlas_inst_end = tn
+                .left_or_first
+                .saturating_add(tn.count)
+                .min(tlas_hdr.prim_count);
         }
     }
 }
@@ -2256,12 +2708,29 @@ pub unsafe fn finalize_as_aabb_flag(dst_ptr: *mut u8) {
     if dst_ptr.is_null() {
         return;
     }
-    let hdr = &mut *(dst_ptr as *mut AsHeader);
+    #[cfg(feature = "hardened")]
+    let Some(reg_size) = crate::runtime::validate_as_ptr(dst_ptr as u64) else {
+        return;
+    };
+    #[cfg(feature = "hardened")]
+    if (reg_size as usize) < size_of::<AsHeader>() {
+        return;
+    }
+    let mut hdr = core::ptr::read_unaligned(dst_ptr as *const AsHeader);
     if hdr.magic == AS_MAGIC_BLAS {
+        #[cfg(feature = "hardened")]
+        {
+            let prims_end = (hdr.prims_offset as u64)
+                .saturating_add((hdr.prim_count as u64).saturating_mul(size_of::<BlasPrim>() as u64));
+            if prims_end > reg_size {
+                return;
+            }
+        }
         let prims = dst_ptr.add(hdr.prims_offset as usize) as *const BlasPrim;
         let mut has_aabb = false;
         for i in 0..hdr.prim_count as usize {
-            if ((*prims.add(i)).flags & PRIM_FLAG_AABB) != 0 {
+            let prim = core::ptr::read_unaligned(prims.add(i));
+            if (prim.flags & PRIM_FLAG_AABB) != 0 {
                 has_aabb = true;
                 break;
             }
@@ -2271,12 +2740,34 @@ pub unsafe fn finalize_as_aabb_flag(dst_ptr: *mut u8) {
         } else {
             hdr.build_flags &= !AS_INTERNAL_FLAG_HAS_AABBS;
         }
+        core::ptr::write_unaligned(dst_ptr as *mut AsHeader, hdr);
     } else if hdr.magic == AS_MAGIC_TLAS {
+        #[cfg(feature = "hardened")]
+        {
+            let insts_end = (hdr.prims_offset as u64)
+                .saturating_add((hdr.prim_count as u64).saturating_mul(size_of::<TlasInst>() as u64));
+            if insts_end > reg_size {
+                return;
+            }
+        }
         let insts = dst_ptr.add(hdr.prims_offset as usize) as *const TlasInst;
         let mut has_aabb = false;
         for i in 0..hdr.prim_count as usize {
-            let bp = (*insts.add(i)).blas_ptr as *const AsHeader;
-            if !bp.is_null() && ((*bp).build_flags & AS_INTERNAL_FLAG_HAS_AABBS) != 0 {
+            let inst = core::ptr::read_unaligned(insts.add(i));
+            let bp = inst.blas_ptr as *const AsHeader;
+            if bp.is_null() {
+                continue;
+            }
+            #[cfg(feature = "hardened")]
+            let Some(b_sz) = crate::runtime::validate_as_ptr(bp as u64) else {
+                continue;
+            };
+            #[cfg(feature = "hardened")]
+            if (b_sz as usize) < size_of::<AsHeader>() {
+                continue;
+            }
+            let bhdr = core::ptr::read_unaligned(bp);
+            if bhdr.magic == AS_MAGIC_BLAS && (bhdr.build_flags & AS_INTERNAL_FLAG_HAS_AABBS) != 0 {
                 has_aabb = true;
                 break;
             }
@@ -2286,6 +2777,7 @@ pub unsafe fn finalize_as_aabb_flag(dst_ptr: *mut u8) {
         } else {
             hdr.build_flags &= !AS_INTERNAL_FLAG_HAS_AABBS;
         }
+        core::ptr::write_unaligned(dst_ptr as *mut AsHeader, hdr);
     }
 }
 
@@ -2566,11 +3058,27 @@ pub unsafe extern "C" fn vrooom_ray_query_get_quad(
         } else {
             *committed4.add(l) != 0
         };
-        let inst_ptr = if comm {
+        let inst_raw = if comm {
             lane.comm_inst_ptr
         } else {
             lane.cand_inst_ptr
-        } as *const TlasInst;
+        };
+        let inst_opt: Option<TlasInst> = if inst_raw == 0 {
+            None
+        } else {
+            #[cfg(feature = "hardened")]
+            let valid = crate::runtime::validate_device_addr_range(
+                inst_raw,
+                size_of::<TlasInst>() as u64,
+            );
+            #[cfg(not(feature = "hardened"))]
+            let valid = true;
+            if valid {
+                Some(core::ptr::read_unaligned(inst_raw as *const TlasInst))
+            } else {
+                None
+            }
+        };
 
         match prop {
             RQ_PROP_RAY_T_MIN => {
@@ -2596,25 +3104,13 @@ pub unsafe extern "C" fn vrooom_ray_query_get_quad(
                 *out_f32.add(l) = if comm { lane.comm_t } else { lane.cand_t };
             }
             RQ_PROP_INSTANCE_CUSTOM_INDEX => {
-                *out_u32.add(l) = if inst_ptr.is_null() {
-                    0
-                } else {
-                    (*inst_ptr).custom_index_and_mask & 0x00FF_FFFF
-                };
+                *out_u32.add(l) = inst_opt.map_or(0, |inst| inst.custom_index_and_mask & 0x00FF_FFFF);
             }
             RQ_PROP_INSTANCE_ID => {
-                *out_u32.add(l) = if inst_ptr.is_null() {
-                    0
-                } else {
-                    (*inst_ptr).instance_id
-                };
+                *out_u32.add(l) = inst_opt.map_or(0, |inst| inst.instance_id);
             }
             RQ_PROP_INSTANCE_SBT_OFFSET => {
-                *out_u32.add(l) = if inst_ptr.is_null() {
-                    0
-                } else {
-                    (*inst_ptr).sbt_offset_and_flags & 0x00FF_FFFF
-                };
+                *out_u32.add(l) = inst_opt.map_or(0, |inst| inst.sbt_offset_and_flags & 0x00FF_FFFF);
             }
             RQ_PROP_GEOMETRY_INDEX => {
                 *out_u32.add(l) = if comm {
@@ -2672,16 +3168,14 @@ pub unsafe extern "C" fn vrooom_ray_query_get_quad(
             }
             RQ_PROP_OBJECT_TO_WORLD | RQ_PROP_WORLD_TO_OBJECT => {
                 // GLSL `mat4x3` = 4 columns of `vec3` (row-major 3×4 matrix `m[row][col]`!).
-                let m = if inst_ptr.is_null() {
-                    [
+                let m = match inst_opt {
+                    None => [
                         [1.0, 0.0, 0.0, 0.0],
                         [0.0, 1.0, 0.0, 0.0],
                         [0.0, 0.0, 1.0, 0.0],
-                    ]
-                } else if prop == RQ_PROP_OBJECT_TO_WORLD {
-                    (*inst_ptr).obj_to_world
-                } else {
-                    (*inst_ptr).world_to_obj
+                    ],
+                    Some(inst) if prop == RQ_PROP_OBJECT_TO_WORLD => inst.obj_to_world,
+                    Some(inst) => inst.world_to_obj,
                 };
                 for col in 0..4usize {
                     for row in 0..3usize {
@@ -2775,6 +3269,7 @@ mod tests {
                 primitive_offset: 0,
             },
         ];
+        crate::runtime::register_as_range(blas_buf.as_ptr() as u64, blas_sz);
         unsafe {
             build_blas(blas_buf.as_mut_ptr(), blas_sz, 0, &geoms);
             finalize_as_aabb_flag(blas_buf.as_mut_ptr());
@@ -2793,6 +3288,7 @@ mod tests {
         };
         let (tlas_sz, _, _) = calc_build_sizes(true, 1);
         let mut tlas_buf = vec![0u8; tlas_sz as usize];
+        crate::runtime::register_as_range(tlas_buf.as_ptr() as u64, tlas_sz);
         let tgeoms = [TlasGeomInput {
             data: (&raw_inst as *const VkAsInstanceRaw) as u64,
             array_of_pointers: false,
@@ -2813,6 +3309,9 @@ mod tests {
             assert!(is_version_compatible(ser_buf.as_ptr()));
             deserialize_as(ser_buf.as_ptr(), deser_buf.as_mut_ptr(), tlas_sz);
         }
+        crate::runtime::unregister_as_range(tlas_buf.as_ptr() as u64);
+        crate::runtime::register_as_range(deser_buf.as_ptr() as u64, tlas_sz);
+        crate::runtime::register_device_memory_range(deser_buf.as_ptr() as u64, tlas_sz);
 
         // Shoot 4 lanes along -Z from (10.2, 0.8, 3.0) toward (10.2, 0.8, 0.0).
         let mut rq_mem = vec![0u8; RAY_QUERY_QUAD_BYTES];
@@ -2912,6 +3411,104 @@ mod tests {
             // Lane 2: front-face culled -> COMMITTED_NONE, t=t_max (10.0)!
             assert_eq!(hit_type[2], COMMITTED_NONE);
             assert!((hit_t[2] - 10.0).abs() < 1e-4);
+        }
+        crate::runtime::unregister_as_range(blas_buf.as_ptr() as u64);
+        crate::runtime::unregister_as_range(deser_buf.as_ptr() as u64);
+        crate::runtime::unregister_device_memory_range(deser_buf.as_ptr() as u64, tlas_sz);
+    }
+
+    #[test]
+    fn rt_hardening_calc_sizes_no_wrap_and_deserialize_clears_bogus_blas_ptr() {
+        // C1/C2/S5: calc_build_sizes must never wrap align_up_u64(u64::MAX, 64) to 0.
+        let (as_sz, s1, s2) = calc_build_sizes(true, u64::MAX);
+        assert!(as_sz > 0 && s1 > 0 && s2 > 0);
+
+        // max_vertex == 0 must reject indices > 0 cleanly.
+        let verts = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let (blas_sz, _, _) = calc_build_sizes(false, 1);
+        let mut blas_buf = vec![0u8; blas_sz as usize];
+        let geoms = [BlasGeomInput::Triangles {
+            geometry_index: 0,
+            geometry_flags: GEOM_FLAG_OPAQUE,
+            vertex_format: 100, // VK_FORMAT_R32G32B32_SFLOAT
+            vertex_data: verts.as_ptr() as u64,
+            vertex_stride: 12,
+            max_vertex: 0,
+            index_type: 2, // NONE
+            index_data: 0,
+            transform_data: 0,
+            primitive_count: 1,
+            primitive_offset: 0,
+            first_vertex: 0,
+            transform_offset: 0,
+        }];
+        unsafe {
+            build_blas(blas_buf.as_mut_ptr(), blas_sz, 0, &geoms);
+            let hdr = core::ptr::read_unaligned(blas_buf.as_ptr() as *const AsHeader);
+            assert_eq!(hdr.prim_count, 0, "max_vertex==0 must reject vertices 1 and 2");
+        }
+
+        // deserialize_as_ext must zero out-of-range blas_ptr (not only u64::MAX).
+        let (tlas_sz, _, _) = calc_build_sizes(true, 1);
+        let mut tlas_buf = vec![0u8; tlas_sz as usize];
+        let raw_inst = VkAsInstanceRaw {
+            transform: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            custom_index_and_mask: 0xFF << 24,
+            sbt_offset_and_flags: 0,
+            acceleration_structure_reference: blas_buf.as_ptr() as u64,
+        };
+        let tgeoms = [TlasGeomInput {
+            data: (&raw_inst as *const VkAsInstanceRaw) as u64,
+            array_of_pointers: false,
+            primitive_count: 1,
+            primitive_offset: 0,
+        }];
+        unsafe {
+            build_tlas(tlas_buf.as_mut_ptr(), tlas_sz, 0, &tgeoms);
+            let ser_sz = query_serialization_size(tlas_buf.as_ptr()) as usize;
+            let mut ser_buf = vec![0u8; ser_sz];
+            serialize_as(tlas_buf.as_ptr(), ser_buf.as_mut_ptr());
+            // Forge an out-of-range handle index (999 >= blas_count=1) inside the serialized TLAS body.
+            let body_off = AS_SERIALIZED_HEADER_BYTES + 8;
+            let hdr = core::ptr::read_unaligned(ser_buf.as_ptr().add(body_off) as *const AsHeader);
+            let inst_off = body_off + hdr.prims_offset as usize;
+            let mut forged = core::ptr::read_unaligned(ser_buf.as_ptr().add(inst_off) as *const TlasInst);
+            forged.blas_ptr = 0x0000_7FFF_1234_5678;
+            core::ptr::write_unaligned(ser_buf.as_mut_ptr().add(inst_off) as *mut TlasInst, forged);
+
+            let mut deser = vec![0u8; tlas_sz as usize];
+            deserialize_as(ser_buf.as_ptr(), deser.as_mut_ptr(), tlas_sz);
+            let out_inst =
+                core::ptr::read_unaligned(deser.as_ptr().add(hdr.prims_offset as usize) as *const TlasInst);
+            assert_eq!(out_inst.blas_ptr, 0, "forged out-of-range blas_ptr must be zeroed");
+        }
+    }
+
+    #[cfg(feature = "hardened")]
+    #[test]
+    fn hardened_rejects_unregistered_as_ptr() {
+        let mut rq_mem = vec![0u8; RAY_QUERY_QUAD_BYTES];
+        let args = RayQueryInitArgs {
+            tlas: [0xDEAD_BEEF_0000u64; 4],
+            ray_flags: [RAY_FLAG_OPAQUE | RAY_FLAG_SKIP_AABBS, RAY_FLAG_NONE, 0, 0],
+            cull_mask: [0xFF; 4],
+            origin_x: [0.0; 4],
+            origin_y: [0.0; 4],
+            origin_z: [1.0; 4],
+            t_min: [0.001; 4],
+            dir_x: [0.0; 4],
+            dir_y: [0.0; 4],
+            dir_z: [-1.0; 4],
+            t_max: [10.0; 4],
+        };
+        unsafe {
+            vrooom_ray_query_init_quad(rq_mem.as_mut_ptr(), &args, 0b0011);
+            let m = vrooom_ray_query_proceed_quad(rq_mem.as_mut_ptr(), 0b0011);
+            assert_eq!(m, 0);
         }
     }
 

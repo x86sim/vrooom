@@ -20,7 +20,8 @@ pub mod ir;
 pub use generated::grammar;
 pub use ir::{
     BlockTerminator, Decorations, EntryPoint, GeomInputTopology, GeomOutputTopology, MergeInfo,
-    SpirvBlock, SpirvConst, SpirvFunction, SpirvInst, SpirvModule, SpirvType, SpirvVar,
+    SpirvBlock, SpirvConst, SpirvFunction, SpirvInst, SpirvModule, SpirvType,
+    SpirvValidationError, SpirvVar,
 };
 pub use grammar::{
     BuiltIn, Capability, Decoration, Dim, ExecutionMode, ExecutionModel, GlslStd450Op, Op, OpInfo,
@@ -32,8 +33,10 @@ pub use grammar::{
 pub enum SpirvDecodeError {
     TooShort,
     InvalidMagic(u32),
+    InvalidSchema(u32),
     ZeroWordCount { offset: usize },
     TruncatedInstruction { offset: usize, word_count: usize },
+    TooFewOperands { offset: usize, op: Op, word_count: usize, min_words: usize },
     UnknownOpcode { offset: usize, raw_opcode: u16 },
 }
 
@@ -105,6 +108,9 @@ impl<'a> SpirvModuleView<'a> {
             bound: words[3],
             schema: words[4],
         };
+        if header.schema != 0 {
+            return Err(SpirvDecodeError::InvalidSchema(header.schema));
+        }
         Ok(Self { header, words })
     }
 
@@ -145,11 +151,23 @@ impl<'a> Iterator for InstructionIter<'a> {
         }
         self.cursor = offset + word_count;
         match Op::from_u16(raw_opcode) {
-            Some(op) => Some(Ok(InstructionView {
-                offset,
-                op,
-                words: &self.words[offset..offset + word_count],
-            })),
+            Some(op) => {
+                let min_words = 1 + op.info().fixed_operand_count as usize;
+                if word_count < min_words {
+                    self.cursor = self.words.len();
+                    return Some(Err(SpirvDecodeError::TooFewOperands {
+                        offset,
+                        op,
+                        word_count,
+                        min_words,
+                    }));
+                }
+                Some(Ok(InstructionView {
+                    offset,
+                    op,
+                    words: &self.words[offset..offset + word_count],
+                }))
+            }
             None => Some(Err(SpirvDecodeError::UnknownOpcode { offset, raw_opcode })),
         }
     }

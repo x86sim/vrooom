@@ -20,7 +20,8 @@ license.workspace = true
 
 [features]
 default = []
-workload-hist = []
+workload-hist = ["vrooom-tex/workload-hist"]
+hardened = ["vrooom-tex/hardened"]
 
 [dependencies]
 cranelift-codegen = "0.136"
@@ -32,3 +33,4 @@ libc = "0.2"
 vrooom-rast = { path = "../vrooom-rast" }
 vrooom-sched = { path = "../vrooom-sched" }
 vrooom-spirv = { path = "../vrooom-spirv" }
+vrooom-tex = { path = "../vrooom-tex" }

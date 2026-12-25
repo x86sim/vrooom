@@ -547,12 +547,12 @@
     "samplers-and-rops": {
       kicker: "SCENE 3.5 · MONOMORPHIZED FETCH, SAMPLERS & ROPS",
       title: "Monomorphized Wave Fetchers, JIT Samplers & MSAA4 Packing",
-      subtitle: "Zero-branch const-generic texture fetch → JIT samplers → AVX2/NEON fx16 ROPs",
+      subtitle: "Zero-branch const-generic texture fetch → JIT samplers → fearless_simd fx16 ROPs",
       camera: { theta: 0.56, phi: 0.98, radius: 16.2, target: [0, 1.5, 0] },
       legend: [
-        { color: HEX_STR.sky, label: "Mipmaps, Cube & ASTC/YCbCr" },
+        { color: HEX_STR.sky, label: "Mipmaps, Cube & BC1–BC7/ASTC/YCbCr" },
         { color: HEX_STR.peach, label: "Monomorphized Wave Fetch <BGRA,SRGB,WRAP>" },
-        { color: HEX_STR.lavender, label: "Specialized Sampler JIT + AVX2/NEON ROP" },
+        { color: HEX_STR.lavender, label: "Specialized Sampler JIT + fearless_simd ROP" },
         { color: HEX_STR.butter, label: "TileMsaa4 Single-Sample Packed" },
       ],
       build(root, kit) {
@@ -568,7 +568,7 @@
         const cubeTex = kit.makeBlock(0.95, 0.95, 0.95, PALETTE.peach);
         cubeTex.position.set(-4.7, 2.35, 0);
         root.add(cubeTex);
-        const texLbl = kit.makeLabel("Mipmaps / Cube / ASTC / YCbCr", { scale: 0.0108 });
+        const texLbl = kit.makeLabel("Mipmaps / Cube / BC1–7 / ASTC / YCbCr", { scale: 0.0108 });
         texLbl.position.set(-4.7, 3.45, 0);
         root.add(texLbl);
 
@@ -593,7 +593,7 @@
         const sampCrystal = kit.makeBlock(1.65, 1.85, 1.85, PALETTE.lavender);
         sampCrystal.position.set(1.25, 1.25, 0);
         root.add(sampCrystal);
-        const sampLbl = kit.makeLabel("JIT Sampler + AVX2/NEON ROP", { scale: 0.0108 });
+        const sampLbl = kit.makeLabel("JIT Sampler + fearless_simd ROP", { scale: 0.0108 });
         sampLbl.position.set(1.25, 2.85, 0);
         root.add(sampLbl);
 

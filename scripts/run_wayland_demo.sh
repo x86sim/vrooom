@@ -71,6 +71,5 @@ export VK_DRIVER_FILES="$ICD_JSON"
 export VK_LOADER_DEBUG="${VK_LOADER_DEBUG:-warn,error}"
 export VROOOM_DEBUG_WSI="${VROOOM_DEBUG_WSI:-1}"
 export VROOOM_WAVE_WIDTH="${VROOOM_WAVE_WIDTH:-64}"
-export VROOOM_RAST_THREADS="${VROOOM_RAST_THREADS:-4}"
 
 exec "$TMPDIR/wayland_window" "$TMPDIR/spin_tri.vert.spv" "$TMPDIR/tri.frag.spv" --frames "$FRAMES"
