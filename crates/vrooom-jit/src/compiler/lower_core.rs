@@ -500,6 +500,7 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) vs_out_clip_dist_ptr: Value,
     pub(super) vs_out_cull_dist_ptr: Value,
     pub(super) vs_out_viewport_index_ptr: Value,
+    pub(super) vs_out_layer_ptr: Value,
     pub(super) vs_clip_dist_count: usize,
     pub(super) vs_cull_dist_count: usize,
 
@@ -991,6 +992,7 @@ impl<'a> WaveLowerer<'a> {
             vs_out_clip_dist_ptr: dummy,
             vs_out_cull_dist_ptr: dummy,
             vs_out_viewport_index_ptr: dummy,
+            vs_out_layer_ptr: dummy,
             vs_clip_dist_count: 0,
             vs_cull_dist_count: 0,
             gs_in_verts_ptr: dummy,
@@ -1640,19 +1642,18 @@ impl<'a> WaveLowerer<'a> {
         total_elems: usize,
     ) -> Value {
         let dv = self.fb.ins().extractlane(dyn_v, lane);
-        let raw = if elem_offset == 0 {
-            dv
+        let dv64 = self.fb.ins().uextend(types::I64, dv);
+        let base_off = elem_offset.min(total_elems) as i64;
+        let raw64 = if base_off == 0 {
+            dv64
         } else {
-            self.fb.ins().iadd_imm_u(dv, elem_offset as i64)
+            self.fb.ins().iadd_imm_u(dv64, base_off)
         };
-        let zero = self.fb.ins().iconst(types::I32, 0);
-        let max_i = self
+        let max64 = self
             .fb
             .ins()
-            .iconst(types::I32, total_elems.saturating_sub(1) as i64);
-        let c0 = self.fb.ins().smax(raw, zero);
-        let c1 = self.fb.ins().smin(c0, max_i);
-        let idx64 = self.fb.ins().uextend(types::I64, c1);
+            .iconst(types::I64, total_elems.saturating_sub(1) as i64);
+        let idx64 = self.fb.ins().umin(raw64, max64);
         let off64 = self
             .fb
             .ins()
@@ -3097,76 +3098,106 @@ impl<'a> WaveLowerer<'a> {
                         let b_lane = self.fb.ins().extractlane(b_v, lane);
                         let (base_ptr, size_u64) =
                             self.load_buffer_base_and_size_for_idx(*set, b_lane);
-                        let is_null = self.fb.ins().icmp_imm_u(IntCC::Equal, base_ptr, 0);
+                        let not_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
                         let off32 = self.fb.ins().extractlane(off_v, lane);
-                        let off64 = self.fb.ins().sextend(types::I64, off32);
+                        let not_sentinel = self.fb.ins().icmp_imm_u(IntCC::NotEqual, off32, -1);
+                        let off64 = self.fb.ins().uextend(types::I64, off32);
+                        let in_b =
+                            self.fb
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThanOrEqual, off64, size_u64);
                         let addr = self.fb.ins().iadd(base_ptr, off64);
                         let end_ptr = self.fb.ins().iadd(base_ptr, size_u64);
-                        out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
-                        bases[lane as usize] = self.fb.ins().select(is_null, zero64, base_ptr);
-                        ends[lane as usize] = self.fb.ins().select(is_null, zero64, end_ptr);
+                        let valid0 = self.fb.ins().band(not_null, in_b);
+                        let valid = self.fb.ins().band(valid0, not_sentinel);
+                        out[lane as usize] = self.fb.ins().select(valid, addr, zero64);
+                        bases[lane as usize] = self.fb.ins().select(valid, base_ptr, zero64);
+                        ends[lane as usize] = self.fb.ins().select(valid, end_ptr, zero64);
                     }
                 } else {
                     let (base_ptr, size_u64) = self.load_buffer_base_and_size(*set, *binding, None);
-                    let is_null = self.fb.ins().icmp_imm_u(IntCC::Equal, base_ptr, 0);
+                    let not_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
                     let end_ptr = self.fb.ins().iadd(base_ptr, size_u64);
-                    let safe_base = self.fb.ins().select(is_null, zero64, base_ptr);
-                    let safe_end = self.fb.ins().select(is_null, zero64, end_ptr);
                     for lane in 0..4u8 {
                         let off32 = self.fb.ins().extractlane(off_v, lane);
-                        let off64 = self.fb.ins().sextend(types::I64, off32);
+                        let not_sentinel = self.fb.ins().icmp_imm_u(IntCC::NotEqual, off32, -1);
+                        let off64 = self.fb.ins().uextend(types::I64, off32);
+                        let in_b =
+                            self.fb
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThanOrEqual, off64, size_u64);
+                        let valid0 = self.fb.ins().band(not_null, in_b);
+                        let valid = self.fb.ins().band(valid0, not_sentinel);
                         let addr = self.fb.ins().iadd(base_ptr, off64);
-                        out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
-                        bases[lane as usize] = safe_base;
-                        ends[lane as usize] = safe_end;
+                        out[lane as usize] = self.fb.ins().select(valid, addr, zero64);
+                        bases[lane as usize] = self.fb.ins().select(valid, base_ptr, zero64);
+                        ends[lane as usize] = self.fb.ins().select(valid, end_ptr, zero64);
                     }
                 }
                 Ok((out, Some((bases, ends))))
             }
             PtrVal::Workgroup { byte_offset, .. } => {
-                let is_null = self
+                let not_null = self
                     .fb
                     .ins()
-                    .icmp_imm_u(IntCC::Equal, self.workgroup_mem_ptr, 0);
+                    .icmp_imm_u(IntCC::NotEqual, self.workgroup_mem_ptr, 0);
                 let zero64 = self.fb.ins().iconst(types::I64, 0);
                 let end_ptr = self
                     .fb
                     .ins()
                     .iadd(self.workgroup_mem_ptr, self.workgroup_mem_size_u64);
-                let safe_base = self
-                    .fb
-                    .ins()
-                    .select(is_null, zero64, self.workgroup_mem_ptr);
-                let safe_end = self.fb.ins().select(is_null, zero64, end_ptr);
                 let off_v = self.fb.use_var(*byte_offset);
                 let mut out = [zero64; 4];
+                let mut bases = [zero64; 4];
+                let mut ends = [zero64; 4];
                 for lane in 0..4u8 {
                     let off32 = self.fb.ins().extractlane(off_v, lane);
-                    let off64 = self.fb.ins().sextend(types::I64, off32);
+                    let not_sentinel = self.fb.ins().icmp_imm_u(IntCC::NotEqual, off32, -1);
+                    let off64 = self.fb.ins().uextend(types::I64, off32);
+                    let in_b = self.fb.ins().icmp(
+                        IntCC::UnsignedLessThanOrEqual,
+                        off64,
+                        self.workgroup_mem_size_u64,
+                    );
+                    let valid0 = self.fb.ins().band(not_null, in_b);
+                    let valid = self.fb.ins().band(valid0, not_sentinel);
                     let addr = self.fb.ins().iadd(self.workgroup_mem_ptr, off64);
-                    out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
+                    out[lane as usize] = self.fb.ins().select(valid, addr, zero64);
+                    bases[lane as usize] =
+                        self.fb.ins().select(valid, self.workgroup_mem_ptr, zero64);
+                    ends[lane as usize] = self.fb.ins().select(valid, end_ptr, zero64);
                 }
-                Ok((out, Some(([safe_base; 4], [safe_end; 4]))))
+                Ok((out, Some((bases, ends))))
             }
             PtrVal::PushConstant { byte_offset, .. } => {
-                let is_null = self
+                let not_null = self
                     .fb
                     .ins()
-                    .icmp_imm_u(IntCC::Equal, self.push_const_ptr, 0);
+                    .icmp_imm_u(IntCC::NotEqual, self.push_const_ptr, 0);
                 let zero64 = self.fb.ins().iconst(types::I64, 0);
                 let sz64 = self.fb.ins().uextend(types::I64, self.push_const_size);
                 let end_ptr = self.fb.ins().iadd(self.push_const_ptr, sz64);
-                let safe_base = self.fb.ins().select(is_null, zero64, self.push_const_ptr);
-                let safe_end = self.fb.ins().select(is_null, zero64, end_ptr);
                 let off_v = self.fb.use_var(*byte_offset);
                 let mut out = [zero64; 4];
+                let mut bases = [zero64; 4];
+                let mut ends = [zero64; 4];
                 for lane in 0..4u8 {
                     let off32 = self.fb.ins().extractlane(off_v, lane);
-                    let off64 = self.fb.ins().sextend(types::I64, off32);
+                    let not_sentinel = self.fb.ins().icmp_imm_u(IntCC::NotEqual, off32, -1);
+                    let off64 = self.fb.ins().uextend(types::I64, off32);
+                    let in_b = self
+                        .fb
+                        .ins()
+                        .icmp(IntCC::UnsignedLessThanOrEqual, off64, sz64);
+                    let valid0 = self.fb.ins().band(not_null, in_b);
+                    let valid = self.fb.ins().band(valid0, not_sentinel);
                     let addr = self.fb.ins().iadd(self.push_const_ptr, off64);
-                    out[lane as usize] = self.fb.ins().select(is_null, zero64, addr);
+                    out[lane as usize] = self.fb.ins().select(valid, addr, zero64);
+                    bases[lane as usize] =
+                        self.fb.ins().select(valid, self.push_const_ptr, zero64);
+                    ends[lane as usize] = self.fb.ins().select(valid, end_ptr, zero64);
                 }
-                Ok((out, Some(([safe_base; 4], [safe_end; 4]))))
+                Ok((out, Some((bases, ends))))
             }
             _ => Err(CompileError::Unsupported(
                 "cannot convert pointer storage class to raw device address".into(),

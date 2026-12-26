@@ -52,7 +52,8 @@ pub(super) unsafe fn sample_quad_rgba8_level_soa<const BGRA: bool, const SRGB: b
         .saturating_mul(stride as u64)
         .saturating_add((mw as u64).saturating_mul(4));
     if mw <= 0 || mh <= 0 || (base_off as u64).saturating_add(min_bytes) > img.size {
-        return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
+        let c = robust_oob_texel(img, false);
+        return [[c[0]; 4], [c[1]; 4], [c[2]; 4], [c[3]; 4]];
     }
     let base_ptr = img.ptr.add(base_off);
     let au = samp.address_u;
@@ -135,7 +136,7 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
             let use_lin = if l0 <= 0.0 { mag_lin } else { min_lin };
             let d = l0.clamp(0.0, max_mip_f);
             let q_soa = if max_mip_idx == 0 || !mip_lin {
-                let m = ((fast_ceil_i32(d + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+                let m = nearest_mip_from_lod(d, max_mip_idx);
                 sample_quad_rgba8_level_soa::<BGRA, SRGB>(img, samp, m, 0, u, v, use_lin)
             } else {
                 let m0 = (fast_floor_i32(d).max(0) as u32).min(max_mip_idx);
@@ -229,7 +230,7 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
         let use_lin = if lambda_prime <= 0.0 { mag_lin } else { min_lin };
         let lod = lambda_prime.clamp(0.0, max_mip_f);
         let q_soa = if max_mip_idx == 0 || !mip_lin {
-            let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+            let m = nearest_mip_from_lod(lod, max_mip_idx);
             sample_quad_rgba8_aniso_level_soa::<BGRA, SRGB>(
                 img, samp, m, 0, u, v, ax_u, ax_v, aniso_n, use_lin,
             )
@@ -357,7 +358,8 @@ pub(super) unsafe fn sample_quad_rgba8_cached_soa<const BGRA: bool, const SRGB: 
         || stride < (mw as usize) * 4
         || (base_off as u64).saturating_add(min_bytes as u64) > img.size
     {
-        return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
+        let c = robust_oob_texel(img, false);
+        return [[c[0]; 4], [c[1]; 4], [c[2]; 4], [c[3]; 4]];
     }
     let base_ptr = img.ptr.add(base_off) as *const u8;
     let au = samp.address_u;
@@ -438,10 +440,12 @@ pub(super) unsafe fn sample_quad_rgba8_cached_soa<const BGRA: bool, const SRGB: 
     for l in 0..4 {
         let su = u[l] * mw_f - 0.5;
         let sv = v[l] * mh_f - 0.5;
-        let x0_raw = fast_floor_i32(su);
-        let y0_raw = fast_floor_i32(sv);
-        fxs[l] = su - (x0_raw as f32);
-        fys[l] = sv - (y0_raw as f32);
+        let flu = su.floor();
+        let flv = sv.floor();
+        let x0_raw = fast_floor_i32(flu);
+        let y0_raw = fast_floor_i32(flv);
+        fxs[l] = su - flu;
+        fys[l] = sv - flv;
         let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, au);
         let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, au);
         let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, av);
@@ -719,14 +723,16 @@ pub(super) unsafe extern "C" fn vrooom_sample_wave_cached_rgba8<
             for l in base..base + 4 {
                 let su = r.data[0][l] * mw_f - 0.5;
                 let sv = r.data[1][l] * mh_f - 0.5;
-                let x0_raw = fast_floor_i32(su);
-                let y0_raw = fast_floor_i32(sv);
-                fxs[l] = su - (x0_raw as f32);
-                fys[l] = sv - (y0_raw as f32);
+                let flu = su.floor();
+                let flv = sv.floor();
+                let x0_raw = fast_floor_i32(flu);
+                let y0_raw = fast_floor_i32(flv);
+                fxs[l] = su - flu;
+                fys[l] = sv - flv;
                 let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, au);
-                let x1 = wrap_fast_2d(x0_raw + 1, mw, pow2_w, au);
+                let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, au);
                 let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, av);
-                let y1 = wrap_fast_2d(y0_raw + 1, mh, pow2_h, av);
+                let y1 = wrap_fast_2d(y0_raw.saturating_add(1), mh, pow2_h, av);
                 x0s[l] = x0;
                 x1s[l] = x1;
                 y0s[l] = y0;
@@ -861,12 +867,12 @@ pub(super) unsafe fn fill_wave_rgba(req: *mut TexWaveRequest, r: f32, g: f32, b:
 #[inline(never)]
 pub(super) unsafe fn fill_wave_default(req: *mut TexWaveRequest) {
     let img = (*req).img;
-    let alpha = if img.is_null() || (*img).ptr.is_null() {
-        0.0
+    if img.is_null() || (*img).ptr.is_null() {
+        fill_wave_rgba(req, 0.0, 0.0, 0.0, 0.0);
     } else {
-        1.0
-    };
-    fill_wave_rgba(req, 0.0, 0.0, 0.0, alpha);
+        let c = robust_oob_texel(&*img, false);
+        fill_wave_rgba(req, c[0], c[1], c[2], c[3]);
+    }
 }
 
 /// Stub wave sampler used when `VROOOM_KILL=tex` is active.
@@ -1123,7 +1129,7 @@ pub(super) unsafe fn resolve_wave_lod_for_req(
         let use_lin = if lambda_prime <= 0.0 { mag_lin } else { min_lin };
         let lod = lambda_prime.clamp(0.0, max_mip_f);
         if !mip_lin || max_mip_idx == 0 {
-            let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+            let m = nearest_mip_from_lod(lod, max_mip_idx);
             (m, m, 0.0, use_lin)
         } else {
             let lo = (fast_floor_i32(lod).max(0) as u32).min(max_mip_idx);
@@ -1482,7 +1488,7 @@ pub(super) unsafe fn sample_lane_rgba8_aniso_fast<const BGRA: bool, const SRGB: 
     max_mip_idx: u32,
 ) -> [f32; 4] {
     if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR {
-        let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+        let m = nearest_mip_from_lod(lod, max_mip_idx);
         sample_mip_rgba8_aniso_loop::<BGRA, SRGB>(
             img, samp, m, layer, u, v, axis_u, axis_v, aniso_n, use_linear,
         )
@@ -1650,7 +1656,7 @@ pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const 
                 let use_linear = if lambda_prime <= 0.0 { mag_lin } else { min_lin };
                 let lod = lambda_prime.clamp(0.0, max_mip_f);
                 let q_soa = if max_mip_idx == 0 || !mip_lin {
-                    let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+                    let m = nearest_mip_from_lod(lod, max_mip_idx);
                     sample_quad_rgba8_aniso_level_soa::<BGRA, SRGB>(
                         img, samp, m, 0, &u, &v, ax_u, ax_v, n, use_linear,
                     )
@@ -1851,10 +1857,12 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
     for l in 0..4 {
         let su = u4[l] * mw_f - 0.5;
         let sv = v4[l] * mh_f - 0.5;
-        let x0_raw = fast_floor_i32(su);
-        let y0_raw = fast_floor_i32(sv);
-        let fx = su - (x0_raw as f32);
-        let fy = sv - (y0_raw as f32);
+        let flu = su.floor();
+        let flv = sv.floor();
+        let x0_raw = fast_floor_i32(flu);
+        let y0_raw = fast_floor_i32(flv);
+        let fx = su - flu;
+        let fy = sv - flv;
         let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
         let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
         let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);
@@ -1943,9 +1951,22 @@ unsafe fn sample_wave_compressed_impl(
         return;
     }
     let flags = r.flags;
-    crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveCompressed);
     let has_bias = (flags & SAMPLE_FLAG_BIAS) != 0;
     let uniform_lod = (flags & SAMPLE_FLAG_UNIFORM_LOD_OFFSET) != 0;
+    let n_quads = ((r.lane_count as usize).min(64)) >> 2;
+    // The compressed path picks one mip pair per quad. Check the entire wave
+    // before replacing any input coordinates with sampled colors.
+    if has_bias && !uniform_lod {
+        for q in 0..n_quads {
+            let base = q * 4;
+            if r.active_quad_mask & (1 << q) != 0
+                && r.data[3][base + 1..base + 4].iter().any(|&bias| bias != r.data[3][base])
+            {
+                return sample_wave_fallback_nonuniform(req);
+            }
+        }
+    }
+    crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveCompressed);
     let base_w = mip_dim(img.width, img.base_mip) as f32;
     let base_h = mip_dim(img.height, img.base_mip) as f32;
     let max_mip_idx = img.mip_count.max(1) - 1;
@@ -1956,7 +1977,6 @@ unsafe fn sample_wave_compressed_impl(
     let min_lin = samp.min_filter == VK_FILTER_LINEAR;
     let mip_lin = samp.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR;
 
-    let n_quads = ((r.lane_count as usize).min(64)) >> 2;
     let mut qmask = r.active_quad_mask;
     for q in 0..n_quads {
         if (qmask & 1) != 0 {
@@ -1992,7 +2012,7 @@ unsafe fn sample_wave_compressed_impl(
                 (lambda_prime.clamp(0.0, max_mip_f), if lambda_prime <= 0.0 { mag_lin } else { min_lin })
             };
             let q_soa = if max_mip_idx == 0 || !mip_lin {
-                let m = ((lod + 0.5) as u32).min(max_mip_idx);
+                let m = nearest_mip_from_lod(lod, max_mip_idx);
                 sample_quad(img, samp, m, &u, &v, use_linear)
             } else {
                 let m0 = (lod as u32).min(max_mip_idx);
@@ -2110,10 +2130,12 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
     for l in 0..4 {
         let su = u4[l] * mw_f - 0.5;
         let sv = v4[l] * mh_f - 0.5;
-        let x0_raw = fast_floor_i32(su);
-        let y0_raw = fast_floor_i32(sv);
-        let fx = su - (x0_raw as f32);
-        let fy = sv - (y0_raw as f32);
+        let flu = su.floor();
+        let flv = sv.floor();
+        let x0_raw = fast_floor_i32(flu);
+        let y0_raw = fast_floor_i32(flv);
+        let fx = su - flu;
+        let fy = sv - flv;
         let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
         let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
         let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);

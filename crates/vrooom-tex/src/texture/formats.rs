@@ -429,7 +429,11 @@ pub(super) fn wrap_texel_coord(i: i32, size: i32, mode: u32) -> Option<i32> {
 
 #[inline]
 pub(super) fn mip_dim(base: u32, mip: u32) -> u32 {
-    (base >> mip).max(1)
+    if mip >= 32 {
+        1
+    } else {
+        (base >> mip).max(1)
+    }
 }
 
 /// Exact Vulkan Spec Section 16.5.4 Cube Map face selection + normalized `(u, v)`.
@@ -1741,6 +1745,12 @@ pub(super) fn fast_ceil_i32(x: f32) -> i32 {
     i.saturating_add((x > (i as f32)) as i32)
 }
 
+/// Vulkan §16.9.2 nearest-mipmap level selection (`ceil(lod + 0.5) - 1`, clamped to `[0, max_mip_idx]`).
+#[inline(always)]
+pub(super) fn nearest_mip_from_lod(lod: f32, max_mip_idx: u32) -> u32 {
+    (fast_ceil_i32(lod + 0.5).saturating_sub(1).max(0) as u32).min(max_mip_idx)
+}
+
 // A constant coordinate has lambda = -infinity before bias and sampler
 // clamping. Starting at zero would let a positive bias select a coarser mip.
 #[inline(always)]
@@ -1822,10 +1832,12 @@ pub(super) unsafe fn sample_rgba8_prepared<const BGRA: bool>(
 
     let su = fu - 0.5;
     let sv = fv - 0.5;
-    let x0_raw = fast_floor_i32(su);
-    let y0_raw = fast_floor_i32(sv);
-    let fx = su - (x0_raw as f32);
-    let fy = sv - (y0_raw as f32);
+    let flu = su.floor();
+    let flv = sv.floor();
+    let x0_raw = fast_floor_i32(flu);
+    let y0_raw = fast_floor_i32(flv);
+    let fx = su - flu;
+    let fy = sv - flv;
     let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
     let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
     let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);
@@ -1911,10 +1923,12 @@ pub(super) unsafe fn sample_rgba8_srgb_prepared<const BGRA: bool>(
     }
     let su = fu - 0.5;
     let sv = fv - 0.5;
-    let x0_raw = fast_floor_i32(su);
-    let y0_raw = fast_floor_i32(sv);
-    let fx = su - (x0_raw as f32);
-    let fy = sv - (y0_raw as f32);
+    let flu = su.floor();
+    let flv = sv.floor();
+    let x0_raw = fast_floor_i32(flu);
+    let y0_raw = fast_floor_i32(flv);
+    let fx = su - flu;
+    let fy = sv - flv;
     let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
     let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
     let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);

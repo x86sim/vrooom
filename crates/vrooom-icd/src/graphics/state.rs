@@ -831,6 +831,7 @@ impl Default for SubpassState {
 #[derive(Clone, Default)]
 pub struct RenderPassState {
     pub attachment_count: usize,
+    pub attachment_formats: Vec<(sys::VkFormat, sys::VkSampleCountFlagBits)>,
     pub attachment_load_ops: Vec<sys::VkAttachmentLoadOp>,
     pub attachment_store_ops: Vec<sys::VkAttachmentStoreOp>,
     pub attachment_stencil_load_ops: Vec<sys::VkAttachmentLoadOp>,
@@ -938,6 +939,8 @@ pub struct RawStageDesc {
 #[derive(Clone)]
 pub struct GraphicsPipelineLibraryPart {
     pub flags: sys::VkGraphicsPipelineLibraryFlagsEXT,
+    /// Content key of this library, folded into the key of pipelines that link it.
+    pub cache_key: u64,
     pub binding_remap: Vec<(u32, u32, u32)>,
     // Pre-rasterization shaders subset
     pub vs: Option<Arc<CompiledVertexShader>>,
@@ -1015,6 +1018,7 @@ impl Default for GraphicsPipelineLibraryPart {
     fn default() -> Self {
         Self {
             flags: 0,
+            cache_key: 0,
             binding_remap: Vec::new(),
             vs: None,
             vs_raw: None,
@@ -1647,6 +1651,7 @@ pub(super) const GEOM_CACHE_MASK: usize = GEOM_CACHE_CAP - 1;
 
 pub(super) struct GeomWorkerScratch {
     pub(super) vertex_indices: Box<AlignedI32<64>>,
+    pub(super) fetch_indices: [i64; 64],
     pub(super) in_attrs: Box<AlignedF32<{ MAX_VARYING_SCALARS * 64 }>>,
     pub(super) out_pos: Box<AlignedF32<{ 4 * 64 }>>,
     pub(super) out_attrs: Box<AlignedF32<{ MAX_VARYING_SCALARS * 64 }>>,
@@ -1657,7 +1662,7 @@ pub(super) struct GeomWorkerScratch {
     pub(super) vc_pos: Box<[[f32; 4]; GEOM_CACHE_CAP]>,
     pub(super) vc_outcode: Box<[u8; GEOM_CACHE_CAP]>,
     pub(super) vc_varyings: Box<[[f32; MAX_VARYING_SCALARS]; GEOM_CACHE_CAP]>,
-    pub(super) vc_tag_vidx: Box<[i32; GEOM_CACHE_CAP]>,
+    pub(super) vc_tag_vidx: Box<[i64; GEOM_CACHE_CAP]>,
     pub(super) vc_tag_gen: Box<[u32; GEOM_CACHE_CAP]>,
     pub(super) vc_pin_gen: Box<[u32; GEOM_CACHE_CAP]>,
     pub(super) vc_gen: u32,
@@ -1669,6 +1674,7 @@ impl GeomWorkerScratch {
     pub(super) fn new() -> Self {
         Self {
             vertex_indices: Box::new(AlignedI32([0; 64])),
+            fetch_indices: [0; 64],
             in_attrs: Box::new(AlignedF32([0.0; MAX_VARYING_SCALARS * 64])),
             out_pos: Box::new(AlignedF32([0.0; 4 * 64])),
             out_attrs: Box::new(AlignedF32([0.0; MAX_VARYING_SCALARS * 64])),
@@ -1687,7 +1693,7 @@ impl GeomWorkerScratch {
                 .into_boxed_slice()
                 .try_into()
                 .unwrap(),
-            vc_tag_vidx: vec![0i32; GEOM_CACHE_CAP]
+            vc_tag_vidx: vec![0i64; GEOM_CACHE_CAP]
                 .into_boxed_slice()
                 .try_into()
                 .unwrap(),

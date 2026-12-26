@@ -21,9 +21,8 @@ pub use vrooom_tex::abi::{
     DescriptorTable, TexWaveRequest, TexelReadFn, TexelWriteFn, WaveSampleFn,
     IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC,
     IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422,
-    MAX_BINDINGS_PER_SET,
-    MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS, MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES, MAX_WAVE_LANES,
-    VIEW_TYPE_BUFFER,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET, MAX_MIP_LEVELS,
+    MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES, MAX_WAVE_LANES, VIEW_TYPE_BUFFER,
 };
 
 /// Flattened 32-byte Z-order quad offset LUT `[ox0, oy0, ox1, oy1, ...]` for FS JIT.
@@ -149,6 +148,8 @@ pub struct VertexWaveContext {
     pub out_cull_dist: *mut f32,
     /// Optional output `gl_ViewportIndex` SOA (`[64]`, null-safe; `shaderOutputViewportIndex`).
     pub out_viewport_index: *mut u32,
+    /// Optional output `gl_Layer` SOA (`[64]`, null-safe; `shaderOutputLayer`).
+    pub out_layer: *mut u32,
     /// Active multiview `ViewIndex` (`0` when non-multiview).
     pub view_index: u32,
 }
@@ -239,7 +240,9 @@ pub struct GsInVertex {
     pub clip_dist: [f32; 8],
     pub cull_dist: [f32; 8],
     pub point_size: f32,
-    pub _pad: [u32; 3],
+    /// `gl_Layer` written by the vertex shader (`shaderOutputLayer`); `0` otherwise.
+    pub layer: u32,
+    pub _pad: [u32; 2],
 }
 
 impl Default for GsInVertex {
@@ -250,7 +253,8 @@ impl Default for GsInVertex {
             clip_dist: [0.0; 8],
             cull_dist: [0.0; 8],
             point_size: 1.0,
-            _pad: [0; 3],
+            layer: 0,
+            _pad: [0; 2],
         }
     }
 }

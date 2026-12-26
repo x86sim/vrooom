@@ -48,7 +48,7 @@ STATS=0
 DEBUG_ICD=0
 
 usage() {
-    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,32p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {

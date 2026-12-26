@@ -245,6 +245,12 @@ impl<'a> WaveLowerer<'a> {
                     self.ctx_ptr,
                     offset_of!(VertexWaveContext, out_viewport_index) as i32,
                 );
+                self.vs_out_layer_ptr = self.fb.ins().load(
+                    self.ptr_ty,
+                    flags,
+                    self.ctx_ptr,
+                    offset_of!(VertexWaveContext, out_layer) as i32,
+                );
                 let view_i = self.fb.ins().load(
                     types::I32,
                     flags.with_readonly(),

@@ -91,7 +91,7 @@ TIMEOUT_SEC=600
 VERBOSE=0
 
 usage() {
-    sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,57p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {

@@ -30,8 +30,6 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-authors = ["Google LLC"]
-description = "VROOOM — Vulkan Rust Out-of-Order Machine (software Vulkan ICD with Cranelift JIT)"
 
 [profile.dev]
 debug = "line-tables-only"

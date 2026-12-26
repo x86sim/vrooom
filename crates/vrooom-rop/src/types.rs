@@ -373,6 +373,11 @@ impl FastClearPlane {
     /// # Safety
     /// Must only be called on the CP thread while all worker threads are idle.
     #[inline]
+    pub unsafe fn matches_attachment(&self, att: &ActiveAttachment) -> bool {
+        self.active.load(Ordering::Relaxed) && att_matches(&(*self.meta.get()).att, att)
+    }
+
+    #[inline]
     pub unsafe fn lookup_tile(&self, tx: u32, ty: u32, att: &ActiveAttachment) -> Option<u32> {
         if !self.active.load(Ordering::Relaxed) {
             return None;

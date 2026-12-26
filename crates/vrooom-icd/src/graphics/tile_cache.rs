@@ -1294,6 +1294,12 @@ impl SuperTileCache {
     ) -> bool {
         let is_msaa = att.samples > 1;
         let is_screen = matches!(self.backing, CacheBacking::Screen(_));
+        if !is_screen
+            && !use_shared_pool
+            && (q_start as usize).saturating_add(q_units as usize) > 4
+        {
+            return false;
+        }
         let qm = if is_screen || use_shared_pool {
             0
         } else {

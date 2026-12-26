@@ -14,7 +14,7 @@ VROOOM (**Vulkan Rust Out-of-Order Machine**) is a pure-Rust software Vulkan 1.4
 | `vrooom-rop` | `crates/vrooom-rop` | Zero-WSI, zero-Cranelift color ROP, quad-linear tile caches (`TileU32`/`TileMsaa4`), 16 logic ops, Vulkan blending, depth/stencil (`D16`/`D24S8`/`D32F`/`D32S8`/`S8`), Hi-Z, fast clears, MSAA4 resolves, and image blit row helpers (`blit.rs`, `fearless_simd`). |
 | `vrooom-tex` | `crates/vrooom-tex` | Zero-Cranelift texture/image sampling ABI (`DescriptorTable`), portable `fearless_simd` wave & quad samplers, shared 64 KiB 2D RO texture tile cache, BC1–BC7 (`bc.rs`), ETC2/ASTC/YCbCr decoders, and workload histograms. |
 | `vrooom-jit` | `crates/vrooom-jit` | Cranelift SIMD4-strip shader compiler (`compiler/{mod,prepass,helpers,lower_core,wave_entry,structured_cf,ptr,mem_ops,alu,image,dot_atomic,subgroup,tests}.rs`), variable compute subgroup sizes (`4/8/16/32/64`), barrier coroutines with `saved_phase` sentinels, double-buffered `JitArenaPool`, `SamplerHelperCache`, BVH2 BLAS/TLAS & RayQuery (`rt.rs`), and hardened BDA/AS registries (`runtime.rs`). |
-| `vrooom-icd` | `crates/vrooom-icd` | Vulkan ICD v7 entrypoints (`lib.rs` + `entry/{phys_dev,resources,descriptors,pipelines,cmd_record,cmd_misc,sync_debug,wsi_rt}.rs`), `multiViewport` (16), `depthBounds`, `VK_EXT_memory_budget` (64 GiB heap / 16 GiB alloc), `VK_EXT_subgroup_size_control`, `VK_EXT_debug_utils`→Perfetto, lazy `StateRing`, per-device CP & pools (`device/`), tile-based graphics engine (`graphics/`), WSI (Wayland/X11/Headless/Android HAL+AHB), optional Perfetto tracing & `traced` IPC. |
+| `vrooom-icd` | `crates/vrooom-icd` | Vulkan ICD v7 entrypoints (`lib.rs` + `entry/{phys_dev,resources,descriptors,pipelines,cmd_record,cmd_misc,sync_debug,wsi_rt}.rs`), `multiViewport` (16), `shaderOutputLayer`, `depthBounds`, `VK_EXT_memory_budget` (64 GiB heap / 16 GiB alloc), `VK_EXT_subgroup_size_control`, `VK_EXT_debug_utils`→Perfetto, lazy `StateRing`, per-device CP & pools (`device/`), tile-based graphics engine (`graphics/`), WSI (Wayland/X11/Headless/Android HAL+AHB), optional Perfetto tracing & `traced` IPC. |
 
 ## Build & Test Commands
 
@@ -29,7 +29,7 @@ RUSTFLAGS="-D warnings" cargo test --release --workspace --all-features
 # Debug unit tests (catches alignment/overflow assertions, e.g. from_raw_parts)
 cargo test -p vrooom-vk -p vrooom-spirv -p vrooom-sched -p vrooom-cmd -p vrooom-rast -p vrooom-rop -p vrooom-tex
 
-# Build release ICD & run 12 local C E2E smoke tests
+# Build release ICD & run 13 local C E2E smoke tests
 cargo build --release -p vrooom-icd
 ./scripts/run_vk_tests.sh --driver vrooom --suite local
 
@@ -41,7 +41,7 @@ cargo build --release -p vrooom-icd
 
 1. **SIMD Portability (`fearless_simd`)**:
    - Prefer portable `fearless_simd 1.4` kernels over hand-written `core::arch` intrinsics.
-   - **NEON NaN Parity**: Always use `.max_precise()` / `.min_precise()` (emits `vmaxnmq_f32` / `vminnmq_f32` on AArch64) instead of `.max()` / `.min()` when clamping floats against non-NaN bounds.
+   - **NEON NaN Parity**: Always use `.max_precise()` / `.min_precise()` (emits `vmaxnmq_f32` / `vminnmq_f32` on AArch64) instead of `.max()` / `.min()` when clamping floats against non-NaN bounds. Canonicalize NaNs (`x.simd_eq(x).select(x, qnan)`) before `.min_precise()`/`.max_precise()` whenever inputs may contain signaling NaNs (`sNaN`), since AVX-512 `VRANGEPS` and AArch64 `FMINNM`/`FMAXNM` quiet `sNaN` instead of returning the non-NaN operand.
    - **No SIMD Closures Across `#[target_feature]`**: Never pass a closure taking or returning `S::f32s`/`S::i32s` vectors into a helper inside a `#[target_feature]` kernel (Rust closures cannot carry `#[inline(always)]` and cause vector ABI spills); use a struct + trait method marked `#[inline(always)]` instead.
    - **Unaligned Pointer Safety**: Never call `core::slice::from_raw_parts(_mut)` on `*const/*mut u32` or `*mut u64` derived from external framebuffer/attachment pointers; load/store through `&[u8]` / `&mut [u8]` and `.bitcast::<...>()` instead.
 2. **Security Posture (Two Modes)**:
@@ -56,3 +56,12 @@ cargo build --release -p vrooom-icd
    - Keep root `Android.bp` in sync whenever adding crates, dependencies (note `libfearless_simd_vrooom`), or `rust_test` targets.
 6. **Watertight Geometry Across Clipping**:
    - Keep viewport projection and fixed-point vertex snapping bit-identical between unclipped fast paths (`precheck_triangle` / `pretransform_wave_soa`) and clipped/guard-band paths (`TriangleSetup::build_with_opts`) so adjacent clipped and unclipped triangles share exact edge coordinates without cracks or pixel overlap.
+7. **Fast-Path, JIT-Inline, and Fallback Equivalency**:
+   - **Single Source of Truth for Spec Semantics**: Extract shared Vulkan spec rules into a single helper or canonical constant reused by scalar fallbacks, SIMD fast paths, and JIT lowering — never re-encode subtle semantics independently across paths (e.g., `clamp_lod_bias` / `footprint_log2` / nearest-mip LOD rules, `robustness2` & null-descriptor zero/swizzle/alpha defaults, `B10G11R11` finite saturation, `D16`/`D24` quantization, format codecs, fast-clear materialization, and watertight vertex snapping).
+   - **Strict Positive-Allowlist Guard Discipline**: Every SIMD fast path (`vrooom-rop`, `vrooom-tex`, `vrooom-rast`), specialized sampler (`sampler_jit.rs`), and Cranelift JIT-inline kernel (`compiler/image.rs`, `fast_*_nodepth_fn`) MUST validate an explicit positive allowlist and bail cleanly to the generic fallback on ANY unsupported state: unexpected `bpp`, strided plane views (`plane_pixel_strides[0] > bpp`), null descriptors, non-identity swizzles, custom/integer border colors, active fast-clear planes (unless tile-aware), wide MRT quarter-pool overflow, overlapping blit rects, MSAA/depth/stencil combinations, or unaligned spans.
+   - **Mandatory Differential Testing**: Every fast path, SIMD kernel, and JIT-inline lowering MUST have a unit test comparing its output bit-for-bit (or within documented ULP tolerance) against the generic/scalar fallback across normal and adversarial boundary inputs:
+     - OOB accesses, truncated backings (`size == 0` / `< plane_end`), and null descriptors (`VK_EXT/KHR_robustness2`),
+     - `qNaN`, `sNaN`, `±Inf`, `±0.0`, large coordinates (`±2^30`), and finite overflow/subnormals,
+     - 1-byte misaligned pointers (`ptr.add(1)`), sub-vector tail widths (`count < 4`), and border non-clobbering,
+     - Partial execution/write masks, strided views, active vs. inactive fast-clear planes, and all wave widths (`W ∈ {4, 16, 64}`) / subgroup sizes.
+   - **Coupled Update Rule**: Whenever a Vulkan spec fix or bug fix touches a fallback path, grep for and update every corresponding fast path, SIMD kernel, and JIT-inline emitter in the same PR (e.g., `scalar_ops.rs` <-> `quad_fast.rs` <-> `wave_simd.rs` <-> `sampler_jit.rs` <-> `compiler/image.rs`, and `vrooom-rop/src/rop/formats.rs` <-> `vrooom-tex/src/texture/formats.rs`). Never fix only the fallback and leave a specialized path silently divergent.

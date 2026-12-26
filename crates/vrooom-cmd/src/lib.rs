@@ -805,6 +805,7 @@ pub struct CmdBlitImagePayload {
     pub dst_base_layer: u32,
     pub layer_count: u32,
     pub filter: u32,
+    pub aspect_mask: u32,
     pub src_offsets: [[i32; 3]; 2],
     pub dst_offsets: [[i32; 3]; 2],
 }

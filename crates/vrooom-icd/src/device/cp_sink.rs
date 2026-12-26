@@ -68,6 +68,7 @@ pub struct CpShared {
     pub shutdown: AtomicBool,
     pub next_epoch: AtomicU64,
     pub completed_epoch: AtomicU64,
+    pub mem_free_epoch: AtomicU64,
     pub submitted_count: AtomicU64,
     pub completed_submit_seq: AtomicU64,
     pub idle_waiters: AtomicU32,
@@ -118,6 +119,10 @@ impl CpShared {
     /// Wait until all submissions enqueued prior to this call have completed on CP.
     #[inline]
     pub fn wait_cp_idle(&self) {
+        // StoreLoad barrier: order prior slab `detach` / epoch stores before sampling
+        // `submitted_count` so a concurrent submit+CP execution cannot both miss each other
+        // on weakly ordered architectures (e.g. ARMv8.3+ STLR -> LDAPR).
+        core::sync::atomic::fence(Ordering::SeqCst);
         let target = self.submitted_count.load(Ordering::Acquire);
         self.wait_until_seq(target);
     }
@@ -161,7 +166,7 @@ pub(super) struct PostTransformCache {
     pub(super) screen: Box<[CachedScreenVert; VERT_CACHE_CAP]>,
     pub(super) outcode: Box<[u8; VERT_CACHE_CAP]>,
     pub(super) varyings: Box<[[f32; MAX_VARYING_SCALARS]; VERT_CACHE_CAP]>,
-    pub(super) tag_vidx: Box<[i32; VERT_CACHE_CAP]>,
+    pub(super) tag_vidx: Box<[i64; VERT_CACHE_CAP]>,
     pub(super) tag_gen: Box<[u32; VERT_CACHE_CAP]>,
     pub(super) pin_gen: Box<[u32; VERT_CACHE_CAP]>,
     pub(super) gen: u32,
@@ -194,7 +199,7 @@ impl PostTransformCache {
             .into_boxed_slice()
             .try_into()
             .unwrap();
-        let tag_vidx = vec![0i32; VERT_CACHE_CAP]
+        let tag_vidx = vec![0i64; VERT_CACHE_CAP]
             .into_boxed_slice()
             .try_into()
             .unwrap();
@@ -270,6 +275,7 @@ pub(super) fn get_cp_clip_scratch() -> *mut CpClipScratch {
 /// Reusable zero-alloc vertex-stage SOA scratch storage owned exclusively by the CP thread.
 pub(super) struct VsScratch {
     pub(super) vertex_indices: AlignedI32<64>,
+    pub(super) fetch_indices: [i64; 64],
     pub(super) in_attrs: Box<AlignedF32<{ MAX_VARYING_SCALARS * 64 }>>,
     pub(super) out_pos: AlignedF32<{ 4 * 64 }>,
     pub(super) out_attrs: Box<AlignedF32<{ MAX_VARYING_SCALARS * 64 }>>,
@@ -277,6 +283,7 @@ pub(super) struct VsScratch {
     pub(super) out_clip_dist: AlignedF32<{ 8 * 64 }>,
     pub(super) out_cull_dist: AlignedF32<{ 8 * 64 }>,
     pub(super) out_viewport_index: AlignedU32<64>,
+    pub(super) out_layer: AlignedU32<64>,
     /// Dedicated heap-allocated descriptor table when VS itself performs texture fetches.
     pub(super) vs_descriptors: Box<DescriptorTable>,
     /// Dedicated heap-allocated descriptor table for Geometry Shader invocations.
@@ -295,6 +302,7 @@ impl VsScratch {
     pub(super) fn new() -> Self {
         Self {
             vertex_indices: AlignedI32([0; 64]),
+            fetch_indices: [0; 64],
             in_attrs: Box::new(AlignedF32([0.0; MAX_VARYING_SCALARS * 64])),
             out_pos: AlignedF32([0.0; 4 * 64]),
             out_attrs: Box::new(AlignedF32([0.0; MAX_VARYING_SCALARS * 64])),
@@ -302,6 +310,7 @@ impl VsScratch {
             out_clip_dist: AlignedF32([0.0; 8 * 64]),
             out_cull_dist: AlignedF32([0.0; 8 * 64]),
             out_viewport_index: AlignedU32([0; 64]),
+            out_layer: AlignedU32([0; 64]),
             vs_descriptors: Box::new(DescriptorTable::default()),
             gs_descriptors: Box::new(DescriptorTable::default()),
             gs_run_verts: Vec::new(),
@@ -341,10 +350,11 @@ pub(super) struct CpState {
     pub(super) bound_graphics_pipe_handle: GenHandle,
     pub(super) cached_pipe_epoch: u64,
     pub(super) bound_compute_sets: [GenHandle; MAX_DESCRIPTOR_SETS],
-    pub(super) bound_compute_dyn_offsets: [[u32; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
+    pub(super) bound_compute_dyn_offsets: [[u32; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS],
     pub(super) bound_compute_dyn_mask: u8,
     pub(super) bound_graphics_sets: [GenHandle; MAX_DESCRIPTOR_SETS],
-    pub(super) bound_graphics_dyn_offsets: [[u32; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
+    pub(super) bound_graphics_dyn_offsets:
+        [[u32; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS],
     pub(super) bound_graphics_dyn_mask: u8,
     /// Dirty tracking & ring-slot reuse for `GraphicsDrawState` across consecutive draws.
     pub(super) gfx_state_dirty: bool,
@@ -353,6 +363,7 @@ pub(super) struct CpState {
     pub(super) last_gfx_view_ord: u32,
     pub(super) cached_desc_epoch: u64,
     pub(super) cached_desc_buf_epoch: u64,
+    pub(super) cached_mem_free_epoch: u64,
     pub(super) cached_gfx_set_versions: [u64; MAX_DESCRIPTOR_SETS],
     pub(super) push_desc_gfx: [DescriptorSetState; MAX_DESCRIPTOR_SETS],
     pub(super) push_desc_comp: [DescriptorSetState; MAX_DESCRIPTOR_SETS],
@@ -466,6 +477,62 @@ impl CpState {
     pub(super) fn has_xfb_or_pgq_queries(&self) -> bool {
         self.active_prim_gen_queries.iter().any(Option::is_some)
             || self.active_xfb_queries.iter().any(Option::is_some)
+    }
+
+    /// Clear primary-command-buffer-scoped push descriptor and transform-feedback bindings
+    /// at every primary CB boundary (Vulkan §14.2.7 / §21.1) so raw pointers never leak
+    /// across command buffers or submissions.
+    #[inline]
+    pub(super) fn reset_primary_cb_transient_bindings(&mut self) {
+        if self.push_desc_mask_gfx != 0 {
+            self.push_desc_mask_gfx = 0;
+            self.push_desc_layout_gfx = [0; MAX_DESCRIPTOR_SETS];
+            for ds in &mut self.push_desc_gfx {
+                *ds = DescriptorSetState::default();
+            }
+            self.gfx_state_dirty = true;
+        }
+        if self.push_desc_mask_comp != 0 {
+            self.push_desc_mask_comp = 0;
+            self.push_desc_layout_comp = [0; MAX_DESCRIPTOR_SETS];
+            for ds in &mut self.push_desc_comp {
+                *ds = DescriptorSetState::default();
+            }
+        }
+        self.xfb_active = false;
+        self.xfb_ptrs = [core::ptr::null_mut(); 4];
+        self.xfb_sizes = [0; 4];
+        self.xfb_cursors = [0; 4];
+    }
+
+    /// Invalidate all raw backing pointers cached in `CpState` whenever device memory is freed
+    /// or rebound (`CpShared::mem_free_epoch` advances), preventing UAF on unclosed or suspended
+    /// dynamic rendering attachments, push descriptors, XFB buffers, and vertex/index caches.
+    pub(super) fn invalidate_cached_raw_ptrs(&mut self, new_epoch: u64) {
+        self.cached_mem_free_epoch = new_epoch;
+        self.reset_primary_cb_transient_bindings();
+        self.cached_vbs = [ResolvedVertexBuffer::default(); 16];
+        self.cached_ib = ResolvedVertexBuffer::default();
+        self.vb_dirty_mask = 0xFFFF;
+        self.ib_dirty = true;
+        self.active_colors = [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
+        self.active_color_views = [GenHandle::NULL; MAX_COLOR_ATTACHMENTS];
+        self.active_color_resolves = [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
+        self.active_color_resolve_views = [GenHandle::NULL; MAX_COLOR_ATTACHMENTS];
+        self.active_color_resolve_modes = [sys::VK_RESOLVE_MODE_NONE; MAX_COLOR_ATTACHMENTS];
+        self.active_color_cache_plans = [ColorCachePlan::UNCACHED; MAX_COLOR_ATTACHMENTS];
+        self.active_color_count = 0;
+        self.active_depth = ActiveAttachment::default();
+        self.active_depth_enabled = false;
+        self.active_stencil_enabled = false;
+        self.active_depth_resolve = ActiveAttachment::default();
+        self.active_stencil_resolve = ActiveAttachment::default();
+        self.active_depth_resolve_mode = sys::VK_RESOLVE_MODE_NONE;
+        self.active_stencil_resolve_mode = sys::VK_RESOLVE_MODE_NONE;
+        self.active_rp = None;
+        self.active_fb = None;
+        self.gfx_state_dirty = true;
+        self.last_gfx_state_slot = None;
     }
 }
 
@@ -588,7 +655,7 @@ impl CpTokenSink<'_> {
                 &mut self.state.push_desc_layout_comp,
             )
         };
-        let dyn_total = (p.dynamic_offset_count as usize).min(32);
+        let dyn_total = (p.dynamic_offset_count as usize).min(MAX_DYNAMIC_BUFFERS_PER_SET);
         let mut changed = false;
         if dyn_total == 0 {
             // Zero dynamic offsets (~85%+ of binds): lock-free!
@@ -601,7 +668,7 @@ impl CpTokenSink<'_> {
                 if target_sets[slot] != set_h || had_push || had_dyn {
                     target_sets[slot] = set_h;
                     if had_dyn {
-                        target_dyns[slot] = [0u32; MAX_BINDINGS_PER_SET];
+                        target_dyns[slot] = [0u32; MAX_DYNAMIC_BUFFERS_PER_SET];
                         *dyn_mask &= !bit;
                     }
                     *push_mask &= !bit;
@@ -617,12 +684,12 @@ impl CpTokenSink<'_> {
                 let bit = 1u8 << slot;
                 let set_h = GenHandle(p.sets[i]);
                 let had_push = (*push_mask & bit) != 0;
-                let mut new_dyns = [0u32; MAX_BINDINGS_PER_SET];
+                let mut new_dyns = [0u32; MAX_DYNAMIC_BUFFERS_PER_SET];
                 let mut any_nonzero = false;
                 if dyn_cursor < dyn_total && set_h.matches_kind(HandleKind::DescriptorSet) {
                     if let Some(ds_slot) = sets_guard.get(set_h.slot(), set_h.generation()) {
                         let ds = ds_slot.inner.read().unpoisoned();
-                        let dc = (ds.dynamic_count as usize).min(MAX_BINDINGS_PER_SET);
+                        let dc = (ds.dynamic_count as usize).min(MAX_DYNAMIC_BUFFERS_PER_SET);
                         for k in 0..dc {
                             if dyn_cursor >= dyn_total {
                                 break;

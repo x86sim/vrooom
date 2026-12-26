@@ -80,13 +80,65 @@ impl CpTokenSink<'_> {
             && p.resolve_mode != 0
             && p.resolve_mode != sys::VK_RESOLVE_MODE_AVERAGE_BIT as u32;
         let n_samples = src.samples.clamp(1, 4) as usize;
+        let src_bpp = src.bpp as usize;
+        let dst_bpp = dst.bpp as usize;
+        let src_sample_stride = src.sample_stride as usize;
+        if copy_w == 0 || copy_h == 0 || copy_d == 0 || src_bpp == 0 || dst_bpp == 0 {
+            return;
+        }
+        // Compute checked relative byte end within one 2D slice for both src (including all
+        // MSAA sample planes) and dst so no resolve path can read/write past `bound_size`.
+        let src_rect_end = (sy.checked_add(copy_h - 1))
+            .and_then(|y| y.checked_mul(s_stride))
+            .and_then(|ro| {
+                sx.checked_add(copy_w)
+                    .and_then(|x| x.checked_mul(src_bpp))
+                    .and_then(|co| ro.checked_add(co))
+            })
+            .and_then(|s0_end| {
+                if n_samples > 1 {
+                    (n_samples - 1)
+                        .checked_mul(src_sample_stride)
+                        .and_then(|sp| sp.checked_add(s0_end))
+                } else {
+                    Some(s0_end)
+                }
+            });
+        let dst_rect_end = (dy.checked_add(copy_h - 1))
+            .and_then(|y| y.checked_mul(d_stride))
+            .and_then(|ro| {
+                dx.checked_add(copy_w)
+                    .and_then(|x| x.checked_mul(dst_bpp))
+                    .and_then(|co| ro.checked_add(co))
+            });
+        let (Some(src_rect_end), Some(dst_rect_end)) = (src_rect_end, dst_rect_end) else {
+            return;
+        };
         for l in 0..layers {
             let s_base = src.subresource_offset(src_mip, p.src_base_layer + l) as usize;
             let d_base = dst.subresource_offset(dst_mip, p.dst_base_layer + l) as usize;
             for z in 0..copy_d {
-                let s_slice = s_base + (sz + z) * s_slice_stride;
-                let d_slice = d_base + (dz + z) * d_slice_stride;
-                if s_slice >= src.bound_size as usize || d_slice >= dst.bound_size as usize {
+                let Some(s_slice) = sz
+                    .checked_add(z)
+                    .and_then(|zs| zs.checked_mul(s_slice_stride))
+                    .and_then(|zo| s_base.checked_add(zo))
+                else {
+                    continue;
+                };
+                let Some(d_slice) = dz
+                    .checked_add(z)
+                    .and_then(|zs| zs.checked_mul(d_slice_stride))
+                    .and_then(|zo| d_base.checked_add(zo))
+                else {
+                    continue;
+                };
+                if s_slice
+                    .checked_add(src_rect_end)
+                    .is_none_or(|end| end as u64 > src.bound_size)
+                    || d_slice
+                        .checked_add(dst_rect_end)
+                        .is_none_or(|end| end as u64 > dst.bound_size)
+                {
                     continue;
                 }
                 if is_ds {

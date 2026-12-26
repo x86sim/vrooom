@@ -77,7 +77,7 @@ SWIFTSHADER_ICD="${SWIFTSHADER_ICD:-$(default_swiftshader_icd "$ROOT")}"
 FAIL_LOG=""
 
 usage() {
-    sed -n '17,45p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,48p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {

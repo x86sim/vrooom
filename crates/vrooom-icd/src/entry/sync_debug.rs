@@ -551,8 +551,8 @@ impl VrooomDriver {
         {
             let fences = dev.pools.fences.lock().unpoisoned();
             let n = fence_count as usize;
-            if n > 8 {
-                heap_list.reserve(n);
+            if n > 8 && heap_list.try_reserve(n).is_err() {
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
             }
             for i in 0..n {
                 let h = GenHandle::from_raw_handle(*p_fences.add(i));
@@ -630,7 +630,7 @@ impl VrooomDriver {
             if let Some(f) = fence_arc {
                 // Vulkan §6.4: a fence passed with submitCount == 0 must signal only after
                 // all previously submitted work on this queue completes in FIFO order.
-                let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::AcqRel) + 1;
+                let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut pkt = SubmitPacket {
                     epoch: dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel),
                     submit_seq,
@@ -767,7 +767,7 @@ impl VrooomDriver {
             } else {
                 Vec::new()
             };
-            let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::AcqRel) + 1;
+            let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::SeqCst) + 1;
             let mut pkt = SubmitPacket {
                 epoch: dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel),
                 submit_seq,
@@ -868,7 +868,7 @@ impl VrooomDriver {
             if let Some(f) = fence_arc {
                 // Vulkan §6.4: a fence passed with submitCount == 0 must signal only after
                 // all previously submitted work on this queue completes in FIFO order.
-                let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::AcqRel) + 1;
+                let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut pkt = SubmitPacket {
                     epoch: dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel),
                     submit_seq,
@@ -984,7 +984,7 @@ impl VrooomDriver {
             } else {
                 Vec::new()
             };
-            let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::AcqRel) + 1;
+            let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::SeqCst) + 1;
             let mut pkt = SubmitPacket {
                 epoch: dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel),
                 submit_seq,

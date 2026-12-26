@@ -68,7 +68,7 @@ pub(super) fn apply_line_stipple_mask(
 pub fn gather_vertex_inputs_soa(
     pipe: &GraphicsPipelineState,
     vbs: &[ResolvedVertexBuffer; 16],
-    vertex_indices: &[i32; 64],
+    vertex_indices: &[i64; 64],
     lanes: usize,
     instance_idx: u32,
     in_attrs: &mut [f32; MAX_VARYING_SCALARS * 64],
@@ -138,7 +138,7 @@ pub fn gather_vertex_inputs_soa_descs_multi_inst(
     vertex_attrs: &[Option<VertexAttrDesc>; 16],
     vertex_attr_count: usize,
     vbs: &[ResolvedVertexBuffer; 16],
-    base_vidxs: &[i32],
+    base_vidxs: &[i64],
     vpi: usize,
     batch_insts: usize,
     rep_insts: usize,
@@ -178,15 +178,15 @@ pub fn gather_vertex_inputs_soa_descs_multi_inst(
             let stride = b_desc.stride as u64;
             let attr_off = attr.offset as u64;
             for bi in 0..batch_insts {
-                let inst_off = base_inst_off.wrapping_add(bi as u32);
-                let eff_inst = if b_desc.divisor == 0 {
-                    first_instance
+                let inst_off = (base_inst_off as u64) + (bi as u64);
+                let eff_inst: u64 = if b_desc.divisor == 0 {
+                    first_instance as u64
                 } else if b_desc.divisor == 1 {
-                    first_instance.wrapping_add(inst_off)
+                    (first_instance as u64) + inst_off
                 } else {
-                    first_instance.wrapping_add(inst_off / b_desc.divisor)
+                    (first_instance as u64) + (inst_off / (b_desc.divisor as u64))
                 };
-                let byte_off = (eff_inst as u64)
+                let byte_off = eff_inst
                     .saturating_mul(stride)
                     .saturating_add(attr_off);
                 let vals = decode_vertex_attr(vb, byte_off, attr.format);
@@ -207,10 +207,15 @@ pub fn gather_vertex_inputs_soa_descs_multi_inst(
         let stride = b_desc.stride as u64;
         let attr_off = attr.offset as u64;
         for v in 0..vpi {
-            let byte_off = (base_vidxs[v].max(0) as u64)
-                .saturating_mul(stride)
-                .saturating_add(attr_off);
-            let vals = decode_vertex_attr(vb, byte_off, attr.format);
+            let vidx = base_vidxs[v];
+            let vals = if vidx < 0 {
+                decode_vertex_attr(ResolvedVertexBuffer::default(), 0, attr.format)
+            } else {
+                let byte_off = (vidx as u64)
+                    .saturating_mul(stride)
+                    .saturating_add(attr_off);
+                decode_vertex_attr(vb, byte_off, attr.format)
+            };
             for bi in 0..rep_insts {
                 let l = bi * vpi + v;
                 in_attrs[s0 + l] = vals[0];
@@ -237,7 +242,7 @@ pub fn gather_vertex_inputs_soa_descs(
     vertex_attrs: &[Option<VertexAttrDesc>; 16],
     vertex_attr_count: usize,
     vbs: &[ResolvedVertexBuffer; 16],
-    vertex_indices: &[i32; 64],
+    vertex_indices: &[i64; 64],
     lanes: usize,
     first_instance: u32,
     inst_offset: u32,
@@ -270,14 +275,14 @@ pub fn gather_vertex_inputs_soa_descs(
         if b_desc.input_rate == sys::VK_VERTEX_INPUT_RATE_INSTANCE {
             // Vulkan §22.2 (VK_KHR_vertex_attribute_divisor):
             // divisor == 0 -> firstInstance; divisor > 0 -> firstInstance + floor(instOffset / divisor).
-            let eff_inst = if b_desc.divisor == 0 {
-                first_instance
+            let eff_inst: u64 = if b_desc.divisor == 0 {
+                first_instance as u64
             } else if b_desc.divisor == 1 {
-                first_instance.wrapping_add(inst_offset)
+                (first_instance as u64) + (inst_offset as u64)
             } else {
-                first_instance.wrapping_add(inst_offset / b_desc.divisor)
+                (first_instance as u64) + ((inst_offset / b_desc.divisor) as u64)
             };
-            let byte_off = (eff_inst as u64)
+            let byte_off = eff_inst
                 .saturating_mul(b_desc.stride as u64)
                 .saturating_add(attr.offset as u64);
             let vals = decode_vertex_attr(vb, byte_off, attr.format);
@@ -304,10 +309,15 @@ pub fn gather_vertex_inputs_soa_descs(
             match attr.format {
                 sys::VK_FORMAT_R32G32B32A32_SFLOAT => {
                     for lane in 0..lanes {
-                        let off = (vertex_indices[lane].max(0) as u64)
-                            .saturating_mul(stride)
-                            .saturating_add(attr_off);
-                        if off + 16 <= vb.size {
+                        let vidx = vertex_indices[lane];
+                        let off = if vidx >= 0 {
+                            (vidx as u64)
+                                .saturating_mul(stride)
+                                .saturating_add(attr_off)
+                        } else {
+                            u64::MAX
+                        };
+                        if off.checked_add(16).is_some_and(|e| e <= vb.size) {
                             unsafe {
                                 let p = vb.ptr.add(off as usize) as *const f32;
                                 in_attrs[s0 + lane] = core::ptr::read_unaligned(p);
@@ -326,10 +336,15 @@ pub fn gather_vertex_inputs_soa_descs(
                 }
                 sys::VK_FORMAT_R32G32B32_SFLOAT => {
                     for lane in 0..lanes {
-                        let off = (vertex_indices[lane].max(0) as u64)
-                            .saturating_mul(stride)
-                            .saturating_add(attr_off);
-                        if off + 12 <= vb.size {
+                        let vidx = vertex_indices[lane];
+                        let off = if vidx >= 0 {
+                            (vidx as u64)
+                                .saturating_mul(stride)
+                                .saturating_add(attr_off)
+                        } else {
+                            u64::MAX
+                        };
+                        if off.checked_add(12).is_some_and(|e| e <= vb.size) {
                             unsafe {
                                 let p = vb.ptr.add(off as usize) as *const f32;
                                 in_attrs[s0 + lane] = core::ptr::read_unaligned(p);
@@ -348,10 +363,15 @@ pub fn gather_vertex_inputs_soa_descs(
                 }
                 sys::VK_FORMAT_R32G32_SFLOAT => {
                     for lane in 0..lanes {
-                        let off = (vertex_indices[lane].max(0) as u64)
-                            .saturating_mul(stride)
-                            .saturating_add(attr_off);
-                        if off + 8 <= vb.size {
+                        let vidx = vertex_indices[lane];
+                        let off = if vidx >= 0 {
+                            (vidx as u64)
+                                .saturating_mul(stride)
+                                .saturating_add(attr_off)
+                        } else {
+                            u64::MAX
+                        };
+                        if off.checked_add(8).is_some_and(|e| e <= vb.size) {
                             unsafe {
                                 let p = vb.ptr.add(off as usize) as *const f32;
                                 in_attrs[s0 + lane] = core::ptr::read_unaligned(p);
@@ -370,10 +390,15 @@ pub fn gather_vertex_inputs_soa_descs(
                 }
                 sys::VK_FORMAT_R32_SFLOAT => {
                     for lane in 0..lanes {
-                        let off = (vertex_indices[lane].max(0) as u64)
-                            .saturating_mul(stride)
-                            .saturating_add(attr_off);
-                        if off + 4 <= vb.size {
+                        let vidx = vertex_indices[lane];
+                        let off = if vidx >= 0 {
+                            (vidx as u64)
+                                .saturating_mul(stride)
+                                .saturating_add(attr_off)
+                        } else {
+                            u64::MAX
+                        };
+                        if off.checked_add(4).is_some_and(|e| e <= vb.size) {
                             unsafe {
                                 let p = vb.ptr.add(off as usize) as *const f32;
                                 in_attrs[s0 + lane] = core::ptr::read_unaligned(p);
@@ -393,10 +418,15 @@ pub fn gather_vertex_inputs_soa_descs(
                 sys::VK_FORMAT_R8G8B8A8_UNORM => {
                     const INV255: f32 = 1.0 / 255.0;
                     for lane in 0..lanes {
-                        let off = (vertex_indices[lane].max(0) as u64)
-                            .saturating_mul(stride)
-                            .saturating_add(attr_off);
-                        if off + 4 <= vb.size {
+                        let vidx = vertex_indices[lane];
+                        let off = if vidx >= 0 {
+                            (vidx as u64)
+                                .saturating_mul(stride)
+                                .saturating_add(attr_off)
+                        } else {
+                            u64::MAX
+                        };
+                        if off.checked_add(4).is_some_and(|e| e <= vb.size) {
                             let p = unsafe {
                                 core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32)
                             };
@@ -418,9 +448,13 @@ pub fn gather_vertex_inputs_soa_descs(
         }
 
         for lane in 0..lanes {
-            let elem_idx = vertex_indices[lane].max(0) as u64;
-            let byte_off = elem_idx.saturating_mul(stride).saturating_add(attr_off);
-            let vals = decode_vertex_attr(vb, byte_off, attr.format);
+            let vidx = vertex_indices[lane];
+            let vals = if vidx < 0 {
+                decode_vertex_attr(ResolvedVertexBuffer::default(), 0, attr.format)
+            } else {
+                let byte_off = (vidx as u64).saturating_mul(stride).saturating_add(attr_off);
+                decode_vertex_attr(vb, byte_off, attr.format)
+            };
             in_attrs[s0 + lane] = vals[0];
             in_attrs[s1 + lane] = vals[1];
             in_attrs[s2 + lane] = vals[2];
@@ -508,9 +542,10 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
     if !format_info(fmt).is_some_and(|info| info.component_count == 4) {
         out[3] = if is_int { f32::from_bits(1) } else { 1.0 };
     }
-    if vb.ptr.is_null() {
+    if vb.ptr.is_null() || off > vb.size {
         return out;
     }
+    let rem = vb.size - off;
     unsafe {
         match fmt {
             // 8-bit 1/2/3/4 components
@@ -525,7 +560,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R8G8B8_UNORM => 3,
                     _ => 4,
                 };
-                if off + (n as u64) <= vb.size {
+                if rem >= (n as u64) {
                     let p = vb.ptr.add(off as usize);
                     for c in 0..n {
                         out[c] = (*p.add(c)) as f32 * (1.0 / 255.0);
@@ -533,7 +568,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                 }
             }
             sys::VK_FORMAT_B8G8R8A8_UNORM => {
-                if off + 4 <= vb.size {
+                if rem >= 4 {
                     let p = vb.ptr.add(off as usize);
                     out[0] = (*p.add(2)) as f32 * (1.0 / 255.0);
                     out[1] = (*p.add(1)) as f32 * (1.0 / 255.0);
@@ -552,7 +587,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R8G8B8_SNORM => 3,
                     _ => 4,
                 };
-                if off + (n as u64) <= vb.size {
+                if rem >= (n as u64) {
                     let p = vb.ptr.add(off as usize);
                     for c in 0..n {
                         out[c] = decode_snorm8(*p.add(c));
@@ -569,7 +604,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R8G8B8_USCALED => 3,
                     _ => 4,
                 };
-                if off + (n as u64) <= vb.size {
+                if rem >= (n as u64) {
                     let p = vb.ptr.add(off as usize);
                     for c in 0..n {
                         out[c] = (*p.add(c)) as f32;
@@ -586,7 +621,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R8G8B8_SSCALED => 3,
                     _ => 4,
                 };
-                if off + (n as u64) <= vb.size {
+                if rem >= (n as u64) {
                     let p = vb.ptr.add(off as usize);
                     for c in 0..n {
                         out[c] = (*p.add(c) as i8) as f32;
@@ -604,7 +639,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R8G8B8_UINT => 3,
                     _ => 4,
                 };
-                if off + (n as u64) <= vb.size {
+                if rem >= (n as u64) {
                     let p = vb.ptr.add(off as usize);
                     for c in 0..n {
                         out[c] = f32::from_bits((*p.add(c)) as u32);
@@ -622,7 +657,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R8G8B8_SINT => 3,
                     _ => 4,
                 };
-                if off + (n as u64) <= vb.size {
+                if rem >= (n as u64) {
                     let p = vb.ptr.add(off as usize);
                     for c in 0..n {
                         out[c] = f32::from_bits((*p.add(c) as i8 as i32) as u32);
@@ -631,7 +666,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
             }
             // Packed 10/10/10/2 formats
             sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 => {
-                if off + 4 <= vb.size {
+                if rem >= 4 {
                     let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
                     out[0] = (v & 0x3FF) as f32 * (1.0 / 1023.0);
                     out[1] = ((v >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
@@ -640,7 +675,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                 }
             }
             sys::VK_FORMAT_A2R10G10B10_UNORM_PACK32 => {
-                if off + 4 <= vb.size {
+                if rem >= 4 {
                     let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
                     out[0] = ((v >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
                     out[1] = ((v >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
@@ -649,7 +684,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                 }
             }
             sys::VK_FORMAT_A2B10G10R10_SNORM_PACK32 => {
-                if off + 4 <= vb.size {
+                if rem >= 4 {
                     let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
                     out[0] = decode_snorm10(v & 0x3FF);
                     out[1] = decode_snorm10((v >> 10) & 0x3FF);
@@ -658,7 +693,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                 }
             }
             sys::VK_FORMAT_A2R10G10B10_SNORM_PACK32 => {
-                if off + 4 <= vb.size {
+                if rem >= 4 {
                     let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
                     out[0] = decode_snorm10((v >> 20) & 0x3FF);
                     out[1] = decode_snorm10((v >> 10) & 0x3FF);
@@ -667,7 +702,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                 }
             }
             sys::VK_FORMAT_A2B10G10R10_UINT_PACK32 => {
-                if off + 4 <= vb.size {
+                if rem >= 4 {
                     let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
                     out[0] = f32::from_bits(v & 0x3FF);
                     out[1] = f32::from_bits((v >> 10) & 0x3FF);
@@ -676,7 +711,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                 }
             }
             sys::VK_FORMAT_A2R10G10B10_UINT_PACK32 => {
-                if off + 4 <= vb.size {
+                if rem >= 4 {
                     let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
                     out[0] = f32::from_bits((v >> 20) & 0x3FF);
                     out[1] = f32::from_bits((v >> 10) & 0x3FF);
@@ -685,7 +720,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                 }
             }
             sys::VK_FORMAT_A2B10G10R10_SINT_PACK32 => {
-                if off + 4 <= vb.size {
+                if rem >= 4 {
                     let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
                     out[0] = f32::from_bits(sign_extend_10(v & 0x3FF) as u32);
                     out[1] = f32::from_bits(sign_extend_10((v >> 10) & 0x3FF) as u32);
@@ -694,7 +729,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                 }
             }
             sys::VK_FORMAT_A2R10G10B10_SINT_PACK32 => {
-                if off + 4 <= vb.size {
+                if rem >= 4 {
                     let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
                     out[0] = f32::from_bits(sign_extend_10((v >> 20) & 0x3FF) as u32);
                     out[1] = f32::from_bits(sign_extend_10((v >> 10) & 0x3FF) as u32);
@@ -713,7 +748,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R16G16B16_UNORM => 3,
                     _ => 4,
                 };
-                if off + (n as u64) * 2 <= vb.size {
+                if rem >= (n as u64) * 2 {
                     let h = vb.ptr.add(off as usize) as *const u16;
                     for c in 0..n {
                         out[c] = core::ptr::read_unaligned(h.add(c)) as f32 * (1.0 / 65535.0);
@@ -730,7 +765,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R16G16B16_SNORM => 3,
                     _ => 4,
                 };
-                if off + (n as u64) * 2 <= vb.size {
+                if rem >= (n as u64) * 2 {
                     let h = vb.ptr.add(off as usize) as *const u16;
                     for c in 0..n {
                         out[c] = decode_snorm16(core::ptr::read_unaligned(h.add(c)));
@@ -747,7 +782,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R16G16B16_USCALED => 3,
                     _ => 4,
                 };
-                if off + (n as u64) * 2 <= vb.size {
+                if rem >= (n as u64) * 2 {
                     let h = vb.ptr.add(off as usize) as *const u16;
                     for c in 0..n {
                         out[c] = core::ptr::read_unaligned(h.add(c)) as f32;
@@ -764,7 +799,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R16G16B16_SSCALED => 3,
                     _ => 4,
                 };
-                if off + (n as u64) * 2 <= vb.size {
+                if rem >= (n as u64) * 2 {
                     let h = vb.ptr.add(off as usize) as *const i16;
                     for c in 0..n {
                         out[c] = core::ptr::read_unaligned(h.add(c)) as f32;
@@ -781,7 +816,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R16G16B16_UINT => 3,
                     _ => 4,
                 };
-                if off + (n as u64) * 2 <= vb.size {
+                if rem >= (n as u64) * 2 {
                     let h = vb.ptr.add(off as usize) as *const u16;
                     for c in 0..n {
                         out[c] = f32::from_bits(core::ptr::read_unaligned(h.add(c)) as u32);
@@ -798,7 +833,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R16G16B16_SINT => 3,
                     _ => 4,
                 };
-                if off + (n as u64) * 2 <= vb.size {
+                if rem >= (n as u64) * 2 {
                     let h = vb.ptr.add(off as usize) as *const i16;
                     for c in 0..n {
                         out[c] =
@@ -816,7 +851,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R16G16B16_SFLOAT => 3,
                     _ => 4,
                 };
-                if off + (n as u64) * 2 <= vb.size {
+                if rem >= (n as u64) * 2 {
                     let h = vb.ptr.add(off as usize) as *const u16;
                     for c in 0..n {
                         out[c] = f16_to_f32_bits(core::ptr::read_unaligned(h.add(c)));
@@ -834,7 +869,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R32G32B32_SFLOAT => 3,
                     _ => 4,
                 };
-                if off + (n as u64) * 4 <= vb.size {
+                if rem >= (n as u64) * 4 {
                     let p = vb.ptr.add(off as usize) as *const f32;
                     for c in 0..n {
                         out[c] = core::ptr::read_unaligned(p.add(c));
@@ -855,7 +890,7 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
                     sys::VK_FORMAT_R32G32B32_SINT | sys::VK_FORMAT_R32G32B32_UINT => 3,
                     _ => 4,
                 };
-                if off + (n as u64) * 4 <= vb.size {
+                if rem >= (n as u64) * 4 {
                     let p = vb.ptr.add(off as usize) as *const u32;
                     for c in 0..n {
                         out[c] = f32::from_bits(core::ptr::read_unaligned(p.add(c)));

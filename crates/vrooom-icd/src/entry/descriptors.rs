@@ -16,6 +16,58 @@
 
 use crate::*;
 
+/// Descriptor-set slot tables are capped at 1M slots per set in layout creation
+/// and set allocation, so untrusted `u32::MAX` descriptor counts cannot hang
+/// loops or abort via multi-GiB allocation. Layout support past the
+/// `maxPerSetDescriptors` guarantee follows the same bound.
+const MAX_DESC_SET_SLOTS: u64 = 1_048_576;
+
+/// What a list of bindings asks `create_descriptor_set_layout` to record.
+#[derive(Copy, Clone, Default)]
+struct LayoutDemand {
+    /// Count toward `maxPerSetDescriptors`; an inline uniform block counts once.
+    descriptors: u64,
+    dense_slots: u64,
+    dynamic: u64,
+    inline_blocks: u64,
+    /// Slab bytes used, with every block rounded up to the 16-byte block alignment.
+    inline_bytes: u64,
+}
+
+impl LayoutDemand {
+    fn add(&mut self, ty: sys::VkDescriptorType, count: u32) {
+        let count = count as u64;
+        let slots = if ty == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK {
+            let blocks = count.min(1);
+            self.inline_blocks = self.inline_blocks.saturating_add(blocks);
+            self.inline_bytes = self.inline_bytes.saturating_add((count + 15) & !15);
+            blocks
+        } else {
+            if ty == sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                || ty == sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+            {
+                self.dynamic = self.dynamic.saturating_add(count);
+            }
+            count
+        };
+        self.descriptors = self.descriptors.saturating_add(slots);
+        self.dense_slots = self.dense_slots.saturating_add(slots);
+    }
+
+    /// Whether the layout state can record all of it without truncating anything.
+    fn representable(&self) -> bool {
+        let dynamic_slots = DescriptorSetLayoutState::default().dynamic_bindings.len();
+        self.dense_slots <= MAX_DESC_SET_SLOTS
+            && self.dynamic <= dynamic_slots as u64
+            && self.inline_blocks <= MAX_BINDINGS_PER_SET as u64
+            && self.inline_bytes <= MAX_INLINE_UBO_SLAB_BYTES as u64
+    }
+
+    fn supported(&self) -> bool {
+        self.descriptors <= MAX_PER_SET_DESCRIPTORS as u64 || self.representable()
+    }
+}
+
 impl VrooomDriver {
     // ------------------------------------------------------------------------
     // Shader Modules, Descriptors & Compute / Graphics Pipelines (Cranelift JIT!)
@@ -176,13 +228,34 @@ impl VrooomDriver {
             .remove_object_name(sys::VK_OBJECT_TYPE_SAMPLER, h.0);
         if h.matches_kind(HandleKind::Sampler) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            dev.pools
-                .samplers
-                .lock()
-                .unpoisoned()
-                .remove(h.slot(), h.generation());
-            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            {
+                let detached = dev
+                    .pools
+                    .samplers
+                    .lock()
+                    .unpoisoned()
+                    .detach(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                if detached {
+                    dev.cp_shared.wait_cp_idle();
+                    let _removed = dev
+                        .pools
+                        .samplers
+                        .lock()
+                        .unpoisoned()
+                        .finish_detached_remove(h.slot());
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                let _removed = dev
+                    .pools
+                    .samplers
+                    .lock()
+                    .unpoisoned()
+                    .remove(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -304,7 +377,9 @@ impl VrooomDriver {
                         b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
                     if !is_inline {
                         dense_bases[idx_i] = next_dense;
-                        next_dense = next_dense.saturating_add(b.descriptorCount as usize);
+                        let capped = (b.descriptorCount as usize)
+                            .min((MAX_DESC_SET_SLOTS as usize).saturating_sub(next_dense));
+                        next_dense = next_dense.saturating_add(capped);
                     }
                 }
                 let samplers_guard = dev.pools.samplers.lock().unpoisoned();
@@ -313,6 +388,7 @@ impl VrooomDriver {
                         b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
                     let is_var =
                         (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
+                    let base_slot = dense_bases[idx_i];
                     let slot_count = if is_inline {
                         if b.descriptorCount > 0 || is_var {
                             1usize
@@ -320,9 +396,9 @@ impl VrooomDriver {
                             0usize
                         }
                     } else {
-                        b.descriptorCount as usize
+                        (b.descriptorCount as usize)
+                            .min((MAX_DESC_SET_SLOTS as usize).saturating_sub(base_slot))
                     };
-                    let base_slot = dense_bases[idx_i];
                     if is_var {
                         state.has_variable_count = true;
                         state.variable_binding = b.binding;
@@ -453,7 +529,7 @@ impl VrooomDriver {
                 state.total_slots = MAX_BINDINGS_PER_SET as u32;
             }
         }
-        state.dynamic_count = dyn_list.len().min(MAX_BINDINGS_PER_SET);
+        state.dynamic_count = dyn_list.len().min(MAX_DYNAMIC_BUFFERS_PER_SET);
         for (i, &b) in dyn_list.iter().take(state.dynamic_count).enumerate() {
             state.dynamic_bindings[i] = b;
         }
@@ -483,8 +559,6 @@ impl VrooomDriver {
             return;
         }
         let info = &*p_create_info;
-        let is_uab = (info.flags & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)
-            != 0;
         let mut binding_flags_ptr: *const sys::VkDescriptorBindingFlags = core::ptr::null();
         let mut binding_flags_cnt: usize = 0;
         walk_pnext(info.pNext, |node| {
@@ -498,89 +572,87 @@ impl VrooomDriver {
             }
         });
 
-        let mut var_type: Option<sys::VkDescriptorType> = None;
-        let mut other_same_type: u64 = 0;
-        let mut other_total: u64 = 0;
-        let mut other_inline_bytes: usize = 0;
-        if !info.pBindings.is_null() && info.bindingCount > 0 {
-            let mut var_idx: Option<usize> = None;
-            for i in 0..info.bindingCount as usize {
-                let fl = if i < binding_flags_cnt {
-                    *binding_flags_ptr.add(i)
+        // Validate both FFI arrays before reading them; only flags for
+        // actual bindings are ever read, so clamp the flag count to the
+        // binding count. An invalid array is answered as unsupported
+        // rather than dereferenced.
+        let bindings = checked_raw_slice(info.pBindings, info.bindingCount as usize);
+        let flags = checked_raw_slice(
+            binding_flags_ptr,
+            binding_flags_cnt.min(info.bindingCount as usize),
+        );
+        let mut others = LayoutDemand::default();
+        let mut variable: Option<sys::VkDescriptorSetLayoutBinding> = None;
+        let valid_arrays = match (bindings, flags) {
+            (Some(bindings), Some(flags)) => {
+                for (i, b) in bindings.iter().enumerate() {
+                    let fl = flags.get(i).copied().unwrap_or(0);
+                    if (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0 {
+                        // Only the last flagged binding is variable-sized;
+                        // any earlier flagged binding counts as ordinary.
+                        if let Some(prev) = variable.replace(*b) {
+                            others.add(prev.descriptorType, prev.descriptorCount);
+                        }
+                    } else {
+                        others.add(b.descriptorType, b.descriptorCount);
+                    }
+                }
+                true
+            }
+            _ => false,
+        };
+
+        let mut all = others;
+        let mut max_var_count: u32 = 0;
+        if let Some(var) = variable {
+            let is_inline = var.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+            // Support is decided for the requested size; a size of zero stands for one
+            // descriptor, or four bytes of an inline uniform block.
+            let requested = match var.descriptorCount {
+                0 if is_inline => 4,
+                0 => 1,
+                n => n,
+            };
+            all.add(var.descriptorType, requested);
+            // The largest count for which this query still answers VK_TRUE:
+            // the guaranteed room, or the recordable capacity past it,
+            // whichever is larger.
+            max_var_count = if is_inline {
+                let guaranteed = if others.descriptors < MAX_PER_SET_DESCRIPTORS as u64 {
+                    MAX_INLINE_UNIFORM_BLOCK_SIZE as u64
                 } else {
                     0
                 };
-                if (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0 {
-                    var_idx = Some(i);
-                    var_type = Some((*info.pBindings.add(i)).descriptorType);
-                }
-            }
-            for i in 0..info.bindingCount as usize {
-                if var_idx == Some(i) {
-                    continue;
-                }
-                let b = &*info.pBindings.add(i);
-                if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK {
-                    let aligned_off = (other_inline_bytes + 15) & !15;
-                    other_inline_bytes = aligned_off.saturating_add(b.descriptorCount as usize);
-                    other_total = other_total.saturating_add(1);
+                // Past the guarantee, slab room only counts when another
+                // inline block can actually be recorded.
+                let capacity = if others.representable()
+                    && others.dense_slots < MAX_DESC_SET_SLOTS
+                    && others.inline_blocks < MAX_BINDINGS_PER_SET as u64
+                {
+                    let rem =
+                        (MAX_INLINE_UBO_SLAB_BYTES as u64).saturating_sub(others.inline_bytes);
+                    rem.min(MAX_INLINE_UNIFORM_BLOCK_SIZE as u64) & !3
                 } else {
-                    other_total = other_total.saturating_add(b.descriptorCount as u64);
-                    if var_type == Some(b.descriptorType) {
-                        other_same_type = other_same_type.saturating_add(b.descriptorCount as u64);
-                    }
-                }
-            }
+                    0
+                };
+                guaranteed.max(capacity) as u32
+            } else {
+                let guaranteed =
+                    (MAX_PER_SET_DESCRIPTORS as u64).saturating_sub(others.descriptors);
+                let capacity = if others.representable() {
+                    MAX_DESC_SET_SLOTS.saturating_sub(others.dense_slots)
+                } else {
+                    0
+                };
+                guaranteed.max(capacity) as u32
+            };
         }
 
-        let max_var_count: u32 = match var_type {
-            None => 0,
-            Some(sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) => {
-                let aligned_off = (other_inline_bytes + 15) & !15;
-                let rem = MAX_INLINE_UBO_SLAB_BYTES.saturating_sub(aligned_off);
-                (rem.min(256) & !3) as u32
-            }
-            Some(dt) => {
-                let set_cap: u64 = if is_uab { 500_000 } else { 1024 };
-                let type_cap: u64 = match dt {
-                    sys::VK_DESCRIPTOR_TYPE_SAMPLER
-                    | sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                    | sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-                    | sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER => {
-                        if is_uab {
-                            500_000
-                        } else {
-                            512
-                        }
-                    }
-                    sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
-                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
-                        if is_uab {
-                            500_000
-                        } else {
-                            256
-                        }
-                    }
-                    sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER => 256,
-                    sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
-                    | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => 16,
-                    sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT => 8,
-                    _ => {
-                        if is_uab {
-                            500_000
-                        } else {
-                            256
-                        }
-                    }
-                };
-                let by_set = set_cap.saturating_sub(other_total);
-                let by_type = type_cap.saturating_sub(other_same_type);
-                by_set.min(by_type).min(u32::MAX as u64) as u32
-            }
+        (*p_support).supported = if valid_arrays && all.supported() {
+            sys::VK_TRUE
+        } else {
+            sys::VK_FALSE
         };
-
-        (*p_support).supported = sys::VK_TRUE;
         walk_pnext_mut((*p_support).pNext, |node| {
             if (*node).sType
                 == sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT
@@ -720,8 +792,6 @@ impl VrooomDriver {
         dev.pools
             .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_POOL, h.0);
         if h.matches_kind(HandleKind::DescriptorPool) {
-            #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
             let removed = dev
                 .pools
                 .desc_pools
@@ -730,17 +800,43 @@ impl VrooomDriver {
                 .remove(h.slot(), h.generation());
             if let Some(pool) = removed {
                 if !pool.allocated_sets.is_empty() {
-                    let mut sets = dev.pools.desc_sets.lock().unpoisoned();
-                    for sh in pool.allocated_sets {
-                        dev.pools
-                            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
-                        sets.remove_recycle(
-                            sh.slot(),
-                            sh.generation(),
-                            DescriptorSetSlot::reset_for_reuse,
-                        );
+                    #[cfg(feature = "hardened")]
+                    {
+                        let mut allocated = pool.allocated_sets;
+                        {
+                            let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                            allocated.retain(|sh| {
+                                dev.pools
+                                    .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
+                                sets.detach(sh.slot(), sh.generation())
+                            });
+                            dev.pools.bump_desc_sets_epoch_locked();
+                        }
+                        if !allocated.is_empty() {
+                            dev.cp_shared.wait_cp_idle();
+                            let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                            for sh in allocated {
+                                sets.finish_detached_recycle(
+                                    sh.slot(),
+                                    DescriptorSetSlot::reset_for_reuse,
+                                );
+                            }
+                        }
                     }
-                    dev.pools.bump_desc_sets_epoch_locked();
+                    #[cfg(not(feature = "hardened"))]
+                    {
+                        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                        for sh in pool.allocated_sets {
+                            dev.pools
+                                .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
+                            sets.remove_recycle(
+                                sh.slot(),
+                                sh.generation(),
+                                DescriptorSetSlot::reset_for_reuse,
+                            );
+                        }
+                        dev.pools.bump_desc_sets_epoch_locked();
+                    }
                 }
             }
         }
@@ -758,21 +854,53 @@ impl VrooomDriver {
         let h = GenHandle::from_raw_handle(descriptor_pool);
         if h.matches_kind(HandleKind::DescriptorPool) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            let mut pools = dev.pools.desc_pools.lock().unpoisoned();
-            if let Some(pool) = pools.get_mut(h.slot(), h.generation()) {
-                if !pool.allocated_sets.is_empty() {
-                    let mut sets = dev.pools.desc_sets.lock().unpoisoned();
-                    for sh in pool.allocated_sets.drain(..) {
-                        dev.pools
-                            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
-                        sets.remove_recycle(
-                            sh.slot(),
-                            sh.generation(),
-                            DescriptorSetSlot::reset_for_reuse,
-                        );
+            {
+                let mut sets_to_free = {
+                    let mut pools = dev.pools.desc_pools.lock().unpoisoned();
+                    pools
+                        .get_mut(h.slot(), h.generation())
+                        .map(|pool| core::mem::take(&mut pool.allocated_sets))
+                        .unwrap_or_default()
+                };
+                if !sets_to_free.is_empty() {
+                    {
+                        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                        sets_to_free.retain(|sh| {
+                            dev.pools
+                                .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
+                            sets.detach(sh.slot(), sh.generation())
+                        });
+                        dev.pools.bump_desc_sets_epoch_locked();
                     }
-                    dev.pools.bump_desc_sets_epoch_locked();
+                    if !sets_to_free.is_empty() {
+                        dev.cp_shared.wait_cp_idle();
+                        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                        for sh in sets_to_free {
+                            sets.finish_detached_recycle(
+                                sh.slot(),
+                                DescriptorSetSlot::reset_for_reuse,
+                            );
+                        }
+                    }
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                let mut pools = dev.pools.desc_pools.lock().unpoisoned();
+                if let Some(pool) = pools.get_mut(h.slot(), h.generation()) {
+                    if !pool.allocated_sets.is_empty() {
+                        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                        for sh in pool.allocated_sets.drain(..) {
+                            dev.pools
+                                .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
+                            sets.remove_recycle(
+                                sh.slot(),
+                                sh.generation(),
+                                DescriptorSetSlot::reset_for_reuse,
+                            );
+                        }
+                        dev.pools.bump_desc_sets_epoch_locked();
+                    }
                 }
             }
         }
@@ -820,11 +948,10 @@ impl VrooomDriver {
             None
         };
         let prev_pool_len = pool_opt.as_ref().map_or(0, |p| p.allocated_sets.len());
-        let mut fallback_handles: Vec<GenHandle> = if pool_opt.is_none() && count > 1 {
-            Vec::with_capacity(count)
-        } else {
-            Vec::new()
-        };
+        let mut fallback_handles: Vec<GenHandle> = Vec::new();
+        if pool_opt.is_none() && count > 1 && fallback_handles.try_reserve(count).is_err() {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
 
         for i in 0..count {
             let lh = if !info.pSetLayouts.is_null() {
@@ -884,16 +1011,20 @@ impl VrooomDriver {
                             ds.ext_bindings = layout.ext_bindings.clone();
                             layout.total_slots
                         } else {
+                            let capped_var = var_cnt.min(
+                                (MAX_DESC_SET_SLOTS as u32)
+                                    .saturating_sub(layout.variable_base_slot),
+                            );
                             if let Some(ref ext_b) = layout.ext_bindings {
                                 let mut adj = (**ext_b).clone();
                                 for entry in &mut adj {
                                     if entry.0 == layout.variable_binding {
-                                        entry.2 = var_cnt;
+                                        entry.2 = capped_var;
                                     }
                                 }
                                 ds.ext_bindings = Some(Arc::new(adj));
                             }
-                            layout.variable_base_slot.saturating_add(var_cnt)
+                            layout.variable_base_slot.saturating_add(capped_var)
                         }
                     } else {
                         if layout.ext_bindings.is_some() {
@@ -969,35 +1100,83 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
-        #[cfg(feature = "hardened")]
-        dev.cp_shared.wait_cp_idle();
         let pool_h = GenHandle::from_raw_handle(descriptor_pool);
-        let mut pools = dev.pools.desc_pools.lock().unpoisoned();
-        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
-        let mut pool_opt = if pool_h.matches_kind(HandleKind::DescriptorPool) {
-            pools.get_mut(pool_h.slot(), pool_h.generation())
-        } else {
-            None
-        };
-        for i in 0..descriptor_set_count as usize {
-            let h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
-            dev.pools
-                .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, h.0);
-            if h.matches_kind(HandleKind::DescriptorSet) {
-                sets.remove_recycle(
-                    h.slot(),
-                    h.generation(),
-                    DescriptorSetSlot::reset_for_reuse,
-                );
-                if let Some(ref mut pool) = pool_opt {
-                    if let Some(pos) = pool.allocated_sets.iter().position(|&x| x == h) {
-                        pool.allocated_sets.swap_remove(pos);
+        #[cfg(feature = "hardened")]
+        {
+            const CHUNK: usize = 64;
+            let total = descriptor_set_count as usize;
+            let mut offset = 0usize;
+            while offset < total {
+                let end = (offset + CHUNK).min(total);
+                let mut detached = [0u32; CHUNK];
+                let mut n_detached = 0usize;
+                {
+                    let mut pools = dev.pools.desc_pools.lock().unpoisoned();
+                    let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                    let mut pool_opt = if pool_h.matches_kind(HandleKind::DescriptorPool) {
+                        pools.get_mut(pool_h.slot(), pool_h.generation())
+                    } else {
+                        None
+                    };
+                    for i in offset..end {
+                        let h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
+                        dev.pools
+                            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, h.0);
+                        if h.matches_kind(HandleKind::DescriptorSet) {
+                            if sets.detach(h.slot(), h.generation()) {
+                                detached[n_detached] = h.slot();
+                                n_detached += 1;
+                            }
+                            if let Some(ref mut pool) = pool_opt {
+                                if let Some(pos) =
+                                    pool.allocated_sets.iter().position(|&x| x == h)
+                                {
+                                    pool.allocated_sets.swap_remove(pos);
+                                }
+                            }
+                        }
+                    }
+                    dev.pools.bump_desc_sets_epoch_locked();
+                }
+                if n_detached > 0 {
+                    dev.cp_shared.wait_cp_idle();
+                    let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                    for &slot in &detached[..n_detached] {
+                        sets.finish_detached_recycle(slot, DescriptorSetSlot::reset_for_reuse);
+                    }
+                }
+                offset = end;
+            }
+        }
+        #[cfg(not(feature = "hardened"))]
+        {
+            let mut pools = dev.pools.desc_pools.lock().unpoisoned();
+            let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+            let mut pool_opt = if pool_h.matches_kind(HandleKind::DescriptorPool) {
+                pools.get_mut(pool_h.slot(), pool_h.generation())
+            } else {
+                None
+            };
+            for i in 0..descriptor_set_count as usize {
+                let h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
+                dev.pools
+                    .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, h.0);
+                if h.matches_kind(HandleKind::DescriptorSet) {
+                    sets.remove_recycle(
+                        h.slot(),
+                        h.generation(),
+                        DescriptorSetSlot::reset_for_reuse,
+                    );
+                    if let Some(ref mut pool) = pool_opt {
+                        if let Some(pos) = pool.allocated_sets.iter().position(|&x| x == h) {
+                            pool.allocated_sets.swap_remove(pos);
+                        }
                     }
                 }
             }
-        }
-        if descriptor_set_count > 0 {
-            dev.pools.bump_desc_sets_epoch_locked();
+            if descriptor_set_count > 0 {
+                dev.pools.bump_desc_sets_epoch_locked();
+            }
         }
         sys::VK_SUCCESS
     }
@@ -1066,6 +1245,7 @@ impl VrooomDriver {
                                 continue;
                             }
                             let buf_h = GenHandle::from_raw_handle(bi.buffer);
+                            let mut wrote = false;
                             if let Some(buf) =
                                 pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
                             {
@@ -1080,7 +1260,14 @@ impl VrooomDriver {
                                     ds.buffer_avail_sizes[idx] = avail;
                                     ds.buffer_whole_size[idx] = whole;
                                     ds.buffers_mask |= 1u16 << idx;
+                                    wrote = true;
                                 }
+                            }
+                            if !wrote {
+                                ds.buffers[idx] = DescriptorBufferBinding::default();
+                                ds.buffer_avail_sizes[idx] = 0;
+                                ds.buffer_whole_size[idx] = false;
+                                ds.buffers_mask &= !(1u16 << idx);
                             }
                         }
                     } else {
@@ -1105,6 +1292,7 @@ impl VrooomDriver {
                                 continue;
                             }
                             let buf_h = GenHandle::from_raw_handle(bi.buffer);
+                            let mut wrote = false;
                             if let Some(buf) =
                                 pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
                             {
@@ -1121,7 +1309,16 @@ impl VrooomDriver {
                                         avail,
                                         whole,
                                     );
+                                    wrote = true;
                                 }
+                            }
+                            if !wrote {
+                                ds.write_buffer(
+                                    binding_idx,
+                                    DescriptorBufferBinding::default(),
+                                    0,
+                                    false,
+                                );
                             }
                         }
                     }
@@ -1143,10 +1340,8 @@ impl VrooomDriver {
                         for idx in base..end {
                             let ii = &*w.pImageInfo.add(idx - base);
                             if wants_img {
-                                if ii.imageView.is_null() {
-                                    ds.images[idx] = DescriptorImageBinding::default();
-                                    ds.images_mask &= !(1u16 << idx);
-                                } else {
+                                let mut wrote_img = false;
+                                if !ii.imageView.is_null() {
                                     let vh = GenHandle::from_raw_handle(ii.imageView);
                                     if let Some(view) = pools
                                         .image_views
@@ -1159,6 +1354,7 @@ impl VrooomDriver {
                                             } else {
                                                 ds.images_mask &= !(1u16 << idx);
                                             }
+                                            wrote_img = true;
                                         } else {
                                             let imgs = pools.images.lock().unpoisoned();
                                             if let Some(img) = imgs
@@ -1171,20 +1367,32 @@ impl VrooomDriver {
                                                 } else {
                                                     ds.images_mask &= !(1u16 << idx);
                                                 }
+                                                wrote_img = true;
                                             }
                                         }
                                     }
                                 }
+                                if !wrote_img {
+                                    ds.images[idx] = DescriptorImageBinding::default();
+                                    ds.images_mask &= !(1u16 << idx);
+                                }
                             }
-                            if wants_samp && !ii.sampler.is_null() && !ds.has_immutable_sampler[idx]
-                            {
-                                let sh = GenHandle::from_raw_handle(ii.sampler);
-                                if let Some(samp) = pools
-                                    .samplers
-                                    .get_ref_lockfree(sh.slot(), sh.generation())
-                                {
-                                    ds.samplers[idx] = samp.0;
-                                    ds.samplers_mask |= 1u16 << idx;
+                            if wants_samp && !ds.has_immutable_sampler[idx] {
+                                let mut wrote_samp = false;
+                                if !ii.sampler.is_null() {
+                                    let sh = GenHandle::from_raw_handle(ii.sampler);
+                                    if let Some(samp) = pools
+                                        .samplers
+                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                                    {
+                                        ds.samplers[idx] = samp.0;
+                                        ds.samplers_mask |= 1u16 << idx;
+                                        wrote_samp = true;
+                                    }
+                                }
+                                if !wrote_samp {
+                                    ds.samplers[idx] = DescriptorSamplerBinding::default();
+                                    ds.samplers_mask &= !(1u16 << idx);
                                 }
                             }
                         }
@@ -1201,12 +1409,8 @@ impl VrooomDriver {
                             }
                             let ii = &*w.pImageInfo.add(d);
                             if wants_img {
-                                if ii.imageView.is_null() {
-                                    ds.write_image_ref(
-                                        binding_idx,
-                                        &DescriptorImageBinding::default(),
-                                    );
-                                } else {
+                                let mut wrote_img = false;
+                                if !ii.imageView.is_null() {
                                     let vh = GenHandle::from_raw_handle(ii.imageView);
                                     if let Some(view) = pools
                                         .image_views
@@ -1214,6 +1418,7 @@ impl VrooomDriver {
                                     {
                                         if let Some(ref binding) = view.cached_desc_binding {
                                             ds.write_image_ref(binding_idx, binding);
+                                            wrote_img = true;
                                         } else {
                                             let imgs = pools.images.lock().unpoisoned();
                                             if let Some(img) = imgs
@@ -1221,18 +1426,35 @@ impl VrooomDriver {
                                             {
                                                 let b = img.to_descriptor_binding(view);
                                                 ds.write_image_ref(binding_idx, &b);
+                                                wrote_img = true;
                                             }
                                         }
                                     }
                                 }
+                                if !wrote_img {
+                                    ds.write_image_ref(
+                                        binding_idx,
+                                        &DescriptorImageBinding::default(),
+                                    );
+                                }
                             }
-                            if wants_samp && !ii.sampler.is_null() {
-                                let sh = GenHandle::from_raw_handle(ii.sampler);
-                                if let Some(samp) = pools
-                                    .samplers
-                                    .get_ref_lockfree(sh.slot(), sh.generation())
-                                {
-                                    ds.write_sampler_ref(binding_idx, &samp.0);
+                            if wants_samp {
+                                let mut wrote_samp = false;
+                                if !ii.sampler.is_null() {
+                                    let sh = GenHandle::from_raw_handle(ii.sampler);
+                                    if let Some(samp) = pools
+                                        .samplers
+                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                                    {
+                                        ds.write_sampler_ref(binding_idx, &samp.0);
+                                        wrote_samp = true;
+                                    }
+                                }
+                                if !wrote_samp {
+                                    ds.write_sampler_ref(
+                                        binding_idx,
+                                        &DescriptorSamplerBinding::default(),
+                                    );
                                 }
                             }
                         }
@@ -1259,24 +1481,28 @@ impl VrooomDriver {
                             break;
                         }
                         let bv_raw = *w.pTexelBufferView.add(d);
-                        if bv_raw.is_null() {
-                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
-                            continue;
-                        }
-                        let bvh = GenHandle::from_raw_handle(bv_raw);
-                        if let Some(bv) = pools
-                            .buffer_views
-                            .get_ref_lockfree(bvh.slot(), bvh.generation())
-                        {
-                            if let Some(ref binding) = bv.cached_desc_binding {
-                                ds.write_image_ref(binding_idx, binding);
-                            } else if let Some(buf) = pools
-                                .buffers
-                                .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                        let mut wrote_bv = false;
+                        if !bv_raw.is_null() {
+                            let bvh = GenHandle::from_raw_handle(bv_raw);
+                            if let Some(bv) = pools
+                                .buffer_views
+                                .get_ref_lockfree(bvh.slot(), bvh.generation())
                             {
-                                let b = bv.to_descriptor_binding(buf);
-                                ds.write_image_ref(binding_idx, &b);
+                                if let Some(ref binding) = bv.cached_desc_binding {
+                                    ds.write_image_ref(binding_idx, binding);
+                                    wrote_bv = true;
+                                } else if let Some(buf) = pools
+                                    .buffers
+                                    .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                                {
+                                    let b = bv.to_descriptor_binding(buf);
+                                    ds.write_image_ref(binding_idx, &b);
+                                    wrote_bv = true;
+                                }
                             }
+                        }
+                        if !wrote_bv {
+                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
                         }
                     }
                 }
@@ -1550,12 +1776,32 @@ impl VrooomDriver {
             .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE, h.0);
         if h.matches_kind(HandleKind::DescriptorUpdateTemplate) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            dev.pools
-                .desc_update_templates
-                .lock()
-                .unpoisoned()
-                .remove(h.slot(), h.generation());
+            {
+                let detached = dev
+                    .pools
+                    .desc_update_templates
+                    .lock()
+                    .unpoisoned()
+                    .detach(h.slot(), h.generation());
+                if detached {
+                    dev.cp_shared.wait_cp_idle();
+                    let _removed = dev
+                        .pools
+                        .desc_update_templates
+                        .lock()
+                        .unpoisoned()
+                        .finish_detached_remove(h.slot());
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                let _removed = dev
+                    .pools
+                    .desc_update_templates
+                    .lock()
+                    .unpoisoned()
+                    .remove(h.slot(), h.generation());
+            }
         }
     }
 
@@ -1622,31 +1868,35 @@ impl VrooomDriver {
                             };
                             let bi = &*(base.add(step)
                                 as *const sys::VkDescriptorBufferInfo);
-                            if bi.buffer.is_null() {
+                            let mut wrote = false;
+                            if !bi.buffer.is_null() {
+                                if let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) {
+                                    if let Some(buf) = pools
+                                        .buffers
+                                        .get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                                    {
+                                        if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                            let avail = buf.bound_size - bi.offset;
+                                            let whole = bi.range == u64::MAX;
+                                            let range =
+                                                if whole { avail } else { bi.range.min(avail) };
+                                            ds.buffers[idx] = DescriptorBufferBinding {
+                                                ptr: buf.bound_ptr.add(bi.offset as usize),
+                                                size: range,
+                                            };
+                                            ds.buffer_avail_sizes[idx] = avail;
+                                            ds.buffer_whole_size[idx] = whole;
+                                            ds.buffers_mask |= 1u16 << idx;
+                                            wrote = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !wrote {
                                 ds.buffers[idx] = DescriptorBufferBinding::default();
                                 ds.buffer_avail_sizes[idx] = 0;
                                 ds.buffer_whole_size[idx] = false;
                                 ds.buffers_mask &= !(1u16 << idx);
-                                continue;
-                            }
-                            let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) else {
-                                continue;
-                            };
-                            if let Some(buf) =
-                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
-                            {
-                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
-                                    let avail = buf.bound_size - bi.offset;
-                                    let whole = bi.range == u64::MAX;
-                                    let range = if whole { avail } else { bi.range.min(avail) };
-                                    ds.buffers[idx] = DescriptorBufferBinding {
-                                        ptr: buf.bound_ptr.add(bi.offset as usize),
-                                        size: range,
-                                    };
-                                    ds.buffer_avail_sizes[idx] = avail;
-                                    ds.buffer_whole_size[idx] = whole;
-                                    ds.buffers_mask |= 1u16 << idx;
-                                }
                             }
                         }
                     } else {
@@ -1663,35 +1913,39 @@ impl VrooomDriver {
                             };
                             let bi = &*(base.add(step)
                                 as *const sys::VkDescriptorBufferInfo);
-                            if bi.buffer.is_null() {
+                            let mut wrote = false;
+                            if !bi.buffer.is_null() {
+                                if let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) {
+                                    if let Some(buf) = pools
+                                        .buffers
+                                        .get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                                    {
+                                        if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                            let avail = buf.bound_size - bi.offset;
+                                            let whole = bi.range == u64::MAX;
+                                            let range =
+                                                if whole { avail } else { bi.range.min(avail) };
+                                            ds.write_buffer(
+                                                binding_idx,
+                                                DescriptorBufferBinding {
+                                                    ptr: buf.bound_ptr.add(bi.offset as usize),
+                                                    size: range,
+                                                },
+                                                avail,
+                                                whole,
+                                            );
+                                            wrote = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !wrote {
                                 ds.write_buffer(
                                     binding_idx,
                                     DescriptorBufferBinding::default(),
                                     0,
                                     false,
                                 );
-                                continue;
-                            }
-                            let Some(buf_h) = typed_handle(bi.buffer, HandleKind::Buffer) else {
-                                continue;
-                            };
-                            if let Some(buf) =
-                                pools.buffers.get_ref_lockfree(buf_h.slot(), buf_h.generation())
-                            {
-                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
-                                    let avail = buf.bound_size - bi.offset;
-                                    let whole = bi.range == u64::MAX;
-                                    let range = if whole { avail } else { bi.range.min(avail) };
-                                    ds.write_buffer(
-                                        binding_idx,
-                                        DescriptorBufferBinding {
-                                            ptr: buf.bound_ptr.add(bi.offset as usize),
-                                            size: range,
-                                        },
-                                        avail,
-                                        whole,
-                                    );
-                                }
                             }
                         }
                     }
@@ -1716,50 +1970,65 @@ impl VrooomDriver {
                             let ii = &*(base.add(step)
                                 as *const sys::VkDescriptorImageInfo);
                             if wants_img {
-                                if ii.imageView.is_null() {
-                                    ds.images[idx] = DescriptorImageBinding::default();
-                                    ds.images_mask &= !(1u16 << idx);
-                                } else if let Some(vh) =
-                                    typed_handle(ii.imageView, HandleKind::ImageView)
-                                {
-                                    if let Some(view) = pools
-                                        .image_views
-                                        .get_ref_lockfree(vh.slot(), vh.generation())
+                                let mut wrote_img = false;
+                                if !ii.imageView.is_null() {
+                                    if let Some(vh) =
+                                        typed_handle(ii.imageView, HandleKind::ImageView)
                                     {
-                                        if let Some(ref binding) = view.cached_desc_binding {
-                                            ds.images[idx] = *binding;
-                                            if !binding.ptr.is_null() {
-                                                ds.images_mask |= 1u16 << idx;
-                                            } else {
-                                                ds.images_mask &= !(1u16 << idx);
-                                            }
-                                        } else {
-                                            let imgs = pools.images.lock().unpoisoned();
-                                            if let Some(img) = imgs
-                                                .get(view.image.slot(), view.image.generation())
-                                            {
-                                                let b = img.to_descriptor_binding(view);
-                                                ds.images[idx] = b;
-                                                if !b.ptr.is_null() {
+                                        if let Some(view) = pools
+                                            .image_views
+                                            .get_ref_lockfree(vh.slot(), vh.generation())
+                                        {
+                                            if let Some(ref binding) = view.cached_desc_binding {
+                                                ds.images[idx] = *binding;
+                                                if !binding.ptr.is_null() {
                                                     ds.images_mask |= 1u16 << idx;
                                                 } else {
                                                     ds.images_mask &= !(1u16 << idx);
+                                                }
+                                                wrote_img = true;
+                                            } else {
+                                                let imgs = pools.images.lock().unpoisoned();
+                                                if let Some(img) = imgs
+                                                    .get(view.image.slot(), view.image.generation())
+                                                {
+                                                    let b = img.to_descriptor_binding(view);
+                                                    ds.images[idx] = b;
+                                                    if !b.ptr.is_null() {
+                                                        ds.images_mask |= 1u16 << idx;
+                                                    } else {
+                                                        ds.images_mask &= !(1u16 << idx);
+                                                    }
+                                                    wrote_img = true;
                                                 }
                                             }
                                         }
                                     }
                                 }
+                                if !wrote_img {
+                                    ds.images[idx] = DescriptorImageBinding::default();
+                                    ds.images_mask &= !(1u16 << idx);
+                                }
                             }
-                            if wants_samp && !ii.sampler.is_null() && !ds.has_immutable_sampler[idx]
-                            {
-                                if let Some(sh) = typed_handle(ii.sampler, HandleKind::Sampler) {
-                                    if let Some(samp) = pools
-                                        .samplers
-                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                            if wants_samp && !ds.has_immutable_sampler[idx] {
+                                let mut wrote_samp = false;
+                                if !ii.sampler.is_null() {
+                                    if let Some(sh) =
+                                        typed_handle(ii.sampler, HandleKind::Sampler)
                                     {
-                                        ds.samplers[idx] = samp.0;
-                                        ds.samplers_mask |= 1u16 << idx;
+                                        if let Some(samp) = pools
+                                            .samplers
+                                            .get_ref_lockfree(sh.slot(), sh.generation())
+                                        {
+                                            ds.samplers[idx] = samp.0;
+                                            ds.samplers_mask |= 1u16 << idx;
+                                            wrote_samp = true;
+                                        }
                                     }
+                                }
+                                if !wrote_samp {
+                                    ds.samplers[idx] = DescriptorSamplerBinding::default();
+                                    ds.samplers_mask &= !(1u16 << idx);
                                 }
                             }
                         }
@@ -1778,40 +2047,58 @@ impl VrooomDriver {
                             let ii = &*(base.add(step)
                                 as *const sys::VkDescriptorImageInfo);
                             if wants_img {
-                                if ii.imageView.is_null() {
-                                    ds.write_image_ref(
-                                        binding_idx,
-                                        &DescriptorImageBinding::default(),
-                                    );
-                                } else if let Some(vh) =
-                                    typed_handle(ii.imageView, HandleKind::ImageView)
-                                {
-                                    if let Some(view) = pools
-                                        .image_views
-                                        .get_ref_lockfree(vh.slot(), vh.generation())
+                                let mut wrote_img = false;
+                                if !ii.imageView.is_null() {
+                                    if let Some(vh) =
+                                        typed_handle(ii.imageView, HandleKind::ImageView)
                                     {
-                                        if let Some(ref binding) = view.cached_desc_binding {
-                                            ds.write_image_ref(binding_idx, binding);
-                                        } else {
-                                            let imgs = pools.images.lock().unpoisoned();
-                                            if let Some(img) = imgs
-                                                .get(view.image.slot(), view.image.generation())
-                                            {
-                                                let b = img.to_descriptor_binding(view);
-                                                ds.write_image_ref(binding_idx, &b);
+                                        if let Some(view) = pools
+                                            .image_views
+                                            .get_ref_lockfree(vh.slot(), vh.generation())
+                                        {
+                                            if let Some(ref binding) = view.cached_desc_binding {
+                                                ds.write_image_ref(binding_idx, binding);
+                                                wrote_img = true;
+                                            } else {
+                                                let imgs = pools.images.lock().unpoisoned();
+                                                if let Some(img) = imgs
+                                                    .get(view.image.slot(), view.image.generation())
+                                                {
+                                                    let b = img.to_descriptor_binding(view);
+                                                    ds.write_image_ref(binding_idx, &b);
+                                                    wrote_img = true;
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                if !wrote_img {
+                                    ds.write_image_ref(
+                                        binding_idx,
+                                        &DescriptorImageBinding::default(),
+                                    );
+                                }
                             }
-                            if wants_samp && !ii.sampler.is_null() {
-                                if let Some(sh) = typed_handle(ii.sampler, HandleKind::Sampler) {
-                                    if let Some(samp) = pools
-                                        .samplers
-                                        .get_ref_lockfree(sh.slot(), sh.generation())
+                            if wants_samp {
+                                let mut wrote_samp = false;
+                                if !ii.sampler.is_null() {
+                                    if let Some(sh) =
+                                        typed_handle(ii.sampler, HandleKind::Sampler)
                                     {
-                                        ds.write_sampler_ref(binding_idx, &samp.0);
+                                        if let Some(samp) = pools
+                                            .samplers
+                                            .get_ref_lockfree(sh.slot(), sh.generation())
+                                        {
+                                            ds.write_sampler_ref(binding_idx, &samp.0);
+                                            wrote_samp = true;
+                                        }
                                     }
+                                }
+                                if !wrote_samp {
+                                    ds.write_sampler_ref(
+                                        binding_idx,
+                                        &DescriptorSamplerBinding::default(),
+                                    );
                                 }
                             }
                         }
@@ -1837,26 +2124,29 @@ impl VrooomDriver {
                             break;
                         };
                         let bv_raw = *(base.add(step) as *const sys::VkBufferView);
-                        if bv_raw.is_null() {
-                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
-                            continue;
-                        }
-                        let Some(bvh) = typed_handle(bv_raw, HandleKind::BufferView) else {
-                            continue;
-                        };
-                        if let Some(bv) = pools
-                            .buffer_views
-                            .get_ref_lockfree(bvh.slot(), bvh.generation())
-                        {
-                            if let Some(ref binding) = bv.cached_desc_binding {
-                                ds.write_image_ref(binding_idx, binding);
-                            } else if let Some(buf) = pools
-                                .buffers
-                                .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
-                            {
-                                let b = bv.to_descriptor_binding(buf);
-                                ds.write_image_ref(binding_idx, &b);
+                        let mut wrote_bv = false;
+                        if !bv_raw.is_null() {
+                            if let Some(bvh) = typed_handle(bv_raw, HandleKind::BufferView) {
+                                if let Some(bv) = pools
+                                    .buffer_views
+                                    .get_ref_lockfree(bvh.slot(), bvh.generation())
+                                {
+                                    if let Some(ref binding) = bv.cached_desc_binding {
+                                        ds.write_image_ref(binding_idx, binding);
+                                        wrote_bv = true;
+                                    } else if let Some(buf) = pools
+                                        .buffers
+                                        .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                                    {
+                                        let b = bv.to_descriptor_binding(buf);
+                                        ds.write_image_ref(binding_idx, &b);
+                                        wrote_bv = true;
+                                    }
+                                }
                             }
+                        }
+                        if !wrote_bv {
+                            ds.write_image_ref(binding_idx, &DescriptorImageBinding::default());
                         }
                     }
                 }
@@ -1928,4 +2218,671 @@ impl VrooomDriver {
         ds_slot.bump_version();
     }
 
+}
+
+#[cfg(test)]
+mod descriptor_layout_support_tests {
+    use super::*;
+
+    type Bindings<'a> = &'a [(sys::VkDescriptorType, u32)];
+
+    const SAMPLER: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_SAMPLER;
+    const COMBINED: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    const SAMPLED: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    const STORAGE_IMG: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    const UNIFORM_TEXEL: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    const STORAGE_TEXEL: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+    const UNIFORM: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    const STORAGE: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    const UNIFORM_DYN: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    const STORAGE_DYN: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+    const INPUT: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    const INLINE: sys::VkDescriptorType = sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+
+    /// Advertised `maxPerSetDescriptors`.
+    const GUARANTEED: u32 = 1024;
+
+    /// Slot-table cap in layout creation and set allocation. Spelled out here
+    /// so the tests also run against the unmodified entry point.
+    const SLOT_CAP: u32 = 1_048_576;
+
+    fn dynamic_slots() -> u32 {
+        DescriptorSetLayoutState::default().dynamic_bindings.len() as u32
+    }
+
+    /// Calls `f` with a create info for `list`; `variable` makes the last binding variable-sized.
+    fn with_create_info<R>(
+        list: Bindings,
+        variable: bool,
+        f: impl FnOnce(&sys::VkDescriptorSetLayoutCreateInfo) -> R,
+    ) -> R {
+        let bindings: Vec<sys::VkDescriptorSetLayoutBinding> = list
+            .iter()
+            .enumerate()
+            .map(|(i, &(ty, count))| {
+                let mut b: sys::VkDescriptorSetLayoutBinding = unsafe { core::mem::zeroed() };
+                b.binding = i as u32;
+                b.descriptorType = ty;
+                b.descriptorCount = count;
+                b
+            })
+            .collect();
+        let mut flags: Vec<sys::VkDescriptorBindingFlags> = vec![0; bindings.len()];
+        if variable {
+            *flags.last_mut().unwrap() = sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+        }
+        let mut bf: sys::VkDescriptorSetLayoutBindingFlagsCreateInfo =
+            unsafe { core::mem::zeroed() };
+        bf.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        bf.bindingCount = flags.len() as u32;
+        bf.pBindingFlags = flags.as_ptr();
+        let mut ci: sys::VkDescriptorSetLayoutCreateInfo = unsafe { core::mem::zeroed() };
+        ci.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        ci.pNext = core::ptr::from_ref(&bf).cast();
+        ci.bindingCount = bindings.len() as u32;
+        ci.pBindings = bindings.as_ptr();
+        f(&ci)
+    }
+
+    /// `(supported, maxVariableDescriptorCount)` from the real entry point.
+    fn query(list: Bindings, variable: bool) -> (bool, u32) {
+        with_create_info(list, variable, |ci| {
+            let mut var: sys::VkDescriptorSetVariableDescriptorCountLayoutSupport =
+                unsafe { core::mem::zeroed() };
+            var.sType =
+                sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT;
+            var.maxVariableDescriptorCount = 0xDEAD_BEEF;
+            let mut support: sys::VkDescriptorSetLayoutSupport = unsafe { core::mem::zeroed() };
+            support.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT;
+            support.pNext = core::ptr::from_mut(&mut var).cast();
+            unsafe {
+                VrooomDriver::get_descriptor_set_layout_support(
+                    core::ptr::null_mut(),
+                    ci,
+                    &mut support,
+                );
+            }
+            (
+                support.supported == sys::VK_TRUE,
+                var.maxVariableDescriptorCount,
+            )
+        })
+    }
+
+    fn supported(list: Bindings) -> bool {
+        query(list, false).0
+    }
+
+    #[test]
+    fn within_guarantee_is_always_supported() {
+        assert!(supported(&[(SAMPLER, 513)]));
+        assert!(supported(&[(UNIFORM_DYN, 17)]));
+        assert!(supported(&[
+            (SAMPLER, 100),
+            (SAMPLED, 200),
+            (STORAGE, 200),
+            (UNIFORM, 200),
+            (STORAGE_IMG, 200),
+            (INPUT, 100),
+            (UNIFORM_DYN, 24),
+        ]));
+        // The guarantee holds even where create cannot record every descriptor.
+        assert!(supported(&[(STORAGE_DYN, dynamic_slots() + 1)]));
+        assert!(supported(&[(INLINE, 4); 17]));
+        assert!(supported(&[(INLINE, 256); 5]));
+    }
+
+    #[test]
+    fn per_stage_and_per_set_type_limits_do_not_gate_support() {
+        assert!(supported(&[(SAMPLED, 1025)]));
+        assert!(supported(&[(SAMPLER, 600), (SAMPLED, 600)]));
+        assert!(supported(&[(STORAGE_IMG, 100_000)]));
+        assert!(supported(&[(INPUT, 2000)]));
+    }
+
+    #[test]
+    fn guarantee_ends_at_advertised_max_per_set_descriptors() {
+        let mut pd = VrooomPhysicalDevice {
+            header: DispatchableHeader::new(),
+            instance: core::ptr::null_mut(),
+            wave_width: WaveWidth::from_env(),
+        };
+        let mut props: sys::VkPhysicalDeviceProperties2 = unsafe { core::mem::zeroed() };
+        let mut mp: sys::VkPhysicalDeviceMaintenance3Properties = unsafe { core::mem::zeroed() };
+        props.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        mp.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+        props.pNext = core::ptr::from_mut(&mut mp).cast();
+        unsafe {
+            VrooomDriver::get_physical_device_properties2(
+                core::ptr::from_mut(&mut pd).cast(),
+                &mut props,
+            );
+        }
+        let n = mp.maxPerSetDescriptors;
+        let dynamic = dynamic_slots() + 1;
+        assert!(supported(&[(SAMPLED, n - dynamic), (UNIFORM_DYN, dynamic)]));
+        assert!(!supported(&[
+            (SAMPLED, n - dynamic + 1),
+            (UNIFORM_DYN, dynamic)
+        ]));
+    }
+
+    #[test]
+    fn dense_total_is_bounded_by_the_slot_table() {
+        let cap = SLOT_CAP;
+        assert!(supported(&[(STORAGE, cap)]));
+        assert!(supported(&[(STORAGE, cap - 1), (SAMPLED, 1)]));
+        assert!(!supported(&[(STORAGE, cap + 1)]));
+        assert!(!supported(&[(STORAGE, u32::MAX)]));
+        assert!(!supported(&[(STORAGE, u32::MAX), (SAMPLED, 1)]));
+        assert!(!supported(&[
+            (STORAGE, u32::MAX),
+            (SAMPLED, u32::MAX),
+            (UNIFORM, u32::MAX)
+        ]));
+    }
+
+    #[test]
+    fn dynamic_descriptors_are_bounded_by_the_slot_table_beyond_the_guarantee() {
+        let cap = dynamic_slots();
+        assert!(supported(&[(SAMPLED, GUARANTEED), (UNIFORM_DYN, cap)]));
+        assert!(!supported(&[(SAMPLED, GUARANTEED), (UNIFORM_DYN, cap + 1)]));
+        assert!(!supported(&[(SAMPLED, GUARANTEED), (STORAGE_DYN, cap + 1)]));
+        // Both dynamic types share the table.
+        assert!(!supported(&[
+            (SAMPLED, GUARANTEED),
+            (UNIFORM_DYN, cap / 2 + 1),
+            (STORAGE_DYN, cap / 2),
+        ]));
+    }
+
+    fn behind_filler(blocks: &[u32]) -> bool {
+        let mut list = vec![(SAMPLED, GUARANTEED)];
+        list.extend(blocks.iter().map(|&bytes| (INLINE, bytes)));
+        supported(&list)
+    }
+
+    #[test]
+    fn inline_blocks_are_bounded_by_the_mask_beyond_the_guarantee() {
+        assert!(behind_filler(&[4; 16]));
+        assert!(!behind_filler(&[4; 17]));
+    }
+
+    #[test]
+    fn inline_bytes_are_bounded_by_the_slab_beyond_the_guarantee() {
+        assert!(behind_filler(&[256; 4]));
+        assert!(!behind_filler(&[256; 5]));
+        // 1016 bytes of data, but blocks start on 16-byte boundaries.
+        assert!(!behind_filler(&[256, 256, 256, 244, 4]));
+        assert!(behind_filler(&[256, 256, 256, 240, 4]));
+    }
+
+    #[test]
+    fn variable_max_covers_every_request_within_the_guarantee() {
+        for (ty, n) in [
+            (SAMPLER, 600),
+            (COMBINED, 600),
+            (SAMPLED, 600),
+            (UNIFORM_TEXEL, 600),
+            (STORAGE_IMG, 300),
+            (STORAGE_TEXEL, 300),
+            (UNIFORM, 300),
+            (STORAGE, 300),
+            (INPUT, 9),
+        ] {
+            let (ok, max) = query(&[(ty, n)], true);
+            assert!(ok);
+            assert!(max >= n, "type {ty}: max {max} below requested {n}");
+        }
+    }
+
+    #[test]
+    fn variable_max_is_the_dense_slot_capacity() {
+        let others = [(UNIFORM, 1); 3];
+        let with = |n| [others[0], others[1], others[2], (SAMPLED, n)];
+        let max = SLOT_CAP - 3;
+        assert_eq!(query(&with(1), true), (true, max));
+        assert_eq!(query(&with(max), true), (true, max));
+        assert!(!query(&with(max + 1), true).0);
+    }
+
+    #[test]
+    fn variable_max_stays_in_the_guaranteed_room_when_others_overflow() {
+        let dynamic = dynamic_slots() + 1;
+        let with = |n| [(UNIFORM_DYN, dynamic), (SAMPLER, n)];
+        let room = GUARANTEED - dynamic;
+        assert_eq!(query(&with(100), true), (true, room));
+        assert_eq!(query(&with(room), true), (true, room));
+        assert!(!query(&with(room + 1), true).0);
+    }
+
+    #[test]
+    fn zero_sized_variable_binding_counts_as_one_descriptor_or_four_bytes() {
+        assert!(supported(&[(STORAGE, SLOT_CAP - 1), (SAMPLED, 0)]));
+        // The zero counts as one, so a full slot table plus a zero-sized
+        // variable binding is past the cap.
+        assert_eq!(query(&[(STORAGE, SLOT_CAP), (SAMPLED, 0)], true), (false, 0));
+        assert_eq!(
+            query(&[(STORAGE, u32::MAX), (SAMPLED, 0)], true),
+            (false, 0)
+        );
+        let full = [
+            (SAMPLED, GUARANTEED),
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 0),
+        ];
+        assert!(supported(&full));
+        assert_eq!(query(&full, true), (false, 0));
+    }
+
+    #[test]
+    fn inline_variable_max_is_the_remaining_slab() {
+        assert_eq!(query(&[(INLINE, 4)], true), (true, 256));
+        // Past the guarantee, the maximum is the slab left by the other blocks.
+        let past_guarantee = [
+            (SAMPLED, GUARANTEED),
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 256),
+            (INLINE, 128),
+            (INLINE, 4),
+        ];
+        assert_eq!(query(&past_guarantee, true), (true, 128));
+        let mut requested_max = past_guarantee;
+        requested_max[5].1 = 128;
+        assert_eq!(query(&requested_max, true), (true, 128));
+        let mut requested_over = past_guarantee;
+        requested_over[5].1 = 132;
+        assert_eq!(query(&requested_over, true), (false, 128));
+    }
+
+    #[test]
+    fn inline_variable_max_covers_requests_within_the_guarantee() {
+        // The other blocks fill the slab, but the layout is within the
+        // maxPerSetDescriptors guarantee, so the reported maximum must
+        // still cover the requested size.
+        assert_eq!(
+            query(
+                &[
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 4)
+                ],
+                true
+            ),
+            (true, 256)
+        );
+        assert_eq!(
+            query(
+                &[
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 128),
+                    (INLINE, 256)
+                ],
+                true
+            ),
+            (true, 256)
+        );
+        assert_eq!(
+            query(
+                &[
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 0)
+                ],
+                true
+            ),
+            (true, 256)
+        );
+        // Boundary: 1023 other descriptors leave the variable block inside
+        // the guarantee; 1024 put it past the guarantee with a full slab.
+        let mut list = vec![(SAMPLED, GUARANTEED - 5)];
+        list.extend([(INLINE, 256); 4]);
+        list.push((INLINE, 4));
+        assert_eq!(query(&list, true), (true, 256));
+        list[0].1 += 1;
+        assert_eq!(query(&list, true), (false, 0));
+    }
+
+    #[test]
+    fn inline_variable_max_is_zero_past_the_guarantee_when_others_overflow() {
+        // Slab room alone does not make the variable block supportable when
+        // another bound is already full past the guarantee.
+        assert_eq!(
+            query(&[(STORAGE, SLOT_CAP), (INLINE, 4)], true),
+            (false, 0)
+        );
+        assert_eq!(
+            query(&[(STORAGE, SLOT_CAP - 1), (INLINE, 256)], true),
+            (true, 256)
+        );
+        let mut blocks = vec![(SAMPLED, GUARANTEED)];
+        blocks.extend([(INLINE, 4); 16]);
+        blocks.push((INLINE, 4));
+        assert_eq!(query(&blocks, true), (false, 0));
+        let mut blocks = vec![(SAMPLED, GUARANTEED)];
+        blocks.extend([(INLINE, 4); 15]);
+        blocks.push((INLINE, 4));
+        assert_eq!(query(&blocks, true), (true, 256));
+        assert_eq!(
+            query(
+                &[
+                    (SAMPLED, GUARANTEED),
+                    (UNIFORM_DYN, dynamic_slots() + 1),
+                    (INLINE, 4)
+                ],
+                true
+            ),
+            (false, 0)
+        );
+        assert_eq!(
+            query(
+                &[
+                    (SAMPLED, GUARANTEED),
+                    (UNIFORM_DYN, dynamic_slots()),
+                    (INLINE, 4)
+                ],
+                true
+            ),
+            (true, 256)
+        );
+        assert_eq!(
+            query(
+                &[
+                    (SAMPLED, GUARANTEED),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 256),
+                    (INLINE, 4)
+                ],
+                true
+            ),
+            (false, 0)
+        );
+    }
+
+    #[test]
+    fn variable_answer_is_stable_across_requested_counts() {
+        for ty in [
+            SAMPLER,
+            COMBINED,
+            SAMPLED,
+            STORAGE_IMG,
+            UNIFORM_TEXEL,
+            STORAGE_TEXEL,
+            UNIFORM,
+            STORAGE,
+            INPUT,
+            INLINE,
+        ] {
+            for extra in [0, 3] {
+                let with = |n| {
+                    let mut list = vec![(UNIFORM, 1); extra];
+                    list.push((ty, n));
+                    query(&list, true)
+                };
+                let one = if ty == INLINE { 4 } else { 1 };
+                let (ok, max) = with(one);
+                assert!(ok);
+                assert_eq!(with(0), (true, max), "type {ty}");
+                assert_eq!(with(max), (true, max), "type {ty}");
+                if ty == INLINE {
+                    assert!(max <= 256 && max % 4 == 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_variable_binding_reports_zero() {
+        assert_eq!(query(&[(SAMPLED, 8)], false), (true, 0));
+        assert_eq!(query(&[], false), (true, 0));
+    }
+
+    #[test]
+    fn invalid_binding_arrays_are_unsupported() {
+        // Null or misaligned binding/flag arrays are answered VK_FALSE
+        // with a zero maximum instead of being dereferenced.
+        fn query_raw(ci: &sys::VkDescriptorSetLayoutCreateInfo) -> (bool, u32) {
+            let mut var: sys::VkDescriptorSetVariableDescriptorCountLayoutSupport =
+                unsafe { core::mem::zeroed() };
+            var.sType =
+                sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT;
+            var.maxVariableDescriptorCount = 0xDEAD_BEEF;
+            let mut support: sys::VkDescriptorSetLayoutSupport = unsafe { core::mem::zeroed() };
+            support.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT;
+            support.pNext = core::ptr::from_mut(&mut var).cast();
+            unsafe {
+                VrooomDriver::get_descriptor_set_layout_support(
+                    core::ptr::null_mut(),
+                    ci,
+                    &mut support,
+                );
+            }
+            (
+                support.supported == sys::VK_TRUE,
+                var.maxVariableDescriptorCount,
+            )
+        }
+
+        let mut ci: sys::VkDescriptorSetLayoutCreateInfo = unsafe { core::mem::zeroed() };
+        ci.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        ci.bindingCount = 1;
+        assert_eq!(query_raw(&ci), (false, 0));
+
+        let backing = vec![0u8; core::mem::size_of::<sys::VkDescriptorSetLayoutBinding>() + 1];
+        ci.pBindings = unsafe { backing.as_ptr().add(1) }.cast();
+        assert_eq!(query_raw(&ci), (false, 0));
+
+        with_create_info(&[(INLINE, 4)], true, |ci| {
+            let mut ci = *ci;
+            let flag_backing =
+                vec![0u8; core::mem::size_of::<sys::VkDescriptorBindingFlags>() + 1];
+            let mut bf: sys::VkDescriptorSetLayoutBindingFlagsCreateInfo =
+                unsafe { core::mem::zeroed() };
+            bf.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+            bf.bindingCount = 1;
+            bf.pBindingFlags = unsafe { flag_backing.as_ptr().add(1) }.cast();
+            ci.pNext = core::ptr::from_ref(&bf).cast();
+            assert_eq!(query_raw(&ci), (false, 0));
+        });
+    }
+
+    struct Device {
+        instance: sys::VkInstance,
+        device: sys::VkDevice,
+    }
+
+    impl Device {
+        fn new() -> Self {
+            let mut instance: sys::VkInstance = core::ptr::null_mut();
+            let mut ici: sys::VkInstanceCreateInfo = unsafe { core::mem::zeroed() };
+            ici.sType = sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+            assert_eq!(
+                unsafe { VrooomDriver::create_instance(&ici, core::ptr::null(), &mut instance) },
+                sys::VK_SUCCESS
+            );
+            let mut count = 1u32;
+            let mut pdev: sys::VkPhysicalDevice = core::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::enumerate_physical_devices(instance, &mut count, &mut pdev)
+                },
+                sys::VK_SUCCESS
+            );
+            let priority = 1.0f32;
+            let mut qci: sys::VkDeviceQueueCreateInfo = unsafe { core::mem::zeroed() };
+            qci.sType = sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueCount = 1;
+            qci.pQueuePriorities = &priority;
+            let mut dci: sys::VkDeviceCreateInfo = unsafe { core::mem::zeroed() };
+            dci.sType = sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            let mut device: sys::VkDevice = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_device(pdev, &dci, core::ptr::null(), &mut device) },
+                sys::VK_SUCCESS
+            );
+            Self { instance, device }
+        }
+
+        /// Creates a layout and returns its handle with a copy of the recorded state.
+        fn layout(
+            &self,
+            list: Bindings,
+            variable: bool,
+        ) -> (sys::VkDescriptorSetLayout, DescriptorSetLayoutState) {
+            let mut layout: sys::VkDescriptorSetLayout = core::ptr::null_mut();
+            let res = with_create_info(list, variable, |ci| unsafe {
+                VrooomDriver::create_descriptor_set_layout(
+                    self.device,
+                    ci,
+                    core::ptr::null(),
+                    &mut layout,
+                )
+            });
+            assert_eq!(res, sys::VK_SUCCESS);
+            let dev = unsafe { &*(self.device as *const VrooomDevice) };
+            let h = GenHandle::from_raw_handle(layout);
+            let guard = dev.pools.desc_set_layouts.lock().unpoisoned();
+            let state = guard.get(h.slot(), h.generation()).unwrap().clone();
+            (layout, state)
+        }
+
+        /// Allocates one set and returns a copy of its state.
+        fn set(
+            &self,
+            layout: sys::VkDescriptorSetLayout,
+            variable_count: Option<u32>,
+        ) -> DescriptorSetState {
+            let mut pci: sys::VkDescriptorPoolCreateInfo = unsafe { core::mem::zeroed() };
+            pci.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            pci.maxSets = 1;
+            let mut pool: sys::VkDescriptorPool = core::ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::create_descriptor_pool(
+                        self.device,
+                        &pci,
+                        core::ptr::null(),
+                        &mut pool,
+                    )
+                },
+                sys::VK_SUCCESS
+            );
+            let count = variable_count.unwrap_or(0);
+            let mut vc: sys::VkDescriptorSetVariableDescriptorCountAllocateInfo =
+                unsafe { core::mem::zeroed() };
+            vc.sType =
+                sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO;
+            vc.descriptorSetCount = 1;
+            vc.pDescriptorCounts = &count;
+            let mut ai: sys::VkDescriptorSetAllocateInfo = unsafe { core::mem::zeroed() };
+            ai.sType = sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            if variable_count.is_some() {
+                ai.pNext = core::ptr::from_ref(&vc).cast();
+            }
+            ai.descriptorPool = pool;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &layout;
+            let mut set: sys::VkDescriptorSet = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::allocate_descriptor_sets(self.device, &ai, &mut set) },
+                sys::VK_SUCCESS
+            );
+            let dev = unsafe { &*(self.device as *const VrooomDevice) };
+            let h = GenHandle::from_raw_handle(set);
+            let guard = dev.pools.desc_sets.lock().unpoisoned();
+            let slot = guard.get(h.slot(), h.generation()).unwrap();
+            let state = slot.inner.read().unpoisoned().clone();
+            state
+        }
+    }
+
+    impl Drop for Device {
+        fn drop(&mut self) {
+            unsafe {
+                VrooomDriver::destroy_device(self.device, core::ptr::null());
+                VrooomDriver::destroy_instance(self.instance, core::ptr::null());
+            }
+        }
+    }
+
+    #[test]
+    fn create_records_every_descriptor_of_supported_layouts() {
+        let dev = Device::new();
+
+        let list = [(SAMPLED, GUARANTEED + 1)];
+        assert!(supported(&list));
+        let (layout, state) = dev.layout(&list, false);
+        assert_eq!(state.total_slots, GUARANTEED + 1);
+        let set = dev.set(layout, None);
+        assert_eq!(set.slot_capacity(), GUARANTEED as usize + 1);
+        assert_eq!(set.map_binding(0, GUARANTEED), GUARANTEED as usize);
+
+        let cap = dynamic_slots();
+        let list = [(SAMPLED, GUARANTEED), (UNIFORM_DYN, cap)];
+        assert!(supported(&list));
+        let (_, state) = dev.layout(&list, false);
+        assert_eq!(state.total_slots, GUARANTEED + cap);
+        assert_eq!(state.dynamic_count, cap as usize);
+        assert_eq!(
+            state.dynamic_bindings[cap as usize - 1],
+            GUARANTEED + cap - 1
+        );
+
+        let mut list = vec![(SAMPLED, GUARANTEED)];
+        list.extend([(INLINE, 256); 4]);
+        assert!(supported(&list));
+        let (_, state) = dev.layout(&list, false);
+        assert_eq!(state.inline_mask.count_ones(), 4);
+        assert_eq!(state.inline_sizes[..4], [256; 4]);
+    }
+
+    #[test]
+    fn create_records_the_reported_variable_max() {
+        let dev = Device::new();
+        let mut list = [(UNIFORM, 1), (UNIFORM, 1), (UNIFORM, 1), (SAMPLED, 1)];
+        let (ok, max) = query(&list, true);
+        assert!(ok);
+        list[3].1 = max;
+        let (layout, state) = dev.layout(&list, true);
+        assert_eq!(state.total_slots, 3 + max);
+        let set = dev.set(layout, Some(max));
+        assert_eq!(set.total_slots, 3 + max);
+        assert_eq!(set.map_binding(3, max - 1), (2 + max) as usize);
+    }
+
+    #[test]
+    fn create_drops_what_support_rejects() {
+        let dev = Device::new();
+
+        let (_, state) = dev.layout(&[(STORAGE, u32::MAX), (SAMPLED, u32::MAX)], false);
+        assert_eq!(state.total_slots, SLOT_CAP);
+
+        let cap = dynamic_slots();
+        let (_, state) = dev.layout(&[(SAMPLED, GUARANTEED), (UNIFORM_DYN, cap + 1)], false);
+        assert_eq!(state.dynamic_count, cap as usize);
+
+        let mut list = vec![(SAMPLED, GUARANTEED)];
+        list.extend([(INLINE, 256); 5]);
+        let (_, state) = dev.layout(&list, false);
+        assert_eq!(state.inline_mask.count_ones(), 4);
+
+        let mut list = vec![(SAMPLED, GUARANTEED)];
+        list.extend([(INLINE, 4); 17]);
+        let (_, state) = dev.layout(&list, false);
+        assert_eq!(state.inline_mask.count_ones(), 16);
+    }
 }

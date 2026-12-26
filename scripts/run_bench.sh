@@ -56,7 +56,7 @@ JSON_MODE=0
 LIST_ONLY=0
 
 usage() {
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,37p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -168,7 +168,17 @@ SRC="$ROOT/tests/bench_suite.c"
 BIN="/tmp/vrooom_bench_suite"
 if [[ ! -x "$BIN" || "$SRC" -nt "$BIN" ]]; then
     TMP_BIN="/tmp/vrooom_bench_suite.$$"
-    gcc -O2 -Wall -Wextra -Werror "$SRC" -lvulkan -lm -o "$TMP_BIN"
+    CC_INC=()
+    if [[ -f "$ROOT/third_party/Vulkan-Headers/include/vulkan/vulkan.h" ]]; then
+        CC_INC+=("-I$ROOT/third_party/Vulkan-Headers/include")
+    fi
+    if ! gcc -O2 -Wall -Wextra -Werror "${CC_INC[@]}" "$SRC" -lvulkan -lm -o "$TMP_BIN"; then
+        if [[ ${#CC_INC[@]} -eq 0 ]]; then
+            echo "HINT: If system Vulkan headers are older than 1.4, run:" >&2
+            echo "      git submodule update --init --depth 1 third_party/Vulkan-Headers" >&2
+        fi
+        exit 1
+    fi
     mv -f "$TMP_BIN" "$BIN"
 fi
 

@@ -78,6 +78,14 @@ impl<'a> WaveLowerer<'a> {
                         (self.eval_val(val_id)?.as_components(), None)
                     };
                     let old_vals: Vec<Value> = vars.iter().map(|&v| self.fb.use_var(v)).collect();
+                    if old_vals.is_empty()
+                        && self
+                            .ssa_types
+                            .get(&res_id)
+                            .is_some_and(|&ty| self.type_component_types(ty).is_empty())
+                    {
+                        break;
+                    }
                     if incoming.len() != old_vals.len() {
                         return Err(CompileError::Unsupported(format!(
                             "OpPhi %{res_id} component count mismatch ({} vs {})",
@@ -338,10 +346,10 @@ impl<'a> WaveLowerer<'a> {
         loop_ctx: Option<LoopCtx>,
         switch_ctx: Option<&SwitchCtx>,
     ) -> Result<(), CompileError> {
-        const MAX_REGION_DEPTH: u32 = 64;
+        const MAX_REGION_DEPTH: u32 = 128;
         if self.region_depth >= MAX_REGION_DEPTH {
             return Err(CompileError::Unsupported(
-                "control-flow region nesting exceeds maximum depth (64)".into(),
+                "control-flow region nesting exceeds maximum depth (128)".into(),
             ));
         }
         self.region_depth += 1;
@@ -1181,11 +1189,13 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.def_var(self.exec_mask_var, ca_val);
                     let z_cont = self.splat_i32(0);
                     self.fb.def_var(loop_cont_var, z_cont);
-                    self.cf_boundary_labels.truncate(saved_blen);
-                    self.cf_boundary_labels.push(merge_block);
-                    self.cf_boundary_labels.push(cur_label);
-                    self.emit_region(continue_block, Some(cur_label), Some(inner_ctx), None)?;
-                    self.cf_boundary_labels.truncate(saved_blen);
+                    if continue_block != cur_label {
+                        self.cf_boundary_labels.truncate(saved_blen);
+                        self.cf_boundary_labels.push(merge_block);
+                        self.cf_boundary_labels.push(cur_label);
+                        self.emit_region(continue_block, Some(cur_label), Some(inner_ctx), None)?;
+                        self.cf_boundary_labels.truncate(saved_blen);
+                    }
                     self.cf_depth = saved_cf;
                     self.loop_depth -= 1;
                     self.fb.ins().jump(clif_hdr, &[]);
@@ -1517,33 +1527,37 @@ impl<'a> WaveLowerer<'a> {
                             (self.eval_val(*val_id)?.as_components(), None)
                         };
                         let ret_vars = &ret_slot.vars;
-                        if ret_comps.len() != ret_vars.len() {
-                            return Err(CompileError::Unsupported(format!(
-                                "OpReturnValue %{val_id} component count mismatch ({} vs {})",
-                                ret_comps.len(),
-                                ret_vars.len()
-                            )));
-                        }
-                        if self.is_uncond_local_lane() {
-                            for (&var, &val) in ret_vars.iter().zip(ret_comps.iter()) {
-                                self.fb.def_var(var, val);
+                        let is_empty_struct_ret = ret_vars.is_empty()
+                            && self.type_component_types(ret_slot.ret_ty).is_empty();
+                        if !is_empty_struct_ret {
+                            if ret_comps.len() != ret_vars.len() {
+                                return Err(CompileError::Unsupported(format!(
+                                    "OpReturnValue %{val_id} component count mismatch ({} vs {})",
+                                    ret_comps.len(),
+                                    ret_vars.len()
+                                )));
                             }
-                        } else {
-                            let old_vals: Vec<Value> =
-                                ret_vars.iter().map(|&v| self.fb.use_var(v)).collect();
-                            for (ci, (&rv, &ov)) in ret_comps.iter().zip(old_vals.iter()).enumerate()
-                            {
-                                let rt = self.fb.func.dfg.value_type(rv);
-                                let ot = self.fb.func.dfg.value_type(ov);
-                                if rt != ot {
-                                    return Err(CompileError::Unsupported(format!(
-                                        "OpReturnValue %{val_id} comp {ci} type mismatch: ret_var={ot} vs val={rt}"
-                                    )));
+                            if self.is_uncond_local_lane() {
+                                for (&var, &val) in ret_vars.iter().zip(ret_comps.iter()) {
+                                    self.fb.def_var(var, val);
                                 }
-                            }
-                            let blended = self.masked_select_slice(em, &ret_comps, &old_vals);
-                            for (&var, &val) in ret_vars.iter().zip(blended.iter()) {
-                                self.fb.def_var(var, val);
+                            } else {
+                                let old_vals: Vec<Value> =
+                                    ret_vars.iter().map(|&v| self.fb.use_var(v)).collect();
+                                for (ci, (&rv, &ov)) in ret_comps.iter().zip(old_vals.iter()).enumerate()
+                                {
+                                    let rt = self.fb.func.dfg.value_type(rv);
+                                    let ot = self.fb.func.dfg.value_type(ov);
+                                    if rt != ot {
+                                        return Err(CompileError::Unsupported(format!(
+                                            "OpReturnValue %{val_id} comp {ci} type mismatch: ret_var={ot} vs val={rt}"
+                                        )));
+                                    }
+                                }
+                                let blended = self.masked_select_slice(em, &ret_comps, &old_vals);
+                                for (&var, &val) in ret_vars.iter().zip(blended.iter()) {
+                                    self.fb.def_var(var, val);
+                                }
                             }
                         }
                         if let Some((b_vars, e_vars)) = ret_slot.ptr_bounds {
@@ -2052,18 +2066,40 @@ impl<'a> WaveLowerer<'a> {
         if let Some(slot) = ret_slot_opt {
             if let Some((sc, pointee_ty)) = ret_ptr_info {
                 if slot.vars.len() == 4 {
-                    self.define_ptr(
+                    // Materialize SSA `Value`s from callee return variables and register via
+                    // `define_raw_addr_ptr` so fresh caller-scoped `Tracked` variables are
+                    // allocated (the callee's `slot.vars`/`slot.ptr_bounds` spill candidates
+                    // were truncated/scoped to `bar_start..bar_end` above).
+                    let addrs_vals = [
+                        self.fb.use_var(slot.vars[0]),
+                        self.fb.use_var(slot.vars[1]),
+                        self.fb.use_var(slot.vars[2]),
+                        self.fb.use_var(slot.vars[3]),
+                    ];
+                    let bounds_vals = slot.ptr_bounds.map(|(bv, ev)| {
+                        (
+                            [
+                                self.fb.use_var(bv[0]),
+                                self.fb.use_var(bv[1]),
+                                self.fb.use_var(bv[2]),
+                                self.fb.use_var(bv[3]),
+                            ],
+                            [
+                                self.fb.use_var(ev[0]),
+                                self.fb.use_var(ev[1]),
+                                self.fb.use_var(ev[2]),
+                                self.fb.use_var(ev[3]),
+                            ],
+                        )
+                    });
+                    self.define_raw_addr_ptr(
                         rid,
                         ret_ty,
-                        PtrVal::RawAddr {
-                            addrs: [slot.vars[0], slot.vars[1], slot.vars[2], slot.vars[3]],
-                            bounds: slot.ptr_bounds,
-                            pointee_ty,
-                            matrix_stride: 0,
-                            row_major: false,
-                            is_image: slot.ptr_is_image || sc == StorageClass::Image,
-                            is_readonly: slot.ptr_is_readonly || sc == StorageClass::PushConstant,
-                        },
+                        addrs_vals,
+                        bounds_vals,
+                        pointee_ty,
+                        slot.ptr_is_image || sc == StorageClass::Image,
+                        slot.ptr_is_readonly || sc == StorageClass::PushConstant,
                     );
                 }
             } else {

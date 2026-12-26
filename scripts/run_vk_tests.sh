@@ -54,7 +54,7 @@ KEEP_LOGS_DIR=""
 VERBOSE=0
 
 usage() {
-    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,37p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -213,13 +213,7 @@ run_local_suite() {
         fi
     done
 
-    # rop_accessors_smoke and tex_buf_gaps_smoke read shaders from fixed /tmp paths.
     local fixed_spv
-    for fixed_spv in \
-        rop_test.vert.spv rop_test.frag.spv rop_uint.frag.spv storage_accessor.comp.spv \
-        tex_buf_gaps.comp.spv indirect_tri.vert.spv indirect_tri.frag.spv; do
-        [[ -f "$spv_dir/$fixed_spv" ]] && cp "$spv_dir/$fixed_spv" /tmp/
-    done
     for fixed_spv in "$spv_dir"/pre_deqp_*.spv; do
         [[ -f "$fixed_spv" ]] && cp "$fixed_spv" "$pre_deqp_spv_dir/"
     done
@@ -236,23 +230,30 @@ run_local_suite() {
         rop_accessors_smoke
         pre_deqp_gaps_smoke
         geometry_smoke
+        shader_output_layer_smoke
         msaa_smoke
     )
 
     echo "[setup] Compiling ${#tests[@]} local C E2E tests ..."
     local cc_inc=()
+    local has_bundled_headers=0
     if [[ -f "$ROOT/third_party/Vulkan-Headers/include/vulkan/vulkan.h" ]]; then
         cc_inc+=("-I$ROOT/third_party/Vulkan-Headers/include")
+        has_bundled_headers=1
     fi
     declare -A BUILD_OK
     local t
     for t in "${tests[@]}"; do
-        if cc -O2 "${cc_inc[@]}" "$ROOT/tests/${t}.c" -lvulkan -lm -o "$bin_dir/$t" >"$WORKDIR/cc_${t}.log" 2>&1; then
+        if cc -O2 -Wall -Wextra "${cc_inc[@]}" "$ROOT/tests/${t}.c" -lvulkan -lm -o "$bin_dir/$t" >"$WORKDIR/cc_${t}.log" 2>&1; then
             BUILD_OK["$t"]=1
         else
             BUILD_OK["$t"]=0
             echo "WARNING: cc failed on ${t}.c:" >&2
             head -n 5 "$WORKDIR/cc_${t}.log" >&2
+            if [[ "$has_bundled_headers" -eq 0 ]]; then
+                echo "HINT: If system Vulkan headers are older than 1.4, run:" >&2
+                echo "      git submodule update --init --depth 1 third_party/Vulkan-Headers" >&2
+            fi
         fi
     done
 
@@ -294,11 +295,13 @@ run_local_suite() {
                 shader_mrt_smoke)
                     cmd=("$bin_dir/shader_mrt_smoke" "$spv_dir/shader_features.comp.spv" "$spv_dir/mrt_quad.vert.spv" "$spv_dir/mrt_quad.frag.spv") ;;
                 rop_accessors_smoke)
-                    cmd=("$bin_dir/rop_accessors_smoke") ;;
+                    cmd=("$bin_dir/rop_accessors_smoke" "$spv_dir") ;;
                 pre_deqp_gaps_smoke)
                     cmd=("$bin_dir/pre_deqp_gaps_smoke" "$pre_deqp_spv_dir") ;;
                 geometry_smoke)
                     cmd=("$bin_dir/geometry_smoke" "$spv_dir/geom_layered.vert.spv" "$spv_dir/geom_layered.geom.spv" "$spv_dir/geom_layered.frag.spv") ;;
+                shader_output_layer_smoke)
+                    cmd=("$bin_dir/shader_output_layer_smoke" "$spv_dir/layer_output.vert.spv" "$spv_dir/layer_output.frag.spv") ;;
                 msaa_smoke)
                     cmd=("$bin_dir/msaa_smoke" "$spv_dir/msaa_quad.vert.spv" "$spv_dir/msaa_solid.frag.spv" "$spv_dir/msaa_sample_rate.frag.spv" "$spv_dir/msaa_fetch.frag.spv") ;;
             esac
@@ -310,6 +313,7 @@ run_local_suite() {
                 "VK_DRIVER_FILES=$icd"
                 "VK_ICD_FILENAMES=$icd"
                 "VK_LOADER_DEBUG=${VK_LOADER_DEBUG:-warn,error}"
+                "VROOOM_SPV_DIR=$spv_dir"
             )
             if [[ "$d" == "vrooom" && -n "$WAVE_WIDTH" ]]; then
                 env_args+=("VROOOM_WAVE_WIDTH=$WAVE_WIDTH")

@@ -687,7 +687,7 @@ impl SwapchainState {
                                 let bpp = aw.bpp.max(1);
                                 let buf_vk_fmt =
                                     crate::android::ahb_format_to_vk_format(buf.format as u32);
-                                let buf_bpp = vrooom_vk::format_info(buf_vk_fmt)
+                                let buf_bpp = vrooom_vk::formats::format_info(buf_vk_fmt)
                                     .map(|f| f.block_size as usize)
                                     .unwrap_or(0);
                                 if buf_bpp == bpp {

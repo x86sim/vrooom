@@ -152,17 +152,17 @@ pub(super) unsafe fn apply_rop_word_32(
         sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 => match mode {
             MODE_ALPHA_OVER | MODE_ALPHA_OVER_SAME | MODE_ALPHA_OVER_RGB => {
                 let prev = *dst_word;
-                let sa = src[3].clamp(0.0, 1.0);
+                let sa = clamp_unit_scalar(src[3]);
                 let inv_sa = 1.0 - sa;
-                let sr = src[0].clamp(0.0, 1.0);
-                let sg = src[1].clamp(0.0, 1.0);
-                let sb = src[2].clamp(0.0, 1.0);
+                let sr = clamp_unit_scalar(src[0]);
+                let sg = clamp_unit_scalar(src[1]);
+                let sb = clamp_unit_scalar(src[2]);
                 let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
-                let ri = ((sr * sa + dr * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let gi = ((sg * sa + dg * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let bi = ((sb * sa + db * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
+                let ri = (clamp_unit_scalar(sr * sa + dr * inv_sa) * 1023.0 + 0.5) as u32;
+                let gi = (clamp_unit_scalar(sg * sa + dg * inv_sa) * 1023.0 + 0.5) as u32;
+                let bi = (clamp_unit_scalar(sb * sa + db * inv_sa) * 1023.0 + 0.5) as u32;
                 let ai_bits = if mode == MODE_ALPHA_OVER_RGB {
                     prev & 0xC000_0000
                 } else {
@@ -172,43 +172,43 @@ pub(super) unsafe fn apply_rop_word_32(
                     } else {
                         sa * sa + da * inv_sa
                     };
-                    (((oa.clamp(0.0, 1.0) * 3.0 + 0.5) as u32) & 3) << 30
+                    (((clamp_unit_scalar(oa) * 3.0 + 0.5) as u32) & 3) << 30
                 };
                 *dst_word = ri | (gi << 10) | (bi << 20) | ai_bits;
                 return;
             }
             MODE_PREMUL_OVER => {
                 let prev = *dst_word;
-                let sa = src[3].clamp(0.0, 1.0);
+                let sa = clamp_unit_scalar(src[3]);
                 let inv_sa = 1.0 - sa;
-                let sr = src[0].clamp(0.0, 1.0);
-                let sg = src[1].clamp(0.0, 1.0);
-                let sb = src[2].clamp(0.0, 1.0);
+                let sr = clamp_unit_scalar(src[0]);
+                let sg = clamp_unit_scalar(src[1]);
+                let sb = clamp_unit_scalar(src[2]);
                 let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let da = (prev >> 30) as f32 * (1.0 / 3.0);
-                let ri = ((sr + dr * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let gi = ((sg + dg * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let bi = ((sb + db * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let ai = (((sa + da * inv_sa).clamp(0.0, 1.0) * 3.0 + 0.5) as u32) & 3;
+                let ri = (clamp_unit_scalar(sr + dr * inv_sa) * 1023.0 + 0.5) as u32;
+                let gi = (clamp_unit_scalar(sg + dg * inv_sa) * 1023.0 + 0.5) as u32;
+                let bi = (clamp_unit_scalar(sb + db * inv_sa) * 1023.0 + 0.5) as u32;
+                let ai = ((clamp_unit_scalar(sa + da * inv_sa) * 3.0 + 0.5) as u32) & 3;
                 *dst_word = ri | (gi << 10) | (bi << 20) | (ai << 30);
                 return;
             }
             MODE_ADDITIVE => {
                 let prev = *dst_word;
-                let sr = src[0].clamp(0.0, 1.0);
-                let sg = src[1].clamp(0.0, 1.0);
-                let sb = src[2].clamp(0.0, 1.0);
-                let sa = src[3].clamp(0.0, 1.0);
+                let sr = clamp_unit_scalar(src[0]);
+                let sg = clamp_unit_scalar(src[1]);
+                let sb = clamp_unit_scalar(src[2]);
+                let sa = clamp_unit_scalar(src[3]);
                 let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let da = (prev >> 30) as f32 * (1.0 / 3.0);
-                let ri = ((sr + dr).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let gi = ((sg + dg).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let bi = ((sb + db).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                let ai = (((sa + da).clamp(0.0, 1.0) * 3.0 + 0.5) as u32) & 3;
+                let ri = (clamp_unit_scalar(sr + dr) * 1023.0 + 0.5) as u32;
+                let gi = (clamp_unit_scalar(sg + dg) * 1023.0 + 0.5) as u32;
+                let bi = (clamp_unit_scalar(sb + db) * 1023.0 + 0.5) as u32;
+                let ai = ((clamp_unit_scalar(sa + da) * 3.0 + 0.5) as u32) & 3;
                 *dst_word = ri | (gi << 10) | (bi << 20) | (ai << 30);
                 return;
             }
@@ -580,8 +580,6 @@ fn rt_tile_msaa4_opaque_unorm8_simd<S: Simd, const IS_BGRA: bool>(
     soa: &[f32; 256],
     alpha_to_one: bool,
 ) {
-    let zero = S::f32s::splat(simd, 0.0);
-    let one = S::f32s::splat(simd, 1.0);
     let c255 = S::f32s::splat(simd, 255.0);
     let half = S::f32s::splat(simd, 0.5);
     let a_one = S::u32s::splat(simd, 255);
@@ -589,16 +587,16 @@ fn rt_tile_msaa4_opaque_unorm8_simd<S: Simd, const IS_BGRA: bool>(
     let mut lane = 0usize;
     let mut q = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
+        let r = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+        let g = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
+        let b = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
         let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
         let ai = if alpha_to_one {
             a_one
         } else {
-            let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
+            let a = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
             S::i32s::truncate_from(a.mul_add(c255, half)).bitcast::<S::u32s>()
         };
         let packed = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai);
@@ -619,8 +617,6 @@ fn rt_tile_msaa4_opaque_a2b10_simd<S: Simd>(
     soa: &[f32; 256],
     alpha_to_one: bool,
 ) {
-    let zero = S::f32s::splat(simd, 0.0);
-    let one = S::f32s::splat(simd, 1.0);
     let c1023 = S::f32s::splat(simd, 1023.0);
     let c3 = S::f32s::splat(simd, 3.0);
     let half = S::f32s::splat(simd, 0.5);
@@ -629,16 +625,16 @@ fn rt_tile_msaa4_opaque_a2b10_simd<S: Simd>(
     let mut lane = 0usize;
     let mut q = 0usize;
     while lane < 64 {
-        let r = S::f32s::from_slice(simd, &soa[lane..lane + w]).max_precise(zero).min_precise(one);
-        let g = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]).max_precise(zero).min_precise(one);
-        let b = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]).max_precise(zero).min_precise(one);
+        let r = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+        let g = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
+        let b = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
         let ri = S::i32s::truncate_from(r.mul_add(c1023, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c1023, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c1023, half)).bitcast::<S::u32s>();
         let ai = if alpha_to_one {
             a_one
         } else {
-            let a = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]).max_precise(zero).min_precise(one);
+            let a = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
             S::i32s::truncate_from(a.mul_add(c3, half)).bitcast::<S::u32s>()
         };
         let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));
@@ -1641,21 +1637,37 @@ pub unsafe fn resolve_color_attachment_msaa4(
     let dst_stride = dst.row_stride as usize;
     let src_s_stride = src.sample_stride as usize;
     let bpp = (src.bpp as usize).clamp(1, 16);
+    let dst_bpp = (dst.bpp as usize).clamp(1, 16);
 
-    // Integer or single-sample formats: direct sample-0 copy!
+    // Integer or single-sample formats: direct sample-0 copy (or format-converting copy if
+    // formats/bpps differ so mismatched attachments can never over-read or over-write).
     if src.samples <= 1 || src_s_stride == 0 || is_integer_color_format(src.format) {
-        let copy_bytes = ((bounds.max_x - bounds.min_x) as usize) * bpp;
-        let x0 = bounds.min_x as usize;
-        for py in bounds.min_y..bounds.max_y {
-            let s_row = src.ptr.add((py as usize) * src_stride + x0 * bpp);
-            let d_row = dst.ptr.add((py as usize) * dst_stride + x0 * bpp);
-            core::ptr::copy_nonoverlapping(s_row, d_row, copy_bytes);
+        if src.format == dst.format && bpp == dst_bpp {
+            let copy_bytes = ((bounds.max_x - bounds.min_x) as usize) * bpp;
+            let x0 = bounds.min_x as usize;
+            for py in bounds.min_y..bounds.max_y {
+                let s_row = src.ptr.add((py as usize) * src_stride + x0 * bpp);
+                let d_row = dst.ptr.add((py as usize) * dst_stride + x0 * dst_bpp);
+                core::ptr::copy(s_row, d_row, copy_bytes);
+            }
+        } else {
+            for py in bounds.min_y..bounds.max_y {
+                for px in bounds.min_x..bounds.max_x {
+                    let s_ptr = src.ptr.add((py as usize) * src_stride + (px as usize) * bpp);
+                    let d_ptr = dst.ptr.add((py as usize) * dst_stride + (px as usize) * dst_bpp);
+                    let c = read_color_pixel_fast(s_ptr, src.format);
+                    write_color_pixel_fast(d_ptr, dst.format, c);
+                }
+            }
         }
         return;
     }
 
     // Fast tile-aware R8_UNORM 4× MSAA resolve (supports deferred FastClear!).
-    if src.format == sys::VK_FORMAT_R8_UNORM && dst.format == sys::VK_FORMAT_R8_UNORM {
+    if src.samples == 4
+        && src.format == sys::VK_FORMAT_R8_UNORM
+        && dst.format == sys::VK_FORMAT_R8_UNORM
+    {
         let (tx0, ty0, tx1, ty1) = bounds.tile_bounds();
         let p1_base = src.ptr.add(src_s_stride);
         let p2_base = src.ptr.add(src_s_stride * 2);
@@ -1704,7 +1716,7 @@ pub unsafe fn resolve_color_attachment_msaa4(
     }
 
     // Fast 32bpp tile-aware packed resolve!
-    if is_cached_color_32_format(src.format) && src.format == dst.format {
+    if src.samples == 4 && is_cached_color_32_format(src.format) && src.format == dst.format {
         let (tx0, ty0, tx1, ty1) = bounds.tile_bounds();
         let p1_base = src.ptr.add(src_s_stride);
         let p2_base = src.ptr.add(src_s_stride * 2);
@@ -1838,7 +1850,7 @@ pub unsafe fn resolve_color_attachment_msaa4(
     }
 
     // Fast AVX2 byte-UNORM resolve (`R8_UNORM`, `A8_UNORM`, `R8G8_UNORM`, `R8G8B8_UNORM`).
-    if is_byte_unorm_resolve_format(src.format) && src.format == dst.format {
+    if src.samples == 4 && is_byte_unorm_resolve_format(src.format) && src.format == dst.format {
         let p1 = src.ptr.add(src_s_stride);
         let p2 = src.ptr.add(src_s_stride * 2);
         let p3 = src.ptr.add(src_s_stride * 3);
@@ -1860,7 +1872,7 @@ pub unsafe fn resolve_color_attachment_msaa4(
     }
 
     // Fast f16 channel resolve (`R16_SFLOAT`, `R16G16_SFLOAT`, `R16G16B16A16_SFLOAT`).
-    if is_f16_resolve_format(src.format) && src.format == dst.format {
+    if src.samples == 4 && is_f16_resolve_format(src.format) && src.format == dst.format {
         let p1 = src.ptr.add(src_s_stride);
         let p2 = src.ptr.add(src_s_stride * 2);
         let p3 = src.ptr.add(src_s_stride * 3);
@@ -1881,13 +1893,44 @@ pub unsafe fn resolve_color_attachment_msaa4(
         return;
     }
 
-    // Generic format resolve (RGBA32F, R16_UNORM, etc.): average 4 samples in f32.
+    // Generic format / non-4× sample count resolve (2× MSAA, RGBA32F, R16_UNORM, etc.).
+    let n_samp = (src.samples as usize).clamp(2, 4);
+    let inv_n = 1.0 / (n_samp as f32);
     for py in bounds.min_y..bounds.max_y {
         for px in bounds.min_x..bounds.max_x {
+            let d_ptr = dst.ptr.add((py as usize) * dst_stride + (px as usize) * dst_bpp);
+            let tx = (px as u32) >> 3;
+            let ty = (py as u32) >> 3;
+            if let Some(fc) = fast_clear {
+                if let Some(clear_word) = fc.lookup_tile(tx, ty, src) {
+                    if src.format == dst.format && bpp == 4 {
+                        (d_ptr as *mut u32).write_unaligned(clear_word);
+                    } else if src.format == dst.format && bpp == 1 {
+                        *d_ptr = clear_word as u8;
+                    } else {
+                        let bytes = clear_word.to_ne_bytes();
+                        let c = read_color_pixel_fast(bytes.as_ptr(), src.format);
+                        write_color_pixel_fast(d_ptr, dst.format, c);
+                    }
+                    continue;
+                }
+            }
             let s_off = (py as usize) * src_stride + (px as usize) * bpp;
-            let d_ptr = dst.ptr.add((py as usize) * dst_stride + (px as usize) * bpp);
+            let is_packed = packed_table.is_some_and(|pt| {
+                let packed = pt.get(morton_tile_idx(tx, ty));
+                if packed == 0 {
+                    false
+                } else {
+                    (packed_row_mask(packed, (py as usize) & 7) & (1u8 << ((px as usize) & 7))) != 0
+                }
+            });
+            if is_packed {
+                let c = read_color_pixel_fast(src.ptr.add(s_off), src.format);
+                write_color_pixel_fast(d_ptr, dst.format, c);
+                continue;
+            }
             let mut sum = [0.0f32; 4];
-            for s in 0..4usize {
+            for s in 0..n_samp {
                 let c = read_color_pixel_fast(src.ptr.add(s * src_s_stride + s_off), src.format);
                 sum[0] += c[0];
                 sum[1] += c[1];
@@ -1897,7 +1940,7 @@ pub unsafe fn resolve_color_attachment_msaa4(
             write_color_pixel_fast(
                 d_ptr,
                 dst.format,
-                [sum[0] * 0.25, sum[1] * 0.25, sum[2] * 0.25, sum[3] * 0.25],
+                [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n, sum[3] * inv_n],
             );
         }
     }
@@ -1927,15 +1970,26 @@ pub unsafe fn resolve_image_region_msaa4(
         return;
     }
     if src_samples <= 1 || src_sample_stride == 0 || is_integer_color_format(src_format) {
-        let copy_bytes = width * src_bpp.min(dst_bpp);
-        for row in 0..height {
-            let s_row = src_ptr.add((src_y0 + row) * src_stride + src_x0 * src_bpp);
-            let d_row = dst_ptr.add((dst_y0 + row) * dst_stride + dst_x0 * dst_bpp);
-            core::ptr::copy_nonoverlapping(s_row, d_row, copy_bytes);
+        if src_format == dst_format && src_bpp == dst_bpp {
+            let copy_bytes = width * src_bpp;
+            for row in 0..height {
+                let s_row = src_ptr.add((src_y0 + row) * src_stride + src_x0 * src_bpp);
+                let d_row = dst_ptr.add((dst_y0 + row) * dst_stride + dst_x0 * dst_bpp);
+                core::ptr::copy(s_row, d_row, copy_bytes);
+            }
+        } else {
+            for row in 0..height {
+                for x in 0..width {
+                    let s_ptr = src_ptr.add((src_y0 + row) * src_stride + (src_x0 + x) * src_bpp);
+                    let d_ptr = dst_ptr.add((dst_y0 + row) * dst_stride + (dst_x0 + x) * dst_bpp);
+                    let c = read_color_pixel_fast(s_ptr, src_format);
+                    write_color_pixel_fast(d_ptr, dst_format, c);
+                }
+            }
         }
         return;
     }
-    if is_cached_color_32_format(src_format) && src_format == dst_format {
+    if src_samples == 4 && is_cached_color_32_format(src_format) && src_format == dst_format {
         let p1 = src_ptr.add(src_sample_stride);
         let p2 = src_ptr.add(src_sample_stride * 2);
         let p3 = src_ptr.add(src_sample_stride * 3);
@@ -1951,7 +2005,7 @@ pub unsafe fn resolve_image_region_msaa4(
         }
         return;
     }
-    if is_byte_unorm_resolve_format(src_format) && src_format == dst_format {
+    if src_samples == 4 && is_byte_unorm_resolve_format(src_format) && src_format == dst_format {
         let p1 = src_ptr.add(src_sample_stride);
         let p2 = src_ptr.add(src_sample_stride * 2);
         let p3 = src_ptr.add(src_sample_stride * 3);
@@ -1970,7 +2024,7 @@ pub unsafe fn resolve_image_region_msaa4(
         }
         return;
     }
-    if is_f16_resolve_format(src_format) && src_format == dst_format {
+    if src_samples == 4 && is_f16_resolve_format(src_format) && src_format == dst_format {
         let p1 = src_ptr.add(src_sample_stride);
         let p2 = src_ptr.add(src_sample_stride * 2);
         let p3 = src_ptr.add(src_sample_stride * 3);
@@ -1989,12 +2043,14 @@ pub unsafe fn resolve_image_region_msaa4(
         }
         return;
     }
+    let n_samp = (src_samples as usize).clamp(2, 4);
+    let inv_n = 1.0 / (n_samp as f32);
     for row in 0..height {
         for x in 0..width {
             let s_off = (src_y0 + row) * src_stride + (src_x0 + x) * src_bpp;
             let d_ptr = dst_ptr.add((dst_y0 + row) * dst_stride + (dst_x0 + x) * dst_bpp);
             let mut sum = [0.0f32; 4];
-            for s in 0..4usize {
+            for s in 0..n_samp {
                 let c = read_color_pixel_fast(
                     src_ptr.add(s * src_sample_stride + s_off),
                     src_format,
@@ -2007,7 +2063,7 @@ pub unsafe fn resolve_image_region_msaa4(
             write_color_pixel_fast(
                 d_ptr,
                 dst_format,
-                [sum[0] * 0.25, sum[1] * 0.25, sum[2] * 0.25, sum[3] * 0.25],
+                [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n, sum[3] * inv_n],
             );
         }
     }

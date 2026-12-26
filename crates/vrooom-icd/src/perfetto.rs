@@ -586,7 +586,7 @@ mod imp {
     #[cfg(unix)]
     struct MsgQueue {
         queue: Mutex<VecDeque<WriterMsg>>,
-        wake_w: RawFd,
+        wake_w: core::sync::atomic::AtomicI32,
         wake_pending: AtomicBool,
     }
 
@@ -634,35 +634,41 @@ mod imp {
 
     #[cfg(unix)]
     #[inline]
-    fn send_msg(msg: WriterMsg) {
+    fn send_msg(msg: WriterMsg) -> bool {
         if !WRITER_ALIVE.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let Some(q) = MSG_QUEUE.get() else {
-            return;
+            return false;
         };
         if let Ok(mut g) = q.queue.lock() {
             if !WRITER_ALIVE.load(Ordering::Acquire) {
-                return;
+                return false;
             }
             if matches!(msg, WriterMsg::Chunk(_) | WriterMsg::DynamicEvent(_))
                 && g.len() >= MAX_MSG_QUEUE
             {
-                return;
+                return false;
             }
             g.push_back(msg);
-        } else {
-            return;
-        }
-        if !q.wake_pending.swap(true, Ordering::AcqRel) {
-            let b = 1u8;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            let flags = libc::MSG_DONTWAIT;
-            unsafe {
-                let _ = libc::send(q.wake_w, &b as *const u8 as *const libc::c_void, 1, flags);
+            // Send the non-blocking wake byte while holding `q.queue` so `atexit_shutdown`
+            // / spawn-failure cleanup cannot close and reuse `wake_w` concurrently.
+            if !q.wake_pending.swap(true, Ordering::AcqRel) {
+                let fd = q.wake_w.load(Ordering::Acquire);
+                if fd >= 0 {
+                    let b = 1u8;
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    let flags = libc::MSG_DONTWAIT;
+                    unsafe {
+                        let _ = libc::send(fd, &b as *const u8 as *const libc::c_void, 1, flags);
+                    }
+                }
             }
+            true
+        } else {
+            false
         }
     }
 
@@ -702,14 +708,15 @@ mod imp {
 
     #[cfg(not(unix))]
     #[inline]
-    fn send_msg(msg: WriterMsg) {
+    fn send_msg(msg: WriterMsg) -> bool {
         if let Some(m) = WRITER_TX.get() {
             if let Ok(g) = m.lock() {
                 if let Some(ref tx) = *g {
-                    let _ = tx.send(msg);
+                    return tx.send(msg).is_ok();
                 }
             }
         }
+        false
     }
 
     // ------------------------------------------------------------------------
@@ -1583,14 +1590,19 @@ mod imp {
     #[cfg(unix)]
     impl Drop for WriterAliveGuard {
         fn drop(&mut self) {
-            WRITER_ALIVE.store(false, Ordering::Release);
-            update_global_enable_flags(TraceLevel::Off, TraceLevel::Off, false);
-            // Drain any pending Sync waiters so callers never deadlock if the trace thread exits.
+            // Clear `WRITER_ALIVE` while holding `MSG_QUEUE.queue` so `sync_writer` cannot
+            // enqueue a `Sync` waiter after we drain the queue and deadlock forever.
             if let Some(q) = MSG_QUEUE.get() {
                 if let Ok(mut g) = q.queue.lock() {
+                    WRITER_ALIVE.store(false, Ordering::Release);
                     g.clear();
+                } else {
+                    WRITER_ALIVE.store(false, Ordering::Release);
                 }
+            } else {
+                WRITER_ALIVE.store(false, Ordering::Release);
             }
+            update_global_enable_flags(TraceLevel::Off, TraceLevel::Off, false);
             unsafe {
                 libc::close(self.wake_r);
             }
@@ -1905,6 +1917,7 @@ mod imp {
         let pid = current_pid();
         let proc_name = process_name();
         let Some(mut sink) = FileSink::open(path, level, max_bytes, pid, &proc_name) else {
+            WRITER_ALIVE.store(false, Ordering::Release);
             update_global_enable_flags(TraceLevel::Off, TraceLevel::Off, false);
             return;
         };
@@ -1936,6 +1949,8 @@ mod imp {
                 }
             }
         }
+        WRITER_ALIVE.store(false, Ordering::Release);
+        update_global_enable_flags(TraceLevel::Off, TraceLevel::Off, false);
     }
 
     extern "C" fn atexit_shutdown() {
@@ -1948,6 +1963,18 @@ mod imp {
             if let Ok(mut g) = jm.lock() {
                 if let Some(jh) = g.take() {
                     let _ = jh.join();
+                }
+            }
+        }
+        #[cfg(unix)]
+        if let Some(q) = MSG_QUEUE.get() {
+            if let Ok(_g) = q.queue.lock() {
+                WRITER_ALIVE.store(false, Ordering::Release);
+                let fd = q.wake_w.swap(-1, Ordering::AcqRel);
+                if fd >= 0 {
+                    unsafe {
+                        libc::close(fd);
+                    }
                 }
             }
         }
@@ -2024,7 +2051,7 @@ mod imp {
                 };
                 let _ = MSG_QUEUE.set(MsgQueue {
                     queue: Mutex::new(VecDeque::with_capacity(64)),
-                    wake_w,
+                    wake_w: core::sync::atomic::AtomicI32::new(wake_w),
                     wake_pending: AtomicBool::new(false),
                 });
                 if let Some((_, lvl, _)) = file_cfg {
@@ -2036,10 +2063,23 @@ mod imp {
                     .spawn(move || coordinator_loop_unix(wake_r, file_cfg, enable_sys, env_lvl))
                     .ok();
                 if handle.is_none() {
-                    WRITER_ALIVE.store(false, Ordering::Release);
                     update_global_enable_flags(TraceLevel::Off, TraceLevel::Off, false);
                     unsafe {
                         libc::close(wake_r);
+                    }
+                    if let Some(q) = MSG_QUEUE.get() {
+                        if let Ok(mut g) = q.queue.lock() {
+                            WRITER_ALIVE.store(false, Ordering::Release);
+                            g.clear();
+                            let fd = q.wake_w.swap(-1, Ordering::AcqRel);
+                            if fd >= 0 {
+                                unsafe {
+                                    libc::close(fd);
+                                }
+                            }
+                        }
+                    } else {
+                        WRITER_ALIVE.store(false, Ordering::Release);
                     }
                 }
                 let _ = WRITER_JOIN.set(Mutex::new(handle));
@@ -2057,10 +2097,15 @@ mod imp {
                 let (tx, rx) = mpsc::channel::<WriterMsg>();
                 let _ = WRITER_TX.set(Mutex::new(Some(tx)));
                 update_global_enable_flags(lvl, TraceLevel::Off, false);
+                WRITER_ALIVE.store(true, Ordering::Release);
                 let handle = thread::Builder::new()
                     .name("VROOOM-Trace".into())
                     .spawn(move || coordinator_loop_file_only(path, lvl, max_bytes, rx))
                     .ok();
+                if handle.is_none() {
+                    WRITER_ALIVE.store(false, Ordering::Release);
+                    update_global_enable_flags(TraceLevel::Off, TraceLevel::Off, false);
+                }
                 let _ = WRITER_JOIN.set(Mutex::new(handle));
                 unsafe {
                     libc::atexit(atexit_shutdown);
@@ -2125,8 +2170,9 @@ mod imp {
             return;
         }
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        send_msg(WriterMsg::Sync(ack_tx));
-        let _ = ack_rx.recv();
+        if send_msg(WriterMsg::Sync(ack_tx)) {
+            let _ = ack_rx.recv();
+        }
     }
 
     /// RAII slice guard (emits `SliceBegin` on creation, `SliceEnd` on drop).

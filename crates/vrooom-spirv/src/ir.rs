@@ -403,6 +403,131 @@ fn decode_spirv_string(words: &[u32]) -> (String, usize) {
 }
 
 impl SpirvModule {
+    fn apply_decorate(&mut self, target: u32, dec_args: &[u32]) {
+        if dec_args.is_empty() {
+            return;
+        }
+        let entry = self.decorations.entry(target).or_default();
+        if let Some(dec) = Decoration::from_u32(dec_args[0]) {
+            match dec {
+                Decoration::BuiltIn if dec_args.len() >= 2 => {
+                    entry.builtin = BuiltIn::from_u32(dec_args[1]);
+                }
+                Decoration::DescriptorSet if dec_args.len() >= 2 => {
+                    entry.descriptor_set = Some(dec_args[1]);
+                }
+                Decoration::Binding if dec_args.len() >= 2 => {
+                    entry.binding = Some(dec_args[1]);
+                }
+                Decoration::Location if dec_args.len() >= 2 => {
+                    entry.location = Some(dec_args[1]);
+                }
+                Decoration::Component if dec_args.len() >= 2 => {
+                    entry.component = Some(dec_args[1]);
+                }
+                Decoration::Index if dec_args.len() >= 2 => {
+                    entry.index = Some(dec_args[1]);
+                }
+                Decoration::ArrayStride if dec_args.len() >= 2 => {
+                    entry.array_stride = Some(dec_args[1]);
+                }
+                Decoration::SpecId if dec_args.len() >= 2 => {
+                    entry.spec_id = Some(dec_args[1]);
+                }
+                Decoration::FPRoundingMode if dec_args.len() >= 2 => {
+                    entry.fp_rounding_mode = Some(dec_args[1]);
+                }
+                Decoration::FPFastMathMode => {
+                    self.uses_float_controls = true;
+                }
+                Decoration::XfbBuffer if dec_args.len() >= 2 => {
+                    entry.xfb_buffer = Some(dec_args[1]);
+                }
+                Decoration::XfbStride if dec_args.len() >= 2 => {
+                    entry.xfb_stride = Some(dec_args[1]);
+                }
+                Decoration::Offset if dec_args.len() >= 2 => {
+                    entry.offset = Some(dec_args[1]);
+                }
+                Decoration::Stream if dec_args.len() >= 2 => {
+                    entry.stream = Some(dec_args[1]);
+                }
+                Decoration::NonUniform => {
+                    entry.non_uniform = true;
+                }
+                Decoration::Block => entry.block = true,
+                Decoration::BufferBlock => entry.buffer_block = true,
+                Decoration::Flat => entry.flat = true,
+                Decoration::NoPerspective => entry.no_perspective = true,
+                Decoration::Centroid => entry.centroid = true,
+                Decoration::Sample => entry.sample = true,
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_member_decorate(&mut self, struct_id: u32, member_idx: u32, dec_args: &[u32]) {
+        if dec_args.is_empty() {
+            return;
+        }
+        if let Some(dec) = Decoration::from_u32(dec_args[0]) {
+            match dec {
+                Decoration::Offset if dec_args.len() >= 2 => {
+                    self.member_offsets
+                        .insert((struct_id, member_idx), dec_args[1]);
+                }
+                Decoration::BuiltIn if dec_args.len() >= 2 => {
+                    if let Some(bi) = BuiltIn::from_u32(dec_args[1]) {
+                        self.member_builtins.insert((struct_id, member_idx), bi);
+                    }
+                }
+                Decoration::Location if dec_args.len() >= 2 => {
+                    self.member_locations
+                        .insert((struct_id, member_idx), dec_args[1]);
+                }
+                Decoration::Component if dec_args.len() >= 2 => {
+                    self.member_components
+                        .insert((struct_id, member_idx), dec_args[1]);
+                }
+                Decoration::Flat => {
+                    self.member_flat.insert((struct_id, member_idx));
+                }
+                Decoration::NoPerspective => {
+                    self.member_no_perspective.insert((struct_id, member_idx));
+                }
+                Decoration::Centroid => {
+                    self.member_centroid.insert((struct_id, member_idx));
+                }
+                Decoration::Sample => {
+                    self.member_sample.insert((struct_id, member_idx));
+                }
+                Decoration::MatrixStride if dec_args.len() >= 2 => {
+                    self.member_matrix_strides
+                        .insert((struct_id, member_idx), dec_args[1]);
+                }
+                Decoration::RowMajor => {
+                    self.member_row_major.insert((struct_id, member_idx), true);
+                }
+                Decoration::ColMajor => {
+                    self.member_row_major.insert((struct_id, member_idx), false);
+                }
+                Decoration::XfbBuffer if dec_args.len() >= 2 => {
+                    self.member_xfb_buffers
+                        .insert((struct_id, member_idx), dec_args[1]);
+                }
+                Decoration::XfbStride if dec_args.len() >= 2 => {
+                    self.member_xfb_strides
+                        .insert((struct_id, member_idx), dec_args[1]);
+                }
+                Decoration::Stream if dec_args.len() >= 2 => {
+                    self.member_streams
+                        .insert((struct_id, member_idx), dec_args[1]);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn from_words(words: &[u32]) -> Result<Self, SpirvDecodeError> {
         Self::from_words_with_spec(words, &HashMap::new())
     }
@@ -453,6 +578,9 @@ impl SpirvModule {
         let mut early_frag_eps: HashSet<u32> = HashSet::new();
         let mut spec_const_ids: Vec<u32> = Vec::new();
         let mut spec_ops: Vec<(u32, u32, u32, Vec<u32>)> = Vec::new();
+        let mut raw_decorations: HashMap<u32, Vec<Vec<u32>>> = HashMap::new();
+        const MAX_GROUP_DECORATE_APPS: usize = 262_144;
+        let mut group_decorate_apps: usize = 0;
         let mut val_types: HashMap<u32, u32> = HashMap::new();
         let mut cur_func: Option<SpirvFunction> = None;
         let mut cur_block: Option<SpirvBlock> = None;
@@ -568,128 +696,52 @@ impl SpirvModule {
                 Op::Decorate => {
                     if ops.len() >= 2 {
                         let target = ops[0];
-                        let entry = module.decorations.entry(target).or_default();
-                        if let Some(dec) = Decoration::from_u32(ops[1]) {
-                            match dec {
-                                Decoration::BuiltIn if ops.len() >= 3 => {
-                                    entry.builtin = BuiltIn::from_u32(ops[2]);
-                                }
-                                Decoration::DescriptorSet if ops.len() >= 3 => {
-                                    entry.descriptor_set = Some(ops[2]);
-                                }
-                                Decoration::Binding if ops.len() >= 3 => {
-                                    entry.binding = Some(ops[2]);
-                                }
-                                Decoration::Location if ops.len() >= 3 => {
-                                    entry.location = Some(ops[2]);
-                                }
-                                Decoration::Component if ops.len() >= 3 => {
-                                    entry.component = Some(ops[2]);
-                                }
-                                Decoration::Index if ops.len() >= 3 => {
-                                    entry.index = Some(ops[2]);
-                                }
-                                Decoration::ArrayStride if ops.len() >= 3 => {
-                                    entry.array_stride = Some(ops[2]);
-                                }
-                                Decoration::SpecId if ops.len() >= 3 => {
-                                    entry.spec_id = Some(ops[2]);
-                                }
-                                Decoration::FPRoundingMode if ops.len() >= 3 => {
-                                    entry.fp_rounding_mode = Some(ops[2]);
-                                }
-                                Decoration::FPFastMathMode => {
-                                    module.uses_float_controls = true;
-                                }
-                                Decoration::XfbBuffer if ops.len() >= 3 => {
-                                    entry.xfb_buffer = Some(ops[2]);
-                                }
-                                Decoration::XfbStride if ops.len() >= 3 => {
-                                    entry.xfb_stride = Some(ops[2]);
-                                }
-                                Decoration::Offset if ops.len() >= 3 => {
-                                    entry.offset = Some(ops[2]);
-                                }
-                                Decoration::Stream if ops.len() >= 3 => {
-                                    entry.stream = Some(ops[2]);
-                                }
-                                Decoration::NonUniform => {
-                                    entry.non_uniform = true;
-                                }
-                                Decoration::Block => entry.block = true,
-                                Decoration::BufferBlock => entry.buffer_block = true,
-                                Decoration::Flat => entry.flat = true,
-                                Decoration::NoPerspective => entry.no_perspective = true,
-                                Decoration::Centroid => entry.centroid = true,
-                                Decoration::Sample => entry.sample = true,
-                                _ => {}
-                            }
-                        }
+                        let dec_args = &ops[1..];
+                        module.apply_decorate(target, dec_args);
+                        raw_decorations
+                            .entry(target)
+                            .or_default()
+                            .push(dec_args.to_vec());
                     }
                 }
                 Op::MemberDecorate => {
                     if ops.len() >= 3 {
-                        let struct_id = ops[0];
-                        let member_idx = ops[1];
-                        if let Some(dec) = Decoration::from_u32(ops[2]) {
-                            match dec {
-                                Decoration::Offset if ops.len() >= 4 => {
-                                    module.member_offsets.insert((struct_id, member_idx), ops[3]);
+                        module.apply_member_decorate(ops[0], ops[1], &ops[2..]);
+                    }
+                }
+                Op::GroupDecorate => {
+                    if ops.len() >= 2 {
+                        if let Some(decs) = raw_decorations.get(&ops[0]) {
+                            let n_apps = ops[1..].len().saturating_mul(decs.len());
+                            group_decorate_apps = group_decorate_apps.saturating_add(n_apps);
+                            if group_decorate_apps > MAX_GROUP_DECORATE_APPS {
+                                return Err(SpirvDecodeError::DecorationBudgetExceeded {
+                                    offset: inst.offset,
+                                });
+                            }
+                            for &target in &ops[1..] {
+                                for dec_args in decs {
+                                    module.apply_decorate(target, dec_args);
                                 }
-                                Decoration::BuiltIn if ops.len() >= 4 => {
-                                    if let Some(bi) = BuiltIn::from_u32(ops[3]) {
-                                        module.member_builtins.insert((struct_id, member_idx), bi);
-                                    }
+                            }
+                        }
+                    }
+                }
+                Op::GroupMemberDecorate => {
+                    if ops.len() >= 3 {
+                        if let Some(decs) = raw_decorations.get(&ops[0]) {
+                            let n_pairs = ops[1..].len() / 2;
+                            let n_apps = n_pairs.saturating_mul(decs.len());
+                            group_decorate_apps = group_decorate_apps.saturating_add(n_apps);
+                            if group_decorate_apps > MAX_GROUP_DECORATE_APPS {
+                                return Err(SpirvDecodeError::DecorationBudgetExceeded {
+                                    offset: inst.offset,
+                                });
+                            }
+                            for pair in ops[1..].chunks_exact(2) {
+                                for dec_args in decs {
+                                    module.apply_member_decorate(pair[0], pair[1], dec_args);
                                 }
-                                Decoration::Location if ops.len() >= 4 => {
-                                    module
-                                        .member_locations
-                                        .insert((struct_id, member_idx), ops[3]);
-                                }
-                                Decoration::Component if ops.len() >= 4 => {
-                                    module
-                                        .member_components
-                                        .insert((struct_id, member_idx), ops[3]);
-                                }
-                                Decoration::Flat => {
-                                    module.member_flat.insert((struct_id, member_idx));
-                                }
-                                Decoration::NoPerspective => {
-                                    module.member_no_perspective.insert((struct_id, member_idx));
-                                }
-                                Decoration::Centroid => {
-                                    module.member_centroid.insert((struct_id, member_idx));
-                                }
-                                Decoration::Sample => {
-                                    module.member_sample.insert((struct_id, member_idx));
-                                }
-                                Decoration::MatrixStride if ops.len() >= 4 => {
-                                    module
-                                        .member_matrix_strides
-                                        .insert((struct_id, member_idx), ops[3]);
-                                }
-                                Decoration::RowMajor => {
-                                    module.member_row_major.insert((struct_id, member_idx), true);
-                                }
-                                Decoration::ColMajor => {
-                                    module.member_row_major.insert((struct_id, member_idx), false);
-                                }
-                                Decoration::XfbBuffer if ops.len() >= 4 => {
-                                    module
-                                        .member_xfb_buffers
-                                        .insert((struct_id, member_idx), ops[3]);
-                                }
-                                Decoration::XfbStride if ops.len() >= 4 => {
-                                    module
-                                        .member_xfb_strides
-                                        .insert((struct_id, member_idx), ops[3]);
-                                }
-                                Decoration::Stream if ops.len() >= 4 => {
-                                    module
-                                        .member_streams
-                                        .insert((struct_id, member_idx), ops[3]);
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -2034,8 +2086,10 @@ impl SpirvModule {
         let mut size_memo = HashMap::with_capacity(self.types.len());
         let mut align_memo = HashMap::with_capacity(self.types.len());
         let mut scalar_memo = HashMap::with_capacity(self.types.len());
-        let mut total_lds: u64 = 0;
-        let mut total_lds_scalars: u64 = 0;
+        let mut max_block_lds: u64 = 0;
+        let mut non_block_lds: u64 = 0;
+        let mut max_block_lds_scalars: u64 = 0;
+        let mut non_block_lds_scalars: u64 = 0;
         let mut total_private: u64 = 0;
         let mut total_private_scalars: u64 = 0;
         let mut comp_const_memo: HashMap<u32, u64> = HashMap::new();
@@ -2098,13 +2152,28 @@ impl SpirvModule {
                         &mut align_memo,
                         &mut trunc,
                     ) as u64;
-                    total_lds = total_lds.saturating_add(sz);
+                    let is_block_struct = matches!(
+                        self.types.get(&pointee),
+                        Some(SpirvType::Struct { is_block: true, .. })
+                    );
+                    if is_block_struct {
+                        max_block_lds = max_block_lds.max(sz);
+                    } else {
+                        non_block_lds = non_block_lds.saturating_add(sz);
+                    }
+                    let total_lds = max_block_lds.saturating_add(non_block_lds);
                     if trunc.any() || total_lds > MAX_LDS_BYTES {
                         return Err(SpirvValidationError::WorkgroupMemoryTooLarge(total_lds));
                     }
                     let mut sc_trunc = TypeTrunc::default();
                     let sc = self.type_scalar_count_memo(pointee, 0, &mut scalar_memo, &mut sc_trunc);
-                    total_lds_scalars = total_lds_scalars.saturating_add(sc);
+                    if is_block_struct {
+                        max_block_lds_scalars = max_block_lds_scalars.max(sc);
+                    } else {
+                        non_block_lds_scalars = non_block_lds_scalars.saturating_add(sc);
+                    }
+                    let total_lds_scalars =
+                        max_block_lds_scalars.saturating_add(non_block_lds_scalars);
                     if sc_trunc.any() || total_lds_scalars > MAX_LDS_BYTES {
                         return Err(SpirvValidationError::WorkgroupMemoryTooLarge(
                             total_lds_scalars,
@@ -2825,5 +2894,84 @@ mod tests {
             ),
             "OpCopyMemory on OpConstantNull diamond pointer must be rejected"
         );
+    }
+
+    #[test]
+    fn group_decorate_and_workgroup_block_aliasing() {
+        fn mk_inst(op: Op, ops: &[u32]) -> Vec<u32> {
+            let mut v = Vec::with_capacity(1 + ops.len());
+            v.push((((1 + ops.len()) as u32) << 16) | (op as u32));
+            v.extend_from_slice(ops);
+            v
+        }
+        fn base_header(bound: u32) -> Vec<u32> {
+            vec![crate::SPIRV_MAGIC, 0x0001_0300, 0, bound, 0]
+        }
+
+        // 1. OpDecorationGroup + OpGroupDecorate (BufferBlock) + OpGroupMemberDecorate (Offset).
+        let mut w_grp = base_header(64);
+        w_grp.extend(mk_inst(Op::Decorate, &[1, Decoration::BufferBlock as u32]));
+        w_grp.extend(mk_inst(Op::DecorationGroup, &[1]));
+        w_grp.extend(mk_inst(Op::Decorate, &[2, Decoration::Offset as u32, 16]));
+        w_grp.extend(mk_inst(Op::DecorationGroup, &[2]));
+        w_grp.extend(mk_inst(Op::GroupDecorate, &[1, 10]));
+        w_grp.extend(mk_inst(Op::GroupMemberDecorate, &[2, 10, 1]));
+        w_grp.extend(mk_inst(Op::TypeInt, &[3, 32, 0]));
+        w_grp.extend(mk_inst(Op::TypeStruct, &[10, 3, 3]));
+        let m_grp = SpirvModule::from_words(&w_grp).expect("parse decoration group");
+        assert!(matches!(
+            m_grp.types.get(&10),
+            Some(SpirvType::Struct {
+                is_buffer_block: true,
+                member_offsets,
+                ..
+            }) if member_offsets == &[0, 16]
+        ));
+
+        // 2. Six 64 KiB Block-decorated Workgroup globals share offset 0 (max = 64 KiB <= 256 KiB),
+        //    whereas six non-Block 64 KiB Workgroup globals sum to 384 KiB > 256 KiB and fail.
+        let mut w_wg = base_header(64);
+        w_wg.extend(mk_inst(Op::Decorate, &[5, Decoration::Block as u32]));
+        w_wg.extend(mk_inst(Op::Decorate, &[4, Decoration::ArrayStride as u32, 4]));
+        w_wg.extend(mk_inst(Op::MemberDecorate, &[5, 0, Decoration::Offset as u32, 0]));
+        w_wg.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w_wg.extend(mk_inst(Op::Constant, &[1, 2, 16384])); // 64 KiB
+        w_wg.extend(mk_inst(Op::TypeArray, &[4, 1, 2]));
+        w_wg.extend(mk_inst(Op::TypeStruct, &[5, 4]));
+        w_wg.extend(mk_inst(Op::TypePointer, &[6, StorageClass::Workgroup as u32, 5]));
+        for gid in 10..16u32 {
+            w_wg.extend(mk_inst(Op::Variable, &[6, gid, StorageClass::Workgroup as u32]));
+        }
+        let m_wg = SpirvModule::from_words(&w_wg).expect("parse aliased block workgroup");
+        assert_eq!(m_wg.validate_for_jit(), Ok(()));
+
+        let mut w_wg_nonblock = base_header(64);
+        w_wg_nonblock.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w_wg_nonblock.extend(mk_inst(Op::Constant, &[1, 2, 16384]));
+        w_wg_nonblock.extend(mk_inst(Op::TypeArray, &[4, 1, 2]));
+        w_wg_nonblock.extend(mk_inst(Op::TypePointer, &[6, StorageClass::Workgroup as u32, 4]));
+        for gid in 10..16u32 {
+            w_wg_nonblock.extend(mk_inst(Op::Variable, &[6, gid, StorageClass::Workgroup as u32]));
+        }
+        let m_wg_nb = SpirvModule::from_words(&w_wg_nonblock).expect("parse non-block workgroup");
+        assert!(matches!(
+            m_wg_nb.validate_for_jit(),
+            Err(SpirvValidationError::WorkgroupMemoryTooLarge(_))
+        ));
+
+        // 3. Quadratic OpGroupDecorate fan-out exceeding MAX_GROUP_DECORATE_APPS must error fast.
+        let mut w_dos = base_header(1024);
+        w_dos.extend(mk_inst(Op::DecorationGroup, &[1]));
+        for _ in 0..1024 {
+            w_dos.extend(mk_inst(Op::Decorate, &[1, Decoration::NonWritable as u32]));
+        }
+        let mut grp_ops = vec![1u32];
+        grp_ops.extend(2u32..300u32); // 1024 * 298 = 305,152 > 262,144
+        w_dos.extend(mk_inst(Op::GroupDecorate, &grp_ops));
+        let res_dos = SpirvModule::from_words(&w_dos);
+        assert!(matches!(
+            res_dos,
+            Err(SpirvDecodeError::DecorationBudgetExceeded { .. })
+        ));
     }
 }
