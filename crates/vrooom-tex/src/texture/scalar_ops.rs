@@ -320,6 +320,7 @@ pub(super) unsafe fn sample_level_2d_f16c(
         || img.samples > 1
         || img.view_type == VIEW_TYPE_BUFFER
         || img.bpp as usize != bpp
+        || u32::from(img.plane_pixel_strides[0]) > img.bpp
     {
         return None;
     }
