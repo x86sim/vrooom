@@ -1315,7 +1315,12 @@ fn ref_d24_resolve(
     let dm24 = 0x00FF_FFFFu32;
     let ed = match dm {
         sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
-            ((words[0] & dm24) + (words[1] & dm24) + (words[2] & dm24) + (words[3] & dm24) + 2) >> 2
+            // Exact round-ties-even `(s / 4.0).round_ties_even()`, matching `quantize_d24`.
+            let s = (words[0] & dm24)
+                + (words[1] & dm24)
+                + (words[2] & dm24)
+                + (words[3] & dm24);
+            (s + 1 + ((s >> 2) & 1)) >> 2
         }
         sys::VK_RESOLVE_MODE_MIN_BIT => (words[0] & dm24)
             .min(words[1] & dm24)
@@ -2143,4 +2148,175 @@ fn msaa_ds_resolve_bench() {
             best[0] / best[1]
         );
     }
+}
+
+#[test]
+fn ds_wave_stencil_fallback_nan_updates_hiz() {
+    // Regression test: linear `ds_wave_stencil_impl` must mark NaN depth writes in
+    // `DepthTileSummary` via `accum_z_bounds` (`z_min = 0.0, z_max = 1.0`, or conservative bounds)
+    // so Hi-Z never keeps stale finite bounds after a NaN depth write.
+    let mut ds_buf = vec![0u8; 8 * 8 * 8]; // D32_SFLOAT_S8_UINT (8 bpp)
+    let att = ActiveAttachment {
+        ptr: ds_buf.as_mut_ptr(),
+        width: 8,
+        height: 8,
+        row_stride: 64,
+        bpp: 8,
+        format: sys::VK_FORMAT_D32_SFLOAT_S8_UINT,
+        samples: 1,
+        ..ActiveAttachment::default()
+    };
+    let mut z_vals = [0.5f32; 64];
+    z_vals[0] = f32::NAN;
+    let st_always = StencilFaceState {
+        fail_op: sys::VK_STENCIL_OP_KEEP,
+        pass_op: sys::VK_STENCIL_OP_KEEP,
+        depth_fail_op: sys::VK_STENCIL_OP_KEEP,
+        compare_op: sys::VK_COMPARE_OP_ALWAYS,
+        compare_mask: 0xFF,
+        write_mask: 0xFF,
+        reference: 0,
+    };
+    let f = resolve_ds_wave_fn(
+        sys::VK_FORMAT_D32_SFLOAT_S8_UINT,
+        true,
+        true,
+        sys::VK_COMPARE_OP_ALWAYS,
+        true,
+    )
+    .expect("stencil DS fn");
+    let summary = unsafe {
+        f(
+            &att,
+            0,
+            0,
+            0,
+            1,
+            &z_vals,
+            None,
+            false,
+            false,
+            true,
+            true,
+            sys::VK_COMPARE_OP_ALWAYS,
+            &st_always,
+        )
+    };
+    assert_eq!(summary.surviving_mask, 1);
+    assert!(summary.wrote_any_depth);
+    assert!(
+        summary.written_z_min.is_nan()
+            || summary.written_z_max.is_nan()
+            || (summary.written_z_min <= 0.0 && summary.written_z_max >= 1.0),
+        "NaN depth write under stencil fallback must poison written_z_min/max, got [{}, {}]",
+        summary.written_z_min,
+        summary.written_z_max
+    );
+}
+
+#[test]
+fn d24_msaa4_average_round_ties_even_and_d32f_snan_tail() {
+    // 1. D24_UNORM_S8_UINT MSAA4 AVERAGE must use round-ties-even identically across SIMD & scalar:
+    //    pixel 0: sum = 1 + 2 + 3 + 4 = 10 -> 10/4 = 2.5 -> ties-to-even = 2
+    //    pixel 1: sum = 1 + 2 + 3 + 8 = 14 -> 14/4 = 3.5 -> ties-to-even = 4
+    let w = 19u32; // wide enough to exercise both SIMD body and scalar tail
+    let h = 1u32;
+    let plane = (w * h * 4) as usize;
+    let mut src_buf = vec![0u8; plane * 4];
+    let mut dst_buf = vec![0u8; plane];
+    let samples_p0 = [1u32, 2, 3, 4];
+    let samples_p1 = [1u32, 2, 3, 8];
+    for s in 0..4usize {
+        for px in 0..w as usize {
+            let v = if px % 2 == 0 { samples_p0[s] } else { samples_p1[s] };
+            let word = (v & 0x00FF_FFFF) | ((s as u32) << 24);
+            let off = s * plane + px * 4;
+            src_buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    let src_att = ActiveAttachment {
+        ptr: src_buf.as_mut_ptr(),
+        width: w,
+        height: h,
+        row_stride: w * 4,
+        bpp: 4,
+        format: sys::VK_FORMAT_D24_UNORM_S8_UINT,
+        samples: 4,
+        sample_stride: plane as u64,
+        ..ActiveAttachment::default()
+    };
+    let dst_att = ActiveAttachment {
+        ptr: dst_buf.as_mut_ptr(),
+        samples: 1,
+        sample_stride: 0,
+        ..src_att
+    };
+    let area = PixelRect { min_x: 0, min_y: 0, max_x: w as i32, max_y: 1 };
+    unsafe {
+        resolve_depth_stencil_attachment_msaa4(
+            &src_att,
+            &dst_att,
+            area,
+            sys::VK_RESOLVE_MODE_AVERAGE_BIT,
+            sys::VK_RESOLVE_MODE_MAX_BIT,
+            None,
+        );
+    }
+    for px in 0..w as usize {
+        let word = u32::from_le_bytes(dst_buf[px * 4..px * 4 + 4].try_into().unwrap());
+        let expected = if px % 2 == 0 { 2 } else { 4 };
+        assert_eq!(word & 0x00FF_FFFF, expected, "D24 tie rounding mismatch at px={px}");
+        assert_eq!(word >> 24, 3, "stencil MAX mismatch at px={px}");
+    }
+
+    // 2. D32_SFLOAT MSAA4 scalar tail MIN/MAX must quiet signaling NaNs (bit 22 set).
+    let snan = f32::from_bits(0x7F80_0001);
+    let mut fsrc = vec![0u8; 4 * 4 * 3]; // width=3 -> guaranteed scalar tail
+    let mut fdst = vec![0u8; 4 * 3];
+    for s in 0..4usize {
+        for px in 0..3usize {
+            let v = if px == 0 {
+                snan
+            } else if s == 0 {
+                snan
+            } else {
+                0.25
+            };
+            let off = s * 12 + px * 4;
+            fsrc[off..off + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+        }
+    }
+    let fsrc_att = ActiveAttachment {
+        ptr: fsrc.as_mut_ptr(),
+        width: 3,
+        height: 1,
+        row_stride: 12,
+        bpp: 4,
+        format: sys::VK_FORMAT_D32_SFLOAT,
+        samples: 4,
+        sample_stride: 12,
+        ..ActiveAttachment::default()
+    };
+    let fdst_att = ActiveAttachment {
+        ptr: fdst.as_mut_ptr(),
+        samples: 1,
+        sample_stride: 0,
+        ..fsrc_att
+    };
+    let area3 = PixelRect { min_x: 0, min_y: 0, max_x: 3, max_y: 1 };
+    unsafe {
+        resolve_depth_stencil_attachment_msaa4(
+            &fsrc_att,
+            &fdst_att,
+            area3,
+            sys::VK_RESOLVE_MODE_MIN_BIT,
+            sys::VK_RESOLVE_MODE_NONE,
+            None,
+        );
+    }
+    let out0 = u32::from_le_bytes(fdst[0..4].try_into().unwrap());
+    assert!(f32::from_bits(out0).is_nan());
+    assert_ne!(out0 & 0x0040_0000, 0, "all-sNaN D32F MIN must output quiet NaN, got {out0:#x}");
+    let out1 = f32::from_bits(u32::from_le_bytes(fdst[4..8].try_into().unwrap()));
+    assert_eq!(out1, 0.25, "mixed sNaN + finite D32F MIN must select finite 0.25");
 }

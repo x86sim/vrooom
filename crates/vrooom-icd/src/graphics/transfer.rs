@@ -1021,7 +1021,13 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
     let dst_dy = dy1 as i64 - dy0 as i64;
     let exact_1to1_x = src_dx == dst_dx && dst_dx > 0;
     let exact_1to1_y = src_dy.abs() == dst_dy.abs() && dst_dy != 0;
-    let same_fmt_exact = src.format == dst.format;
+    // A depth/stencil blit uses matching formats, aspects and nearest filtering.
+    let depth_stencil = p.aspect_mask & (sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    let (start, count) = image_aspect_byte_slice(src.format, p.aspect_mask, src.bpp as usize);
+    if depth_stencil && (src.format != dst.format || src.bpp != dst.bpp || start + count > src.bpp as usize) {
+        return;
+    }
+    let same_fmt_exact = src.format == dst.format && count == src.bpp as usize;
     let swap_rb_exact = ((is_rgba8(src.format) && is_bgra8(dst.format))
         || (is_bgra8(src.format) && is_rgba8(dst.format)))
         && is_srgb(src.format) == is_srgb(dst.format);
@@ -1144,9 +1150,58 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
         || src.format == sys::VK_FORMAT_B8G8R8A8_UNORM)
         && (dst.format == sys::VK_FORMAT_R8G8B8A8_UNORM
             || dst.format == sys::VK_FORMAT_B8G8R8A8_UNORM);
+    // Reject overlapping 2×2 blits (including distinct `VkImage`s aliased onto overlapping
+    // backing memory ranges) so `downsample_2x2_row_unorm8` never aliases `&[u8]`/`&mut [u8]`.
+    let s_addr_lo = src.bound_ptr as usize;
+    let s_addr_hi = s_addr_lo.saturating_add(src.bound_size as usize);
+    let d_addr_lo = dst.bound_ptr as usize;
+    let d_addr_hi = d_addr_lo.saturating_add(dst.bound_size as usize);
+    let backing_overlaps = s_addr_lo < d_addr_hi && d_addr_lo < s_addr_hi;
+    let self_overlap_1b = if !backing_overlaps {
+        false
+    } else if layers == 0 {
+        false
+    } else {
+        let mut ranges_overlap = false;
+        let last_l = layers - 1;
+        let s_lo = s_addr_lo
+            .saturating_add(src.subresource_offset(src_mip, p.src_base_layer) as usize);
+        let s_hi_off = (src.subresource_offset(src_mip, p.src_base_layer + last_l) as usize)
+            .saturating_add(
+                (p.src_offsets[1][1].max(0) as usize)
+                    .saturating_mul(s_stride),
+            );
+        let s_hi = s_addr_lo.saturating_add(s_hi_off).min(s_addr_hi);
+        let d_lo = d_addr_lo
+            .saturating_add(dst.subresource_offset(dst_mip, p.dst_base_layer) as usize);
+        let d_hi_off = (dst.subresource_offset(dst_mip, p.dst_base_layer + last_l) as usize)
+            .saturating_add((d_max_y.max(0) as usize).saturating_mul(d_stride));
+        let d_hi = d_addr_lo.saturating_add(d_hi_off).min(d_addr_hi);
+        if s_lo < d_hi && d_lo < s_hi {
+            // Same backing pointer & identical mip layout with disjoint layers or XY rects
+            // is still safe; any other byte-range overlap (including aliased distinct images)
+            // falls back to the generic blit path.
+            let same_layout_disjoint = src.bound_ptr == dst.bound_ptr
+                && src.bound_size == dst.bound_size
+                && src_mip == dst_mip
+                && s_stride == d_stride
+                && src.layer_stride == dst.layer_stride
+                && src.mip_offsets[(src_mip as usize).min(src.mip_offsets.len() - 1)]
+                    == dst.mip_offsets[(dst_mip as usize).min(dst.mip_offsets.len() - 1)]
+                && (p.src_base_layer >= p.dst_base_layer.saturating_add(layers)
+                    || p.dst_base_layer >= p.src_base_layer.saturating_add(layers)
+                    || p.src_offsets[0][0] >= d_max_x
+                    || d_min_x >= p.src_offsets[1][0]
+                    || p.src_offsets[0][1] >= d_max_y
+                    || d_min_y >= p.src_offsets[1][1]);
+            ranges_overlap = !same_layout_disjoint;
+        }
+        ranges_overlap
+    };
     if !is_3d
         && linear
         && fast_unorm8
+        && !self_overlap_1b
         && src.layout_kind == IMG_LAYOUT_LINEAR
         && dst.layout_kind == IMG_LAYOUT_LINEAR
         && dst_dx > 0
@@ -1330,6 +1385,13 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
         let s_base = src.subresource_offset(src_mip, p.src_base_layer + l) as usize;
         let d_base = dst.subresource_offset(dst_mip, p.dst_base_layer + l) as usize;
 
+        let source_offset = |cx: usize, cy: usize, cz: usize| {
+            let z = cz.checked_mul(s_slice_stride)?;
+            let y = cy.checked_mul(s_stride)?;
+            let x = cx.checked_mul(src.bpp as usize)?;
+            let off = s_base.checked_add(z)?.checked_add(y)?.checked_add(x)?;
+            (off.checked_add(src.bpp as usize)? <= src.bound_size as usize).then_some(off)
+        };
         let read_src = |ix: i32, iy: i32, iz: i32| -> [f32; 4] {
             let cx = ix.clamp(0, sw - 1) as usize;
             let cy = iy.clamp(0, sh - 1) as usize;
@@ -1365,15 +1427,8 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                 }
                 return [0.0, 0.0, 0.0, 1.0];
             }
-            let off = cz
-                .checked_mul(s_slice_stride)
-                .and_then(|z| cy.checked_mul(s_stride).and_then(|y| z.checked_add(y)))
-                .and_then(|zy| cx.checked_mul(src.bpp as usize).and_then(|x| zy.checked_add(x)))
-                .and_then(|zyx| s_base.checked_add(zyx));
-            if let Some(off) = off {
-                if off.checked_add(src.bpp as usize).is_some_and(|end| end <= src.bound_size as usize) {
-                    return read_color_pixel(unsafe { src.bound_ptr.add(off) }, src.format);
-                }
+            if let Some(off) = source_offset(cx, cy, cz) {
+                return read_color_pixel(unsafe { src.bound_ptr.add(off) }, src.format);
             }
             [0.0, 0.0, 0.0, 1.0]
         };
@@ -1398,20 +1453,45 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                     let tx = ((dx as f32 + 0.5) - dx0 as f32) / dst_span_x;
                     let sx_f = sx0 + tx * (sx1 - sx0);
 
+                    let Some(d_off) = (dy as usize)
+                        .checked_mul(d_stride)
+                        .and_then(|y| (dx as usize).checked_mul(dst.bpp as usize)?.checked_add(y))
+                        .and_then(|yx| d_slice_off.checked_add(yx))
+                        .filter(|off| off.checked_add(dst.bpp as usize).is_some_and(|end| end <= dst.bound_size as usize))
+                    else {
+                        continue;
+                    };
+                    if depth_stencil {
+                        let x = (sx_f.floor() as i32).clamp(0, sw - 1) as usize;
+                        let y = (sy_f.floor() as i32).clamp(0, sh - 1) as usize;
+                        let z = (sz_f.floor() as i32).clamp(0, sd - 1) as usize;
+                        if let Some(off) = source_offset(x, y, z) {
+                            unsafe {
+                                core::ptr::copy(
+                                    src.bound_ptr.add(off + start),
+                                    dst.bound_ptr.add(d_off + start),
+                                    count,
+                                );
+                            }
+                        }
+                        continue;
+                    }
                     let rgba = if !linear {
                         read_src(sx_f.floor() as i32, sy_f.floor() as i32, sz_f.floor() as i32)
                     } else {
                         let u = sx_f - 0.5;
                         let v = sy_f - 0.5;
-                        let x0 = u.floor() as i32;
-                        let y0 = v.floor() as i32;
-                        let fx = u - (x0 as f32);
-                        let fy = v - (y0 as f32);
+                        let ux = u.floor();
+                        let vy = v.floor();
+                        let x0 = ux as i32;
+                        let y0 = vy as i32;
+                        let fx = u - ux;
+                        let fy = v - vy;
                         let sample_slice = |iz: i32| -> [f32; 4] {
                             let c00 = read_src(x0, y0, iz);
-                            let c10 = read_src(x0 + 1, y0, iz);
-                            let c01 = read_src(x0, y0 + 1, iz);
-                            let c11 = read_src(x0 + 1, y0 + 1, iz);
+                            let c10 = read_src(x0.saturating_add(1), y0, iz);
+                            let c01 = read_src(x0, y0.saturating_add(1), iz);
+                            let c11 = read_src(x0.saturating_add(1), y0.saturating_add(1), iz);
                             let w00 = (1.0 - fx) * (1.0 - fy);
                             let w10 = fx * (1.0 - fy);
                             let w01 = (1.0 - fx) * fy;
@@ -1427,10 +1507,11 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                             sample_slice(0)
                         } else {
                             let w = sz_f - 0.5;
-                            let z0 = w.floor() as i32;
-                            let fz = w - (z0 as f32);
+                            let wz = w.floor();
+                            let z0 = wz as i32;
+                            let fz = w - wz;
                             let s0 = sample_slice(z0);
-                            let s1 = sample_slice(z0 + 1);
+                            let s1 = sample_slice(z0.saturating_add(1));
                             let om = 1.0 - fz;
                             [
                                 s0[0] * om + s1[0] * fz,
@@ -1441,23 +1522,8 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                         }
                     };
 
-                    if let Some(d_off) = (dy as usize)
-                        .checked_mul(d_stride)
-                        .and_then(|y| {
-                            (dx as usize)
-                                .checked_mul(dst.bpp as usize)
-                                .and_then(|x| y.checked_add(x))
-                        })
-                        .and_then(|yx| d_slice_off.checked_add(yx))
-                    {
-                        if d_off
-                            .checked_add(dst.bpp as usize)
-                            .is_some_and(|end| end <= dst.bound_size as usize)
-                        {
-                            let out_rgba = clamp_int_for_blit(dst.format, rgba);
-                            write_color_pixel(unsafe { dst.bound_ptr.add(d_off) }, dst.format, out_rgba);
-                        }
-                    }
+                    let out_rgba = clamp_int_for_blit(dst.format, rgba);
+                    write_color_pixel(unsafe { dst.bound_ptr.add(d_off) }, dst.format, out_rgba);
                 }
             }
         }

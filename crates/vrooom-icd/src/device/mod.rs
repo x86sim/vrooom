@@ -91,7 +91,8 @@ use vrooom_jit::{
     ComputeWaveContext, DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding,
     DescriptorSetExt, DescriptorTable, GeometryWaveContext, GsInVertex, GsOutVertex, JitArenaPool,
     SamplerHelperCache, SubgroupScratch, VertexWaveContext, XfbLayout, XfbSource,
-    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_PUSH_CONSTANT_BYTES, SG_PHASE_BIT,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET,
+    MAX_PUSH_CONSTANT_BYTES, SG_PHASE_BIT,
 };
 use vrooom_spirv::GeomOutputTopology;
 use vrooom_rast::{
@@ -189,9 +190,7 @@ pub struct DeviceMemoryReportCallback {
 unsafe impl Send for DeviceMemoryReportCallback {}
 unsafe impl Sync for DeviceMemoryReportCallback {}
 
-#[repr(C)]
-pub struct VrooomDevice {
-    pub header: DispatchableHeader,
+pub struct VrooomDeviceBody {
     pub physical_device: *const VrooomPhysicalDevice,
     pub queue: Box<VrooomQueue>,
     pub protected_queue: Box<VrooomQueue>,
@@ -202,6 +201,31 @@ pub struct VrooomDevice {
     pub memory_report_callbacks: Vec<DeviceMemoryReportCallback>,
     pub disable_pipeline_binary_internal_cache: bool,
     pub enabled_extensions: std::collections::HashSet<String>,
+}
+
+#[repr(C)]
+pub struct VrooomDevice {
+    pub header: DispatchableHeader,
+    body: core::mem::ManuallyDrop<VrooomDeviceBody>,
+    body_dropped: bool,
+}
+
+impl core::ops::Deref for VrooomDevice {
+    type Target = VrooomDeviceBody;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        debug_assert!(!self.body_dropped);
+        &self.body
+    }
+}
+
+impl core::ops::DerefMut for VrooomDevice {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        debug_assert!(!self.body_dropped);
+        &mut self.body
+    }
 }
 
 impl VrooomDevice {
@@ -300,6 +324,7 @@ impl VrooomDevice {
             shutdown: AtomicBool::new(false),
             next_epoch: AtomicU64::new(1),
             completed_epoch: AtomicU64::new(0),
+            mem_free_epoch: AtomicU64::new(0),
             submitted_count: AtomicU64::new(0),
             completed_submit_seq: AtomicU64::new(0),
             idle_waiters: AtomicU32::new(0),
@@ -351,10 +376,12 @@ impl VrooomDevice {
                     bound_graphics_pipe_handle: GenHandle::NULL,
                     cached_pipe_epoch: 0,
                     bound_compute_sets: [GenHandle::NULL; MAX_DESCRIPTOR_SETS],
-                    bound_compute_dyn_offsets: [[0; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
+                    bound_compute_dyn_offsets: [[0; MAX_DYNAMIC_BUFFERS_PER_SET];
+                        MAX_DESCRIPTOR_SETS],
                     bound_compute_dyn_mask: 0,
                     bound_graphics_sets: [GenHandle::NULL; MAX_DESCRIPTOR_SETS],
-                    bound_graphics_dyn_offsets: [[0; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
+                    bound_graphics_dyn_offsets: [[0; MAX_DYNAMIC_BUFFERS_PER_SET];
+                        MAX_DESCRIPTOR_SETS],
                     bound_graphics_dyn_mask: 0,
                     gfx_state_dirty: true,
                     last_gfx_state_slot: None,
@@ -362,6 +389,7 @@ impl VrooomDevice {
                     last_gfx_view_ord: 0,
                     cached_desc_epoch: 0,
                     cached_desc_buf_epoch: 0,
+                    cached_mem_free_epoch: 0,
                     cached_gfx_set_versions: [0; MAX_DESCRIPTOR_SETS],
                     push_desc_gfx: core::array::from_fn(|_| DescriptorSetState::default()),
                     push_desc_comp: core::array::from_fn(|_| DescriptorSetState::default()),
@@ -528,6 +556,11 @@ impl VrooomDevice {
                         ready_idx.map(|idx| deferred.remove(idx))
                     };
                     if let Some(pkt) = next_pkt {
+                        // Dekker StoreLoad counterpart to `wait_cp_idle()`'s `SeqCst` fence:
+                        // ensures any handle detached before `submitted_count` was sampled is
+                        // visible to this packet's lock-free `ConcurrentSlab` lookups even on
+                        // ARMv8.3+ (+rcpc STLR -> LDAPR).
+                        core::sync::atomic::fence(Ordering::SeqCst);
                         let _trace_sub = crate::perfetto::scope_frame_flow(
                             crate::perfetto::Category::Cp,
                             crate::perfetto::EventName::SubmitExec,
@@ -559,6 +592,10 @@ impl VrooomDevice {
                         }
                         cp_state.epoch = pkt.epoch;
                         let has_cmds = pkt.cmd_count > 0 || !pkt.extra_cmds.is_empty();
+                        let cur_mfe = cp_clone.mem_free_epoch.load(Ordering::Acquire);
+                        if cur_mfe != cp_state.cached_mem_free_epoch {
+                            cp_state.invalidate_cached_raw_ptrs(cur_mfe);
+                        }
                         // O(1) generation bump at submission boundary so any external CPU/GPU
                         // updates between vkQueueSubmit calls are always visible without stale tiles.
                         if has_cmds {
@@ -576,6 +613,7 @@ impl VrooomDevice {
                                     for i in 0..pkt.cmd_count {
                                         let cb_ptr = pkt.cmd_buffers[i];
                                         if !cb_ptr.is_null() {
+                                            sink.state.reset_primary_cb_transient_bindings();
                                             let cb = unsafe { &*cb_ptr };
                                             if !cb.tokens.is_empty() {
                                                 count +=
@@ -591,6 +629,7 @@ impl VrooomDevice {
                                     }
                                     for &cb_ptr in &pkt.extra_cmds {
                                         if !cb_ptr.is_null() {
+                                            sink.state.reset_primary_cb_transient_bindings();
                                             let cb = unsafe { &*cb_ptr };
                                             if !cb.tokens.is_empty() {
                                                 count +=
@@ -604,6 +643,7 @@ impl VrooomDevice {
                                             }
                                         }
                                     }
+                                    sink.state.reset_primary_cb_transient_bindings();
                                     sink.flush_pending_rast();
                                     count
                                 },
@@ -765,25 +805,97 @@ impl VrooomDevice {
 
         let mut dev = Box::new(VrooomDevice {
             header: DispatchableHeader::new(),
-            physical_device,
-            queue,
-            protected_queue,
-            cp_shared,
-            cp_thread: Some(cp_thread),
-            _workers: Some(workers),
-            pools,
-            memory_report_callbacks: Vec::new(),
-            disable_pipeline_binary_internal_cache: false,
-            enabled_extensions: std::collections::HashSet::new(),
+            body: core::mem::ManuallyDrop::new(VrooomDeviceBody {
+                physical_device,
+                queue,
+                protected_queue,
+                cp_shared,
+                cp_thread: Some(cp_thread),
+                _workers: Some(workers),
+                pools,
+                memory_report_callbacks: Vec::new(),
+                disable_pipeline_binary_internal_cache: false,
+                enabled_extensions: std::collections::HashSet::new(),
+            }),
+            body_dropped: false,
         });
         let dev_ptr: *mut VrooomDevice = &mut *dev;
         dev.queue.device = dev_ptr;
         dev.protected_queue.device = dev_ptr;
         dev
     }
+
+    /// Tear down all device threads, pools, and allocations immediately, then zero the
+    /// `DispatchableHeader` and briefly quarantine the empty shell in a bounded FIFO.
+    ///
+    /// Vulkan-Loader releases prior to 1.4.345 (PR #1866) call `icd->vkDestroyDevice` before
+    /// unlinking the device from `icd_term->logical_device_list` and without holding
+    /// `loader_lock` against concurrent `vkGetDeviceProcAddr` walks. Freeing the `VkDevice`
+    /// allocation immediately lets glibc tcache overwrite offset 0 with a mangled next-pointer
+    /// that a concurrent `vkGetDeviceProcAddr` dereferences (SIGSEGV). Storing `0` at offset 0
+    /// causes the loader walk to skip the entry cleanly while keeping 100% of device resources
+    /// freed immediately and bounding retired shell memory to 64 tiny inert structs.
+    pub fn destroy_and_quarantine(mut dev: Box<Self>) {
+        const RETIRED_DEVICE_SHELL_CAP: usize = 64;
+        const _: () = assert!(
+            core::mem::size_of::<sys::VK_LOADER_DATA>() == core::mem::size_of::<usize>()
+                && core::mem::align_of::<sys::VK_LOADER_DATA>()
+                    == core::mem::align_of::<usize>()
+        );
+
+        struct RetiredDeviceShell {
+            _shell: Box<VrooomDevice>,
+        }
+        // SAFETY: `body` is already dropped (`body_dropped == true`); the inert shell holds
+        // only a zeroed `DispatchableHeader` and dead storage awaiting deallocation.
+        unsafe impl Send for RetiredDeviceShell {}
+
+        static RETIRED_SHELLS: std::sync::OnceLock<
+            Mutex<std::collections::VecDeque<RetiredDeviceShell>>,
+        > = std::sync::OnceLock::new();
+
+        crate::stats::dump_now(&dev.pools);
+        if !dev.body_dropped {
+            dev.body_dropped = true;
+            // SAFETY: `body_dropped` guards against double drop here and in `Drop for VrooomDevice`.
+            unsafe { core::mem::ManuallyDrop::drop(&mut dev.body) };
+        }
+        crate::perfetto::sync_writer();
+        // SAFETY: `dev.header.loader_data` has identical size and alignment to `usize` (asserted
+        // above), and `dev` is exclusively owned by this `Box`. Storing 0 with Release ordering
+        // ensures any racing Vulkan-Loader < 1.4.345 lookup reads NULL instead of allocator trash.
+        unsafe {
+            let hdr_ptr = core::ptr::addr_of_mut!(dev.header.loader_data) as *mut usize;
+            core::sync::atomic::AtomicUsize::from_ptr(hdr_ptr).store(0, Ordering::Release);
+        }
+        let evicted = {
+            let mut q = RETIRED_SHELLS
+                .get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(RETIRED_DEVICE_SHELL_CAP)))
+                .lock()
+                .unpoisoned();
+            let old = if q.len() >= RETIRED_DEVICE_SHELL_CAP {
+                q.pop_front()
+            } else {
+                None
+            };
+            q.push_back(RetiredDeviceShell { _shell: dev });
+            old
+        };
+        drop(evicted);
+    }
 }
 
 impl Drop for VrooomDevice {
+    fn drop(&mut self) {
+        if !self.body_dropped {
+            self.body_dropped = true;
+            // SAFETY: `body_dropped` ensures `body` is dropped at most once.
+            unsafe { core::mem::ManuallyDrop::drop(&mut self.body) };
+        }
+    }
+}
+
+impl Drop for VrooomDeviceBody {
     fn drop(&mut self) {
         self.cp_shared.shutdown.store(true, Ordering::Release);
         self.cp_shared.wake_notify.notify_all();

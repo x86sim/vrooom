@@ -107,7 +107,8 @@ use vrooom_jit::{
     astc, bc, compile_compute_shader_in_arena, compile_fragment_shader_in_arena,
     compile_geometry_shader_in_arena, compile_vertex_shader_in_arena, etc2, ycbcr, CompileError,
     DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding,
-    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_PUSH_CONSTANT_BYTES,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET,
+    MAX_PUSH_CONSTANT_BYTES,
 };
 use vrooom_rast::{PixelRect, SampleLocations, Viewport};
 pub(crate) use vrooom_sched::PoisonExt;
@@ -322,6 +323,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_multiview",
     "VK_KHR_device_address_commands",
     "VK_EXT_transform_feedback",
+    "VK_EXT_shader_viewport_index_layer",
     "VK_EXT_descriptor_indexing",
     "VK_KHR_deferred_host_operations",
     "VK_KHR_acceleration_structure",
@@ -1043,6 +1045,18 @@ mod tests {
         assert_eq!(feat.robustBufferAccess2, sys::VK_TRUE);
         assert_eq!(feat.robustImageAccess2, sys::VK_TRUE);
         assert_eq!(feat.nullDescriptor, sys::VK_TRUE);
+    }
+
+    #[test]
+    fn shader_output_layer_feature_is_advertised() {
+        let mut feat: sys::VkPhysicalDeviceVulkan12Features = unsafe { core::mem::zeroed() };
+        feat.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        let end = unsafe {
+            fill_feature_struct_node(&mut feat as *mut _ as *mut sys::VkBaseOutStructure)
+        };
+        assert!(end.is_some());
+        assert_eq!(feat.shaderOutputViewportIndex, sys::VK_TRUE);
+        assert_eq!(feat.shaderOutputLayer, sys::VK_TRUE);
     }
 
     #[test]
@@ -2002,6 +2016,73 @@ mod tests {
             VrooomDriver::free_memory(dev, tiny_mem, core::ptr::null());
             VrooomDriver::destroy_device(dev, core::ptr::null());
             VrooomDriver::destroy_instance(dev_inst, core::ptr::null());
+        }
+    }
+
+    #[test]
+    fn r10x6_single_sample_and_ahb_buffer_not_dedicated_only() {
+        let mut inst: sys::VkInstance = core::ptr::null_mut();
+        let ici = sys::VkInstanceCreateInfo::default();
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&ici, core::ptr::null(), &mut inst) },
+            sys::VK_SUCCESS
+        );
+        let mut pd_count = 1u32;
+        let mut pd: sys::VkPhysicalDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut pd_count, &mut pd) },
+            sys::VK_SUCCESS
+        );
+        for fmt in [
+            sys::VK_FORMAT_R10X6_UNORM_PACK16,
+            sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16,
+        ] {
+            let mut props = sys::VkImageFormatProperties::default();
+            assert_eq!(
+                unsafe {
+                    VrooomDriver::get_physical_device_image_format_properties(
+                        pd,
+                        fmt,
+                        sys::VK_IMAGE_TYPE_2D,
+                        sys::VK_IMAGE_TILING_OPTIMAL,
+                        sys::VK_IMAGE_USAGE_SAMPLED_BIT,
+                        0,
+                        &mut props,
+                    )
+                },
+                sys::VK_SUCCESS
+            );
+            assert_eq!(
+                props.sampleCounts,
+                sys::VK_SAMPLE_COUNT_1_BIT,
+                "R10X6 format {fmt:?} must only report 1x sample count"
+            );
+        }
+        #[cfg(target_os = "android")]
+        {
+            let ebi = sys::VkPhysicalDeviceExternalBufferInfo {
+                sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+                pNext: core::ptr::null(),
+                flags: 0,
+                usage: sys::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                handleType: sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
+            };
+            let mut ebp = sys::VkExternalBufferProperties {
+                sType: sys::VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
+                ..Default::default()
+            };
+            unsafe {
+                VrooomDriver::get_physical_device_external_buffer_properties(pd, &ebi, &mut ebp);
+            }
+            assert_eq!(
+                ebp.externalMemoryProperties.externalMemoryFeatures
+                    & sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT,
+                0,
+                "AHB external buffers must not require dedicated allocation"
+            );
+        }
+        unsafe {
+            VrooomDriver::destroy_instance(inst, core::ptr::null());
         }
     }
 }

@@ -47,7 +47,7 @@ WIN_SIZE="1024x1024"
 KEEP_RAW=0
 
 usage() {
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,33p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {

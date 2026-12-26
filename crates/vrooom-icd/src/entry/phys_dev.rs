@@ -927,6 +927,7 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.timelineSemaphore = sys::VK_TRUE;
             f.bufferDeviceAddress = sys::VK_TRUE;
             f.shaderOutputViewportIndex = sys::VK_TRUE;
+            f.shaderOutputLayer = sys::VK_TRUE;
             f.vulkanMemoryModel = sys::VK_TRUE;
             f.vulkanMemoryModelDeviceScope = sys::VK_TRUE;
             f.vulkanMemoryModelAvailabilityVisibilityChains = sys::VK_TRUE;
@@ -1417,6 +1418,7 @@ pub(crate) fn compute_format_properties(format: sys::VkFormat) -> sys::VkFormatP
 
     if is_supported_depth_stencil_format(format) {
         let mut flags = sys::VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
+            | sys::VK_FORMAT_FEATURE_BLIT_DST_BIT
             | sys::VK_FORMAT_FEATURE_BLIT_SRC_BIT
             | sys::VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
             | sys::VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
@@ -1871,7 +1873,7 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES => {
                 let mp = zero_out_struct::<sys::VkPhysicalDeviceMaintenance3Properties>(node);
-                mp.maxPerSetDescriptors = 1024;
+                mp.maxPerSetDescriptors = MAX_PER_SET_DESCRIPTORS;
                 mp.maxMemoryAllocationSize = host_max_allocation_size();
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES => {
@@ -1980,7 +1982,7 @@ impl VrooomDriver {
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES => {
                 let iu = zero_out_struct::<sys::VkPhysicalDeviceInlineUniformBlockProperties>(node);
-                iu.maxInlineUniformBlockSize = 256;
+                iu.maxInlineUniformBlockSize = MAX_INLINE_UNIFORM_BLOCK_SIZE;
                 iu.maxPerStageDescriptorInlineUniformBlocks = 4;
                 iu.maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4;
                 iu.maxDescriptorSetInlineUniformBlocks = 4;
@@ -2205,7 +2207,7 @@ impl VrooomDriver {
                 p11.maxMultiviewViewCount = 6;
                 p11.maxMultiviewInstanceIndex = (1u32 << 27) - 1;
                 p11.protectedNoFault = sys::VK_FALSE;
-                p11.maxPerSetDescriptors = 1024;
+                p11.maxPerSetDescriptors = MAX_PER_SET_DESCRIPTORS;
                 p11.maxMemoryAllocationSize = host_max_allocation_size();
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES => {
@@ -2274,7 +2276,7 @@ impl VrooomDriver {
                 p13.maxSubgroupSize = 64;
                 p13.maxComputeWorkgroupSubgroups = 256;
                 p13.requiredSubgroupSizeStages = sys::VK_SHADER_STAGE_COMPUTE_BIT;
-                p13.maxInlineUniformBlockSize = 256;
+                p13.maxInlineUniformBlockSize = MAX_INLINE_UNIFORM_BLOCK_SIZE;
                 p13.maxPerStageDescriptorInlineUniformBlocks = 4;
                 p13.maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4;
                 p13.maxDescriptorSetInlineUniformBlocks = 4;
@@ -2734,6 +2736,8 @@ impl VrooomDriver {
             && !is_compressed
             && !is_ycbcr
             && format != sys::VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
+            && format != sys::VK_FORMAT_R10X6_UNORM_PACK16
+            && format != sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16
             && tiling != sys::VK_IMAGE_TILING_LINEAR
             && tiling != sys::VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
             && (flags & sys::VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) == 0;
@@ -2969,11 +2973,6 @@ impl VrooomDriver {
                 externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
                     | if can_export {
                         sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
-                    } else {
-                        0
-                    }
-                    | if is_ahb {
-                        sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
                     } else {
                         0
                     },

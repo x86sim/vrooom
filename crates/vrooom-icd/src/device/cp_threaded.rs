@@ -758,9 +758,7 @@ pub(super) unsafe fn replicate_packed_tiles_msaa4(
     let (tx0, ty0, tx1, ty1) = bounds.tile_bounds();
     let stride = att.row_stride as usize;
     let s_stride = att.sample_stride as usize;
-    let p1 = att.ptr.add(s_stride);
-    let p2 = att.ptr.add(s_stride * 2);
-    let p3 = att.ptr.add(s_stride * 3);
+    let n_samp = (att.samples as usize).min(4);
     let is_8b = att.bpp == 8;
     let is_1b = att.bpp == 1;
     for ty in ty0..ty1 {
@@ -784,21 +782,21 @@ pub(super) unsafe fn replicate_packed_tiles_msaa4(
                 if is_8b {
                     let off = (py as usize) * stride + (px as usize) * 8;
                     let w = (att.ptr.add(off) as *const u64).read_unaligned();
-                    (p1.add(off) as *mut u64).write_unaligned(w);
-                    (p2.add(off) as *mut u64).write_unaligned(w);
-                    (p3.add(off) as *mut u64).write_unaligned(w);
+                    for s in 1..n_samp {
+                        (att.ptr.add(s * s_stride + off) as *mut u64).write_unaligned(w);
+                    }
                 } else if is_1b {
                     let off = (py as usize) * stride + (px as usize);
                     let v = *att.ptr.add(off);
-                    *p1.add(off) = v;
-                    *p2.add(off) = v;
-                    *p3.add(off) = v;
+                    for s in 1..n_samp {
+                        *att.ptr.add(s * s_stride + off) = v;
+                    }
                 } else {
                     let off = (py as usize) * stride + (px as usize) * 4;
                     let w = (att.ptr.add(off) as *const u32).read_unaligned();
-                    (p1.add(off) as *mut u32).write_unaligned(w);
-                    (p2.add(off) as *mut u32).write_unaligned(w);
-                    (p3.add(off) as *mut u32).write_unaligned(w);
+                    for s in 1..n_samp {
+                        (att.ptr.add(s * s_stride + off) as *mut u32).write_unaligned(w);
+                    }
                 }
             }
         }

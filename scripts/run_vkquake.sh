@@ -123,7 +123,7 @@ DRY_RUN=0
 EXTRA_ARGS=()
 
 usage() {
-    sed -n '2,62p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,79p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {

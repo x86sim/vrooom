@@ -36,6 +36,13 @@ mod wsi_rt;
 pub(crate) use self::phys_dev::*;
 pub(crate) use self::resources::*;
 
+/// Advertised `maxPerSetDescriptors`. A layout within it must be reported
+/// as supported by `vkGetDescriptorSetLayoutSupport`.
+pub(crate) const MAX_PER_SET_DESCRIPTORS: u32 = 1024;
+
+/// Advertised `maxInlineUniformBlockSize`, in bytes.
+pub(crate) const MAX_INLINE_UNIFORM_BLOCK_SIZE: u32 = 256;
+
 /// Fallible `Vec::with_capacity` for user-supplied counts so malicious or huge
 /// Vulkan array lengths return `VK_ERROR_OUT_OF_HOST_MEMORY` instead of aborting.
 #[inline]

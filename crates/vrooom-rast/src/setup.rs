@@ -53,6 +53,8 @@ pub struct ClipVertex {
     pub clip_dist: [f32; MAX_CLIP_DISTANCES],
     pub cull_dist: [f32; MAX_CULL_DISTANCES],
     pub viewport_index: u32,
+    /// `gl_Layer` from the last pre-rasterization stage (`shaderOutputLayer` / GS).
+    pub layer: u32,
 }
 
 impl Default for ClipVertex {
@@ -64,6 +66,7 @@ impl Default for ClipVertex {
             clip_dist: [0.0; MAX_CLIP_DISTANCES],
             cull_dist: [0.0; MAX_CULL_DISTANCES],
             viewport_index: 0,
+            layer: 0,
         }
     }
 }
@@ -1132,6 +1135,7 @@ impl TriangleSetup {
         active_varying_count: usize,
         opts: &RasterOptions,
         is_point: bool,
+        is_front_facing: bool,
         point_min_x: f32,
         point_min_y: f32,
         point_inv_size: f32,
@@ -1230,7 +1234,7 @@ impl TriangleSetup {
             EdgeEquation::from_points(fx2, fy2, fx0, fy0),
         ];
         self.bbox = bbox;
-        self.is_front_facing = 1;
+        self.is_front_facing = u32::from(is_front_facing);
         self.prim_id = opts.prim_id;
         self.layer = opts.layer;
         self.viewport_index = opts.viewport_index;
@@ -1323,24 +1327,18 @@ impl TriangleSetup {
             .clamp(self.z_clamp_min, self.z_clamp_max)
     }
 
-    /// Conservative `(z_min, z_max)` depth range of this triangle plane across an 8×8 tile
-    /// (clamped when depth clamp is enabled, used for per-tile 32-bit Hi-Z trivial accept/reject).
-    #[inline]
-    pub fn tile_depth_bounds(&self, tile_px_x: i32, tile_px_y: i32) -> (f32, f32) {
-        self.box_depth_bounds(tile_px_x, tile_px_y, tile_px_x + 8, tile_px_y + 8)
-    }
-
-    /// Conservative `(z_min, z_max)` depth range across an 8×8 tile spanning ALL subpixel
-    /// sample coordinates `[0.0, 1.0]` inside each pixel (safe for 4× MSAA & custom sample locations).
-    #[inline]
-    pub fn tile_depth_bounds_msaa(&self, tile_px_x: i32, tile_px_y: i32) -> (f32, f32) {
-        self.box_depth_bounds_msaa(tile_px_x, tile_px_y, tile_px_x + 8, tile_px_y + 8)
-    }
-
     /// Conservative `(z_min, z_max)` depth range of this linear triangle plane across pixel centers
-    /// of `[min_x, max_x) × [min_y, max_y)` with ULP + quantization margin for Hi-Z safety.
+    /// of `[min_x, max_x) × [min_y, max_y)` with ULP + format quantization margin (`depth_res_r`)
+    /// for Hi-Z safety across D32F, D24, and D16 depth buffers.
     #[inline]
-    pub fn box_depth_bounds(&self, min_x: i32, min_y: i32, max_x: i32, max_y: i32) -> (f32, f32) {
+    pub fn box_depth_bounds(
+        &self,
+        min_x: i32,
+        min_y: i32,
+        max_x: i32,
+        max_y: i32,
+        depth_res_r: f32,
+    ) -> (f32, f32) {
         let x0 = min_x as f32 + 0.5;
         let y0 = min_y as f32 + 0.5;
         let x1 = (max_x - 1).max(min_x) as f32 + 0.5;
@@ -1354,15 +1352,23 @@ impl TriangleSetup {
         }
         let z_min = z00.min(z10).min(z01).min(z11);
         let z_max = z00.max(z10).max(z01).max(z11);
-        // Widen by a tiny conservative margin to cover FMA rounding and D24/D16 quantization.
-        let margin = (1.0 / 16_777_215.0) + z_min.abs().max(z_max.abs()) * 1e-6;
+        // Widen by at least 1.5 format LSBs (matching per-tile Hi-Z) plus FMA rounding margin.
+        let base_margin = 1.5 * depth_res_r.max(1.0 / 16_777_215.0);
+        let margin = base_margin + z_min.abs().max(z_max.abs()) * 1e-6;
         (z_min - margin, z_max + margin)
     }
 
     /// Conservative `(z_min, z_max)` depth range spanning `[min_x, max_x] × [min_y, max_y]`
     /// (covering all subpixel sample positions in `[0, 1]` inside every pixel in the box).
     #[inline]
-    pub fn box_depth_bounds_msaa(&self, min_x: i32, min_y: i32, max_x: i32, max_y: i32) -> (f32, f32) {
+    pub fn box_depth_bounds_msaa(
+        &self,
+        min_x: i32,
+        min_y: i32,
+        max_x: i32,
+        max_y: i32,
+        depth_res_r: f32,
+    ) -> (f32, f32) {
         let x0 = min_x as f32;
         let y0 = min_y as f32;
         let x1 = max_x.max(min_x) as f32;
@@ -1376,7 +1382,8 @@ impl TriangleSetup {
         }
         let z_min = z00.min(z10).min(z01).min(z11);
         let z_max = z00.max(z10).max(z01).max(z11);
-        let margin = (1.0 / 16_777_215.0) + z_min.abs().max(z_max.abs()) * 1e-6;
+        let base_margin = 1.5 * depth_res_r.max(1.0 / 16_777_215.0);
+        let margin = base_margin + z_min.abs().max(z_max.abs()) * 1e-6;
         (z_min - margin, z_max + margin)
     }
 }

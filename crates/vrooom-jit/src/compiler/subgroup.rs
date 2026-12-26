@@ -1044,40 +1044,98 @@ impl<'a> WaveLowerer<'a> {
                         self.close_scoped_vars(&scoped_idxs, bar_start);
                     }
                 } else {
+                    let z8 = self.fb.ins().iconst(types::I8, 0);
                     let mut pos = 0usize;
                     while pos < comps.len() {
                         let (raw, sty, step) = self.extract_4_lanes(&comps, pos);
                         let id_val = self.emit_subgroup_identity(op_kind, sty, int_bits);
-                        let mut v = [id_val; 4];
-                        for lane in 0..4 {
-                            v[lane] = self.fb.ins().select(active_b[lane], raw[lane], id_val);
-                        }
+                        // Track `has_acc` (matching the wide path) so inactive lanes never inject
+                        // `+Inf`/`-Inf`/`+0.0` identity values into `FMin`/`FMax`/`FAdd` with
+                        // active `NaN` or `-0.0` lanes.
                         let res_l = match group_op {
                             1 => {
-                                let s0 = v[0];
-                                let s1 = Self::emit_subgroup_combine(&mut self.fb, op_kind, s0, v[1]);
-                                let s2 = Self::emit_subgroup_combine(&mut self.fb, op_kind, s1, v[2]);
-                                let s3 = Self::emit_subgroup_combine(&mut self.fb, op_kind, s2, v[3]);
-                                [s0, s1, s2, s3]
+                                let mut acc = id_val;
+                                let mut has_acc = z8;
+                                let mut out_l = [id_val; 4];
+                                for lane in 0..4 {
+                                    let comb = Self::emit_subgroup_combine(
+                                        &mut self.fb,
+                                        op_kind,
+                                        acc,
+                                        raw[lane],
+                                    );
+                                    let next = self.fb.ins().select(has_acc, comb, raw[lane]);
+                                    acc = self.fb.ins().select(active_b[lane], next, acc);
+                                    has_acc = self.fb.ins().bor(has_acc, active_b[lane]);
+                                    out_l[lane] = acc;
+                                }
+                                out_l
                             }
                             2 => {
-                                let s0 = id_val;
-                                let s1 = v[0];
-                                let s2 = Self::emit_subgroup_combine(&mut self.fb, op_kind, v[0], v[1]);
-                                let s3 = Self::emit_subgroup_combine(&mut self.fb, op_kind, s2, v[2]);
-                                [s0, s1, s2, s3]
+                                let mut acc = id_val;
+                                let mut has_acc = z8;
+                                let mut out_l = [id_val; 4];
+                                for lane in 0..4 {
+                                    out_l[lane] = acc;
+                                    let comb = Self::emit_subgroup_combine(
+                                        &mut self.fb,
+                                        op_kind,
+                                        acc,
+                                        raw[lane],
+                                    );
+                                    let next = self.fb.ins().select(has_acc, comb, raw[lane]);
+                                    acc = self.fb.ins().select(active_b[lane], next, acc);
+                                    has_acc = self.fb.ins().bor(has_acc, active_b[lane]);
+                                }
+                                out_l
                             }
-                            3 if cluster_size == 1 => v,
+                            3 if cluster_size == 1 => {
+                                let mut out_l = [id_val; 4];
+                                for lane in 0..4 {
+                                    out_l[lane] =
+                                        self.fb.ins().select(active_b[lane], raw[lane], id_val);
+                                }
+                                out_l
+                            }
                             3 if cluster_size == 2 => {
-                                let a = Self::emit_subgroup_combine(&mut self.fb, op_kind, v[0], v[1]);
-                                let b = Self::emit_subgroup_combine(&mut self.fb, op_kind, v[2], v[3]);
+                                let c01 = Self::emit_subgroup_combine(
+                                    &mut self.fb,
+                                    op_kind,
+                                    raw[0],
+                                    raw[1],
+                                );
+                                let both01 = self.fb.ins().band(active_b[0], active_b[1]);
+                                let only0 = self.fb.ins().select(active_b[0], raw[0], id_val);
+                                let one01 = self.fb.ins().select(active_b[1], raw[1], only0);
+                                let a = self.fb.ins().select(both01, c01, one01);
+
+                                let c23 = Self::emit_subgroup_combine(
+                                    &mut self.fb,
+                                    op_kind,
+                                    raw[2],
+                                    raw[3],
+                                );
+                                let both23 = self.fb.ins().band(active_b[2], active_b[3]);
+                                let only2 = self.fb.ins().select(active_b[2], raw[2], id_val);
+                                let one23 = self.fb.ins().select(active_b[3], raw[3], only2);
+                                let b = self.fb.ins().select(both23, c23, one23);
                                 [a, a, b, b]
                             }
                             _ => {
-                                let r01 = Self::emit_subgroup_combine(&mut self.fb, op_kind, v[0], v[1]);
-                                let r23 = Self::emit_subgroup_combine(&mut self.fb, op_kind, v[2], v[3]);
-                                let r = Self::emit_subgroup_combine(&mut self.fb, op_kind, r01, r23);
-                                [r, r, r, r]
+                                let mut acc = id_val;
+                                let mut has_acc = z8;
+                                for lane in 0..4 {
+                                    let comb = Self::emit_subgroup_combine(
+                                        &mut self.fb,
+                                        op_kind,
+                                        acc,
+                                        raw[lane],
+                                    );
+                                    let next = self.fb.ins().select(has_acc, comb, raw[lane]);
+                                    acc = self.fb.ins().select(active_b[lane], next, acc);
+                                    has_acc = self.fb.ins().bor(has_acc, active_b[lane]);
+                                }
+                                [acc, acc, acc, acc]
                             }
                         };
                         self.pack_4_lanes(res_l, sty, &mut out_comps);

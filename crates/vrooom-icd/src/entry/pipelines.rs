@@ -143,6 +143,103 @@ pub(crate) unsafe fn extract_pipeline_create_flags2(
     out
 }
 
+/// `DYN_*` bits for one dynamic state, or 0 if the driver does not track it.
+fn dynamic_state_bits(state: sys::VkDynamicState) -> u32 {
+    match state {
+        sys::VK_DYNAMIC_STATE_VIEWPORT => DYN_VIEWPORT,
+        sys::VK_DYNAMIC_STATE_SCISSOR => DYN_SCISSOR,
+        sys::VK_DYNAMIC_STATE_LINE_WIDTH => DYN_LINE_WIDTH,
+        sys::VK_DYNAMIC_STATE_DEPTH_BIAS => DYN_DEPTH_BIAS,
+        sys::VK_DYNAMIC_STATE_BLEND_CONSTANTS => DYN_BLEND_CONSTANTS,
+        sys::VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK => DYN_STENCIL_COMPARE_MASK,
+        sys::VK_DYNAMIC_STATE_STENCIL_WRITE_MASK => DYN_STENCIL_WRITE_MASK,
+        sys::VK_DYNAMIC_STATE_STENCIL_REFERENCE => DYN_STENCIL_REFERENCE,
+        sys::VK_DYNAMIC_STATE_CULL_MODE => DYN_CULL_MODE,
+        sys::VK_DYNAMIC_STATE_FRONT_FACE => DYN_FRONT_FACE,
+        sys::VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY => DYN_PRIMITIVE_TOPOLOGY,
+        sys::VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE => DYN_DEPTH_TEST_ENABLE,
+        sys::VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE => DYN_DEPTH_WRITE_ENABLE,
+        sys::VK_DYNAMIC_STATE_DEPTH_COMPARE_OP => DYN_DEPTH_COMPARE_OP,
+        sys::VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE => DYN_STENCIL_TEST_ENABLE,
+        sys::VK_DYNAMIC_STATE_STENCIL_OP => DYN_STENCIL_OP,
+        sys::VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE => DYN_RASTERIZER_DISCARD_ENABLE,
+        sys::VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE => DYN_DEPTH_BIAS_ENABLE,
+        sys::VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE => DYN_PRIMITIVE_RESTART_ENABLE,
+        sys::VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT => DYN_SAMPLE_LOCATIONS_EXT,
+        sys::VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE => DYN_VERTEX_INPUT_BINDING_STRIDE,
+        sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE => DYN_DEPTH_BOUNDS_TEST_ENABLE,
+        sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS => DYN_DEPTH_BOUNDS,
+        sys::VK_DYNAMIC_STATE_LOGIC_OP_EXT => DYN_LOGIC_OP_EXT,
+        sys::VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT => DYN_PATCH_CONTROL_POINTS_EXT,
+        sys::VK_DYNAMIC_STATE_VERTEX_INPUT_EXT => DYN_VERTEX_INPUT_EXT,
+        sys::VK_DYNAMIC_STATE_LINE_STIPPLE => DYN_LINE_STIPPLE,
+        sys::VK_DYNAMIC_STATE_LINE_STIPPLE_ENABLE_EXT => DYN_LINE_STIPPLE_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT,
+        sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT,
+        _ => 0,
+    }
+}
+
+/// `DYN_*` mask of the dynamic states a create info lists itself, whatever their order.
+unsafe fn own_dynamic_state_mask(ci: &sys::VkGraphicsPipelineCreateInfo) -> u32 {
+    ci.pDynamicState
+        .as_ref()
+        .and_then(|d| checked_raw_slice(d.pDynamicStates, d.dynamicStateCount as usize))
+        .unwrap_or_default()
+        .iter()
+        .fold(0, |mask, &state| mask | dynamic_state_bits(state))
+}
+
+/// Whether `pDepthStencilState` and `pColorBlendState`, in that order, are used by a create info
+/// that supplies fragment shader or fragment output state. An unused one is not read.
+unsafe fn used_attachment_states(
+    dev: &VrooomDevice,
+    ci: &sys::VkGraphicsPipelineCreateInfo,
+    rendering: Option<&sys::VkPipelineRenderingCreateInfo>,
+    is_library: bool,
+    fragment_output: bool,
+) -> (bool, bool) {
+    if !ci.renderPass.is_null() {
+        let Some(handle) = typed_handle(ci.renderPass, HandleKind::RenderPass) else {
+            return (true, true);
+        };
+        let passes = dev.pools.render_passes.lock().unpoisoned();
+        let subpass = passes
+            .get(handle.slot(), handle.generation())
+            .and_then(|pass| pass.subpasses.get(ci.subpass as usize));
+        return subpass.map_or((true, true), |sp| {
+            let unused = sys::VK_ATTACHMENT_UNUSED as u32;
+            let colors = &sp.color_attachment_indices[..sp.color_count];
+            (
+                sp.depth_attachment_index.is_some(),
+                colors.iter().any(|&index| index != unused),
+            )
+        });
+    }
+    // Without fragment output state the formats are ignored, and the depth/stencil state is
+    // always used (VUID-VkGraphicsPipelineCreateInfo-renderPass-09035).
+    if !fragment_output {
+        return (true, false);
+    }
+    let Some(ri) = rendering else {
+        // No rendering info means no attachments, but do not assume that of a library.
+        return (is_library, is_library);
+    };
+    let undefined = sys::VK_FORMAT_UNDEFINED;
+    let depth_stencil =
+        ri.depthAttachmentFormat != undefined || ri.stencilAttachmentFormat != undefined;
+    let colors = checked_raw_slice(ri.pColorAttachmentFormats, ri.colorAttachmentCount as usize);
+    let color = colors.is_none_or(|formats| formats.iter().any(|&f| f != undefined));
+    (depth_stencil, color)
+}
+
+/// First word of `pSampleMask`, the only one the driver uses. NULL means all samples.
+unsafe fn static_sample_mask(ms: &sys::VkPipelineMultisampleStateCreateInfo) -> u32 {
+    let words = usize::from(ms.rasterizationSamples != 0);
+    checked_raw_slice(ms.pSampleMask, words)
+        .and_then(|mask| mask.first().copied())
+        .unwrap_or(u32::MAX)
+}
 
 /// Extract a canonical uncompiled `GraphicsPipelineLibraryPart` from a
 /// `VkGraphicsPipelineCreateInfo` (merging any referenced `VkPipelineLibraryCreateInfoKHR`
@@ -156,6 +253,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
     let mut gpl_flags: sys::VkGraphicsPipelineLibraryFlagsEXT = 0;
     let mut lib_handles: Vec<GenHandle> = Vec::new();
     let mut color_att_locs_ci: Option<[u32; MAX_COLOR_ATTACHMENTS]> = None;
+    let mut rendering: Option<&sys::VkPipelineRenderingCreateInfo> = None;
 
     walk_pnext(ci.pNext, |node| match (*node).sType {
         sys::VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT => {
@@ -181,6 +279,9 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             }
             color_att_locs_ci = Some(locs);
         }
+        sys::VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO => {
+            rendering = Some(&*(node as *const sys::VkPipelineRenderingCreateInfo));
+        }
         _ => {}
     });
 
@@ -196,19 +297,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
     }
 
-    let own_flags = if is_library {
-        if gpl_flags != 0 {
-            gpl_flags
-        } else if lib_handles.is_empty() {
-            GPL_ALL_SUBSETS
-        } else {
-            0
-        }
-    } else if lib_handles.is_empty() {
-        GPL_ALL_SUBSETS
-    } else {
-        GPL_ALL_SUBSETS & !part.flags
-    };
+    let own_flags = own_library_subsets(is_library, gpl_flags, !lib_handles.is_empty(), part.flags);
     part.flags |= own_flags;
 
     if !ci.layout.is_null() {
@@ -223,92 +312,10 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
     }
 
-    // Dynamic states always accumulate across libraries and final pipeline.
-    if !ci.pDynamicState.is_null() {
-        let ds = &*ci.pDynamicState;
-        if !ds.pDynamicStates.is_null() {
-            for k in 0..ds.dynamicStateCount as usize {
-                match *ds.pDynamicStates.add(k) {
-                    sys::VK_DYNAMIC_STATE_VIEWPORT => part.dynamic_state_mask |= DYN_VIEWPORT,
-                    sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => {
-                        part.dynamic_state_mask |= DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT
-                    }
-                    sys::VK_DYNAMIC_STATE_SCISSOR => part.dynamic_state_mask |= DYN_SCISSOR,
-                    sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => {
-                        part.dynamic_state_mask |= DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT
-                    }
-                    sys::VK_DYNAMIC_STATE_LINE_WIDTH => part.dynamic_state_mask |= DYN_LINE_WIDTH,
-                    sys::VK_DYNAMIC_STATE_DEPTH_BIAS => part.dynamic_state_mask |= DYN_DEPTH_BIAS,
-                    sys::VK_DYNAMIC_STATE_BLEND_CONSTANTS => {
-                        part.dynamic_state_mask |= DYN_BLEND_CONSTANTS
-                    }
-                    sys::VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK => {
-                        part.dynamic_state_mask |= DYN_STENCIL_COMPARE_MASK
-                    }
-                    sys::VK_DYNAMIC_STATE_STENCIL_WRITE_MASK => {
-                        part.dynamic_state_mask |= DYN_STENCIL_WRITE_MASK
-                    }
-                    sys::VK_DYNAMIC_STATE_STENCIL_REFERENCE => {
-                        part.dynamic_state_mask |= DYN_STENCIL_REFERENCE
-                    }
-                    sys::VK_DYNAMIC_STATE_CULL_MODE => part.dynamic_state_mask |= DYN_CULL_MODE,
-                    sys::VK_DYNAMIC_STATE_FRONT_FACE => part.dynamic_state_mask |= DYN_FRONT_FACE,
-                    sys::VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY => {
-                        part.dynamic_state_mask |= DYN_PRIMITIVE_TOPOLOGY
-                    }
-                    sys::VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE => {
-                        part.dynamic_state_mask |= DYN_DEPTH_TEST_ENABLE
-                    }
-                    sys::VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE => {
-                        part.dynamic_state_mask |= DYN_DEPTH_WRITE_ENABLE
-                    }
-                    sys::VK_DYNAMIC_STATE_DEPTH_COMPARE_OP => {
-                        part.dynamic_state_mask |= DYN_DEPTH_COMPARE_OP
-                    }
-                    sys::VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE => {
-                        part.dynamic_state_mask |= DYN_STENCIL_TEST_ENABLE
-                    }
-                    sys::VK_DYNAMIC_STATE_STENCIL_OP => part.dynamic_state_mask |= DYN_STENCIL_OP,
-                    sys::VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE => {
-                        part.dynamic_state_mask |= DYN_RASTERIZER_DISCARD_ENABLE
-                    }
-                    sys::VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE => {
-                        part.dynamic_state_mask |= DYN_DEPTH_BIAS_ENABLE
-                    }
-                    sys::VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE => {
-                        part.dynamic_state_mask |= DYN_PRIMITIVE_RESTART_ENABLE
-                    }
-                    sys::VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT => {
-                        part.dynamic_state_mask |= DYN_SAMPLE_LOCATIONS_EXT
-                    }
-                    sys::VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE => {
-                        part.dynamic_state_mask |= DYN_VERTEX_INPUT_BINDING_STRIDE
-                    }
-                    sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE => {
-                        part.dynamic_state_mask |= DYN_DEPTH_BOUNDS_TEST_ENABLE
-                    }
-                    sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS => {
-                        part.dynamic_state_mask |= DYN_DEPTH_BOUNDS
-                    }
-                    sys::VK_DYNAMIC_STATE_LOGIC_OP_EXT => {
-                        part.dynamic_state_mask |= DYN_LOGIC_OP_EXT
-                    }
-                    sys::VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT => {
-                        part.dynamic_state_mask |= DYN_PATCH_CONTROL_POINTS_EXT
-                    }
-                    sys::VK_DYNAMIC_STATE_VERTEX_INPUT_EXT => {
-                        part.dynamic_state_mask |= DYN_VERTEX_INPUT_EXT
-                    }
-                    sys::VK_DYNAMIC_STATE_LINE_STIPPLE => {
-                        part.dynamic_state_mask |= DYN_LINE_STIPPLE
-                    }
-                    sys::VK_DYNAMIC_STATE_LINE_STIPPLE_ENABLE_EXT => {
-                        part.dynamic_state_mask |= DYN_LINE_STIPPLE_ENABLE_EXT
-                    }
-                    _ => {}
-                }
-            }
-        }
+    // Dynamic states accumulate across libraries and this create info. One that only links
+    // supplies no state, so its own list cannot change what the libraries set.
+    if own_flags != 0 {
+        part.dynamic_state_mask |= own_dynamic_state_mask(ci);
     }
 
     let mut stage_sm_handles: [Option<GenHandle>; 3] = [None; 3];
@@ -372,7 +379,8 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         part.vertex_bindings = [None; 16];
         part.vertex_attrs = [None; 16];
         part.vertex_attr_count = 0;
-        if !ci.pVertexInputState.is_null() {
+        let dyn_vertex_input = (part.dynamic_state_mask & DYN_VERTEX_INPUT_EXT) != 0;
+        if !dyn_vertex_input && !ci.pVertexInputState.is_null() {
             let vi = &*ci.pVertexInputState;
             if !vi.pVertexBindingDescriptions.is_null() {
                 for b in 0..vi.vertexBindingDescriptionCount as usize {
@@ -425,9 +433,11 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
     }
 
+    let view_index_from_device = (extract_pipeline_create_flags2(ci.flags, ci.pNext)
+        & sys::VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT)
+        != 0;
     if has_pre_rast {
-        part.pre_raster_view_index_from_device_index =
-            (ci.flags & sys::VK_PIPELINE_CREATE_VIEW_INDEX_FROM_DEVICE_INDEX_BIT) != 0;
+        part.pre_raster_view_index_from_device_index = view_index_from_device;
         if !ci.pRasterizationState.is_null() {
             let rs = &*ci.pRasterizationState;
             let mut pv_last = false;
@@ -542,11 +552,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         } else {
             1u32
         };
-        let smask = if !ms.pSampleMask.is_null() {
-            *ms.pSampleMask
-        } else {
-            u32::MAX
-        };
+        let smask = static_sample_mask(ms);
         let mut sl_enable = false;
         let mut sl_static = None;
         walk_pnext(ms.pNext, |node| {
@@ -585,10 +591,15 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
     let rast_discard_static = part.rasterizer_discard_enable
         && (part.dynamic_state_mask & DYN_RASTERIZER_DISCARD_ENABLE) == 0;
 
+    let (uses_depth_stencil, uses_color) = if !rast_discard_static && (has_fs || has_fo) {
+        used_attachment_states(dev, ci, rendering, is_library, has_fo)
+    } else {
+        (false, false)
+    };
+
     if has_fs {
-        part.frag_view_index_from_device_index =
-            (ci.flags & sys::VK_PIPELINE_CREATE_VIEW_INDEX_FROM_DEVICE_INDEX_BIT) != 0;
-        if !rast_discard_static && !ci.pDepthStencilState.is_null() {
+        part.frag_view_index_from_device_index = view_index_from_device;
+        if !rast_discard_static && uses_depth_stencil && !ci.pDepthStencilState.is_null() {
             let dss = &*ci.pDepthStencilState;
             part.depth_test_enable = dss.depthTestEnable != 0;
             part.depth_write_enable = dss.depthWriteEnable != 0;
@@ -624,7 +635,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         } else {
             Some([0.0f32; 4])
         };
-        if !rast_discard_static && !ci.pColorBlendState.is_null() {
+        if !rast_discard_static && uses_color && !ci.pColorBlendState.is_null() {
             let cbs = &*ci.pColorBlendState;
             part.logic_op_enable = cbs.logicOpEnable != 0;
             part.logic_op = cbs.logicOp;
@@ -737,6 +748,27 @@ pub(crate) fn static_depth_bounds_affect_pipeline_key(
     !dyn_depth_bounds && (dyn_depth_bounds_test_enable || depth_bounds_test_enable != 0)
 }
 
+/// Pipeline library subsets that a create info supplies itself. State of any other subset comes
+/// from linked libraries, and the matching create-info pointers are ignored (and may dangle).
+fn own_library_subsets(
+    is_library: bool,
+    gpl_flags: sys::VkGraphicsPipelineLibraryFlagsEXT,
+    has_libraries: bool,
+    library_subsets: sys::VkGraphicsPipelineLibraryFlagsEXT,
+) -> sys::VkGraphicsPipelineLibraryFlagsEXT {
+    if is_library && gpl_flags != 0 {
+        gpl_flags
+    } else if !has_libraries {
+        GPL_ALL_SUBSETS
+    } else if is_library {
+        0
+    } else {
+        GPL_ALL_SUBSETS & !library_subsets
+    }
+}
+
+/// Pipeline cache key. It must only drop or skip a value that
+/// `extract_graphics_part_uncompiled` does not consume, and only dereference what that reads.
 pub(crate) unsafe fn hash_graphics_pipeline_key(
     dev: &VrooomDevice,
     ci: &sys::VkGraphicsPipelineCreateInfo,
@@ -745,9 +777,111 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut h, b"GRFX");
     fnv1a_update(&mut h, &ci.subpass.to_le_bytes());
-    if !ci.pStages.is_null() {
-        for s in 0..ci.stageCount as usize {
-            let st = &*ci.pStages.add(s);
+
+    let mut gpl_flags = 0;
+    let mut libraries: &[sys::VkPipeline] = &[];
+    let mut rendering: Option<&sys::VkPipelineRenderingCreateInfo> = None;
+    // Absent means identity, as at draw time.
+    let mut color_locations: [u32; MAX_COLOR_ATTACHMENTS] = core::array::from_fn(|i| i as u32);
+    let mut has_color_locations = false;
+    walk_pnext(ci.pNext, |node| match (*node).sType {
+        sys::VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT => {
+            let gpl = &*(node as *const sys::VkGraphicsPipelineLibraryCreateInfoEXT);
+            gpl_flags = gpl.flags;
+        }
+        sys::VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR => {
+            let pl = &*(node as *const sys::VkPipelineLibraryCreateInfoKHR);
+            libraries =
+                checked_raw_slice(pl.pLibraries, pl.libraryCount as usize).unwrap_or_default();
+        }
+        sys::VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO => {
+            rendering = Some(&*(node as *const sys::VkPipelineRenderingCreateInfo));
+        }
+        sys::VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO => {
+            let info = &*(node as *const sys::VkRenderingAttachmentLocationInfo);
+            let count = (info.colorAttachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+            if let Some(locs) = checked_raw_slice(info.pColorAttachmentLocations, count) {
+                color_locations[..count].copy_from_slice(locs);
+            }
+            has_color_locations = true;
+        }
+        _ => {}
+    });
+    for location in color_locations {
+        fnv1a_update(&mut h, &location.to_le_bytes());
+    }
+    // When linking, absent means the library's locations rather than identity.
+    if !libraries.is_empty() {
+        fnv1a_update(&mut h, &[u8::from(has_color_locations)]);
+    }
+
+    // Linked libraries carry the state this create info omits, so their keys are part of this one.
+    let mut library_subsets = 0;
+    let mut library_discard = false;
+    let mut library_dynamic = 0;
+    if !libraries.is_empty() {
+        let pipes = dev.pools.pipelines.lock().unpoisoned();
+        for &library in libraries {
+            let handle = GenHandle::from_raw_handle(library);
+            let state = pipes.get(handle.slot(), handle.generation());
+            if let Some(lib) = state.and_then(|p| p.graphics_library.as_ref()) {
+                fnv1a_update(&mut h, &lib.cache_key.to_le_bytes());
+                library_subsets |= lib.flags;
+                library_discard |= lib.rasterizer_discard_enable;
+                library_dynamic |= lib.dynamic_state_mask;
+            }
+        }
+    }
+
+    // Only flags the driver reads. Probe flags such as FAIL_ON_PIPELINE_COMPILE_REQUIRED
+    // must not change the key.
+    let pipe_flags = extract_pipeline_create_flags2(ci.flags, ci.pNext);
+    let is_library = (pipe_flags & sys::VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+    let view_index_from_device =
+        (pipe_flags & sys::VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT) != 0;
+    fnv1a_update(&mut h, &[u8::from(is_library)]);
+    fnv1a_update(&mut h, &[u8::from(view_index_from_device)]);
+    let own = own_library_subsets(
+        is_library,
+        gpl_flags,
+        !libraries.is_empty(),
+        library_subsets,
+    );
+    fnv1a_update(&mut h, &own.to_le_bytes());
+    let vertex_input =
+        (own & sys::VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) != 0;
+    let pre_raster =
+        (own & sys::VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) != 0;
+    let fragment = (own & sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0;
+    let fragment_output =
+        (own & sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0;
+    // As in extraction, the dynamic states of linked libraries count too. A static value is left
+    // out when its state is dynamic, and states the driver does not track cannot matter.
+    let own_dynamic = if own != 0 {
+        own_dynamic_state_mask(ci)
+    } else {
+        0
+    };
+    let effective_dyn = own_dynamic | library_dynamic;
+    fnv1a_update(&mut h, &effective_dyn.to_le_bytes());
+    let dynamic = |bit: u32| (effective_dyn & bit) != 0;
+    // Values behind an enable count if it is on or may be set at draw time. A library cannot
+    // know what the pipeline linking it makes dynamic, so it keys them all.
+    let may_enable = |enable: sys::VkBool32, bit: u32| enable != 0 || is_library || dynamic(bit);
+
+    // Without shader state `pStages` is ignored and may dangle. Stages of other subsets are not
+    // part of this pipeline.
+    if pre_raster || fragment {
+        let stages = checked_raw_slice(ci.pStages, ci.stageCount as usize).unwrap_or_default();
+        for st in stages {
+            let own_stage = match st.stage {
+                sys::VK_SHADER_STAGE_VERTEX_BIT | sys::VK_SHADER_STAGE_GEOMETRY_BIT => pre_raster,
+                sys::VK_SHADER_STAGE_FRAGMENT_BIT => fragment,
+                _ => false,
+            };
+            if !own_stage {
+                continue;
+            }
             fnv1a_update(&mut h, &(st.stage as u32).to_le_bytes());
             if let Some((_, words)) = extract_stage_spirv_words(dev, st) {
                 for &w in &words {
@@ -766,74 +900,338 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
             }
         }
     }
-    let mut dyn_rast_discard = false;
-    let mut dyn_depth_bounds = false;
-    let mut dyn_depth_bounds_test_enable = false;
-    if !ci.pDynamicState.is_null() && !(*ci.pDynamicState).pDynamicStates.is_null() {
-        let ds = &*ci.pDynamicState;
-        for i in 0..ds.dynamicStateCount as usize {
-            let st = *ds.pDynamicStates.add(i);
-            if st == sys::VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE {
-                dyn_rast_discard = true;
+
+    let rs = if pre_raster {
+        ci.pRasterizationState.as_ref()
+    } else {
+        None
+    };
+    let discard = !dynamic(DYN_RASTERIZER_DISCARD_ENABLE)
+        && rs.map_or(library_discard, |rs| rs.rasterizerDiscardEnable != 0);
+
+    if ci.renderPass.is_null() {
+        if let Some(ri) = rendering {
+            fnv1a_update(&mut h, b"RNDR");
+            fnv1a_update(&mut h, &ri.viewMask.to_le_bytes());
+            // Formats are ignored (and may dangle) without fragment output state.
+            if fragment_output && !discard {
+                fnv1a_update(&mut h, &ri.colorAttachmentCount.to_le_bytes());
+                let formats =
+                    checked_raw_slice(ri.pColorAttachmentFormats, ri.colorAttachmentCount as usize);
+                for &format in formats.unwrap_or_default() {
+                    fnv1a_update(&mut h, &format.to_le_bytes());
+                }
+                fnv1a_update(&mut h, &ri.depthAttachmentFormat.to_le_bytes());
+                fnv1a_update(&mut h, &ri.stencilAttachmentFormat.to_le_bytes());
             }
-            if st == sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS {
-                dyn_depth_bounds = true;
+        }
+    } else if pre_raster || fragment || fragment_output {
+        if let Some(handle) = typed_handle(ci.renderPass, HandleKind::RenderPass) {
+            let passes = dev.pools.render_passes.lock().unpoisoned();
+            let pass = passes.get(handle.slot(), handle.generation());
+            if let Some((pass, sp)) =
+                pass.and_then(|p| Some((p, p.subpasses.get(ci.subpass as usize)?)))
+            {
+                fnv1a_update(&mut h, b"PASS");
+                fnv1a_update(&mut h, &sp.view_mask.to_le_bytes());
+                if !discard {
+                    let unused = sys::VK_ATTACHMENT_UNUSED as u32;
+                    let depth = [
+                        sp.depth_attachment_index.unwrap_or(unused),
+                        sp.depth_resolve_attachment_index.unwrap_or(unused),
+                    ];
+                    // Formats in reference order, not the handle or attachment numbering,
+                    // so that compatible render passes share a key.
+                    for refs in [
+                        &sp.input_attachment_indices[..sp.input_count],
+                        &sp.color_attachment_indices[..sp.color_count],
+                        &sp.resolve_attachment_indices[..sp.color_count],
+                        &depth[..],
+                    ] {
+                        fnv1a_update(&mut h, &(refs.len() as u32).to_le_bytes());
+                        for &index in refs {
+                            let (format, samples) = pass
+                                .attachment_formats
+                                .get(index as usize)
+                                .copied()
+                                .unwrap_or_default();
+                            fnv1a_update(&mut h, &format.to_le_bytes());
+                            fnv1a_update(&mut h, &samples.to_le_bytes());
+                        }
+                    }
+                }
             }
-            if st == sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE {
-                dyn_depth_bounds_test_enable = true;
-            }
-            fnv1a_update(&mut h, &(st as u32).to_le_bytes());
         }
     }
-    if !ci.pInputAssemblyState.is_null() {
-        let ia = &*ci.pInputAssemblyState;
-        fnv1a_update(&mut h, &(ia.topology as u32).to_le_bytes());
-        fnv1a_update(&mut h, &ia.primitiveRestartEnable.to_le_bytes());
+
+    if vertex_input && !dynamic(DYN_VERTEX_INPUT_EXT) && !ci.pVertexInputState.is_null() {
+        let vi = &*ci.pVertexInputState;
+        fnv1a_update(&mut h, &vi.vertexBindingDescriptionCount.to_le_bytes());
+        let bindings = checked_raw_slice(
+            vi.pVertexBindingDescriptions,
+            vi.vertexBindingDescriptionCount as usize,
+        );
+        for d in bindings.unwrap_or_default() {
+            fnv1a_update(&mut h, &d.binding.to_le_bytes());
+            if !dynamic(DYN_VERTEX_INPUT_BINDING_STRIDE) {
+                fnv1a_update(&mut h, &d.stride.to_le_bytes());
+            }
+            fnv1a_update(&mut h, &d.inputRate.to_le_bytes());
+        }
+        // Extraction reads at most 16 attributes.
+        let attr_count = vi.vertexAttributeDescriptionCount.min(16);
+        fnv1a_update(&mut h, &attr_count.to_le_bytes());
+        let attrs = checked_raw_slice(vi.pVertexAttributeDescriptions, attr_count as usize);
+        for d in attrs.unwrap_or_default() {
+            fnv1a_update(&mut h, &d.location.to_le_bytes());
+            fnv1a_update(&mut h, &d.binding.to_le_bytes());
+            fnv1a_update(&mut h, &d.format.to_le_bytes());
+            fnv1a_update(&mut h, &d.offset.to_le_bytes());
+        }
+        walk_pnext(vi.pNext, |node| {
+            if (*node).sType
+                == sys::VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO
+            {
+                let div = &*(node as *const sys::VkPipelineVertexInputDivisorStateCreateInfo);
+                fnv1a_update(&mut h, &div.vertexBindingDivisorCount.to_le_bytes());
+                let divisors = checked_raw_slice(
+                    div.pVertexBindingDivisors,
+                    div.vertexBindingDivisorCount as usize,
+                );
+                for d in divisors.unwrap_or_default() {
+                    fnv1a_update(&mut h, &d.binding.to_le_bytes());
+                    fnv1a_update(&mut h, &d.divisor.to_le_bytes());
+                }
+            }
+        });
     }
-    let mut rast_discard_static = false;
-    if !ci.pRasterizationState.is_null() {
-        let rs = &*ci.pRasterizationState;
-        rast_discard_static = rs.rasterizerDiscardEnable != 0 && !dyn_rast_discard;
+    let ia = if vertex_input {
+        ci.pInputAssemblyState.as_ref()
+    } else {
+        None
+    };
+    if let Some(ia) = ia {
+        if !dynamic(DYN_PRIMITIVE_TOPOLOGY) {
+            fnv1a_update(&mut h, &ia.topology.to_le_bytes());
+        }
+        if !dynamic(DYN_PRIMITIVE_RESTART_ENABLE) {
+            fnv1a_update(&mut h, &ia.primitiveRestartEnable.to_le_bytes());
+        }
+    }
+    if let Some(rs) = rs {
         fnv1a_update(&mut h, &(rs.polygonMode as u32).to_le_bytes());
-        fnv1a_update(&mut h, &rs.cullMode.to_le_bytes());
-        fnv1a_update(&mut h, &(rs.frontFace as u32).to_le_bytes());
-        fnv1a_update(&mut h, &rs.rasterizerDiscardEnable.to_le_bytes());
+        if !dynamic(DYN_CULL_MODE) {
+            fnv1a_update(&mut h, &rs.cullMode.to_le_bytes());
+        }
+        if !dynamic(DYN_FRONT_FACE) {
+            fnv1a_update(&mut h, &rs.frontFace.to_le_bytes());
+        }
+        if !dynamic(DYN_RASTERIZER_DISCARD_ENABLE) {
+            fnv1a_update(&mut h, &rs.rasterizerDiscardEnable.to_le_bytes());
+        }
+        fnv1a_update(&mut h, &rs.depthClampEnable.to_le_bytes());
+        if !dynamic(DYN_DEPTH_BIAS_ENABLE) {
+            fnv1a_update(&mut h, &rs.depthBiasEnable.to_le_bytes());
+        }
+        if !dynamic(DYN_DEPTH_BIAS) && may_enable(rs.depthBiasEnable, DYN_DEPTH_BIAS_ENABLE) {
+            fnv1a_update(&mut h, &rs.depthBiasConstantFactor.to_le_bytes());
+            fnv1a_update(&mut h, &rs.depthBiasClamp.to_le_bytes());
+            fnv1a_update(&mut h, &rs.depthBiasSlopeFactor.to_le_bytes());
+        }
+        if !dynamic(DYN_LINE_WIDTH) {
+            fnv1a_update(&mut h, &rs.lineWidth.to_le_bytes());
+        }
+        // Effective values, so an absent struct and a default one give the same key.
+        let mut provoking_vertex = sys::VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+        let mut stream = 0u32;
+        let mut line_mode = 0u32;
+        let mut stipple_enable = 0u32;
+        let mut stipple_factor = 1u32;
+        let mut stipple_pattern = 0xFFFFu16;
+        walk_pnext(rs.pNext, |node| {
+            if (*node).sType
+                == sys::VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT
+            {
+                let pv = &*(node
+                    as *const sys::VkPipelineRasterizationProvokingVertexStateCreateInfoEXT);
+                provoking_vertex = pv.provokingVertexMode;
+            } else if (*node).sType
+                == sys::VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT
+            {
+                let st = &*(node as *const sys::VkPipelineRasterizationStateStreamCreateInfoEXT);
+                stream = st.rasterizationStream;
+            } else if (*node).sType
+                == sys::VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO
+            {
+                let ls = &*(node as *const sys::VkPipelineRasterizationLineStateCreateInfo);
+                line_mode = ls.lineRasterizationMode;
+                stipple_enable = ls.stippledLineEnable;
+                stipple_factor = ls.lineStippleFactor.max(1);
+                stipple_pattern = ls.lineStipplePattern;
+            }
+        });
+        fnv1a_update(&mut h, &provoking_vertex.to_le_bytes());
+        fnv1a_update(&mut h, &stream.to_le_bytes());
+        fnv1a_update(&mut h, &line_mode.to_le_bytes());
+        if !dynamic(DYN_LINE_STIPPLE_ENABLE_EXT) {
+            fnv1a_update(&mut h, &stipple_enable.to_le_bytes());
+        }
+        if !dynamic(DYN_LINE_STIPPLE) && may_enable(stipple_enable, DYN_LINE_STIPPLE_ENABLE_EXT) {
+            fnv1a_update(&mut h, &stipple_factor.to_le_bytes());
+            fnv1a_update(&mut h, &stipple_pattern.to_le_bytes());
+        }
     }
-    if !rast_discard_static && !ci.pMultisampleState.is_null() {
+    if pre_raster && !discard && !ci.pViewportState.is_null() {
+        let vp = &*ci.pViewportState;
+        let mut negative_one_to_one = sys::VK_FALSE;
+        walk_pnext(vp.pNext, |node| {
+            if (*node).sType
+                == sys::VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT
+            {
+                let dcc = &*(node as *const sys::VkPipelineViewportDepthClipControlCreateInfoEXT);
+                negative_one_to_one = dcc.negativeOneToOne;
+            }
+        });
+        fnv1a_update(&mut h, &negative_one_to_one.to_le_bytes());
+        // WITH_COUNT makes the count and the values dynamic.
+        if !dynamic(DYN_VIEWPORT_WITH_COUNT) {
+            fnv1a_update(&mut h, &vp.viewportCount.to_le_bytes());
+            if !dynamic(DYN_VIEWPORT) {
+                let count = (vp.viewportCount as usize).min(MAX_VIEWPORTS);
+                for v in checked_raw_slice(vp.pViewports, count).unwrap_or_default() {
+                    fnv1a_update(&mut h, &v.x.to_le_bytes());
+                    fnv1a_update(&mut h, &v.y.to_le_bytes());
+                    fnv1a_update(&mut h, &v.width.to_le_bytes());
+                    fnv1a_update(&mut h, &v.height.to_le_bytes());
+                    fnv1a_update(&mut h, &v.minDepth.to_le_bytes());
+                    fnv1a_update(&mut h, &v.maxDepth.to_le_bytes());
+                }
+            }
+        }
+        if !dynamic(DYN_SCISSOR_WITH_COUNT) {
+            fnv1a_update(&mut h, &vp.scissorCount.to_le_bytes());
+            if !dynamic(DYN_SCISSOR) {
+                let count = (vp.scissorCount as usize).min(MAX_VIEWPORTS);
+                for r in checked_raw_slice(vp.pScissors, count).unwrap_or_default() {
+                    fnv1a_update(&mut h, &r.offset.x.to_le_bytes());
+                    fnv1a_update(&mut h, &r.offset.y.to_le_bytes());
+                    fnv1a_update(&mut h, &r.extent.width.to_le_bytes());
+                    fnv1a_update(&mut h, &r.extent.height.to_le_bytes());
+                }
+            }
+        }
+    }
+    if (fragment || fragment_output) && !discard && !ci.pMultisampleState.is_null() {
         let ms = &*ci.pMultisampleState;
         fnv1a_update(&mut h, &(ms.rasterizationSamples as u32).to_le_bytes());
-        fnv1a_update(&mut h, &ms.sampleShadingEnable.to_le_bytes());
+        // One value covers the enable too: minSampleShading is ignored when it is off.
+        let min_shading = if ms.sampleShadingEnable != 0 {
+            ms.minSampleShading
+        } else {
+            -1.0
+        };
+        fnv1a_update(&mut h, &min_shading.to_le_bytes());
+        fnv1a_update(&mut h, &static_sample_mask(ms).to_le_bytes());
+        fnv1a_update(&mut h, &ms.alphaToCoverageEnable.to_le_bytes());
+        fnv1a_update(&mut h, &ms.alphaToOneEnable.to_le_bytes());
+        let mut locations: Option<&sys::VkPipelineSampleLocationsStateCreateInfoEXT> = None;
+        walk_pnext(ms.pNext, |node| {
+            if (*node).sType
+                == sys::VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT
+            {
+                locations =
+                    Some(&*(node as *const sys::VkPipelineSampleLocationsStateCreateInfoEXT));
+            }
+        });
+        let locations = locations.filter(|sl| sl.sampleLocationsEnable != 0);
+        fnv1a_update(&mut h, &[u8::from(locations.is_some())]);
+        if let Some(sl) = locations {
+            if !dynamic(DYN_SAMPLE_LOCATIONS_EXT) {
+                let info = &sl.sampleLocationsInfo;
+                fnv1a_update(&mut h, &info.sampleLocationsPerPixel.to_le_bytes());
+                let count = (info.sampleLocationsCount as usize).min(4);
+                for loc in checked_raw_slice(info.pSampleLocations, count).unwrap_or_default() {
+                    fnv1a_update(&mut h, &loc.x.to_le_bytes());
+                    fnv1a_update(&mut h, &loc.y.to_le_bytes());
+                }
+            }
+        }
     }
-    if !rast_discard_static && !ci.pDepthStencilState.is_null() {
+    let (uses_depth_stencil, uses_color) = if !discard && (fragment || fragment_output) {
+        used_attachment_states(dev, ci, rendering, is_library, fragment_output)
+    } else {
+        (false, false)
+    };
+    if fragment && !discard && uses_depth_stencil && !ci.pDepthStencilState.is_null() {
         let ds = &*ci.pDepthStencilState;
-        fnv1a_update(&mut h, &ds.depthTestEnable.to_le_bytes());
-        fnv1a_update(&mut h, &ds.depthWriteEnable.to_le_bytes());
-        fnv1a_update(&mut h, &(ds.depthCompareOp as u32).to_le_bytes());
-        fnv1a_update(&mut h, &ds.depthBoundsTestEnable.to_le_bytes());
+        if !dynamic(DYN_DEPTH_TEST_ENABLE) {
+            fnv1a_update(&mut h, &ds.depthTestEnable.to_le_bytes());
+        }
+        if !dynamic(DYN_DEPTH_WRITE_ENABLE) {
+            fnv1a_update(&mut h, &ds.depthWriteEnable.to_le_bytes());
+        }
+        if !dynamic(DYN_DEPTH_COMPARE_OP) {
+            fnv1a_update(&mut h, &ds.depthCompareOp.to_le_bytes());
+        }
+        if !dynamic(DYN_DEPTH_BOUNDS_TEST_ENABLE) {
+            fnv1a_update(&mut h, &ds.depthBoundsTestEnable.to_le_bytes());
+        }
         // Vulkan §28.8: min/maxDepthBounds are ignored when the test is statically
         // disabled, or when VK_DYNAMIC_STATE_DEPTH_BOUNDS supplies them at draw time.
         if static_depth_bounds_affect_pipeline_key(
             ds.depthBoundsTestEnable,
-            dyn_depth_bounds,
-            dyn_depth_bounds_test_enable,
+            dynamic(DYN_DEPTH_BOUNDS),
+            may_enable(ds.depthBoundsTestEnable, DYN_DEPTH_BOUNDS_TEST_ENABLE),
         ) {
             fnv1a_update(&mut h, &ds.minDepthBounds.to_le_bytes());
             fnv1a_update(&mut h, &ds.maxDepthBounds.to_le_bytes());
         }
-        fnv1a_update(&mut h, &ds.stencilTestEnable.to_le_bytes());
+        if !dynamic(DYN_STENCIL_TEST_ENABLE) {
+            fnv1a_update(&mut h, &ds.stencilTestEnable.to_le_bytes());
+        }
+        if may_enable(ds.stencilTestEnable, DYN_STENCIL_TEST_ENABLE) {
+            for face in [&ds.front, &ds.back] {
+                if !dynamic(DYN_STENCIL_OP) {
+                    fnv1a_update(&mut h, &face.failOp.to_le_bytes());
+                    fnv1a_update(&mut h, &face.passOp.to_le_bytes());
+                    fnv1a_update(&mut h, &face.depthFailOp.to_le_bytes());
+                    fnv1a_update(&mut h, &face.compareOp.to_le_bytes());
+                }
+                if !dynamic(DYN_STENCIL_COMPARE_MASK) {
+                    fnv1a_update(&mut h, &face.compareMask.to_le_bytes());
+                }
+                if !dynamic(DYN_STENCIL_WRITE_MASK) {
+                    fnv1a_update(&mut h, &face.writeMask.to_le_bytes());
+                }
+                if !dynamic(DYN_STENCIL_REFERENCE) {
+                    fnv1a_update(&mut h, &face.reference.to_le_bytes());
+                }
+            }
+        }
     }
-    if !rast_discard_static && !ci.pColorBlendState.is_null() {
+    if fragment_output && !discard && uses_color && !ci.pColorBlendState.is_null() {
         let cb = &*ci.pColorBlendState;
         fnv1a_update(&mut h, &cb.logicOpEnable.to_le_bytes());
-        fnv1a_update(&mut h, &cb.attachmentCount.to_le_bytes());
-        if !cb.pAttachments.is_null() {
-            for i in 0..cb.attachmentCount as usize {
-                let a = &*cb.pAttachments.add(i);
-                fnv1a_update(&mut h, &a.blendEnable.to_le_bytes());
-                fnv1a_update(&mut h, &(a.srcColorBlendFactor as u32).to_le_bytes());
-                fnv1a_update(&mut h, &(a.dstColorBlendFactor as u32).to_le_bytes());
-                fnv1a_update(&mut h, &a.colorWriteMask.to_le_bytes());
+        if !dynamic(DYN_LOGIC_OP_EXT) && cb.logicOpEnable != 0 {
+            fnv1a_update(&mut h, &cb.logicOp.to_le_bytes());
+        }
+        if !dynamic(DYN_BLEND_CONSTANTS) {
+            for c in cb.blendConstants {
+                fnv1a_update(&mut h, &c.to_le_bytes());
             }
+        }
+        // Extraction reads at most MAX_COLOR_ATTACHMENTS attachments.
+        let count = (cb.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+        fnv1a_update(&mut h, &(count as u32).to_le_bytes());
+        for a in checked_raw_slice(cb.pAttachments, count).unwrap_or_default() {
+            fnv1a_update(&mut h, &a.blendEnable.to_le_bytes());
+            fnv1a_update(&mut h, &(a.srcColorBlendFactor as u32).to_le_bytes());
+            fnv1a_update(&mut h, &(a.dstColorBlendFactor as u32).to_le_bytes());
+            fnv1a_update(&mut h, &a.colorBlendOp.to_le_bytes());
+            fnv1a_update(&mut h, &a.srcAlphaBlendFactor.to_le_bytes());
+            fnv1a_update(&mut h, &a.dstAlphaBlendFactor.to_le_bytes());
+            fnv1a_update(&mut h, &a.alphaBlendOp.to_le_bytes());
+            fnv1a_update(&mut h, &a.colorWriteMask.to_le_bytes());
         }
     }
     for &(s, b, d) in binding_remap {
@@ -1346,6 +1744,9 @@ impl VrooomDriver {
             let ci = &*p_create_infos.add(i);
             let pipe_flags = extract_pipeline_create_flags2(ci.flags, ci.pNext);
             let is_library = (pipe_flags & sys::VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+            // Feedback only. The count is ignored, so may be garbage, without shader state, and
+            // valid pipelines have at most the VS, GS and FS stages.
+            let stage_count = (ci.stageCount as usize).min(3);
 
             let mut bin_handles: Vec<GenHandle> = Vec::new();
             walk_pnext(ci.pNext, |node| {
@@ -1369,9 +1770,12 @@ impl VrooomDriver {
                 let Some(bytes) = data else {
                     return sys::VK_ERROR_INITIALIZATION_FAILED;
                 };
-                let Some(p) = pipeline_bin::deserialize_graphics_binary(&bytes) else {
+                let Some(mut p) = pipeline_bin::deserialize_graphics_binary(&bytes) else {
                     return sys::VK_ERROR_INITIALIZATION_FAILED;
                 };
+                // The binary's own content, as linking pipelines fold this key into theirs.
+                p.cache_key = 0xcbf2_9ce4_8422_2325;
+                fnv1a_update(&mut p.cache_key, &bytes);
                 (p, [None; 3])
             } else {
                 match extract_graphics_part_uncompiled(dev, ci, is_library) {
@@ -1380,7 +1784,12 @@ impl VrooomDriver {
                 }
             };
 
-            let pipe_hash = hash_graphics_pipeline_key(dev, ci, &part.binding_remap);
+            // A binary replaces the state in `ci`, so there is nothing there to key or cache.
+            let pipe_hash =
+                (!from_binary).then(|| hash_graphics_pipeline_key(dev, ci, &part.binding_remap));
+            if let Some(key) = pipe_hash {
+                part.cache_key = key;
+            }
             let cache_arc = if !pipeline_cache.is_null() {
                 let ch = GenHandle::from_raw_handle(pipeline_cache);
                 if ch.matches_kind(HandleKind::PipelineCache) {
@@ -1396,18 +1805,15 @@ impl VrooomDriver {
             } else {
                 None
             };
-            let cache_hit = if !from_binary {
-                cache_arc
-                    .as_ref()
-                    .is_some_and(|c| c.keys.lock().unpoisoned().contains(&pipe_hash))
-            } else {
-                false
+            let cache_hit = match (&cache_arc, pipe_hash) {
+                (Some(cache), Some(key)) => cache.keys.lock().unpoisoned().contains(&key),
+                _ => false,
             };
             let fail_on_compile =
                 (pipe_flags & sys::VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0;
             if fail_on_compile && !cache_hit && !from_binary {
                 let ns = t_one.elapsed().as_nanos().max(1) as u64;
-                let stage_ns = vec![ns; ci.stageCount as usize];
+                let stage_ns = vec![ns; stage_count];
                 fill_pipeline_creation_feedback(ci.pNext, false, ns, &stage_ns);
                 overall_res = sys::VK_PIPELINE_COMPILE_REQUIRED;
                 if (pipe_flags & sys::VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT) != 0 {
@@ -1696,8 +2102,8 @@ impl VrooomDriver {
                 }
             };
 
-            if let Some(ref cache) = cache_arc {
-                cache.add_pipeline(pipe_hash, &pipe_state);
+            if let (Some(cache), Some(key)) = (&cache_arc, pipe_hash) {
+                cache.add_pipeline(key, &pipe_state);
             }
             let mut pipes = dev.pools.pipelines.lock().unpoisoned();
             let Some((slot, gen)) = pipes.insert(pipe_state) else {
@@ -1709,7 +2115,7 @@ impl VrooomDriver {
                 GenHandle::pack(HandleKind::Pipeline, slot, gen).into_raw_handle();
             stats::STATS.pipe_creates.fetch_add(1, Ordering::Relaxed);
             let ns = t_one.elapsed().as_nanos().max(1) as u64;
-            let stage_ns = vec![ns / (ci.stageCount.max(1) as u64).max(1); ci.stageCount as usize];
+            let stage_ns = vec![ns / stage_count.max(1) as u64; stage_count];
             fill_pipeline_creation_feedback(ci.pNext, cache_hit, ns, &stage_ns);
         }
         if let Some(t0) = pipe_t0 {
@@ -2141,16 +2547,5 @@ impl VrooomDriver {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn static_depth_bounds_hash_only_when_values_are_used() {
-        assert!(static_depth_bounds_affect_pipeline_key(sys::VK_TRUE, false, false));
-        assert!(!static_depth_bounds_affect_pipeline_key(sys::VK_FALSE, false, false));
-        assert!(!static_depth_bounds_affect_pipeline_key(sys::VK_TRUE, true, false));
-        assert!(!static_depth_bounds_affect_pipeline_key(sys::VK_FALSE, true, true));
-        // Enable is dynamic, bounds values are still static: they can become live at draw time.
-        assert!(static_depth_bounds_affect_pipeline_key(sys::VK_FALSE, false, true));
-    }
-}
+#[path = "pipelines_tests.rs"]
+mod tests;

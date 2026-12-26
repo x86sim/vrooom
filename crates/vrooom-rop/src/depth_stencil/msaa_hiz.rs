@@ -1225,7 +1225,13 @@ fn resolve_d24_depth_vec<S: Simd, const D_MODE: u32>(
     let c = v2 & dm;
     let e = v3 & dm;
     match D_MODE {
-        sys::VK_RESOLVE_MODE_AVERAGE_BIT => (((a + b) + c + e) + S::u32s::splat(simd, 2)) >> 2,
+        sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
+            // Exact integer round-ties-even for 4-sample sum / 4 (matching scalar f64 round_ties_even):
+            // `(s + 1 + ((s >> 2) & 1)) >> 2` rounds halves `.5` to even without float conversion.
+            let one = S::u32s::splat(simd, 1);
+            let s = (a + b) + (c + e);
+            (s + one + ((s >> 2) & one)) >> 2
+        }
         sys::VK_RESOLVE_MODE_MIN_BIT => a.min(b).min(c).min(e),
         sys::VK_RESOLVE_MODE_MAX_BIT => a.max(b).max(c).max(e),
         _ => a,
@@ -1243,7 +1249,10 @@ fn resolve_d24_depth_scalar<const D_MODE: u32>(v0: u32, v1: u32, v2: u32, v3: u3
     let c = v2 & DM;
     let e = v3 & DM;
     match D_MODE {
-        sys::VK_RESOLVE_MODE_AVERAGE_BIT => (a + b + c + e + 2) >> 2,
+        sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
+            let s = a + b + c + e;
+            (s + 1 + ((s >> 2) & 1)) >> 2
+        }
         sys::VK_RESOLVE_MODE_MIN_BIT => a.min(b).min(c).min(e),
         sys::VK_RESOLVE_MODE_MAX_BIT => a.max(b).max(c).max(e),
         _ => a,
@@ -1340,10 +1349,12 @@ unsafe fn resolve_d32f_row_mode<S: Simd, const D_MODE: u32>(
         let od = match D_MODE {
             sys::VK_RESOLVE_MODE_AVERAGE_BIT => ((d0 + d1) + d2 + d3) * 0.25,
             sys::VK_RESOLVE_MODE_MIN_BIT => {
-                f32_min_ignore_nan(f32_min_ignore_nan(f32_min_ignore_nan(d0, d1), d2), d3)
+                let r = f32_min_ignore_nan(f32_min_ignore_nan(f32_min_ignore_nan(d0, d1), d2), d3);
+                if r.is_nan() { f32::NAN } else { r }
             }
             sys::VK_RESOLVE_MODE_MAX_BIT => {
-                f32_max_ignore_nan(f32_max_ignore_nan(f32_max_ignore_nan(d0, d1), d2), d3)
+                let r = f32_max_ignore_nan(f32_max_ignore_nan(f32_max_ignore_nan(d0, d1), d2), d3);
+                if r.is_nan() { f32::NAN } else { r }
             }
             _ => d0,
         };
@@ -1928,7 +1939,7 @@ pub unsafe fn resolve_depth_stencil_attachment_msaa4(
     let n_samples = src.samples.clamp(1, 4) as usize;
     // Fast 32bpp SIMD + tile-aware fast-clear resolve path (same format, 4 samples, 4 bpp).
     if ds_resolve_uses_simd_fast_path(src, dst, depth_mode, stencil_mode) {
-        if let Some(fc) = fast_clear.filter(|fc| fc.is_active()) {
+        if let Some(fc) = fast_clear.filter(|fc| fc.matches_attachment(src)) {
             let (tx0, ty0, tx1, ty1) = bounds.tile_bounds();
             for ty in ty0..ty1 {
                 let tile_y0 = ty * 8;
@@ -2040,8 +2051,8 @@ pub unsafe fn resolve_depth_stencil_attachment_msaa4(
                     }
                     out_d = match depth_mode {
                         sys::VK_RESOLVE_MODE_AVERAGE_BIT => sum / (n_samples as f32),
-                        sys::VK_RESOLVE_MODE_MIN_BIT => mn,
-                        sys::VK_RESOLVE_MODE_MAX_BIT => mx,
+                        sys::VK_RESOLVE_MODE_MIN_BIT => if mn.is_nan() { f32::NAN } else { mn },
+                        sys::VK_RESOLVE_MODE_MAX_BIT => if mx.is_nan() { f32::NAN } else { mx },
                         _ => d0,
                     };
                 }

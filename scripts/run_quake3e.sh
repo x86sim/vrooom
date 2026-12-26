@@ -87,7 +87,7 @@ PERFETTO_MAX_MB=""
 EXTRA_ARGS=()
 
 usage() {
-    sed -n '17,52p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,54p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {

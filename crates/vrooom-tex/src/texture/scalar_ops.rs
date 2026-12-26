@@ -142,17 +142,20 @@ pub(super) unsafe fn sample_level_2d_general(
 
     if is_1d {
         let su = fu - 0.5;
-        let x0 = su.floor() as i32;
-        let fx = su - (x0 as f32);
+        let flu = su.floor();
+        let x0 = flu as i32;
+        let fx = su - flu;
         return lerp4(fetch_one(x0, 0), fetch_one(x0.saturating_add(1), 0), fx);
     }
 
     let su = fu - 0.5;
     let sv = fv - 0.5;
-    let x0 = su.floor() as i32;
-    let y0 = sv.floor() as i32;
-    let fx = su - (x0 as f32);
-    let fy = sv - (y0 as f32);
+    let flu = su.floor();
+    let flv = sv.floor();
+    let x0 = flu as i32;
+    let y0 = flv as i32;
+    let fx = su - flu;
+    let fy = sv - flv;
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
@@ -210,10 +213,12 @@ pub(super) unsafe fn sample_level_cube_seamless(
 
     let su = fu - 0.5;
     let sv = fv - 0.5;
-    let x0 = su.floor() as i32;
-    let y0 = sv.floor() as i32;
-    let fx = su - (x0 as f32);
-    let fy = sv - (y0 as f32);
+    let flu = su.floor();
+    let flv = sv.floor();
+    let x0 = flu as i32;
+    let y0 = flv as i32;
+    let fx = su - flu;
+    let fy = sv - flv;
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
@@ -431,12 +436,15 @@ pub(super) unsafe fn sample_level_3d(
     let su = fu - 0.5;
     let sv = fv - 0.5;
     let sw = fw - 0.5;
-    let x0 = su.floor() as i32;
-    let y0 = sv.floor() as i32;
-    let z0 = sw.floor() as i32;
-    let fx = su - (x0 as f32);
-    let fy = sv - (y0 as f32);
-    let fz = sw - (z0 as f32);
+    let flu = su.floor();
+    let flv = sv.floor();
+    let flw = sw.floor();
+    let x0 = flu as i32;
+    let y0 = flv as i32;
+    let z0 = flw as i32;
+    let fx = su - flu;
+    let fy = sv - flv;
+    let fz = sw - flw;
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
@@ -496,9 +504,12 @@ pub(super) fn lookup_img_samp(
         return None;
     }
     let dt = unsafe { &*desc };
-    let iset = ((img_sb >> 24) as usize).min(MAX_DESCRIPTOR_SETS - 1);
+    let iset = (img_sb >> 24) as usize;
+    if iset >= MAX_DESCRIPTOR_SETS {
+        return None;
+    }
     let ibind = (img_sb & 0x00FF_FFFF) as usize;
-    let sset = ((samp_sb >> 24) as usize).min(MAX_DESCRIPTOR_SETS - 1);
+    let sset = (samp_sb >> 24) as usize;
     let sbind = (samp_sb & 0x00FF_FFFF) as usize;
 
     let img_ext = &dt.set_ext[iset];
@@ -519,17 +530,21 @@ pub(super) fn lookup_img_samp(
     if img.ptr.is_null() {
         return None;
     }
-    let samp_ext = &dt.set_ext[sset];
-    let samp: &'static DescriptorSamplerBinding = if samp_ext.samplers_ptr.is_null() {
-        if sbind < MAX_BINDINGS_PER_SET {
-            &dt.samplers[sset][sbind]
+    let samp: &'static DescriptorSamplerBinding = if sset >= MAX_DESCRIPTOR_SETS {
+        &DEFAULT_SAMPLER_BINDING
+    } else {
+        let samp_ext = &dt.set_ext[sset];
+        if samp_ext.samplers_ptr.is_null() {
+            if sbind < MAX_BINDINGS_PER_SET {
+                &dt.samplers[sset][sbind]
+            } else {
+                &DEFAULT_SAMPLER_BINDING
+            }
+        } else if sbind < samp_ext.samplers_len as usize {
+            unsafe { &*samp_ext.samplers_ptr.add(sbind) }
         } else {
             &DEFAULT_SAMPLER_BINDING
         }
-    } else if sbind < samp_ext.samplers_len as usize {
-        unsafe { &*samp_ext.samplers_ptr.add(sbind) }
-    } else {
-        &DEFAULT_SAMPLER_BINDING
     };
 
     Some((img, samp))
@@ -669,7 +684,11 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && img.format == VK_FORMAT_R16G16_SFLOAT
         && img.bpp == 4
+        && img.samples <= 1
+        && img.width > 0
+        && img.height > 0
         && samp.unnormalized == 0
+        && samp.ycbcr_enable == 0
         && samp.min_filter != VK_FILTER_LINEAR
         && samp.mag_filter != VK_FILTER_LINEAR
         && samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR
@@ -689,11 +708,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         unsafe {
             for lane in 0..4 {
                 let clamped = (extra[lane] + samp.mip_lod_bias).clamp(min_clamped, max_lod);
-                let rel_mip = if clamped <= 0.5 {
-                    0u32
-                } else {
-                    (fast_ceil_i32(clamped + 0.5) - 1).clamp(0, max_mip_idx as i32) as u32
-                };
+                let rel_mip = nearest_mip_from_lod(clamped, max_mip_idx);
                 let abs_mip = (img.base_mip + rel_mip).min((MAX_MIP_LEVELS - 1) as u32);
                 let mw = mip_dim(img.width, abs_mip) as i32;
                 let mh = mip_dim(img.height, abs_mip) as i32;
@@ -1057,7 +1072,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             };
 
             let q_soa = if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR {
-                let m = ((lod + 0.5) as u32).min(max_mip_idx);
+                let m = nearest_mip_from_lod(lod, max_mip_idx);
                 sample_q(m)
             } else {
                 let m0 = (lod as u32).min(max_mip_idx);
@@ -1112,7 +1127,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 };
                 let lod = lambda_prime.clamp(0.0, max_mip_f);
                 let rgba = if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR {
-                    let m = (((lod + 0.5).ceil() as i32 - 1).max(0) as u32).min(max_mip_idx);
+                    let m = nearest_mip_from_lod(lod, max_mip_idx);
                     sample_one(m, layers[lane], u[lane], v[lane], use_linear)
                 } else {
                     let m0 = (lod.max(0.0) as u32).min(max_mip_idx);
@@ -1239,7 +1254,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             }
         };
         let q_soa = if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR {
-            let m = ((lod + 0.5) as u32).min(max_mip_idx);
+            let m = nearest_mip_from_lod(lod, max_mip_idx);
             sample_cq(m)
         } else {
             let m0 = (lod as u32).min(max_mip_idx);
@@ -1497,7 +1512,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
 
         let sample_uv = |lu: f32, lv: f32| -> [f32; 4] {
             if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR {
-                let m = ((fast_ceil_i32(lod + 0.5) - 1).max(0) as u32).min(max_mip_idx);
+                let m = nearest_mip_from_lod(lod, max_mip_idx);
                 sample_mip_uv(m, lu, lv)
             } else {
                 let m0 = (fast_floor_i32(lod).max(0) as u32).min(max_mip_idx);
@@ -1880,7 +1895,24 @@ pub extern "C" fn vrooom_image_gather_quad(
                         corner_idx = k;
                     }
                 }
-                if corner_idx < 4 {
+                if corner_idx < 4 && is_int && !is_dref {
+                    // Integer texels travel as raw bits in f32 lanes. Widen before
+                    // averaging the three incident faces (the missing tap is zero).
+                    let signed = vrooom_vk::formats::format_info(img.format).is_some_and(|info| {
+                        info.components[0].numeric == vrooom_vk::formats::NumericFormat::SInt
+                    });
+                    let sum: i64 = vals
+                        .iter()
+                        .map(|v| {
+                            if signed {
+                                i64::from(v.to_bits() as i32)
+                            } else {
+                                i64::from(v.to_bits())
+                            }
+                        })
+                        .sum();
+                    vals[corner_idx] = f32::from_bits((sum / 3) as u32);
+                } else if corner_idx < 4 {
                     let mut sum = 0.0f32;
                     for (k, &v) in vals.iter().enumerate() {
                         if k != corner_idx {
@@ -2348,7 +2380,6 @@ pub extern "C" fn vrooom_image_fetch_quad(
                         return;
                     }
                     VK_FORMAT_D24_UNORM_S8_UINT | VK_FORMAT_X8_D24_UNORM_PACK32 if bpp == 4 => {
-                        const INV_D24: f32 = 1.0 / 16_777_215.0;
                         for lane in 0..4 {
                             let x = xs[lane];
                             let y = ys[lane];
@@ -2357,7 +2388,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
                                     base_ptr.add((y as usize) * stride + (x as usize) * 4)
                                         as *const u32,
                                 ) & 0x00FF_FFFF;
-                                (v as f32) * INV_D24
+                                (v as f32) / 16_777_215.0
                             } else {
                                 0.0
                             };
@@ -2935,8 +2966,17 @@ pub extern "C" fn vrooom_image_query_size(
         }
         return;
     };
-    let clamped_lod = (lod.max(0) as u32).min(img.mip_count.max(1) - 1);
-    let abs_mip = img.base_mip + clamped_lod;
+    let mip_count = img.mip_count.max(1);
+    if lod < 0 || (lod as u32) >= mip_count {
+        unsafe {
+            *out_whdl.add(0) = 0;
+            *out_whdl.add(1) = 0;
+            *out_whdl.add(2) = 0;
+            *out_whdl.add(3) = mip_count as i32;
+        }
+        return;
+    }
+    let abs_mip = img.base_mip.saturating_add(lod as u32);
     let third = if img.view_type == VK_IMAGE_VIEW_TYPE_3D {
         mip_dim(img.depth, abs_mip) as i32
     } else if img.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY {

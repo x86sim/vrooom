@@ -874,7 +874,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                             &tgeoms,
                             entry.is_host,
                         );
-                        vrooom_jit::rt::finalize_as_aabb_flag(dst_ptr);
+                        vrooom_jit::rt::finalize_as_aabb_flag(dst_ptr, dst_size);
                     }
                     drop(resolved_host_insts);
                 } else {
@@ -955,7 +955,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                             &bgeoms,
                             entry.is_host,
                         );
-                        vrooom_jit::rt::finalize_as_aabb_flag(dst_ptr);
+                        vrooom_jit::rt::finalize_as_aabb_flag(dst_ptr, dst_size);
                     }
                 }
             }

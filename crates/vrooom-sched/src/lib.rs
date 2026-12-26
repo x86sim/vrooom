@@ -1219,6 +1219,92 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
         true
     }
 
+    /// Phase 1 of two-phase lock-free retirement: unpublish `(slot, generation)` so no new
+    /// `get_ref_lockfree` / `get_mut_lockfree` / `for_each_live_mut` call can observe it,
+    /// while leaving `entry.value` untouched and withholding `slot` from `free_queue` until
+    /// in-flight lock-free readers drain and [`finish_detached_remove`] or
+    /// [`finish_detached_recycle`] is called.
+    pub fn detach(&mut self, slot: u32, generation: u32) -> bool {
+        let sp = self.slab.slot_ptr(slot);
+        if sp.is_null() {
+            return false;
+        }
+        let entry = unsafe { &*sp };
+        let expected = SLAB_OCCUPIED_BIT | (generation & SLAB_GEN_MASK);
+        if entry.state.load(Ordering::Relaxed) != expected {
+            return false;
+        }
+        let mut next_gen = (generation.wrapping_add(1)) & SLAB_GEN_MASK;
+        if next_gen == 0 {
+            next_gen = 1;
+        }
+        entry.state.store(next_gen, Ordering::Release);
+        self.alloc.live -= 1;
+        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+        true
+    }
+
+    /// Phase 2 of two-phase retirement (owning remove): move the value out of a slot
+    /// previously unpublished by [`detach`] and return `slot` to `free_queue`.
+    ///
+    /// # Safety
+    /// Caller must ensure `slot` was detached by a prior [`detach`] call (and not yet finished)
+    /// and that all lock-free references borrowed prior to [`detach`] have ended.
+    pub unsafe fn finish_detached_remove(&mut self, slot: u32) -> Option<T> {
+        let sp = self.slab.slot_ptr(slot);
+        if sp.is_null() {
+            return None;
+        }
+        let entry = &*sp;
+        debug_assert!((entry.state.load(Ordering::Relaxed) & SLAB_OCCUPIED_BIT) == 0);
+        if !*entry.initialized.get() {
+            return None;
+        }
+        *entry.initialized.get() = false;
+        let val = (*entry.value.get()).assume_init_read();
+        if self.alloc.free_queue.try_reserve(1).is_ok() {
+            self.alloc.free_queue.push_back(slot);
+        }
+        Some(val)
+    }
+
+    /// Phase 2 of two-phase retirement (recycled remove): run `reset` on a slot previously
+    /// unpublished by [`detach`] and return `slot` to `free_queue`.
+    ///
+    /// # Safety
+    /// Caller must ensure `slot` was detached by a prior [`detach`] call (and not yet finished)
+    /// and that all lock-free references borrowed prior to [`detach`] have ended.
+    pub unsafe fn finish_detached_recycle<R>(&mut self, slot: u32, reset: R)
+    where
+        R: FnOnce(&mut T),
+    {
+        let sp = self.slab.slot_ptr(slot);
+        if sp.is_null() {
+            return;
+        }
+        let entry = &*sp;
+        debug_assert!((entry.state.load(Ordering::Relaxed) & SLAB_OCCUPIED_BIT) == 0);
+        if !*entry.initialized.get() {
+            return;
+        }
+        struct RecycleGuard<'a> {
+            q: &'a mut VecDeque<u32>,
+            slot: u32,
+        }
+        impl Drop for RecycleGuard<'_> {
+            fn drop(&mut self) {
+                if self.q.try_reserve(1).is_ok() {
+                    self.q.push_back(self.slot);
+                }
+            }
+        }
+        let _guard = RecycleGuard {
+            q: &mut self.alloc.free_queue,
+            slot,
+        };
+        reset((*entry.value.get()).assume_init_mut());
+    }
+
     #[inline]
     pub fn live_count(&self) -> usize {
         self.alloc.live
@@ -2089,6 +2175,7 @@ mod tests {
         assert_ne!(rg1, g1);
     }
 
+    #[cfg(panic = "unwind")]
     #[test]
     fn slot_pool_and_concurrent_slab_do_not_double_drop_on_drop_panic() {
         use std::sync::atomic::AtomicUsize;
@@ -2156,5 +2243,63 @@ mod tests {
         assert!(res2.is_err());
         drop(slab);
         assert_eq!(drops2.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn concurrent_slab_two_phase_detach_withholds_slot_until_finish() {
+        let slab = ConcurrentSlab::<String, 4, 4>::new_boxed();
+        let (s0, g0) = slab.lock().unwrap().try_insert("alpha".to_string()).unwrap();
+        let (s1, g1) = slab.lock().unwrap().try_insert("beta".to_string()).unwrap();
+
+        // Simulate an in-flight lock-free reader borrowing s0 and s1 before detach.
+        let r0: &String = unsafe { slab.get_ref_lockfree(s0, g0).unwrap() };
+        let r1: &String = unsafe { slab.get_ref_lockfree(s1, g1).unwrap() };
+        assert_eq!(r0.as_str(), "alpha");
+        assert_eq!(r1.as_str(), "beta");
+
+        // Phase 1: detach both slots. New lock-free lookups fail, double-detach fails,
+        // for_each_live_mut skips them, and concurrent inserts do NOT reuse s0 or s1.
+        {
+            let mut g = slab.lock().unwrap();
+            assert!(g.detach(s0, g0));
+            assert!(!g.detach(s0, g0));
+            assert!(g.detach(s1, g1));
+            assert_eq!(g.live_count(), 0);
+            assert!(unsafe { slab.get_ref_lockfree(s0, g0) }.is_none());
+            assert!(unsafe { slab.get_ref_lockfree(s1, g1) }.is_none());
+            let mut visited = 0usize;
+            g.for_each_live_mut(|_| visited += 1);
+            assert_eq!(visited, 0);
+            let (s2, _) = g.try_insert("gamma".to_string()).unwrap();
+            assert_ne!(s2, s0);
+            assert_ne!(s2, s1);
+        }
+        // In-flight references borrowed prior to detach remain valid until quiesce ends.
+        assert_eq!(r0.as_str(), "alpha");
+        assert_eq!(r1.as_str(), "beta");
+
+        // Phase 2 (after readers finish): reclaim s0 via finish_detached_remove and s1 via
+        // finish_detached_recycle; subsequent inserts reuse s0 then s1 with bumped generations.
+        let mut g = slab.lock().unwrap();
+        assert_eq!(unsafe { g.finish_detached_remove(s0) }.as_deref(), Some("alpha"));
+        unsafe {
+            g.finish_detached_recycle(s1, |v| {
+                v.clear();
+                v.push_str("recycled");
+            });
+        }
+        let (re0, reg0) = g.try_insert("delta".to_string()).unwrap();
+        assert_eq!(re0, s0);
+        assert_ne!(reg0, g0);
+        let mut saw_recycled = false;
+        let (re1, reg1) = g
+            .alloc_reused(String::new, |v| {
+                saw_recycled = v == "recycled";
+                v.push_str("_ok");
+            })
+            .unwrap();
+        assert_eq!(re1, s1);
+        assert_ne!(reg1, g1);
+        assert!(saw_recycled);
     }
 }

@@ -148,8 +148,8 @@ pub fn clip_triangle_vulkan_guard_band(
     negative_one_to_one: bool,
     clip_dist_count: usize,
     cull_dist_count: usize,
-    flat_mask: u64,
-    nopersp_mask: u64,
+    flat_mask: u128,
+    nopersp_mask: u128,
     out_poly: &mut [ClipVertex],
 ) -> usize {
     if out_poly.len() < 3 {
@@ -222,8 +222,8 @@ pub fn clip_triangle_vulkan_with_interp(
     negative_one_to_one: bool,
     clip_dist_count: usize,
     cull_dist_count: usize,
-    flat_mask: u64,
-    nopersp_mask: u64,
+    flat_mask: u128,
+    nopersp_mask: u128,
     out_poly: &mut [ClipVertex],
 ) -> usize {
     if out_poly.len() < 3 {
@@ -291,6 +291,8 @@ pub fn clip_triangle_vulkan_with_interp(
     fn copy_compact(dst: &mut ClipVertex, src: &ClipVertex, n_var: usize, n_clip: usize) {
         dst.pos = src.pos;
         dst.point_size = src.point_size;
+        dst.viewport_index = src.viewport_index;
+        dst.layer = src.layer;
         dst.varyings[..n_var].copy_from_slice(&src.varyings[..n_var]);
         if n_clip > 0 {
             dst.clip_dist[..n_clip].copy_from_slice(&src.clip_dist[..n_clip]);
@@ -365,7 +367,7 @@ pub fn clip_triangle_vulkan_with_interp(
                         t
                     };
                     for c in 0..n_var {
-                        let bit = if c < 64 { 1u64 << c } else { 0 };
+                        let bit = if c < 128 { 1u128 << c } else { 0 };
                         if (flat_mask & bit) != 0 {
                             // Preserve provoking vertex bit pattern verbatim (safe for integer/NaN flat varyings).
                             dst.varyings[c] = v0.varyings[c];
@@ -382,6 +384,8 @@ pub fn clip_triangle_vulkan_with_interp(
                     dst.clip_dist[c] = cur.clip_dist[c] + t * (nxt.clip_dist[c] - cur.clip_dist[c]);
                 }
                 dst.point_size = cur.point_size + t * (nxt.point_size - cur.point_size);
+                dst.viewport_index = cur.viewport_index;
+                dst.layer = cur.layer;
                 out_n += 1;
             }
         }
@@ -425,6 +429,7 @@ pub struct ExpandedQuadVerts {
     pub var_idx: [usize; 4],
     pub endpoint_varyings: [[f32; MAX_VARYING_SCALARS]; 2],
     pub is_point: bool,
+    pub is_front_facing: bool,
     pub point_min_x: f32,
     pub point_min_y: f32,
     pub point_inv_size: f32,
@@ -438,6 +443,14 @@ pub fn expand_point_vulkan(
     clip_dist_count: usize,
     cull_dist_count: usize,
 ) -> Option<ExpandedQuadVerts> {
+    if !v.pos[0].is_finite()
+        || !v.pos[1].is_finite()
+        || !v.pos[2].is_finite()
+        || !v.pos[3].is_finite()
+        || !v.point_size.is_finite()
+    {
+        return None;
+    }
     let w = v.pos[3];
     let z_min = if viewport.negative_one_to_one { -w } else { 0.0 };
     if w <= 0.0
@@ -493,6 +506,7 @@ pub fn expand_point_vulkan(
         var_idx: [0, 0, 0, 0],
         endpoint_varyings: [pt_vars, pt_vars],
         is_point: true,
+        is_front_facing: true,
         point_min_x: min_x,
         point_min_y: min_y,
         point_inv_size: 1.0 / size,
@@ -549,9 +563,12 @@ pub fn clip_and_expand_line_vulkan_with_interp(
     cull_dist_count: usize,
     line_mode: u32,
     stipple_base: f32,
-    flat_mask: u64,
-    nopersp_mask: u64,
+    flat_mask: u128,
+    nopersp_mask: u128,
 ) -> Option<(ExpandedQuadVerts, f32)> {
+    if !v0.pos.iter().all(|c| c.is_finite()) || !v1.pos.iter().all(|c| c.is_finite()) {
+        return None;
+    }
     let n_cull = cull_dist_count.min(MAX_CULL_DISTANCES);
     for k in 0..n_cull {
         if v0.cull_dist[k] < 0.0 && v1.cull_dist[k] < 0.0 {
@@ -582,6 +599,9 @@ pub fn clip_and_expand_line_vulkan_with_interp(
     for plane in 0..total_planes {
         let d0 = plane_dist(v0, plane);
         let d1 = plane_dist(v1, plane);
+        if d0.is_nan() || d1.is_nan() {
+            return None;
+        }
         if d0 < 0.0 && d1 < 0.0 {
             return None;
         }
@@ -616,7 +636,7 @@ pub fn clip_and_expand_line_vulkan_with_interp(
                 vars[..n_user].copy_from_slice(&v1.varyings[..n_user]);
             } else {
                 for c in 0..n_user {
-                    let bit = if c < 64 { 1u64 << c } else { 0 };
+                    let bit = if c < 128 { 1u128 << c } else { 0 };
                     vars[c] = if (flat_mask & bit) != 0 {
                         v0.varyings[c]
                     } else {
@@ -639,7 +659,7 @@ pub fn clip_and_expand_line_vulkan_with_interp(
                     t
                 };
                 for c in 0..n_user {
-                    let bit = if c < 64 { 1u64 << c } else { 0 };
+                    let bit = if c < 128 { 1u128 << c } else { 0 };
                     if (flat_mask & bit) != 0 {
                         // Preserve provoking vertex bit pattern verbatim (safe for integer/NaN flat varyings).
                         vars[c] = v0.varyings[c];
@@ -754,6 +774,7 @@ pub fn clip_and_expand_line_vulkan_with_interp(
             var_idx: [0, 1, 1, 0],
             endpoint_varyings: [var0, var1],
             is_point: false,
+            is_front_facing: true,
             point_min_x: stip_ax,
             point_min_y: stip_ay,
             point_inv_size: stip_c,

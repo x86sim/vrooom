@@ -169,30 +169,33 @@ impl CpTokenSink<'_> {
                     if binding_idx >= cap {
                         continue;
                     }
-                    if e.handle_a == 0 {
-                        ds.write_buffer(binding_idx, DescriptorBufferBinding::default(), 0, false);
-                        continue;
-                    }
-                    let buf_h = GenHandle(e.handle_a);
-                    if let Some(buf) = unsafe {
-                        pools
-                            .buffers
-                            .get_ref_lockfree(buf_h.slot(), buf_h.generation())
-                    } {
-                        if !buf.bound_ptr.is_null() && e.offset <= buf.bound_size {
-                            let avail = buf.bound_size - e.offset;
-                            let whole = e.range == u64::MAX;
-                            let range = if whole { avail } else { e.range.min(avail) };
-                            ds.write_buffer(
-                                binding_idx,
-                                DescriptorBufferBinding {
-                                    ptr: unsafe { buf.bound_ptr.add(e.offset as usize) },
-                                    size: range,
-                                },
-                                avail,
-                                whole,
-                            );
+                    let mut wrote = false;
+                    if e.handle_a != 0 {
+                        let buf_h = GenHandle(e.handle_a);
+                        if let Some(buf) = unsafe {
+                            pools
+                                .buffers
+                                .get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                        } {
+                            if !buf.bound_ptr.is_null() && e.offset <= buf.bound_size {
+                                let avail = buf.bound_size - e.offset;
+                                let whole = e.range == u64::MAX;
+                                let range = if whole { avail } else { e.range.min(avail) };
+                                ds.write_buffer(
+                                    binding_idx,
+                                    DescriptorBufferBinding {
+                                        ptr: unsafe { buf.bound_ptr.add(e.offset as usize) },
+                                        size: range,
+                                    },
+                                    avail,
+                                    whole,
+                                );
+                                wrote = true;
+                            }
                         }
+                    }
+                    if !wrote {
+                        ds.write_buffer(binding_idx, DescriptorBufferBinding::default(), 0, false);
                     }
                 }
                 1 => {
@@ -205,36 +208,50 @@ impl CpTokenSink<'_> {
                     let wants_img = dt != sys::VK_DESCRIPTOR_TYPE_SAMPLER;
                     let wants_samp = dt == sys::VK_DESCRIPTOR_TYPE_SAMPLER
                         || dt == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                    // A null view replaces the previous image even when the layout is
-                    // unchanged. A combined descriptor can still supply a new sampler.
-                    if wants_img && e.handle_a == 0 {
-                        ds.write_image(binding_idx, DescriptorImageBinding::default());
-                    } else if wants_img {
-                        let vh = GenHandle(e.handle_a);
-                        if let Some(view) = unsafe {
-                            pools
-                                .image_views
-                                .get_ref_lockfree(vh.slot(), vh.generation())
-                        } {
-                            if let Some(ref binding) = view.cached_desc_binding {
-                                ds.write_image_ref(binding_idx, binding);
-                            } else {
-                                let imgs = pools.images.lock().unpoisoned();
-                                if let Some(img) =
-                                    imgs.get(view.image.slot(), view.image.generation())
-                                {
-                                    let b = img.to_descriptor_binding(view);
-                                    ds.write_image_ref(binding_idx, &b);
+                    if wants_img {
+                        let mut wrote_img = false;
+                        if e.handle_a != 0 {
+                            let vh = GenHandle(e.handle_a);
+                            if let Some(view) = unsafe {
+                                pools
+                                    .image_views
+                                    .get_ref_lockfree(vh.slot(), vh.generation())
+                            } {
+                                if let Some(ref binding) = view.cached_desc_binding {
+                                    ds.write_image_ref(binding_idx, binding);
+                                    wrote_img = true;
+                                } else {
+                                    let imgs = pools.images.lock().unpoisoned();
+                                    if let Some(img) =
+                                        imgs.get(view.image.slot(), view.image.generation())
+                                    {
+                                        let b = img.to_descriptor_binding(view);
+                                        ds.write_image_ref(binding_idx, &b);
+                                        wrote_img = true;
+                                    }
                                 }
                             }
                         }
+                        if !wrote_img {
+                            ds.write_image(binding_idx, DescriptorImageBinding::default());
+                        }
                     }
-                    if wants_samp && e.handle_b != 0 {
-                        let sh = GenHandle(e.handle_b);
-                        if let Some(samp) = unsafe {
-                            pools.samplers.get_ref_lockfree(sh.slot(), sh.generation())
-                        } {
-                            ds.write_sampler_ref(binding_idx, &samp.0);
+                    if wants_samp {
+                        let mut wrote_samp = false;
+                        if e.handle_b != 0 {
+                            let sh = GenHandle(e.handle_b);
+                            if let Some(samp) = unsafe {
+                                pools.samplers.get_ref_lockfree(sh.slot(), sh.generation())
+                            } {
+                                ds.write_sampler_ref(binding_idx, &samp.0);
+                                wrote_samp = true;
+                            }
+                        }
+                        if !wrote_samp {
+                            ds.write_sampler_ref(
+                                binding_idx,
+                                &DescriptorSamplerBinding::default(),
+                            );
                         }
                     }
                 }
@@ -244,26 +261,30 @@ impl CpTokenSink<'_> {
                     if binding_idx >= cap {
                         continue;
                     }
-                    if e.handle_a == 0 {
-                        ds.write_image(binding_idx, DescriptorImageBinding::default());
-                        continue;
-                    }
-                    let bvh = GenHandle(e.handle_a);
-                    if let Some(bv) = unsafe {
-                        pools
-                            .buffer_views
-                            .get_ref_lockfree(bvh.slot(), bvh.generation())
-                    } {
-                        if let Some(ref binding) = bv.cached_desc_binding {
-                            ds.write_image_ref(binding_idx, binding);
-                        } else if let Some(buf) = unsafe {
+                    let mut wrote_bv = false;
+                    if e.handle_a != 0 {
+                        let bvh = GenHandle(e.handle_a);
+                        if let Some(bv) = unsafe {
                             pools
-                                .buffers
-                                .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                                .buffer_views
+                                .get_ref_lockfree(bvh.slot(), bvh.generation())
                         } {
-                            let b = bv.to_descriptor_binding(buf);
-                            ds.write_image_ref(binding_idx, &b);
+                            if let Some(ref binding) = bv.cached_desc_binding {
+                                ds.write_image_ref(binding_idx, binding);
+                                wrote_bv = true;
+                            } else if let Some(buf) = unsafe {
+                                pools
+                                    .buffers
+                                    .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                            } {
+                                let b = bv.to_descriptor_binding(buf);
+                                ds.write_image_ref(binding_idx, &b);
+                                wrote_bv = true;
+                            }
                         }
+                    }
+                    if !wrote_bv {
+                        ds.write_image(binding_idx, DescriptorImageBinding::default());
                     }
                 }
                 3 => {
@@ -336,7 +357,7 @@ impl CpTokenSink<'_> {
     pub(super) fn populate_descriptor_table(
         &self,
         bound_sets: &[GenHandle; MAX_DESCRIPTOR_SETS],
-        dyn_offsets: &[[u32; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
+        dyn_offsets: &[[u32; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS],
         push_mask: u8,
         push_sets: &[DescriptorSetState; MAX_DESCRIPTOR_SETS],
         out: &mut DescriptorTable,
@@ -421,7 +442,7 @@ impl CpTokenSink<'_> {
                 let dyn_cnt = if is_pushed {
                     0usize
                 } else {
-                    (ds.dynamic_count as usize).min(MAX_BINDINGS_PER_SET)
+                    (ds.dynamic_count as usize).min(MAX_DYNAMIC_BUFFERS_PER_SET)
                 };
                 if let Some(ref ext_arc) = ds.ext {
                     let mut any_nz_dyn = false;
@@ -1207,6 +1228,7 @@ impl CpTokenSink<'_> {
                         active_varyings,
                         rast_opts,
                         q.is_point,
+                        q.is_front_facing,
                         q.point_min_x,
                         q.point_min_y,
                         q.point_inv_size,
@@ -1223,4 +1245,338 @@ impl CpTokenSink<'_> {
         }
     }
 
+}
+
+#[cfg(test)]
+mod dynamic_offsets {
+    use super::*;
+    use crate::VrooomDriver as Driver;
+    use core::ptr::{null, null_mut};
+
+    // Empty compute shader, local size 1x1x1. Dispatch to capture the real CP descriptor
+    // table without relying on shader reads to diagnose a missing or misordered offset.
+    const NOOP: &[u32] = &[
+        0x07230203, 0x00010000, 0, 5, 0, 0x20011, 1, 0x3000e, 0, 1, 0x5000f, 5, 1, 0x6e69616d, 0,
+        0x60010, 1, 17, 1, 1, 1, 0x20013, 2, 0x30021, 3, 2, 0x50036, 2, 1, 0, 3, 0x200f8, 4,
+        0x100fd, 0x10038,
+    ];
+
+    unsafe fn make_set(
+        device: sys::VkDevice,
+        uniform: u32,
+        storage: u32,
+        buffer: DescriptorBufferBinding,
+    ) -> sys::VkDescriptorSet {
+        // Sparse, deliberately unsorted arrays. In binding order: storage, uniform, storage.
+        let mut bindings = Vec::new();
+        for (binding, ty, count) in [
+            (
+                99,
+                sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                storage - storage / 2,
+            ),
+            (
+                3,
+                sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                storage / 2,
+            ),
+            (40, sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, uniform),
+        ] {
+            if count > 0 {
+                bindings.push(sys::VkDescriptorSetLayoutBinding {
+                    binding,
+                    descriptorType: ty,
+                    descriptorCount: count,
+                    stageFlags: sys::VK_SHADER_STAGE_COMPUTE_BIT,
+                    ..Default::default()
+                });
+            }
+        }
+        let info = sys::VkDescriptorSetLayoutCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            bindingCount: bindings.len() as u32,
+            pBindings: bindings.as_ptr(),
+            ..Default::default()
+        };
+        let mut layout = null_mut();
+        assert_eq!(
+            Driver::create_descriptor_set_layout(device, &info, null(), &mut layout),
+            sys::VK_SUCCESS
+        );
+        let alloc = sys::VkDescriptorSetAllocateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            descriptorSetCount: 1,
+            pSetLayouts: &layout,
+            ..Default::default()
+        };
+        let mut set = null_mut();
+        assert_eq!(
+            Driver::allocate_descriptor_sets(device, &alloc, &mut set),
+            sys::VK_SUCCESS
+        );
+        Driver::destroy_descriptor_set_layout(device, layout, null());
+        let h = GenHandle::from_raw_handle(set);
+        let dev = &*device.cast::<VrooomDevice>();
+        let sets = dev.pools.desc_sets.lock().unpoisoned();
+        let mut ds = sets
+            .get(h.slot(), h.generation())
+            .unwrap()
+            .inner
+            .write()
+            .unpoisoned();
+        if uniform + storage > 32 {
+            assert_eq!(ds.dynamic_count, 32);
+        }
+        for b in bindings {
+            for i in 0..b.descriptorCount {
+                let slot = ds.map_binding(b.binding, i);
+                ds.write_buffer(slot, buffer, 257 * 64, false);
+            }
+        }
+        set
+    }
+
+    #[derive(Clone, Copy)]
+    enum Entry {
+        Real(u32, u32),
+        Null,
+        Unknown,
+        WrongKind,
+    }
+
+    fn check_bind(counts: &[(u32, u32)], rebind: bool) {
+        let entries: Vec<_> = counts.iter().map(|&(u, s)| Entry::Real(u, s)).collect();
+        check_entries(&entries, rebind, false);
+    }
+
+    fn check_entries(entries: &[Entry], rebind: bool, overflow_probe: bool) {
+        // Serialize these full-device fixtures to avoid spawning multiple worker pools at once.
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock().unpoisoned();
+        let mut bytes = vec![0u8; 257 * 64];
+        let buffer = DescriptorBufferBinding {
+            ptr: bytes.as_mut_ptr(),
+            size: 64,
+        };
+        let mut dev = VrooomDevice::create(null());
+        let device = core::ptr::from_mut(&mut *dev).cast();
+        let queue = core::ptr::from_mut(&mut *dev.queue).cast();
+        let pipeline = PipelineState {
+            compute: Some(Arc::new(
+                vrooom_jit::compile_compute_shader(NOOP, "main").unwrap(),
+            )),
+            graphics: None,
+            graphics_library: None,
+            captured_binary: Mutex::new(None),
+        };
+        let (slot, generation) = dev
+            .pools
+            .pipelines
+            .lock()
+            .unpoisoned()
+            .insert(pipeline)
+            .unwrap();
+        let pipe = GenHandle::pack(HandleKind::Pipeline, slot, generation).into_raw_handle();
+        let total: u32 = entries
+            .iter()
+            .map(|e| match e {
+                Entry::Real(u, s) => u + s,
+                _ => 0,
+            })
+            .sum();
+        // At least 33 entries so the overflow probe can offer a split-path bind.
+        let offsets: Vec<u32> = (1..=total.max(33)).map(|i| i * 64).collect();
+        let first = MAX_DESCRIPTOR_SETS - entries.len();
+        // SAFETY: private device, live backing bytes and command buffers through queue idle.
+        unsafe {
+            let mut first_real = GenHandle::NULL;
+            let sets: Vec<_> = entries
+                .iter()
+                .map(|&e| match e {
+                    Entry::Real(u, s) => {
+                        let set = make_set(device, u, s, buffer);
+                        if first_real.is_null() {
+                            first_real = GenHandle::from_raw_handle(set);
+                        }
+                        set
+                    }
+                    Entry::Null => null_mut(),
+                    Entry::Unknown => {
+                        GenHandle::pack(HandleKind::DescriptorSet, 100_000, 7).into_raw_handle()
+                    }
+                    // Same slot/generation as a live set, but tagged as a buffer.
+                    Entry::WrongKind => GenHandle::pack(
+                        HandleKind::Buffer,
+                        first_real.slot(),
+                        first_real.generation(),
+                    )
+                    .into_raw_handle(),
+                })
+                .collect();
+            let allocate = |level| {
+                let info = sys::VkCommandBufferAllocateInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    level,
+                    commandBufferCount: 1,
+                    ..Default::default()
+                };
+                let mut cb = null_mut();
+                assert_eq!(
+                    Driver::allocate_command_buffers(device, &info, &mut cb),
+                    sys::VK_SUCCESS
+                );
+                Box::from_raw(cb.cast::<VrooomCommandBuffer>())
+            };
+            let mut secondary = allocate(sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+            let sec = core::ptr::from_mut(&mut *secondary).cast();
+            assert_eq!(Driver::begin_command_buffer(sec, null()), sys::VK_SUCCESS);
+            Driver::cmd_bind_pipeline(sec, sys::VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            let lengths = if rebind {
+                &[total, 1, total, 0][..]
+            } else {
+                &[total][..]
+            };
+            for &n in lengths {
+                let info = sys::VkBindDescriptorSetsInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+                    stageFlags: sys::VK_SHADER_STAGE_COMPUTE_BIT | sys::VK_SHADER_STAGE_VERTEX_BIT,
+                    firstSet: first as u32,
+                    descriptorSetCount: sets.len() as u32,
+                    pDescriptorSets: sets.as_ptr(),
+                    dynamicOffsetCount: n,
+                    pDynamicOffsets: offsets.as_ptr(),
+                    ..Default::default()
+                };
+                Driver::cmd_bind_descriptor_sets2(sec, &info);
+                Driver::cmd_dispatch(sec, 1, 1, 1);
+            }
+            if overflow_probe {
+                // Split-path bind past the last set slot: must be ignored entirely,
+                // not wrap onto set 0 (or panic computing firstSet + i).
+                let info = sys::VkBindDescriptorSetsInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO,
+                    stageFlags: sys::VK_SHADER_STAGE_COMPUTE_BIT | sys::VK_SHADER_STAGE_VERTEX_BIT,
+                    firstSet: u32::MAX,
+                    descriptorSetCount: 2,
+                    pDescriptorSets: sets.as_ptr(),
+                    dynamicOffsetCount: 33,
+                    pDynamicOffsets: offsets.as_ptr(),
+                    ..Default::default()
+                };
+                Driver::cmd_bind_descriptor_sets2(sec, &info);
+                Driver::cmd_dispatch(sec, 1, 1, 1);
+            }
+            assert_eq!(Driver::end_command_buffer(sec), sys::VK_SUCCESS);
+            let mut primary = allocate(sys::VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+            let cb = core::ptr::from_mut(&mut *primary).cast();
+            assert_eq!(Driver::begin_command_buffer(cb, null()), sys::VK_SUCCESS);
+            Driver::cmd_execute_commands(cb, 1, &sec);
+            assert_eq!(Driver::end_command_buffer(cb), sys::VK_SUCCESS);
+            drop(secondary);
+            let submit = sys::VkSubmitInfo {
+                sType: sys::VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                commandBufferCount: 1,
+                pCommandBuffers: &cb,
+                ..Default::default()
+            };
+            assert_eq!(
+                Driver::queue_submit(queue, 1, &submit, null_mut()),
+                sys::VK_SUCCESS
+            );
+            assert_eq!(Driver::queue_wait_idle(queue), sys::VK_SUCCESS);
+
+            // The queue is idle and there are no other submitters. Inspect each snapshot
+            // before the next submission can recycle its state ring slot.
+            let dispatches = lengths.len() + usize::from(overflow_probe);
+            for dispatch in 0..dispatches {
+                // The overflow probe dispatch must observe the previous bind unchanged.
+                let n = lengths.get(dispatch).copied().unwrap_or(total);
+                let state = dev.cp_shared.arena.state_mut(dispatch);
+                assert!(state.shader.is_some());
+                let mut ordinal = 0;
+                for (i, &entry) in entries.iter().enumerate() {
+                    let Entry::Real(u, s) = entry else { continue };
+                    let set = first + i;
+                    for k in 0..u + s {
+                        ordinal += 1;
+                        let off = if ordinal <= n && k < 32 {
+                            ordinal * 64
+                        } else {
+                            0
+                        };
+                        let expected = buffer.ptr.add(off as usize);
+                        if k < 16 {
+                            assert_eq!(
+                                state.descriptors.buffers[set][k as usize].ptr, expected,
+                                "dispatch {dispatch}, set {set}, inline {k}"
+                            );
+                        }
+                        if u + s > 16 {
+                            let ext = state.ext_desc_refs[set].as_ref().unwrap();
+                            assert_eq!(
+                                ext.buffers.get(k as usize).unwrap_or_default().ptr, expected,
+                                "dispatch {dispatch}, set {set}, extended {k}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_16() {
+        check_bind(&[(16, 0)], false);
+    }
+    #[test]
+    fn storage_16() {
+        check_bind(&[(0, 16)], false);
+    }
+    #[test]
+    fn mixed_17_ext() {
+        check_bind(&[(16, 1)], false);
+    }
+    #[test]
+    fn cursor_after_17() {
+        check_bind(&[(16, 1), (0, 1)], false);
+    }
+    #[test]
+    fn boundary_32_and_rebind() {
+        check_bind(&[(16, 16)], true);
+    }
+
+    // Defensive cases beyond the advertised pipeline layout limits.
+    #[test]
+    fn clamp_33_in_one_set() {
+        check_bind(&[(16, 17)], false);
+    }
+    #[test]
+    fn split_33_total() {
+        check_bind(&[(16, 16), (0, 1)], false);
+    }
+    #[test]
+    fn split_256_total() {
+        check_bind(&[(16, 16); 8], false);
+    }
+    // VK_NULL_HANDLE entries are valid (graphics pipeline library / maintenance6)
+    // and, like unknown or wrong-kind handles, consume no dynamic offsets, so the
+    // trailing set must still receive offset 33 on the split path.
+    #[test]
+    fn split_null_unknown_wrong_kind_consume_zero() {
+        check_entries(
+            &[
+                Entry::Real(16, 16),
+                Entry::Null,
+                Entry::Unknown,
+                Entry::WrongKind,
+                Entry::Real(0, 1),
+            ],
+            false,
+            false,
+        );
+    }
+    #[test]
+    fn split_first_set_u32_max_is_ignored() {
+        check_entries(&[Entry::Real(16, 16), Entry::Real(0, 1)], false, true);
+    }
 }

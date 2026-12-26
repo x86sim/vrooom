@@ -876,13 +876,34 @@ impl GraphicsArena {
             let bound = if slot_idx < MAX_CACHED_COLOR_SLOTS {
                 if let Some((q_units, tile_bpp)) = cached_color_tile_layout(att.format, att.samples)
                 {
-                    let fc_opt = if slot_idx == 0 && is_cached_color_32_format(att.format) {
+                    let fc_opt = if slot_idx == 0
+                        && (is_cached_color_32_format(att.format)
+                            || att.format == sys::VK_FORMAT_R8_UNORM)
+                    {
                         Some(&self.fast_clear.color)
                     } else {
                         None
                     };
-                    let use_shared = false;
-                    let q_start = (slot_idx as u8).min(3);
+                    // Reuse an already-bound slot's quarter assignment if matching; otherwise
+                    // ensure `q_start + q_units <= 4` before using LocalTilePools::color_pool
+                    // (routing wide MRT formats like RGBA32F/RGBA16F to the shared pool so we
+                    // never write past `color_pool` into `depth_pool`).
+                    let cur_slot = &cache.color_slots[slot_idx];
+                    let (use_shared, q_start) = if !cur_slot.base_ptr.is_null()
+                        && cur_slot.st_x == st_px_x
+                        && cur_slot.st_y == st_px_y
+                        && cur_slot.q_units == q_units
+                        && cur_slot.tile_bpp == tile_bpp
+                        && cur_slot.att.ptr == att.ptr
+                        && cur_slot.att.format == att.format
+                        && cur_slot.att.samples == att.samples
+                    {
+                        (cur_slot.shared_chunk_plus1 != 0, cur_slot.q_start)
+                    } else if slot_idx < 4 && (slot_idx as u8).saturating_add(q_units) <= 4 {
+                        (false, slot_idx as u8)
+                    } else {
+                        (true, 0)
+                    };
                     unsafe {
                         cache.bind_color_slot(
                             slot_idx,
@@ -1037,6 +1058,16 @@ impl GraphicsArena {
                     .resolve_supertile(st_idx, st_px_x, st_px_y, &att);
             }
             clear_depth_stencil_attachment(&att, st_rect, do_d, d_clamped, do_s, s8 as u32);
+            if do_s {
+                for sy in sub_y0..sub_y1 {
+                    for sx in sub_x0..sub_x1 {
+                        let sub_idx = (sy * tps + sx) as usize;
+                        unsafe {
+                            self.stencil_dirty.mark_dirty(st_idx, sub_idx);
+                        }
+                    }
+                }
+            }
             if do_d {
                 let full_st = st_rect.min_x <= st_px_x
                     && st_rect.min_y <= st_px_y
@@ -1323,6 +1354,7 @@ impl GraphicsArena {
                 if bound {
                     cached_color_mask |= 1u8 << rt;
                 } else {
+                    cache.flush_color_matching_ptr(att.ptr);
                     if let Some(fc) = fc_opt {
                         unsafe {
                             fc.resolve_supertile(st_idx, st_px_x, st_px_y, &att);
@@ -1454,10 +1486,14 @@ impl GraphicsArena {
             let by0 = tri.bbox.min_y.max(st_px_y);
             let bx1 = tri.bbox.max_x.min(st_px_x + ST_PX);
             let by1 = tri.bbox.max_y.min(st_px_y + ST_PX);
+            let depth_res_r = match state.depth_target.format {
+                sys::VK_FORMAT_D16_UNORM | sys::VK_FORMAT_D16_UNORM_S8_UINT => 1.0f32 / 65_535.0,
+                _ => 1.0f32 / 16_777_215.0,
+            };
             let (sz_min_raw, sz_max_raw) = if MSAA || state.sample_locations_custom {
-                tri.box_depth_bounds_msaa(bx0, by0, bx1, by1)
+                tri.box_depth_bounds_msaa(bx0, by0, bx1, by1, depth_res_r)
             } else {
-                tri.box_depth_bounds(bx0, by0, bx1, by1)
+                tri.box_depth_bounds(bx0, by0, bx1, by1, depth_res_r)
             };
             let sz_min = crate::depth_stencil::quantize_depth_for_format(
                 state.depth_target.format,

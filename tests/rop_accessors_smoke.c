@@ -371,7 +371,9 @@ static VkPipeline make_gfx_pipe(
     return pipe;
 }
 
-int main(void) {
+int main(int argc, char** argv) {
+    const char* spv_dir = argc > 1 ? argv[1] : getenv("VROOOM_SPV_DIR");
+    if (!spv_dir || !spv_dir[0]) spv_dir = "/tmp";
     const uint32_t W = 16, H = 16;
 
     VkApplicationInfo app = {
@@ -429,10 +431,15 @@ int main(void) {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cb));
 
-    VkShaderModule vs_mod = load_shader(dev, "/tmp/rop_test.vert.spv");
-    VkShaderModule fs_mod = load_shader(dev, "/tmp/rop_test.frag.spv");
-    VkShaderModule fs_uint_mod = load_shader(dev, "/tmp/rop_uint.frag.spv");
-    VkShaderModule cs_mod = load_shader(dev, "/tmp/storage_accessor.comp.spv");
+    char spv_path[512];
+    snprintf(spv_path, sizeof(spv_path), "%s/rop_test.vert.spv", spv_dir);
+    VkShaderModule vs_mod = load_shader(dev, spv_path);
+    snprintf(spv_path, sizeof(spv_path), "%s/rop_test.frag.spv", spv_dir);
+    VkShaderModule fs_mod = load_shader(dev, spv_path);
+    snprintf(spv_path, sizeof(spv_path), "%s/rop_uint.frag.spv", spv_dir);
+    VkShaderModule fs_uint_mod = load_shader(dev, spv_path);
+    snprintf(spv_path, sizeof(spv_path), "%s/storage_accessor.comp.spv", spv_dir);
+    VkShaderModule cs_mod = load_shader(dev, spv_path);
 
     VkPushConstantRange pc_range = {
         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,

@@ -1242,8 +1242,7 @@ unsafe fn ds_wave_stencil_impl<const FMT: u32>(
             write_ds_const::<FMT>(p, write_d, src_z, write_s, new_s);
             if write_d {
                 wrote_any = true;
-                z_min = z_min.min(src_z);
-                z_max = z_max.max(src_z);
+                accum_z_bounds(&mut z_min, &mut z_max, src_z);
                 write_cnt += 1;
             }
         }

@@ -326,14 +326,20 @@ static int test_physical_device_queries(const Ctx* c) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
         .pNext = &pcp,
     };
-    VkPhysicalDeviceMaintenance5Properties m5p;
+#ifdef VK_KHR_maintenance5
+    VkPhysicalDeviceMaintenance5PropertiesKHR m5p;
     memset(&m5p, 0xCD, sizeof(m5p));
-    m5p.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES;
+    m5p.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR;
     m5p.pNext = &m3p;
+    void* sfmp_next = &m5p;
+#else
+    void* sfmp_next = &m3p;
+#endif
     VkPhysicalDeviceSamplerFilterMinmaxProperties sfmp;
     memset(&sfmp, 0xCD, sizeof(sfmp));
     sfmp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES;
-    sfmp.pNext = &m5p;
+    sfmp.pNext = sfmp_next;
+#ifdef VK_VERSION_1_4
     VkPhysicalDeviceVulkan14Properties p14;
     memset(&p14, 0xCD, sizeof(p14));
     p14.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES;
@@ -342,9 +348,13 @@ static int test_physical_device_queries(const Ctx* c) {
     p14.pCopySrcLayouts = NULL;
     p14.copyDstLayoutCount = 0;
     p14.pCopyDstLayouts = NULL;
+    void* p12_next = &p14;
+#else
+    void* p12_next = &sfmp;
+#endif
     VkPhysicalDeviceVulkan12Properties p12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
-        .pNext = &p14,
+        .pNext = p12_next,
     };
     VkPhysicalDeviceProperties2 p2 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -363,9 +373,13 @@ static int test_physical_device_queries(const Ctx* c) {
                    p12.driverID == VK_DRIVER_ID_MESA_LLVMPIPE,
                "v12 driver properties populated");
     CHECK_EQ(sfmp.filterMinmaxSingleComponentFormats, VK_FALSE, "sentinel-zeroed SamplerFilterMinmaxProperties");
+#if defined(VK_KHR_maintenance5) && defined(VK_VERSION_1_4)
     CHECK_EQ(m5p.nonStrictWideLinesUseParallelogram, p14.nonStrictWideLinesUseParallelogram,
              "Maintenance5 matches Vulkan14Properties");
+#endif
+#ifdef VK_VERSION_1_4
     CHECK_TRUE(p14.copySrcLayoutCount >= 1u, "Vulkan14 copySrcLayoutCount");
+#endif
 
     // Supported TimelineSemaphoreFeatures + sentinel-filled unsupported feature struct zeroing.
     VkPhysicalDeviceTimelineSemaphoreFeatures tsf;

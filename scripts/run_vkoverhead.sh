@@ -75,7 +75,7 @@ LIST_ONLY=0
 EXTRA_ARGS=()
 
 usage() {
-    sed -n '17,47p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,49p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {

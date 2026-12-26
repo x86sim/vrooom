@@ -68,8 +68,94 @@ fn all_256_le_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
     true
 }
 
+#[inline(always)]
+fn alpha_64_le_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
+    let zero = S::f32s::splat(simd, 0.0);
+    let w = S::f32s::LEN;
+    let mut i = 0usize;
+    while i < 64 {
+        if !S::f32s::from_slice(simd, &soa[192 + i..192 + i + w])
+            .simd_le(zero)
+            .all_true()
+        {
+            return false;
+        }
+        i += w;
+    }
+    true
+}
+
+#[inline(always)]
+fn alpha_64_zero_rgb_finite_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
+    let abs_mask = S::i32s::splat(simd, 0x7FFF_FFFF_i32);
+    let zero_i = S::i32s::splat(simd, 0);
+    let inf_bits = S::i32s::splat(simd, 0x7F80_0000_i32);
+    let w = S::f32s::LEN;
+    // Check alpha plane [192..256] first so visible waves reject early without loading RGB.
+    let mut i = 0usize;
+    while i < 64 {
+        let a_abs =
+            S::f32s::from_slice(simd, &soa[192 + i..192 + i + w]).bitcast::<S::i32s>() & abs_mask;
+        if !a_abs.simd_eq(zero_i).all_true() {
+            return false;
+        }
+        i += w;
+    }
+    // Verify contiguous RGB planes [0..192] are all finite (abs bits < 0x7F80_0000).
+    let mut j = 0usize;
+    while j < 192 {
+        let v_abs =
+            S::f32s::from_slice(simd, &soa[j..j + w]).bitcast::<S::i32s>() & abs_mask;
+        if !v_abs.simd_lt(inf_bits).all_true() {
+            return false;
+        }
+        j += w;
+    }
+    true
+}
+
+#[inline(always)]
+fn all_256_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
+    let abs_mask = S::i32s::splat(simd, 0x7FFF_FFFF_i32);
+    let zero_i = S::i32s::splat(simd, 0);
+    let w = S::f32s::LEN;
+    // Check alpha plane [192..256] first so visible waves reject early.
+    let mut i = 0usize;
+    while i < 64 {
+        let a_abs =
+            S::f32s::from_slice(simd, &soa[192 + i..192 + i + w]).bitcast::<S::i32s>() & abs_mask;
+        if !a_abs.simd_eq(zero_i).all_true() {
+            return false;
+        }
+        i += w;
+    }
+    // Check contiguous RGB planes [0..192] for exact +/-0.0.
+    let mut j = 0usize;
+    while j < 192 {
+        let v_abs =
+            S::f32s::from_slice(simd, &soa[j..j + w]).bitcast::<S::i32s>() & abs_mask;
+        if !v_abs.simd_eq(zero_i).all_true() {
+            return false;
+        }
+        j += w;
+    }
+    true
+}
+
 crate::define_simd_dispatch! {
     unsafe fn all_256_le_zero_dispatch(soa: &[f32; 256]) -> bool => all_256_le_zero_simd
+}
+
+crate::define_simd_dispatch! {
+    unsafe fn alpha_64_le_zero_dispatch(soa: &[f32; 256]) -> bool => alpha_64_le_zero_simd
+}
+
+crate::define_simd_dispatch! {
+    unsafe fn alpha_64_zero_rgb_finite_dispatch(soa: &[f32; 256]) -> bool => alpha_64_zero_rgb_finite_simd
+}
+
+crate::define_simd_dispatch! {
+    unsafe fn all_256_zero_dispatch(soa: &[f32; 256]) -> bool => all_256_zero_simd
 }
 
 /// Fast wave-level transparent no-op skip for `ALPHA_OVER` / `PREMUL_OVER` blends.
@@ -94,14 +180,11 @@ pub fn is_noop_alpha_over_wave(
         if surviving_mask == u64::MAX {
             if clamped_unorm {
                 return unsafe { all_256_le_zero_dispatch(soa) };
-            } else {
-                for &v in soa.iter() {
-                    if v != 0.0 {
-                        return false;
-                    }
-                }
             }
-            return true;
+            if soa[192] != 0.0 {
+                return false;
+            }
+            return unsafe { all_256_zero_dispatch(soa) };
         }
         let mut m = surviving_mask;
         if clamped_unorm {
@@ -139,25 +222,17 @@ pub fn is_noop_alpha_over_wave(
     }
     if surviving_mask == u64::MAX {
         if clamped_unorm {
-            for &a in &soa[192..256] {
-                if !(a <= 0.0) {
-                    return false;
-                }
+            if !(soa[192] <= 0.0) {
+                return false;
             }
-        } else {
-            // For unclamped float formats, `Inf * 0.0` or `NaN * 0.0` yields `NaN` in IEEE-754
-            // blending, so only skip when alpha is exact 0.0 AND RGB are all finite.
-            for lane in 0..64 {
-                if soa[192 + lane] != 0.0
-                    || !soa[lane].is_finite()
-                    || !soa[64 + lane].is_finite()
-                    || !soa[128 + lane].is_finite()
-                {
-                    return false;
-                }
-            }
+            return unsafe { alpha_64_le_zero_dispatch(soa) };
         }
-        return true;
+        // For unclamped float formats, `Inf * 0.0` or `NaN * 0.0` yields `NaN` in IEEE-754
+        // blending, so only skip when alpha is exact 0.0 AND RGB are all finite.
+        if soa[192] != 0.0 {
+            return false;
+        }
+        return unsafe { alpha_64_zero_rgb_finite_dispatch(soa) };
     }
     let mut m = surviving_mask;
     if clamped_unorm {
@@ -651,10 +726,10 @@ pub(super) fn blend_alpha_over_u32_fx16<const IS_BGRA: bool, const SAME_ALPHA: b
     src: [f32; 4],
     dst_px: u32,
 ) -> u32 {
-    let sr = src[0].max(0.0).min(1.0);
-    let sg = src[1].max(0.0).min(1.0);
-    let sb = src[2].max(0.0).min(1.0);
-    let sa = src[3].max(0.0).min(1.0);
+    let sr = clamp_unit_scalar(src[0]);
+    let sg = clamp_unit_scalar(src[1]);
+    let sb = clamp_unit_scalar(src[2]);
+    let sa = clamp_unit_scalar(src[3]);
     let inv_a = 1.0 - sa;
     let sa255 = sa * 255.0;
 
@@ -677,10 +752,10 @@ pub(super) fn blend_alpha_over_u32_fx16<const IS_BGRA: bool, const SAME_ALPHA: b
 
 #[inline(always)]
 pub(super) fn blend_premul_over_u32_fx16<const IS_BGRA: bool>(src: [f32; 4], dst_px: u32) -> u32 {
-    let sr = src[0].max(0.0).min(1.0);
-    let sg = src[1].max(0.0).min(1.0);
-    let sb = src[2].max(0.0).min(1.0);
-    let sa = src[3].max(0.0).min(1.0);
+    let sr = clamp_unit_scalar(src[0]);
+    let sg = clamp_unit_scalar(src[1]);
+    let sb = clamp_unit_scalar(src[2]);
+    let sa = clamp_unit_scalar(src[3]);
     let inv_a = 1.0 - sa;
 
     let c0 = (dst_px & 0xFF) as f32;
@@ -717,10 +792,10 @@ pub(super) fn blend_modulate_u32_fx16<const IS_BGRA: bool, const DOUBLE: bool>(
     src: [f32; 4],
     dst_px: u32,
 ) -> u32 {
-    let sr = src[0].max(0.0).min(1.0);
-    let sg = src[1].max(0.0).min(1.0);
-    let sb = src[2].max(0.0).min(1.0);
-    let sa = src[3].max(0.0).min(1.0);
+    let sr = clamp_unit_scalar(src[0]);
+    let sg = clamp_unit_scalar(src[1]);
+    let sb = clamp_unit_scalar(src[2]);
+    let sa = clamp_unit_scalar(src[3]);
     let scale = if DOUBLE { 2.0 } else { 1.0 };
 
     let c0 = (dst_px & 0xFF) as f32;
@@ -752,22 +827,23 @@ pub(super) fn pack_unorm8_vec<S: Simd, const IS_BGRA: bool>(
 
 /// Clamp a float SIMD vector to `[0, 1]` with Vulkan NaN -> 0 semantics on all backends.
 #[inline(always)]
-fn clamp_unit_f32<S: Simd>(simd: S, x: S::f32s) -> S::f32s {
+pub(super) fn clamp_unit_f32<S: Simd>(simd: S, x: S::f32s) -> S::f32s {
     let zero = S::f32s::splat(simd, 0.0);
     let one = S::f32s::splat(simd, 1.0);
     #[cfg(target_arch = "x86_64")]
     {
         // All x86_64 SIMD backends implement max/min with `MAXPS`/`MINPS`, which return
         // the second operand when a lane is NaN, so with non-NaN bounds `x.max(0).min(1)`
-        // maps NaN and -Inf to 0.0 and +Inf to 1.0. The scalar `Fallback` backend uses
-        // `f32::max`/`f32::min` (returning the non-NaN operand), which gives the same
-        // result. This avoids the compare+blend sequence emitted by `max_precise` on AVX2.
+        // maps NaN (including sNaN) and -Inf to 0.0 and +Inf to 1.0.
         x.max(zero).min(one)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        // NEON's non-precise vmax/vmin propagate NaN, so use vmaxnm/vminnm there.
-        x.max_precise(zero).min_precise(one)
+        // On AArch64 NEON, `FMAXNM(sNaN, 0.0)` quiets `sNaN` to `qNaN`, after which
+        // `FMINNM(qNaN, 1.0)` would return `1.0`. Canonicalize NaN lanes to `0.0` first
+        // so both qNaN and sNaN map to `0.0` identically to scalar and x86_64.
+        let x_n = x.simd_eq(x).select(x, zero);
+        x_n.max(zero).min(one)
     }
 }
 
@@ -1753,17 +1829,17 @@ unsafe fn write_rt_tile_a2b10g10r10(
             MODE_ALPHA_OVER_RGB => {
                 if src[3] > 0.0 {
                     let prev = tile.0[tlane];
-                    let sa = src[3].clamp(0.0, 1.0);
+                    let sa = clamp_unit_scalar(src[3]);
                     let inv_sa = 1.0 - sa;
-                    let sr = src[0].clamp(0.0, 1.0);
-                    let sg = src[1].clamp(0.0, 1.0);
-                    let sb = src[2].clamp(0.0, 1.0);
+                    let sr = clamp_unit_scalar(src[0]);
+                    let sg = clamp_unit_scalar(src[1]);
+                    let sb = clamp_unit_scalar(src[2]);
                     let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                     let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                     let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
-                    let ri = ((sr * sa + dr * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                    let gi = ((sg * sa + dg * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
-                    let bi = ((sb * sa + db * inv_sa).clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
+                    let ri = (clamp_unit_scalar(sr * sa + dr * inv_sa) * 1023.0 + 0.5) as u32;
+                    let gi = (clamp_unit_scalar(sg * sa + dg * inv_sa) * 1023.0 + 0.5) as u32;
+                    let bi = (clamp_unit_scalar(sb * sa + db * inv_sa) * 1023.0 + 0.5) as u32;
                     tile.0[tlane] = (prev & 0xC000_0000) | ri | (gi << 10) | (bi << 20);
                 }
             }
@@ -2340,9 +2416,11 @@ pub fn resolve_rt_tile_fn(
 mod tests {
     use fearless_simd::{prelude::*, Level};
 
-    const CLAMP_INPUTS: [f32; 9] = [
+    const CLAMP_INPUTS: [f32; 11] = [
         f32::NAN,
         -f32::NAN,
+        f32::from_bits(0x7F80_0001), // +sNaN
+        f32::from_bits(0xFF80_0001), // -sNaN
         f32::INFINITY,
         f32::NEG_INFINITY,
         -0.0,
@@ -2351,7 +2429,7 @@ mod tests {
         0.5,
         1.5,
     ];
-    const CLAMP_EXPECTED: [f32; 9] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0];
+    const CLAMP_EXPECTED: [f32; 11] = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0];
 
     fn check_clamp_unit_simd<S: Simd>(simd: S) {
         let w = S::f32s::LEN;
@@ -2374,13 +2452,10 @@ mod tests {
 
     #[test]
     fn clamp_unit_f32_matches_vulkan_nan_and_range_semantics() {
-        // `Fallback` is not compiled on x86_64 baseline targets unless
-        // `fearless_simd/force_support_fallback` is enabled. Its max/min implementation is
-        // `f32::max`/`f32::min`, so verify that exact scalar formula as well.
         for (&x, &expected) in CLAMP_INPUTS.iter().zip(CLAMP_EXPECTED.iter()) {
-            let scalar = f32::max(x, 0.0).min(1.0);
-            assert!(!scalar.is_nan(), "fallback formula produced NaN for {x}");
-            assert_eq!(scalar, expected, "fallback formula mismatch for {x}");
+            let scalar = super::clamp_unit_scalar(core::hint::black_box(x));
+            assert!(!scalar.is_nan(), "clamp_unit_scalar produced NaN for {x}");
+            assert_eq!(scalar, expected, "clamp_unit_scalar mismatch for {x}");
         }
 
         let level = Level::new();

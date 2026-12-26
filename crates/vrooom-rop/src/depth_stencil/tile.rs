@@ -106,7 +106,10 @@ fn clamp_f32_fast<S: Simd>(z: S::f32s, lo: S::f32s, hi: S::f32s) -> S::f32s {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        z.max_precise(lo).min_precise(hi)
+        // Sanitize NaN (including signaling NaN, which NEON `FMAXNM` quiets to qNaN before
+        // `FMINNM` would map it to `hi`) to `lo` first, then single-op `.max(lo).min(hi)`.
+        let z_n = z.simd_eq(z).select(z, lo);
+        z_n.max(lo).min(hi)
     }
 }
 
@@ -133,13 +136,18 @@ fn simd_quantize_d16_bounds<S: Simd>(
     z: S::f32s,
     eff_lo: S::f32s,
     eff_hi: S::f32s,
-    d16_max: S::f32s,
-    half: S::f32s,
+    d16_max: S::f64s,
+    half: S::f64s,
     zero_i: S::i32s,
     max_i: S::i32s,
 ) -> S::i32s {
+    // Widen to f64 matching scalar `quantize_d16` (`(z as f64) * 65535.0 + 0.5`) so
+    // halfway values quantize identically across SIMD tiles and scalar edge pixels.
     let zc = clamp_f32_fast::<S>(z, eff_lo, eff_hi);
-    S::i32s::truncate_from(zc.mul_add(d16_max, half))
+    let (lo, hi) = zc.widen();
+    let lo_r = (lo * d16_max + half).floor();
+    let hi_r = (hi * d16_max + half).floor();
+    S::i32s::truncate_from(lo_r.narrow(hi_r))
         .max(zero_i)
         .min(max_i)
 }
@@ -162,8 +170,8 @@ pub(super) fn simd_quantize_d16<S: Simd>(simd: S, z: S::f32s) -> S::i32s {
         z,
         S::f32s::splat(simd, 0.0),
         S::f32s::splat(simd, 1.0),
-        S::f32s::splat(simd, D16_MAX),
-        S::f32s::splat(simd, 0.5),
+        S::f64s::splat(simd, D16_MAX as f64),
+        S::f64s::splat(simd, 0.5),
         S::i32s::splat(simd, 0),
         S::i32s::splat(simd, 0xFFFF),
     )
@@ -303,8 +311,8 @@ unsafe fn early_z_tile_d16_simd<S: Simd>(
     let dz_dy = S::f32s::splat(simd, dz_dy_s);
     let eff_lo = S::f32s::splat(simd, tri.z_clamp_min.clamp(0.0, 1.0));
     let eff_hi = S::f32s::splat(simd, tri.z_clamp_max.clamp(0.0, 1.0));
-    let d16_max = S::f32s::splat(simd, D16_MAX);
-    let half = S::f32s::splat(simd, 0.5);
+    let d16_max = S::f64s::splat(simd, D16_MAX as f64);
+    let half = S::f64s::splat(simd, 0.5);
     let zero_i = S::i32s::splat(simd, 0);
     let max_i = S::i32s::splat(simd, 0xFFFF);
 
@@ -488,8 +496,8 @@ struct PlaneDepthD16<S: Simd> {
     dz_dy: S::f32s,
     eff_lo: S::f32s,
     eff_hi: S::f32s,
-    d16_max: S::f32s,
-    half: S::f32s,
+    d16_max: S::f64s,
+    half: S::f64s,
     zero_i: S::i32s,
     max_i: S::i32s,
 }
@@ -1009,8 +1017,8 @@ unsafe fn early_ds_tile_d16_simd<S: Simd>(
         dz_dy: S::f32s::splat(simd, dz_dy_s),
         eff_lo: S::f32s::splat(simd, tri.z_clamp_min.clamp(0.0, 1.0)),
         eff_hi: S::f32s::splat(simd, tri.z_clamp_max.clamp(0.0, 1.0)),
-        d16_max: S::f32s::splat(simd, D16_MAX),
-        half: S::f32s::splat(simd, 0.5),
+        d16_max: S::f64s::splat(simd, D16_MAX as f64),
+        half: S::f64s::splat(simd, 0.5),
         zero_i: S::i32s::splat(simd, 0),
         max_i: S::i32s::splat(simd, 0xFFFF),
     };

@@ -16,6 +16,10 @@
 
 pub const MAX_DESCRIPTOR_SETS: usize = 8;
 pub const MAX_BINDINGS_PER_SET: usize = 16;
+/// Dynamic uniform+storage buffers per set: the advertised
+/// `maxDescriptorSet{Uniform,Storage}BuffersDynamic` limits (16 + 16). Distinct from
+/// `MAX_BINDINGS_PER_SET`, which is only the inline descriptor-slot count.
+pub const MAX_DYNAMIC_BUFFERS_PER_SET: usize = 32;
 pub const MAX_PUSH_CONSTANT_BYTES: usize = 256;
 pub const MAX_WAVE_LANES: usize = 64;
 pub const MAX_MIP_LEVELS: usize = 16;

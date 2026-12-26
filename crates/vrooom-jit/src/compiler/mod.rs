@@ -239,6 +239,8 @@ pub struct CompiledVertexShader {
     pub uses_instance_index: bool,
     /// True if this vertex shader writes `BuiltIn::ViewportIndex` (`gl_ViewportIndex`).
     pub writes_viewport_index: bool,
+    /// True if this vertex shader writes `BuiltIn::Layer` (`gl_Layer`; `shaderOutputLayer`).
+    pub writes_layer: bool,
     /// Bitmask of declared vertex input attribute locations (`0..32`).
     pub input_loc_mask: u32,
     /// Subset of `input_loc_mask` whose scalar element type is integer (default W = `1u32`, not `1.0f32`).
@@ -337,10 +339,10 @@ pub struct CompiledFragmentShader {
     pub has_mem_writes: bool,
     /// True if SPIR-V declared `ExecutionMode::EarlyFragmentTests`.
     pub early_fragment_tests: bool,
-    /// Bitmask of scalar varying slots (`0..64`) decorated with `Flat`.
-    pub flat_varying_mask: u64,
-    /// Bitmask of scalar varying slots (`0..64`) decorated with `NoPerspective`.
-    pub nopersp_varying_mask: u64,
+    /// Bitmask of scalar varying slots (`0..128`) decorated with `Flat`.
+    pub flat_varying_mask: u128,
+    /// Bitmask of scalar varying slots (`0..128`) decorated with `NoPerspective`.
+    pub nopersp_varying_mask: u128,
     /// Bitmask of fragment color attachment locations (`0..7`) written by this shader.
     pub color_output_mask: u8,
     /// Bitmask of fragment color attachment locations (`0..7`) whose all 4 components (RGBA)
@@ -381,10 +383,21 @@ fn resolve_shader_sampler_sites(
     cache: &SamplerHelperCache,
 ) {
     for (site_id, site) in sites.iter().take(MAX_SAMPLE_SITES).enumerate() {
-        let iset = (site.img_set as usize).min(MAX_DESCRIPTOR_SETS - 1);
-        let ibind = (site.img_binding as usize).min(MAX_BINDINGS_PER_SET - 1);
-        let sset = (site.samp_set as usize).min(MAX_DESCRIPTOR_SETS - 1);
-        let sbind = (site.samp_binding as usize).min(MAX_BINDINGS_PER_SET - 1);
+        let iset = site.img_set as usize;
+        let ibind = site.img_binding as usize;
+        let sset = site.samp_set as usize;
+        let sbind = site.samp_binding as usize;
+        if iset >= MAX_DESCRIPTOR_SETS
+            || ibind >= MAX_BINDINGS_PER_SET
+            || sset >= MAX_DESCRIPTOR_SETS
+            || sbind >= MAX_BINDINGS_PER_SET
+        {
+            desc_table.site_fns[site_id] =
+                crate::sampler_jit::fallback_specialized_sample as *const () as usize;
+            desc_table.site_wave_fns[site_id] =
+                crate::texture::vrooom_sample_wave_fallback as *const () as usize;
+            continue;
+        }
         let img = &desc_table.images[iset][ibind];
         let samp = &desc_table.samplers[sset][sbind];
         let key = SamplerCacheKey::from_bindings(img, samp, site);
@@ -471,8 +484,8 @@ struct StageCompileOut {
     fs_reads_helper_invocation: bool,
     has_mem_writes: bool,
     fs_early_fragment_tests: bool,
-    fs_flat_varying_mask: u64,
-    fs_nopersp_varying_mask: u64,
+    fs_flat_varying_mask: u128,
+    fs_nopersp_varying_mask: u128,
     color_output_mask: u8,
     full_color_output_mask: u8,
     fs_writes_dual_src: bool,
@@ -541,8 +554,8 @@ stage_meta! {
     fs_uses_centroid_interp: bool,
     has_mem_writes: bool,
     fs_early_fragment_tests: bool,
-    fs_flat_varying_mask: u64,
-    fs_nopersp_varying_mask: u64,
+    fs_flat_varying_mask: u128,
+    fs_nopersp_varying_mask: u128,
     color_output_mask: u8,
     full_color_output_mask: u8,
     fs_writes_dual_src: bool,
@@ -2000,14 +2013,14 @@ fn compile_stage_once(
             }
         }
     }
-    let mut fs_flat_varying_mask = 0u64;
-    let mut fs_nopersp_varying_mask = 0u64;
+    let mut fs_flat_varying_mask = 0u128;
+    let mut fs_nopersp_varying_mask = 0u128;
     for &(slot, is_flat, is_nopersp) in &fs_static.pulled_input_slots {
-        if slot < 64 {
+        if slot < 128 {
             if is_flat {
-                fs_flat_varying_mask |= 1u64 << slot;
+                fs_flat_varying_mask |= 1u128 << slot;
             } else if is_nopersp {
-                fs_nopersp_varying_mask |= 1u64 << slot;
+                fs_nopersp_varying_mask |= 1u128 << slot;
             }
         }
     }
@@ -2318,6 +2331,7 @@ fn compile_vertex_shader_uncached(
         cull_distance_count: out.cull_distance_count,
         uses_instance_index: out.vs_uses_instance_index,
         writes_viewport_index: out.gs_writes_viewport_index,
+        writes_layer: out.gs_writes_layer,
         input_loc_mask: out.vs_input_loc_mask,
         input_int_loc_mask: out.vs_input_int_loc_mask,
         xfb: out.xfb,

@@ -1772,6 +1772,12 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
         }
         let mut found_call: Option<(usize, usize, u32)> = None;
         'outer: for (b_idx, blk) in entry.blocks.iter().enumerate() {
+            // Never split a `MergeInfo::Loop` header block: moving `OpLoopMerge` into the
+            // post-call `after_blk` breaks the loop back-edge targeting `caller_lbl` (and
+            // `structured_cf::emit_function_call` inlines helper calls directly inside `clif_body`).
+            if matches!(blk.merge, Some(MergeInfo::Loop { .. })) {
+                continue;
+            }
             for (i_idx, inst) in blk.instructions.iter().enumerate() {
                 if inst.op == Op::FunctionCall {
                     if let Some(&cid) = inst.operands.get(2) {
@@ -2557,17 +2563,17 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
         }
         if gv.storage_class == StorageClass::UniformConstant {
             let dec = spv.decorations.get(&gv.id);
-            let set = dec
-                .and_then(|d| d.descriptor_set)
-                .unwrap_or(0)
-                .min((MAX_DESCRIPTOR_SETS - 1) as u32) as u8;
+            let set_raw = dec.and_then(|d| d.descriptor_set).unwrap_or(0);
             let binding_raw = dec.and_then(|d| d.binding).unwrap_or(0);
             let is_arr = matches!(
                 spv.types.get(&gv.pointee_ty),
                 Some(SpirvType::Array { .. } | SpirvType::RuntimeArray { .. })
             );
-            if !is_arr && (binding_raw as usize) < MAX_BINDINGS_PER_SET {
-                uc_var_binding.insert(gv.id, (set, binding_raw as u8, gv.pointee_ty));
+            if !is_arr
+                && (set_raw as usize) < MAX_DESCRIPTOR_SETS
+                && (binding_raw as usize) < MAX_BINDINGS_PER_SET
+            {
+                uc_var_binding.insert(gv.id, (set_raw as u8, binding_raw as u8, gv.pointee_ty));
             }
         }
     }

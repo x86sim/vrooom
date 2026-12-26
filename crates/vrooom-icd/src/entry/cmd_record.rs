@@ -16,6 +16,10 @@
 
 use crate::*;
 
+// A bind token carries at most one set's dynamic offsets:
+// `CmdBindDescriptorSetsPayload::dynamic_offsets` is `[u32; 32]`.
+const _: () = assert!(MAX_DYNAMIC_BUFFERS_PER_SET <= 32);
+
 impl VrooomDriver {
     // ------------------------------------------------------------------------
     // Command Pools, Command Buffers & Binary Token Recording
@@ -336,28 +340,83 @@ impl VrooomDriver {
             return;
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        let dyn_count = if p_dynamic_offsets.is_null() {
+        // Clamp to the slots remaining after `first_set` (saturating, so a huge
+        // `first_set` binds nothing instead of overflowing `first_set + i`).
+        let set_count =
+            descriptor_set_count.min((MAX_DESCRIPTOR_SETS as u32).saturating_sub(first_set));
+        if set_count == 0 {
+            return;
+        }
+        let total_dyn = if p_dynamic_offsets.is_null() {
             0
         } else {
-            dynamic_offset_count.min(32)
+            dynamic_offset_count as usize
         };
-        let mut payload = CmdBindDescriptorSetsPayload {
-            bind_point: pipeline_bind_point as u32,
-            first_set,
-            set_count: descriptor_set_count.min(MAX_DESCRIPTOR_SETS as u32),
-            dynamic_offset_count: dyn_count,
-            sets: [0; 8],
-            dynamic_offsets: [0; 32],
-        };
-        for i in 0..payload.set_count as usize {
-            payload.sets[i] = GenHandle::from_raw_handle(*p_descriptor_sets.add(i)).0;
+        if total_dyn <= MAX_DYNAMIC_BUFFERS_PER_SET {
+            // Common path: one token, exactly as before. A token carries at most
+            // MAX_DYNAMIC_BUFFERS_PER_SET offsets (one full set's worth).
+            let mut payload = CmdBindDescriptorSetsPayload {
+                bind_point: pipeline_bind_point as u32,
+                first_set,
+                set_count,
+                dynamic_offset_count: total_dyn as u32,
+                sets: [0; 8],
+                dynamic_offsets: [0; 32],
+            };
+            for i in 0..set_count as usize {
+                payload.sets[i] = GenHandle::from_raw_handle(*p_descriptor_sets.add(i)).0;
+            }
+            for i in 0..total_dyn {
+                payload.dynamic_offsets[i] = *p_dynamic_offsets.add(i);
+            }
+            let _ = cb
+                .tokens
+                .push_pod(CmdOpcode::BindDescriptorSets, 0, &payload);
+            return;
         }
-        for i in 0..dyn_count as usize {
-            payload.dynamic_offsets[i] = *p_dynamic_offsets.add(i);
+        // More offsets than one token holds (valid up to 8 sets x 32 = 256): split
+        // into one token per set, slicing pDynamicOffsets by each set's dynamic
+        // descriptor count in binding order. VK_NULL_HANDLE entries (valid with
+        // VK_EXT_graphics_pipeline_library / VK_KHR_maintenance6), unknown sets,
+        // and wrong-kind handles consume no offsets, matching the single-token
+        // path in `exec_bind_descriptor_sets`. Pre-read every count under one
+        // pool lock instead of locking once per set.
+        let mut dyn_counts = [0usize; MAX_DESCRIPTOR_SETS];
+        if !cb.device.is_null() {
+            let dev = &*cb.device;
+            let sets = dev.pools.desc_sets.lock().unpoisoned();
+            for (i, dc) in dyn_counts.iter_mut().take(set_count as usize).enumerate() {
+                let set_h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
+                if set_h.matches_kind(HandleKind::DescriptorSet) {
+                    if let Some(slot) = sets.get(set_h.slot(), set_h.generation()) {
+                        *dc = (slot.inner.read().unpoisoned().dynamic_count as usize)
+                            .min(MAX_DYNAMIC_BUFFERS_PER_SET);
+                    }
+                }
+            }
         }
-        let _ = cb
-            .tokens
-            .push_pod(CmdOpcode::BindDescriptorSets, 0, &payload);
+        let mut cursor = 0usize;
+        for i in 0..set_count as usize {
+            let set_h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
+            let dc = dyn_counts[i];
+            let take = dc.min(total_dyn.saturating_sub(cursor));
+            let mut payload = CmdBindDescriptorSetsPayload {
+                bind_point: pipeline_bind_point as u32,
+                first_set: first_set + i as u32,
+                set_count: 1,
+                dynamic_offset_count: take as u32,
+                sets: [0; 8],
+                dynamic_offsets: [0; 32],
+            };
+            payload.sets[0] = set_h.0;
+            for k in 0..take {
+                payload.dynamic_offsets[k] = *p_dynamic_offsets.add(cursor + k);
+            }
+            let _ = cb
+                .tokens
+                .push_pod(CmdOpcode::BindDescriptorSets, 0, &payload);
+            cursor = cursor.saturating_add(dc);
+        }
     }
 
     pub(crate) unsafe fn cmd_push_constants(
@@ -1242,10 +1301,12 @@ impl VrooomDriver {
                     }
                     if cnt > 16 {
                         extra_override_attachments.clear();
-                        extra_override_attachments.reserve(cnt - 16);
-                        for k in 16..cnt {
-                            extra_override_attachments
-                                .push(GenHandle::from_raw_handle(*abi.pAttachments.add(k)).0);
+                        let extra = (cnt - 16).min(1024);
+                        if extra_override_attachments.try_reserve(extra).is_ok() {
+                            for k in 16..(16 + extra) {
+                                extra_override_attachments
+                                    .push(GenHandle::from_raw_handle(*abi.pAttachments.add(k)).0);
+                            }
                         }
                     }
                 }
@@ -1270,17 +1331,21 @@ impl VrooomDriver {
             subpass_sample_locs,
         };
         if total_clear_count > 16 || !extra_override_attachments.is_empty() {
-            let extra_cv = total_clear_count.saturating_sub(16);
-            let mut extra_bytes =
-                Vec::with_capacity(extra_cv * 16 + extra_override_attachments.len() * 8);
-            for i in 16..total_clear_count {
-                let u = (*bi.pClearValues.add(i)).color.uint32;
-                for word in u {
-                    extra_bytes.extend_from_slice(&word.to_ne_bytes());
+            let extra_cv = total_clear_count.saturating_sub(16).min(1024);
+            let req_bytes = extra_cv
+                .saturating_mul(16)
+                .saturating_add(extra_override_attachments.len().saturating_mul(8));
+            let mut extra_bytes = Vec::new();
+            if extra_bytes.try_reserve(req_bytes).is_ok() {
+                for i in 16..(16 + extra_cv) {
+                    let u = (*bi.pClearValues.add(i)).color.uint32;
+                    for word in u {
+                        extra_bytes.extend_from_slice(&word.to_ne_bytes());
+                    }
                 }
-            }
-            for h in &extra_override_attachments {
-                extra_bytes.extend_from_slice(&h.to_ne_bytes());
+                for h in &extra_override_attachments {
+                    extra_bytes.extend_from_slice(&h.to_ne_bytes());
+                }
             }
             let _ = cb
                 .tokens
@@ -2361,6 +2426,7 @@ impl VrooomDriver {
                     dst_base_layer: r.dstSubresource.baseArrayLayer,
                     layer_count: r.srcSubresource.layerCount.min(r.dstSubresource.layerCount),
                     filter: filter as u32,
+                    aspect_mask: r.srcSubresource.aspectMask,
                     src_offsets: [
                         [r.srcOffsets[0].x, r.srcOffsets[0].y, r.srcOffsets[0].z],
                         [r.srcOffsets[1].x, r.srcOffsets[1].y, r.srcOffsets[1].z],
@@ -2402,6 +2468,7 @@ impl VrooomDriver {
                     dst_base_layer: r.dstSubresource.baseArrayLayer,
                     layer_count: r.srcSubresource.layerCount.min(r.dstSubresource.layerCount),
                     filter: info.filter as u32,
+                    aspect_mask: r.srcSubresource.aspectMask,
                     src_offsets: [
                         [r.srcOffsets[0].x, r.srcOffsets[0].y, r.srcOffsets[0].z],
                         [r.srcOffsets[1].x, r.srcOffsets[1].y, r.srcOffsets[1].z],

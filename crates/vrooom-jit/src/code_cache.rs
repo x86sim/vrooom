@@ -54,7 +54,7 @@ macro_rules! blob_int {
         }
     )*};
 }
-blob_int!(u8, u16, u32, u64, i64);
+blob_int!(u8, u16, u32, u64, u128, i64);
 
 impl Blob for usize {
     fn put(&self, out: &mut Vec<u8>) {

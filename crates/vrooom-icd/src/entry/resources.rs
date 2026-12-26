@@ -268,6 +268,7 @@ pub(crate) fn scrub_freed_memory_range(
     }
     dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
     dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+    dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
 }
 
 pub(crate) fn apply_drm_modifier_explicit_layout(
@@ -458,9 +459,7 @@ impl VrooomDriver {
     ) {
         if !device.is_null() {
             let dev = Box::from_raw(device as *mut VrooomDevice);
-            stats::dump_now(&dev.pools);
-            drop(dev);
-            perfetto::sync_writer();
+            VrooomDevice::destroy_and_quarantine(dev);
         }
     }
 
@@ -513,20 +512,7 @@ impl VrooomDriver {
             return sys::VK_ERROR_DEVICE_LOST;
         }
         let dev = &*(device as *const VrooomDevice);
-        let target = dev.cp_shared.submitted_count.load(Ordering::Acquire);
-        if dev.cp_shared.completed_submit_seq.load(Ordering::Acquire) >= target {
-            return sys::VK_SUCCESS;
-        }
-        dev.cp_shared.idle_waiters.fetch_add(1, Ordering::SeqCst);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        let mut g = dev.cp_shared.idle_lock.lock().unpoisoned();
-        while dev.cp_shared.completed_submit_seq.load(Ordering::Acquire) < target
-            && !dev.cp_shared.shutdown.load(Ordering::Acquire)
-        {
-            g = dev.cp_shared.idle_cv.wait(g).unpoisoned();
-        }
-        drop(g);
-        dev.cp_shared.idle_waiters.fetch_sub(1, Ordering::Relaxed);
+        dev.cp_shared.wait_cp_idle();
         sys::VK_SUCCESS
     }
 
@@ -864,14 +850,20 @@ impl VrooomDriver {
                 let mem_ptr = mem.ptr as u64;
                 let mem_size = mem.size as u64;
                 let was_imported = mem.imported;
+                // Scrub pool references, unregister BDA/AS ranges, and bump `mem_free_epoch`
+                // BEFORE waiting for CP idle so no concurrent submit can observe live pointers
+                // to `mem` while we drain and `munmap` it.
+                #[cfg(feature = "hardened")]
+                scrub_freed_memory_range(dev, mem_ptr, mem_size, Some(h));
+                #[cfg(not(feature = "hardened"))]
+                dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
+                vrooom_jit::unregister_device_memory_range(mem_ptr, mem_size);
                 dev.cp_shared.wait_cp_idle();
                 if mem.is_uncached_external {
                     // Invalidate AFTER CP+workers are idle so no in-flight worker can re-populate
                     // stale texture cache lines before the kernel remaps a new dma-buf at this VA.
                     vrooom_jit::SharedCachePool::invalidate_textures_if_init();
                 }
-                #[cfg(feature = "hardened")]
-                scrub_freed_memory_range(dev, mem_ptr, mem_size, Some(h));
                 dev.cp_shared.graphics_arena.bump_track_epoch();
                 drop(mem);
                 emit_address_binding_report(
@@ -1154,15 +1146,38 @@ impl VrooomDriver {
             .remove_object_name(sys::VK_OBJECT_TYPE_BUFFER, h.0);
         if h.matches_kind(HandleKind::Buffer) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            let removed = dev
-                .pools
-                .buffers
-                .lock()
-                .unpoisoned()
-                .remove(h.slot(), h.generation());
-            dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
-            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            let removed = {
+                let detached = dev
+                    .pools
+                    .buffers
+                    .lock()
+                    .unpoisoned()
+                    .detach(h.slot(), h.generation());
+                dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                if detached {
+                    dev.cp_shared.wait_cp_idle();
+                    dev.pools
+                        .buffers
+                        .lock()
+                        .unpoisoned()
+                        .finish_detached_remove(h.slot())
+                } else {
+                    None
+                }
+            };
+            #[cfg(not(feature = "hardened"))]
+            let removed = {
+                let r = dev
+                    .pools
+                    .buffers
+                    .lock()
+                    .unpoisoned()
+                    .remove(h.slot(), h.generation());
+                dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                r
+            };
             if let Some(b) = removed {
                 if !b.bound_ptr.is_null() && b.bound_size > 0 {
                     emit_address_binding_report(
@@ -1269,8 +1284,6 @@ impl VrooomDriver {
             (m.ptr, m.size as u64)
         };
         let buf_h = GenHandle::from_raw_handle(buffer);
-        #[cfg(feature = "hardened")]
-        dev.cp_shared.wait_cp_idle();
         let mut bufs = dev.pools.buffers.lock().unpoisoned();
         let Some(buf) = bufs.get_mut(buf_h.slot(), buf_h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
@@ -1465,8 +1478,6 @@ impl VrooomDriver {
         let h = GenHandle::from_raw_handle(image);
         dev.pools.remove_object_name(sys::VK_OBJECT_TYPE_IMAGE, h.0);
         if h.matches_kind(HandleKind::Image) {
-            #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
             let removed = dev
                 .pools
                 .images
@@ -1475,23 +1486,37 @@ impl VrooomDriver {
                 .remove(h.slot(), h.generation());
             dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
             if let Some(img) = removed {
+                let removed_m = if let Some(mh) = img.native_buffer_mem {
+                    dev.pools
+                        .memories
+                        .lock()
+                        .unpoisoned()
+                        .remove(mh.slot(), mh.generation())
+                        .map(|m| (mh, m))
+                } else {
+                    None
+                };
+                if let Some((mh, ref m)) = removed_m {
+                    #[cfg(feature = "hardened")]
+                    scrub_freed_memory_range(dev, m.ptr as u64, m.size as u64, Some(mh));
+                    #[cfg(not(feature = "hardened"))]
+                    {
+                        let _ = mh;
+                        dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
+                    }
+                    vrooom_jit::unregister_device_memory_range(m.ptr as u64, m.size as u64);
+                }
+                #[cfg(feature = "hardened")]
+                dev.cp_shared.wait_cp_idle();
+                #[cfg(not(feature = "hardened"))]
+                if removed_m.is_some() {
+                    dev.cp_shared.wait_cp_idle();
+                }
                 if img.is_uncached_external {
                     vrooom_jit::SharedCachePool::invalidate_textures_if_init();
                 }
                 dev.cp_shared.graphics_arena.bump_track_epoch();
-                if let Some(mh) = img.native_buffer_mem {
-                    let removed_m = dev
-                        .pools
-                        .memories
-                        .lock()
-                        .unpoisoned()
-                        .remove(mh.slot(), mh.generation());
-                    if let Some(m) = removed_m {
-                        #[cfg(feature = "hardened")]
-                        scrub_freed_memory_range(dev, m.ptr as u64, m.size as u64, Some(mh));
-                        vrooom_jit::unregister_device_memory_range(m.ptr as u64, m.size as u64);
-                    }
-                }
+                drop(removed_m);
                 if !img.bound_ptr.is_null() && img.bound_size > 0 {
                     emit_address_binding_report(
                         dev,
@@ -1895,7 +1920,7 @@ impl VrooomDriver {
         let Some(img) = img_opt else {
             return sys::VK_SUCCESS;
         };
-        if img.bound_ptr.is_null() || info.pRegions.is_null() {
+        if info.pRegions.is_null() {
             return sys::VK_SUCCESS;
         }
         let is_memcpy = (info.flags & sys::VK_HOST_IMAGE_COPY_MEMCPY_BIT) != 0;
@@ -1919,17 +1944,40 @@ impl VrooomDriver {
                 let subres_bytes = img
                     .subresource_layout_for(mip, base_layer, r.imageSubresource.aspectMask)
                     .size;
+                let (base_ptr, base_size, multi_plane_idx) = if img.plane_count > 1 {
+                    let p = ImageState::memory_plane_index_from_aspect(
+                        r.imageSubresource.aspectMask,
+                    )
+                    .unwrap_or(0)
+                    .min((img.plane_count - 1) as usize);
+                    (img.plane_ptrs[p], img.plane_sizes[p], Some(p))
+                } else {
+                    (img.bound_ptr, img.bound_size, None)
+                };
+                if base_ptr.is_null() {
+                    continue;
+                }
                 for l in 0..layer_count {
                     let layer = base_layer.saturating_add(l);
                     if layer >= img.array_layers {
                         break;
                     }
-                    let dst_off = img.subresource_offset(mip, layer);
-                    if dst_off.saturating_add(subres_bytes) <= img.bound_size {
+                    let Some(host_off) = (l as u64).checked_mul(subres_bytes) else {
+                        break;
+                    };
+                    let Some(dst_off) = (match multi_plane_idx {
+                        Some(p) => (layer as u64).checked_mul(img.plane_layer_strides[p]),
+                        None => Some(img.subresource_offset(mip, layer)),
+                    }) else {
+                        break;
+                    };
+                    if dst_off
+                        .checked_add(subres_bytes)
+                        .is_some_and(|e| e <= base_size)
+                    {
                         core::ptr::copy_nonoverlapping(
-                            (r.pHostPointer as *const u8)
-                                .add((l as u64 * subres_bytes) as usize),
-                            img.bound_ptr.add(dst_off as usize),
+                            (r.pHostPointer as *const u8).add(host_off as usize),
+                            base_ptr.add(dst_off as usize),
                             subres_bytes as usize,
                         );
                     }
@@ -1985,7 +2033,7 @@ impl VrooomDriver {
         let Some(img) = img_opt else {
             return sys::VK_SUCCESS;
         };
-        if img.bound_ptr.is_null() || info.pRegions.is_null() {
+        if info.pRegions.is_null() {
             return sys::VK_SUCCESS;
         }
         let is_memcpy = (info.flags & sys::VK_HOST_IMAGE_COPY_MEMCPY_BIT) != 0;
@@ -2009,16 +2057,40 @@ impl VrooomDriver {
                 let subres_bytes = img
                     .subresource_layout_for(mip, base_layer, r.imageSubresource.aspectMask)
                     .size;
+                let (base_ptr, base_size, multi_plane_idx) = if img.plane_count > 1 {
+                    let p = ImageState::memory_plane_index_from_aspect(
+                        r.imageSubresource.aspectMask,
+                    )
+                    .unwrap_or(0)
+                    .min((img.plane_count - 1) as usize);
+                    (img.plane_ptrs[p], img.plane_sizes[p], Some(p))
+                } else {
+                    (img.bound_ptr, img.bound_size, None)
+                };
+                if base_ptr.is_null() {
+                    continue;
+                }
                 for l in 0..layer_count {
                     let layer = base_layer.saturating_add(l);
                     if layer >= img.array_layers {
                         break;
                     }
-                    let src_off = img.subresource_offset(mip, layer);
-                    if src_off.saturating_add(subres_bytes) <= img.bound_size {
+                    let Some(host_off) = (l as u64).checked_mul(subres_bytes) else {
+                        break;
+                    };
+                    let Some(src_off) = (match multi_plane_idx {
+                        Some(p) => (layer as u64).checked_mul(img.plane_layer_strides[p]),
+                        None => Some(img.subresource_offset(mip, layer)),
+                    }) else {
+                        break;
+                    };
+                    if src_off
+                        .checked_add(subres_bytes)
+                        .is_some_and(|e| e <= base_size)
+                    {
                         core::ptr::copy_nonoverlapping(
-                            img.bound_ptr.add(src_off as usize),
-                            (r.pHostPointer as *mut u8).add((l as u64 * subres_bytes) as usize),
+                            base_ptr.add(src_off as usize),
+                            (r.pHostPointer as *mut u8).add(host_off as usize),
                             subres_bytes as usize,
                         );
                     }
@@ -2401,48 +2473,65 @@ impl VrooomDriver {
                         let ptr = mem.ptr;
                         let sz = mem.size as u64;
                         let uncached_ext = mem.is_uncached_external;
-                        let mut removed_old: Option<(GenHandle, crate::device::DeviceMemoryState)> =
-                            None;
-                        {
+                        // Maintain strict single-pool lock discipline: insert into `memories`,
+                        // release `memories`, swap `native_buffer_mem` under `images`, release
+                        // `images`, then remove any old memory from `memories`.
+                        let new_mh_opt = {
                             let mut mguard = dev.pools.memories.lock().unpoisoned();
-                            if let Some((mslot, mgen)) = mguard.insert(mem) {
-                                let new_mh =
-                                    GenHandle::pack(HandleKind::DeviceMemory, mslot, mgen);
+                            mguard
+                                .insert(mem)
+                                .map(|(mslot, mgen)| GenHandle::pack(HandleKind::DeviceMemory, mslot, mgen))
+                        };
+                        let mut old_mh_opt: Option<GenHandle> = None;
+                        let mut bound_ok = false;
+                        if let Some(new_mh) = new_mh_opt {
+                            {
                                 let mut imgs = dev.pools.images.lock().unpoisoned();
                                 if let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) {
-                                    if let Some(old_mh) = img.native_buffer_mem.replace(new_mh) {
-                                        vrooom_jit::SharedCachePool::invalidate_textures_if_init();
-                                        if let Some(old_m) =
-                                            mguard.remove(old_mh.slot(), old_mh.generation())
-                                        {
-                                            removed_old = Some((old_mh, old_m));
-                                        }
-                                    }
+                                    old_mh_opt = img.native_buffer_mem.replace(new_mh);
                                     img.bound_ptr = ptr;
                                     img.bound_size = sz;
                                     img.bound_mem = Some(new_mh);
                                     img.is_uncached_external = uncached_ext;
                                     dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                                    bound_ok = true;
                                 }
                             }
+                            if !bound_ok {
+                                let _ = dev
+                                    .pools
+                                    .memories
+                                    .lock()
+                                    .unpoisoned()
+                                    .remove(new_mh.slot(), new_mh.generation());
+                            }
                         }
-                        if let Some((old_mh, old_m)) = removed_old {
-                            #[cfg(feature = "hardened")]
-                            {
-                                dev.cp_shared.wait_cp_idle();
+                        if let Some(old_mh) = old_mh_opt {
+                            let removed_old = dev
+                                .pools
+                                .memories
+                                .lock()
+                                .unpoisoned()
+                                .remove(old_mh.slot(), old_mh.generation());
+                            if let Some(old_m) = removed_old {
+                                // Scrub + unregister BEFORE waiting for CP idle, then drop (`munmap`).
+                                #[cfg(feature = "hardened")]
                                 scrub_freed_memory_range(
                                     dev,
                                     old_m.ptr as u64,
                                     old_m.size as u64,
                                     Some(old_mh),
                                 );
+                                #[cfg(not(feature = "hardened"))]
+                                dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
+                                vrooom_jit::unregister_device_memory_range(
+                                    old_m.ptr as u64,
+                                    old_m.size as u64,
+                                );
+                                dev.cp_shared.wait_cp_idle();
+                                vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+                                drop(old_m);
                             }
-                            let _ = old_mh;
-                            vrooom_jit::unregister_device_memory_range(
-                                old_m.ptr as u64,
-                                old_m.size as u64,
-                            );
-                            drop(old_m);
                         }
                     }
                     set_status(sys::VK_SUCCESS, &mut first_err);
@@ -2672,13 +2761,34 @@ impl VrooomDriver {
             .remove_object_name(sys::VK_OBJECT_TYPE_IMAGE_VIEW, h.0);
         if h.matches_kind(HandleKind::ImageView) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            dev.pools
-                .image_views
-                .lock()
-                .unpoisoned()
-                .remove(h.slot(), h.generation());
-            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            {
+                let detached = dev
+                    .pools
+                    .image_views
+                    .lock()
+                    .unpoisoned()
+                    .detach(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                if detached {
+                    dev.cp_shared.wait_cp_idle();
+                    let _removed = dev
+                        .pools
+                        .image_views
+                        .lock()
+                        .unpoisoned()
+                        .finish_detached_remove(h.slot());
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                let _removed = dev
+                    .pools
+                    .image_views
+                    .lock()
+                    .unpoisoned()
+                    .remove(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -2735,13 +2845,34 @@ impl VrooomDriver {
             .remove_object_name(sys::VK_OBJECT_TYPE_BUFFER_VIEW, h.0);
         if h.matches_kind(HandleKind::BufferView) {
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
-            dev.pools
-                .buffer_views
-                .lock()
-                .unpoisoned()
-                .remove(h.slot(), h.generation());
-            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            {
+                let detached = dev
+                    .pools
+                    .buffer_views
+                    .lock()
+                    .unpoisoned()
+                    .detach(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+                if detached {
+                    dev.cp_shared.wait_cp_idle();
+                    let _removed = dev
+                        .pools
+                        .buffer_views
+                        .lock()
+                        .unpoisoned()
+                        .finish_detached_remove(h.slot());
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            {
+                let _removed = dev
+                    .pools
+                    .buffer_views
+                    .lock()
+                    .unpoisoned()
+                    .remove(h.slot(), h.generation());
+                dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -2777,6 +2908,7 @@ impl VrooomDriver {
         };
         let mut rp = RenderPassState {
             attachment_count: att_count,
+            attachment_formats: Vec::with_capacity(att_count),
             attachment_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
             attachment_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
             attachment_stencil_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
@@ -2788,6 +2920,7 @@ impl VrooomDriver {
         };
         for i in 0..att_count {
             let att = &*info.pAttachments.add(i);
+            rp.attachment_formats.push((att.format, att.samples));
             rp.attachment_load_ops[i] = att.loadOp;
             rp.attachment_store_ops[i] = att.storeOp;
             rp.attachment_stencil_load_ops[i] = att.stencilLoadOp;
@@ -2898,6 +3031,7 @@ impl VrooomDriver {
         };
         let mut rp = RenderPassState {
             attachment_count: att_count,
+            attachment_formats: Vec::with_capacity(att_count),
             attachment_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
             attachment_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
             attachment_stencil_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
@@ -2909,6 +3043,7 @@ impl VrooomDriver {
         };
         for i in 0..att_count {
             let att = &*info.pAttachments.add(i);
+            rp.attachment_formats.push((att.format, att.samples));
             rp.attachment_load_ops[i] = att.loadOp;
             rp.attachment_store_ops[i] = att.storeOp;
             rp.attachment_stencil_load_ops[i] = att.stencilLoadOp;

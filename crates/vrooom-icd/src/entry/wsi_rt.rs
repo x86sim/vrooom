@@ -1551,8 +1551,8 @@ impl VrooomDriver {
         dev.pools
             .remove_object_name(sys::VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, h.0);
         if h.matches_kind(HandleKind::AccelerationStructureKHR) {
-            #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
+            // Remove handle and unregister AS range BEFORE waiting for CP idle so no concurrent
+            // submit can observe the old handle after wait_cp_idle() returns.
             let removed = dev
                 .pools
                 .accel_structs
@@ -1566,6 +1566,8 @@ impl VrooomDriver {
                 }
             }
             dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            #[cfg(feature = "hardened")]
+            dev.cp_shared.wait_cp_idle();
         }
     }
 
@@ -1903,8 +1905,10 @@ impl VrooomDriver {
         let step = stride.max(core::mem::size_of::<u64>());
         let dst_bytes = p_data as *mut u8;
         for i in 0..acceleration_structure_count as usize {
-            let off = i * step;
-            if off + 8 > data_size {
+            let Some(off) = i.checked_mul(step) else {
+                break;
+            };
+            if off.checked_add(8).is_none_or(|end| end > data_size) {
                 break;
             }
             let h = GenHandle::from_raw_handle(*p_acceleration_structures.add(i));

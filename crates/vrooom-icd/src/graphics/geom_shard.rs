@@ -17,40 +17,40 @@
 use super::*;
 
 #[inline(always)]
-fn read_shard_index_raw(params: &GeomBatchParams, elem_idx: u64) -> Option<(u32, bool)> {
+fn read_shard_index_raw(params: &GeomBatchParams, elem_idx: u64) -> (u32, bool) {
     if params.ib_ptr.is_null() {
-        return None;
+        return (0, false);
     }
     if params.ib_type == sys::VK_INDEX_TYPE_UINT8 as u32 {
         if elem_idx >= params.ib_size {
-            return None;
+            return (0, false);
         }
         let v = unsafe { *params.ib_ptr.add(elem_idx as usize) };
-        Some((v as u32, params.prim_restart && v == u8::MAX))
+        (v as u32, params.prim_restart && v == u8::MAX)
     } else if params.ib_type == sys::VK_INDEX_TYPE_UINT16 as u32 {
         let off = elem_idx.saturating_mul(2);
         if !off.checked_add(2).is_some_and(|e| e <= params.ib_size) {
-            return None;
+            return (0, false);
         }
         let v = unsafe { core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u16) };
-        Some((v as u32, params.prim_restart && v == u16::MAX))
+        (v as u32, params.prim_restart && v == u16::MAX)
     } else {
         let off = elem_idx.saturating_mul(4);
         if !off.checked_add(4).is_some_and(|e| e <= params.ib_size) {
-            return None;
+            return (0, false);
         }
         let v = unsafe { core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u32) };
-        Some((v, params.prim_restart && v == u32::MAX))
+        (v, params.prim_restart && v == u32::MAX)
     }
 }
 
 #[inline(always)]
-fn read_shard_vidx(params: &GeomBatchParams, elem_idx: u64) -> i32 {
+fn read_shard_vidx(params: &GeomBatchParams, elem_idx: u64) -> i64 {
     if !params.indexed {
-        return elem_idx as i32;
+        return elem_idx as i64;
     }
-    let raw = read_shard_index_raw(params, elem_idx).map_or(0, |(v, _)| v);
-    (raw as i32).wrapping_add(params.base_vertex)
+    let (raw, _) = read_shard_index_raw(params, elem_idx);
+    (raw as i64) + (params.base_vertex as i64)
 }
 
 #[inline(always)]
@@ -101,6 +101,7 @@ fn run_shard_vs_wave(
         out_clip_dist: scratch.out_clip_dist.0.as_mut_ptr(),
         out_cull_dist: scratch.out_cull_dist.0.as_mut_ptr(),
         out_viewport_index: core::ptr::null_mut(),
+        out_layer: core::ptr::null_mut(),
         view_index: if pipe.pre_raster_view_index_from_device_index {
             0
         } else {
@@ -122,8 +123,8 @@ impl GraphicsArena {
         c1: &ClipVertex,
         c2: &ClipVertex,
         prim_id: u32,
-        flat_mask: u64,
-        nopersp_mask: u64,
+        flat_mask: u128,
+        nopersp_mask: u128,
         clip_poly: &mut [ClipVertex],
         buckets: &mut [Vec<BinEmit>; NUM_BIN_BUCKETS],
         bucket_mask: &mut u32,
@@ -193,8 +194,8 @@ impl GraphicsArena {
         l1: usize,
         l2: usize,
         prim_id: u32,
-        flat_mask: u64,
-        nopersp_mask: u64,
+        flat_mask: u128,
+        nopersp_mask: u128,
         clip_poly: &mut [ClipVertex],
         buckets: &mut [Vec<BinEmit>; NUM_BIN_BUCKETS],
         bucket_mask: &mut u32,
@@ -838,7 +839,7 @@ impl GraphicsArena {
                     // Single/multi-instance 64-lane SIMD wave batching (`vpi <= ww`): packs
                     // `max_batch` whole instances per AVX2 VS call and gathers per-vertex
                     // attributes ONCE per shard!
-                    let mut base_vidxs = [0i32; 64];
+                    let mut base_vidxs = [0i64; 64];
                     for v in 0..vpi {
                         base_vidxs[v] =
                             read_shard_vidx(params, (params.first_elem as u64) + (v as u64));
@@ -846,7 +847,8 @@ impl GraphicsArena {
                     for bi in 0..max_batch {
                         let off = bi * vpi;
                         for v in 0..vpi {
-                            scratch.vertex_indices.0[off + v] = base_vidxs[v];
+                            scratch.vertex_indices.0[off + v] = base_vidxs[v] as i32;
+                            scratch.fetch_indices[off + v] = base_vidxs[v];
                         }
                     }
                     let mut per_vertex_ready = false;
@@ -952,17 +954,19 @@ impl GraphicsArena {
                             ((total_v - local_v) as usize).min(list_step as usize)
                         };
                         for l in 0..lanes {
-                            scratch.vertex_indices.0[l] = read_shard_vidx(
+                            let vidx = read_shard_vidx(
                                 params,
                                 (params.first_elem as u64) + (local_v as u64) + (l as u64),
                             );
+                            scratch.vertex_indices.0[l] = vidx as i32;
+                            scratch.fetch_indices[l] = vidx;
                         }
                         gather_vertex_inputs_soa_descs(
                             &params.vertex_bindings,
                             &params.vertex_attrs,
                             params.vertex_attr_count,
                             &params.vbs,
-                            &scratch.vertex_indices.0,
+                            &scratch.fetch_indices,
                             lanes,
                             params.first_instance,
                             inst_off,
@@ -1064,22 +1068,17 @@ impl GraphicsArena {
                     let mut miss_count = 0usize;
 
                     while elem_cursor + 3 <= elem_limit && chunk_tri_count < 256 {
-                        let (Some((r0, rst0)), Some((r1, rst1)), Some((r2, rst2))) = (
-                            read_shard_index_raw(params, elem_cursor),
-                            read_shard_index_raw(params, elem_cursor + 1),
-                            read_shard_index_raw(params, elem_cursor + 2),
-                        ) else {
-                            elem_cursor = elem_limit;
-                            break;
-                        };
+                        let (r0, rst0) = read_shard_index_raw(params, elem_cursor);
+                        let (r1, rst1) = read_shard_index_raw(params, elem_cursor + 1);
+                        let (r2, rst2) = read_shard_index_raw(params, elem_cursor + 2);
                         if rst0 || rst1 || rst2 {
                             elem_cursor += 3;
                             cur_prim_id = cur_prim_id.wrapping_add(1);
                             continue;
                         }
-                        let v0 = (r0 as i32).wrapping_add(params.base_vertex);
-                        let v1 = (r1 as i32).wrapping_add(params.base_vertex);
-                        let v2 = (r2 as i32).wrapping_add(params.base_vertex);
+                        let v0 = (r0 as i64) + (params.base_vertex as i64);
+                        let v1 = (r1 as i64) + (params.base_vertex as i64);
+                        let v2 = (r2 as i64) + (params.base_vertex as i64);
                         let s0 = (v0 as usize) & GEOM_CACHE_MASK;
                         let s1 = (v1 as usize) & GEOM_CACHE_MASK;
                         let s2 = (v2 as usize) & GEOM_CACHE_MASK;
@@ -1092,15 +1091,18 @@ impl GraphicsArena {
                             if chunk_tri_count > 0 {
                                 break;
                             }
-                            scratch.vertex_indices.0[0] = v0;
-                            scratch.vertex_indices.0[1] = v1;
-                            scratch.vertex_indices.0[2] = v2;
+                            scratch.vertex_indices.0[0] = v0 as i32;
+                            scratch.vertex_indices.0[1] = v1 as i32;
+                            scratch.vertex_indices.0[2] = v2 as i32;
+                            scratch.fetch_indices[0] = v0;
+                            scratch.fetch_indices[1] = v1;
+                            scratch.fetch_indices[2] = v2;
                             gather_vertex_inputs_soa_descs(
                                 &params.vertex_bindings,
                                 &params.vertex_attrs,
                                 params.vertex_attr_count,
                                 &params.vbs,
-                                &scratch.vertex_indices.0,
+                                &scratch.fetch_indices,
                                 3,
                                 params.first_instance,
                                 params.inst_offset,
@@ -1185,7 +1187,8 @@ impl GraphicsArena {
                                 scratch.vc_tag_gen[sk] = inst_gen;
                                 scratch.vc_tag_vidx[sk] = vk;
                                 scratch.vc_pin_gen[sk] = cur_pin;
-                                scratch.vertex_indices.0[miss_count] = vk;
+                                scratch.vertex_indices.0[miss_count] = vk as i32;
+                                scratch.fetch_indices[miss_count] = vk;
                                 miss_slots[miss_count] = sk as u16;
                                 miss_count += 1;
                             }
@@ -1206,7 +1209,7 @@ impl GraphicsArena {
                             &params.vertex_attrs,
                             params.vertex_attr_count,
                             &params.vbs,
-                            &scratch.vertex_indices.0,
+                            &scratch.fetch_indices,
                             miss_count,
                             params.first_instance,
                             params.inst_offset,
@@ -1333,15 +1336,17 @@ impl GraphicsArena {
                 while local_v + 3 <= v_total {
                     let lanes = ((v_total - local_v) as usize).min(max_lanes);
                     for l in 0..lanes {
-                        scratch.vertex_indices.0[l] =
+                        let vidx =
                             read_shard_vidx(params, v_start + (local_v as u64) + (l as u64));
+                        scratch.vertex_indices.0[l] = vidx as i32;
+                        scratch.fetch_indices[l] = vidx;
                     }
                     gather_vertex_inputs_soa_descs(
                         &params.vertex_bindings,
                         &params.vertex_attrs,
                         params.vertex_attr_count,
                         &params.vbs,
-                        &scratch.vertex_indices.0,
+                        &scratch.fetch_indices,
                         lanes,
                         params.first_instance,
                         params.inst_offset,
@@ -1414,14 +1419,16 @@ impl GraphicsArena {
                     let lanes = batch_tris * 3;
                     let base_v = (params.first_elem as u64) + (cur_t as u64) * 3;
                     for l in 0..lanes {
-                        scratch.vertex_indices.0[l] = base_v.wrapping_add(l as u64) as i32;
+                        let vidx = (base_v + (l as u64)) as i64;
+                        scratch.vertex_indices.0[l] = vidx as i32;
+                        scratch.fetch_indices[l] = vidx;
                     }
                     gather_vertex_inputs_soa_descs(
                         &params.vertex_bindings,
                         &params.vertex_attrs,
                         params.vertex_attr_count,
                         &params.vbs,
-                        &scratch.vertex_indices.0,
+                        &scratch.fetch_indices,
                         lanes,
                         params.first_instance,
                         params.inst_offset,

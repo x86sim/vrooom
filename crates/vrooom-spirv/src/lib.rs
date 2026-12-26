@@ -38,6 +38,7 @@ pub enum SpirvDecodeError {
     TruncatedInstruction { offset: usize, word_count: usize },
     TooFewOperands { offset: usize, op: Op, word_count: usize, min_words: usize },
     UnknownOpcode { offset: usize, raw_opcode: u16 },
+    DecorationBudgetExceeded { offset: usize },
 }
 
 /// Parsed 5-word SPIR-V binary header.

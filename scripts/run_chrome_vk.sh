@@ -78,7 +78,7 @@ EXTRA_ARGS=()
 HAS_URL=0
 
 usage() {
-    sed -n '16,55p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,54p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
