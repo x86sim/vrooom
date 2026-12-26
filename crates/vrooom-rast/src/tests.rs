@@ -66,7 +66,10 @@ mod tests {
 
         let vp = Viewport::new(64, 64);
         let scissor = vp.pixel_rect();
-        let mut setup = TriangleSetup::default();
+        let pool = TriangleSetupPool::<64>::new_boxed();
+        let slot = pool.alloc().unwrap();
+        // SAFETY: the slot is exclusively owned by this test until free.
+        let setup = unsafe { pool.get_mut(slot) };
         assert!(setup.build(
             &v0,
             &v1,
@@ -94,6 +97,8 @@ mod tests {
         assert!((r - 1.0 / 3.0).abs() < 1e-3);
         assert!((g - 1.0 / 3.0).abs() < 1e-3);
         assert!((b - 1.0 / 3.0).abs() < 1e-3);
+        assert_eq!([setup.q0, setup.q1, setup.q2], [1.0; 3]);
+        pool.free(slot);
     }
 
     #[test]
@@ -786,5 +791,195 @@ mod tests {
             .is_none(),
             "infinite q must be rejected by precheck_triangle_pretransformed"
         );
+    }
+
+    #[test]
+    fn build_and_precheck_snap_shared_edges_identically() {
+        fn vert(p: [f32; 2], w: f32) -> ClipVertex {
+            let mut v = ClipVertex { pos: [p[0], p[1], 0.25 * w, w], ..Default::default() };
+            v.varyings[0] = p[0];
+            v
+        }
+        fn state(s: &TriangleSetup) -> ([u32; 15], [(i64, i64, i64, i64); 3], PixelRect, u32) {
+            let [p0, p10, p20] = s.varyings[0];
+            (
+                [
+                    s.x0, s.y0, s.z0, s.dz10, s.dz20, s.q0, s.q1, s.q2, s.db1_dx, s.db1_dy,
+                    s.db2_dx, s.db2_dy, p0, p10, p20,
+                ]
+                .map(f32::to_bits),
+                s.edges.map(|e| (e.a, e.b, e.c, e.bias)),
+                s.bbox,
+                s.is_front_facing,
+            )
+        }
+        fn covers(s: &TriangleSetup, x: i32, y: i32) -> bool {
+            s.bbox.contains_pixel(x, y)
+                && s.edges.iter().all(|e| e.eval_pixel_center(x, y) >= 0)
+        }
+
+        let vp = Viewport::new(800, 600);
+        let flipped = Viewport { y: 600.0, height: -600.0, ..vp };
+        let shifted = Viewport { x: 16.0, ..vp };
+        // Inclusive sample ranges (x0, y0, x1, y1); all run along the shared edge.
+        let column = (774, 61, 774, 299);
+        let row = (84, 341, 399, 341);
+        let row_flipped = (84, 258, 399, 258);
+        let shifted_column = (790, 61, 790, 299);
+        // (name, viewport, w, shared edge, left apex, right apex, sample range)
+        let cases = [
+            ("gap", vp, 251.0, [[235.0, 0.0], [235.0, -200.0]], [-235.0, 0.0], [753.0, 0.0], column),
+            ("double", vp, 251.0, [[235.0, 0.0], [235.0, -200.0]], [-753.0, 0.0], [250.0, 0.0], column),
+            ("inside", vp, 251.0, [[235.0, 0.0], [235.0, -200.0]], [-235.0, 0.0], [250.0, 0.0], column),
+            ("outside", vp, 251.0, [[235.0, 0.0], [235.0, -200.0]], [-753.0, 0.0], [753.0, 0.0], column),
+            ("y axis", vp, 253.0, [[0.0, 35.0], [-200.0, 35.0]], [0.0, -240.0], [0.0, 759.0], row),
+            ("flipped", flipped, 253.0, [[0.0, 35.0], [-200.0, 35.0]], [0.0, -240.0], [0.0, 759.0], row_flipped),
+            ("shifted", shifted, 251.0, [[235.0, 0.0], [235.0, -200.0]], [-235.0, 0.0], [753.0, 0.0], shifted_column),
+        ];
+
+        for (name, vp, w, [a, b], left, right, (x0, y0, x1, y1)) in cases {
+            let clip = vp.pixel_rect();
+            for swap in [false, true] {
+                // [left, right] x [build_with_opts, precheck + fill]
+                let setups = [[a, b, left], [b, a, right]].map(|mut p| {
+                    if swap {
+                        p.swap(1, 2);
+                    }
+                    let v = p.map(|p| vert(p, w));
+                    let opts = RasterOptions::default();
+                    let (cull, face) = (CullMode::None, FrontFace::CounterClockwise);
+
+                    let mut built = TriangleSetup::default();
+                    assert!(built.build_with_opts(
+                        &v[0], &v[1], &v[2], &vp, clip, cull, face, 1, &opts,
+                    ));
+                    let pre =
+                        precheck_triangle(v[0].pos, v[1].pos, v[2].pos, &vp, clip, cull, face)
+                            .expect("visible triangle");
+                    let mut filled = TriangleSetup::default();
+                    filled.fill_from_prechecked(
+                        &pre,
+                        &v[0].varyings[..1],
+                        &v[1].varyings[..1],
+                        &v[2].varyings[..1],
+                        &vp,
+                        &opts,
+                    );
+                    assert_eq!(state(&built), state(&filled), "{name} swap={swap}");
+                    [built, filled]
+                });
+
+                // Geometry shards mix the two paths across an edge: every pairing must cover once.
+                for l in &setups[0] {
+                    for r in &setups[1] {
+                        for y in y0..=y1 {
+                            for x in x0..=x1 {
+                                let n = u8::from(covers(l, x, y)) + u8::from(covers(r, x, y));
+                                assert_eq!(n, 1, "{name} swap={swap} pixel=({x},{y})");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn line_clip_preserves_flat_bits_and_noperspective() {
+        let vp = Viewport::new(100, 100);
+        let flat_nan_bits: u32 = 0xFFFF_FFFF; // -1i32 / u32::MAX (IEEE-754 qNaN payload)
+        let flat_nan_payload: u32 = 0x7FC0_1234;
+        let flat_mask: u64 = (1 << 0) | (1 << 1) | (1 << 2);
+        let nopersp_mask: u64 = 1 << 3;
+
+        // 1. Unclipped line: flat integer/NaN bit patterns must survive untouched on both endpoints.
+        let mut u0 = ClipVertex {
+            pos: [-0.5, 0.0, 0.5, 1.0],
+            ..Default::default()
+        };
+        u0.varyings[0] = 42.0;
+        u0.varyings[1] = f32::from_bits(flat_nan_bits);
+        u0.varyings[2] = f32::from_bits(flat_nan_payload);
+        u0.varyings[3] = 2.0;
+        u0.varyings[4] = 10.0;
+        let mut u1 = ClipVertex {
+            pos: [0.5, 0.0, 0.5, 1.0],
+            ..Default::default()
+        };
+        u1.varyings[0] = 99.0;
+        u1.varyings[1] = f32::from_bits(0xDEAD_BEEF);
+        u1.varyings[2] = f32::from_bits(0x0000_0007);
+        u1.varyings[3] = 6.0;
+        u1.varyings[4] = 20.0;
+
+        let (uq, _) = clip_and_expand_line_vulkan_with_interp(
+            &u0,
+            &u1,
+            5,
+            &vp,
+            1.0,
+            false,
+            0,
+            0,
+            0,
+            0.0,
+            flat_mask,
+            nopersp_mask,
+        )
+        .expect("unclipped line visible");
+        for ep in &uq.endpoint_varyings {
+            assert_eq!(ep[0].to_bits(), 42.0f32.to_bits());
+            assert_eq!(ep[1].to_bits(), flat_nan_bits);
+            assert_eq!(ep[2].to_bits(), flat_nan_payload);
+        }
+        assert_eq!(uq.endpoint_varyings[0][3], 2.0);
+        assert_eq!(uq.endpoint_varyings[1][3], 6.0);
+
+        // 2. Clipped line with w0 != w1: left endpoint outside x = -w (v0: x=-3, w=1; v1: x=3, w=3).
+        // Clip plane x + w = 0 => d0 = -2, d1 = 6 => t0 = 2/8 = 0.25.
+        // Clipped pos w = 1 + 0.25*(3-1) = 1.5, so s_nopersp = (0.25 * 3.0) / 1.5 = 0.5.
+        let mut c0 = ClipVertex {
+            pos: [-3.0, 0.0, 0.5, 1.0],
+            ..Default::default()
+        };
+        c0.varyings[0] = 42.0;
+        c0.varyings[1] = f32::from_bits(flat_nan_bits);
+        c0.varyings[2] = f32::from_bits(flat_nan_payload);
+        c0.varyings[3] = 0.0;
+        c0.varyings[4] = 0.0;
+        let mut c1 = ClipVertex {
+            pos: [3.0, 0.0, 1.5, 3.0],
+            ..Default::default()
+        };
+        c1.varyings[0] = 99.0;
+        c1.varyings[1] = f32::from_bits(0x1234_5678);
+        c1.varyings[2] = f32::from_bits(0x8765_4321);
+        c1.varyings[3] = 8.0;
+        c1.varyings[4] = 8.0;
+
+        let (cq, _) = clip_and_expand_line_vulkan_with_interp(
+            &c0,
+            &c1,
+            5,
+            &vp,
+            1.0,
+            false,
+            0,
+            0,
+            0,
+            0.0,
+            flat_mask,
+            nopersp_mask,
+        )
+        .expect("clipped line visible");
+        for ep in &cq.endpoint_varyings {
+            assert_eq!(ep[0].to_bits(), 42.0f32.to_bits());
+            assert_eq!(ep[1].to_bits(), flat_nan_bits);
+            assert_eq!(ep[2].to_bits(), flat_nan_payload);
+        }
+        // NoPerspective varying uses s_nopersp = 0.5 -> 4.0 (not clip-space t = 0.25 -> 2.0).
+        assert!((cq.endpoint_varyings[0][3] - 4.0).abs() < 1e-5, "got {}", cq.endpoint_varyings[0][3]);
+        // Smooth varying uses clip-space t = 0.25 -> 2.0.
+        assert!((cq.endpoint_varyings[0][4] - 2.0).abs() < 1e-5, "got {}", cq.endpoint_varyings[0][4]);
     }
 }

@@ -169,9 +169,11 @@
             Lane 0 from Lane 1 inside the very same CPU register—no memory traffic at all.
           </li>
           <li>
-            <strong>Instant Vulkan Subgroups:</strong> Cross-lane operations like
-            <code>subgroupBallot</code>, <code>subgroupAdd</code>, and <code>quadSwapHorizontal</code>
-            compile down to a couple of register shuffles on SSE2/AVX2/AVX-512 and ARM64 NEON.
+            <strong>Instant Vulkan Subgroups (Plus Variable Compute Sizes):</strong> Cross-lane
+            operations like <code>subgroupBallot</code>, <code>subgroupAdd</code>, and
+            <code>quadSwapHorizontal</code> compile down to register shuffles on SSE2/AVX2/AVX-512
+            and ARM64 NEON—and compute shaders can even request wider subgroup sizes
+            (<code>4, 8, 16, 32, 64</code>) via <code>VK_EXT_subgroup_size_control</code>.
           </li>
         </ul>
         <div class="callout humor">

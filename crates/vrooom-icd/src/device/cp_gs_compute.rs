@@ -145,6 +145,7 @@ impl CpTokenSink<'_> {
             dst_state.depth_test_enable = eff_depth_test && self.state.active_depth_enabled;
             dst_state.depth_write_enable = eff_depth_write && self.state.active_depth_enabled;
             dst_state.depth_compare_op = eff_depth_cmp;
+            dst_state.depth_bounds = self.effective_depth_bounds(pipe.as_ref());
             dst_state.stencil_test_enable = eff_stencil_test && self.state.active_stencil_enabled;
             dst_state.stencil_front = eff_stencil_front;
             dst_state.stencil_back = eff_stencil_back;
@@ -550,9 +551,29 @@ impl CpTokenSink<'_> {
                     depth_bias_enable: false,
                     ..*rast_opts
                 };
+                let (e1, e2);
+                let (v1_poly, v2_poly) = if flat_mask != 0 {
+                    let mut c1 = *tv1;
+                    let mut c2 = *tv2;
+                    let n_user = active_varyings.min(CLIP_DIST_VARYING_BASE);
+                    let mut fm = flat_mask;
+                    while fm != 0 {
+                        let c = fm.trailing_zeros() as usize;
+                        fm &= fm - 1;
+                        if c < n_user {
+                            c1.varyings[c] = tv0.varyings[c];
+                            c2.varyings[c] = tv0.varyings[c];
+                        }
+                    }
+                    e1 = c1;
+                    e2 = c2;
+                    (&e1, &e2)
+                } else {
+                    (tv1, tv2)
+                };
                 if pipe.polygon_mode == sys::VK_POLYGON_MODE_LINE {
-                    for (ea, eb) in [(tv0, tv1), (tv1, tv2), (tv2, tv0)] {
-                        if let Some((mut q, _)) = clip_and_expand_line_vulkan_mode(
+                    for (ea, eb) in [(tv0, v1_poly), (v1_poly, v2_poly), (v2_poly, tv0)] {
+                        if let Some((mut q, _)) = clip_and_expand_line_vulkan_with_interp(
                             ea,
                             eb,
                             active_varyings,
@@ -563,6 +584,8 @@ impl CpTokenSink<'_> {
                             cull_dist_count,
                             pipe.line_rasterization_mode,
                             0.0,
+                            flat_mask,
+                            nopersp_mask,
                         ) {
                             if poly_bias != 0.0 {
                                 for c in &mut q.corners {
@@ -580,7 +603,7 @@ impl CpTokenSink<'_> {
                         }
                     }
                 } else {
-                    for pv in [tv0, tv1, tv2] {
+                    for pv in [tv0, v1_poly, v2_poly] {
                         if let Some(mut q) = expand_point_vulkan(
                             pv,
                             viewport,
@@ -841,18 +864,26 @@ impl CpTokenSink<'_> {
                                         layer: prov.layer,
                                         viewport_index: prov.viewport_index,
                                     };
-                                    if let Some((q, next_stip)) = clip_and_expand_line_vulkan_mode(
-                                        &la,
-                                        &lb,
-                                        active_varyings,
-                                        vp,
-                                        eff_line_width,
-                                        pipe.depth_clamp_enable,
-                                        clip_dist_count,
-                                        cull_dist_count,
-                                        pipe.line_rasterization_mode,
-                                        gs_stipple,
-                                    ) {
+                                    let (flat_mask, nopersp_mask) = pipe
+                                        .fs
+                                        .as_ref()
+                                        .map(|fs| (fs.flat_varying_mask, fs.nopersp_varying_mask))
+                                        .unwrap_or((0, 0));
+                                    if let Some((q, next_stip)) =
+                                        clip_and_expand_line_vulkan_with_interp(
+                                            &la,
+                                            &lb,
+                                            active_varyings,
+                                            vp,
+                                            eff_line_width,
+                                            pipe.depth_clamp_enable,
+                                            clip_dist_count,
+                                            cull_dist_count,
+                                            pipe.line_rasterization_mode,
+                                            gs_stipple,
+                                            flat_mask,
+                                            nopersp_mask,
+                                        ) {
                                         gs_stipple = next_stip;
                                         self.submit_expanded_quad(
                                             &q,
@@ -2102,13 +2133,28 @@ impl CpTokenSink<'_> {
         let num_workers = self.shared.arena.num_workers();
 
         // Tier 0 wave fan-out: when there are fewer workgroups than worker cores AND the shader
-        // uses neither `OpControlBarrier` nor Workgroup LDS, fan out individual waves across CUs.
-        let use_tier0_wave_fanout = !shader.has_control_barrier
+        // uses neither coroutines (`OpControlBarrier` / cross-strip subgroups) nor Workgroup LDS,
+        // fan out individual waves across CUs.
+        let use_tier0_wave_fanout = !shader.needs_coroutine()
             && shader.workgroup_mem_bytes == 0
             && total_wgs < (num_workers as u64)
             && wg_invocations > wave_width;
 
         if !use_tier0_wave_fanout {
+            // Fast path for single-workgroup dispatches:
+            // - Tiny coroutine-free 1-wave dispatches always run inline on CP's dedicated CU.
+            // - Any 1-WG dispatch (including barrier/subgroup reductions like RMSNorm/Softmax)
+            //   runs inline when no other worker jobs are in flight, avoiding MPMC enqueue +
+            //   futex wakeup + barrier spin round-trip latency with zero parallelism loss.
+            if total_wgs == 1
+                && ((wg_invocations <= wave_width && !shader.needs_coroutine())
+                    || self.shared.scheduler.in_flight_count() == 0)
+            {
+                self.shared
+                    .arena
+                    .execute_cu_workgroups(self.shared.arena.cp_cu_id(), state_slot);
+                return;
+            }
             // Dedicated CU workgroup-pull: enqueue at most `min(total_wgs, num_workers)` CU jobs.
             // Each worker pulls workgroups atomically from `state.next_wg` with O(1) queue pressure.
             let cu_jobs = (total_wgs as usize).min(num_workers).max(1);
@@ -2137,7 +2183,7 @@ impl CpTokenSink<'_> {
                     }
                 }
             }
-            self.shared.scheduler.wake_all();
+            self.shared.scheduler.wake_n(cu_jobs);
             return;
         }
 

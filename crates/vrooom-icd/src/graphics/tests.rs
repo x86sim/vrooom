@@ -748,3 +748,130 @@ use super::*;
             assert_eq!(resolve_dst_buf[55 * w + 55], clear_word);
         }
     }
+
+    #[test]
+    fn scaled_blit_keeps_texel_centers_across_wide_rows() {
+        const SRC: i32 = 8192;
+        const DST: i32 = 7680;
+        let mut pixels: Vec<u32> = (0..SRC)
+            .map(|x| if x % 2 == 0 { 0xff000000 } else { 0xffffffff })
+            .collect();
+        let mut output = vec![0u32; DST as usize];
+        let image = |row: &mut [u32]| {
+            let width = row.len() as u32;
+            ImageState::new_swapchain(
+                width,
+                1,
+                sys::VK_FORMAT_R8G8B8A8_UNORM,
+                width * 4,
+                row.as_mut_ptr().cast(),
+                u64::from(width * 4),
+                0,
+            )
+        };
+        let src = image(&mut pixels);
+        let dst = image(&mut output);
+
+        for (start, end) in [(0, SRC), (SRC, 0)] {
+            for filter in [sys::VK_FILTER_NEAREST, sys::VK_FILTER_LINEAR] {
+                blit_image(
+                    &src,
+                    &dst,
+                    &CmdBlitImagePayload {
+                        src_image: 0,
+                        dst_image: 0,
+                        src_mip_level: 0,
+                        src_base_layer: 0,
+                        dst_mip_level: 0,
+                        dst_base_layer: 0,
+                        layer_count: 1,
+                        filter: filter as u32,
+                        src_offsets: [[start, 0, 0], [end, 1, 1]],
+                        dst_offsets: [[0, 0, 0], [DST, 1, 1]],
+                    },
+                );
+                // A 16:15 scale repeats the same 16 source texels every 15 output pixels.
+                // Skip the exact nearest-filter tie in the middle of each period.
+                for (x, &pixel) in output.iter().enumerate() {
+                    if x % 15 == 7 && filter == sys::VK_FILTER_NEAREST {
+                        continue;
+                    }
+                    let expected = output[x % 15] & 255;
+                    let actual = pixel & 255;
+                    assert!(
+                        actual.abs_diff(expected) <= 1,
+                        "x={x}, start={start}, filter={filter}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+#[test]
+fn robust_vertex_oob_components() {
+    let data = [0xffu8; 16];
+    let vb = ResolvedVertexBuffer {
+        ptr: data.as_ptr(),
+        size: 0,
+    };
+    let binding = VertexBindingDesc {
+        binding: 0,
+        stride: 16,
+        input_rate: sys::VK_VERTEX_INPUT_RATE_VERTEX,
+        divisor: 1,
+    };
+    for format in [
+        sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+        sys::VK_FORMAT_R32G32B32A32_SINT,
+        sys::VK_FORMAT_R16G16B16A16_UINT,
+        sys::VK_FORMAT_R8G8B8A8_UNORM,
+        sys::VK_FORMAT_B8G8R8A8_UNORM,
+        sys::VK_FORMAT_A8B8G8R8_SNORM_PACK32,
+        sys::VK_FORMAT_A2B10G10R10_UINT_PACK32,
+        sys::VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+    ] {
+        let attr = VertexAttrDesc {
+            location: 0,
+            binding: 0,
+            format,
+            offset: 0,
+        };
+        let mut out = [f32::NAN; MAX_VARYING_SCALARS * 64];
+        gather_vertex_inputs_soa_descs(
+            &[Some(binding); 16],
+            &[Some(attr); 16],
+            1,
+            &[vb; 16],
+            &[0; 64],
+            1,
+            0,
+            0,
+            1,
+            0,
+            &mut out,
+        );
+        assert_eq!([out[0], out[64], out[128], out[192]], [0.0; 4], "{format}");
+        assert_eq!(decode_vertex_attr(vb, 0, format), [0.0; 4]);
+    }
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_R32G32B32_SFLOAT)[3],
+        1.0
+    );
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_R16_UINT)[3].to_bits(),
+        1
+    );
+}
+
+#[test]
+fn robustness2_null_vertex_binding() {
+    let vb = ResolvedVertexBuffer::default();
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_R8G8B8A8_UNORM),
+        [0.0; 4]
+    );
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_R32_SFLOAT),
+        [0.0, 0.0, 0.0, 1.0]
+    );
+}

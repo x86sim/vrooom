@@ -518,6 +518,40 @@ pub fn clip_and_expand_line_vulkan_mode(
     line_mode: u32,
     stipple_base: f32,
 ) -> Option<(ExpandedQuadVerts, f32)> {
+    clip_and_expand_line_vulkan_with_interp(
+        v0,
+        v1,
+        active_varyings,
+        viewport,
+        line_width,
+        depth_clamp,
+        clip_dist_count,
+        cull_dist_count,
+        line_mode,
+        stipple_base,
+        0,
+        0,
+    )
+}
+
+/// Clip a line segment against frustum + user clip/cull planes and expand into a thick-line quad,
+/// preserving `flat` provoking-vertex bit patterns (`flat_mask`) and screen-space `noperspective`
+/// interpolation (`nopersp_mask`).
+#[allow(clippy::too_many_arguments)]
+pub fn clip_and_expand_line_vulkan_with_interp(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    active_varyings: usize,
+    viewport: &Viewport,
+    line_width: f32,
+    depth_clamp: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+    line_mode: u32,
+    stipple_base: f32,
+    flat_mask: u64,
+    nopersp_mask: u64,
+) -> Option<(ExpandedQuadVerts, f32)> {
     let n_cull = cull_dist_count.min(MAX_CULL_DISTANCES);
     for k in 0..n_cull {
         if v0.cull_dist[k] < 0.0 && v1.cull_dist[k] < 0.0 {
@@ -571,25 +605,75 @@ pub fn clip_and_expand_line_vulkan_mode(
     let n_var = active_varyings.min(MAX_VARYING_SCALARS);
     let interp_vert = |t: f32| -> ([f32; 4], [f32; MAX_VARYING_SCALARS]) {
         let mut pos = [0.0f32; 4];
-        for k in 0..4 {
-            pos[k] = v0.pos[k] + t * (v1.pos[k] - v0.pos[k]);
-        }
         let mut vars = [0.0f32; MAX_VARYING_SCALARS];
         let n_user = n_var.min(CLIP_DIST_VARYING_BASE);
-        for c in 0..n_user {
-            vars[c] = v0.varyings[c] + t * (v1.varyings[c] - v0.varyings[c]);
+        if t == 0.0 {
+            pos = v0.pos;
+            vars[..n_user].copy_from_slice(&v0.varyings[..n_user]);
+        } else if t == 1.0 {
+            pos = v1.pos;
+            if flat_mask == 0 {
+                vars[..n_user].copy_from_slice(&v1.varyings[..n_user]);
+            } else {
+                for c in 0..n_user {
+                    let bit = if c < 64 { 1u64 << c } else { 0 };
+                    vars[c] = if (flat_mask & bit) != 0 {
+                        v0.varyings[c]
+                    } else {
+                        v1.varyings[c]
+                    };
+                }
+            }
+        } else {
+            for k in 0..4 {
+                pos[k] = v0.pos[k] + t * (v1.pos[k] - v0.pos[k]);
+            }
+            if flat_mask == 0 && nopersp_mask == 0 {
+                for c in 0..n_user {
+                    vars[c] = v0.varyings[c] + t * (v1.varyings[c] - v0.varyings[c]);
+                }
+            } else {
+                let s_nopersp = if nopersp_mask != 0 && pos[3] != 0.0 {
+                    ((t * v1.pos[3]) / pos[3]).clamp(0.0, 1.0)
+                } else {
+                    t
+                };
+                for c in 0..n_user {
+                    let bit = if c < 64 { 1u64 << c } else { 0 };
+                    if (flat_mask & bit) != 0 {
+                        // Preserve provoking vertex bit pattern verbatim (safe for integer/NaN flat varyings).
+                        vars[c] = v0.varyings[c];
+                    } else if (nopersp_mask & bit) != 0 {
+                        vars[c] = v0.varyings[c] + s_nopersp * (v1.varyings[c] - v0.varyings[c]);
+                    } else {
+                        vars[c] = v0.varyings[c] + t * (v1.varyings[c] - v0.varyings[c]);
+                    }
+                }
+            }
         }
         if n_var > CLIP_DIST_VARYING_BASE {
             for k in 0..n_clip {
                 let s = CLIP_DIST_VARYING_BASE + k;
                 if s < n_var {
-                    vars[s] = v0.clip_dist[k] + t * (v1.clip_dist[k] - v0.clip_dist[k]);
+                    vars[s] = if t == 0.0 {
+                        v0.clip_dist[k]
+                    } else if t == 1.0 {
+                        v1.clip_dist[k]
+                    } else {
+                        v0.clip_dist[k] + t * (v1.clip_dist[k] - v0.clip_dist[k])
+                    };
                 }
             }
             for k in 0..n_cull {
                 let s = CULL_DIST_VARYING_BASE + k;
                 if s < n_var {
-                    vars[s] = v0.cull_dist[k] + t * (v1.cull_dist[k] - v0.cull_dist[k]);
+                    vars[s] = if t == 0.0 {
+                        v0.cull_dist[k]
+                    } else if t == 1.0 {
+                        v1.cull_dist[k]
+                    } else {
+                        v0.cull_dist[k] + t * (v1.cull_dist[k] - v0.cull_dist[k])
+                    };
                 }
             }
         }

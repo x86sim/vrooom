@@ -121,7 +121,9 @@ jobs:
             -o /tmp/libVkLayer_vrooom_compat.so
           rm -f /tmp/libVkLayer_vrooom_compat.so
 
-      - name: Run Rust workspace unit tests (release, default + all-features)
+      - name: Run Rust workspace unit tests (release, default + all-features, verify Cranelift IR)
+        env:
+          VROOOM_VERIFY_IR: "1"
         run: |
           cargo test --release --workspace
           cargo test --release --workspace --all-features
@@ -155,4 +157,7 @@ jobs:
       - name: Build & smoke-test hardened + perfetto ICD
         run: |
           cargo build --release -p vrooom-icd --features hardened,perfetto
-          ./scripts/run_vk_tests.sh --driver vrooom --suite local
+          rm -f /tmp/vrooom_ci.pftrace
+          VROOOM_TRACE_FILE=/tmp/vrooom_ci.pftrace ./scripts/run_vk_tests.sh --driver vrooom --suite local
+          test -s /tmp/vrooom_ci.pftrace
+          rm -f /tmp/vrooom_ci.pftrace

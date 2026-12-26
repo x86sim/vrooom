@@ -21,10 +21,18 @@
 //! When compiled without `--features perfetto`, every entry point collapses to a
 //! zero-sized no-op with zero runtime cost.
 //!
+//! ## Sections
+//! - Public tracing API (`Scope`, `Category`, `scope_frame`, `scope_tile`, `scope_all`, `record_span`,
+//!   `begin_debug_label`, `flush_current_thread`)
+//! - Zero-dependency protobuf wire encoder & `.pftrace` standalone ring/file writer
+//! - `GpuRenderStageEvent` / `TrackDescriptor` interning & ELF `.fini_array` safe flush
+//! - Unix `traced` producer IPC client (`SharedMemoryABI` v1) & Android `atrace` bridge
+//!
 //! When compiled with `--features perfetto`:
 //! - `VROOOM_TRACE_FILE=/path/to/trace.pftrace` enables standalone `.pftrace` recording.
-//! - `VROOOM_TRACE_LEVEL=frame|tile|all` controls trace granularity (default: `tile`;
-//!   also caps `track_event` system sessions if explicitly set):
+//! - `VROOOM_TRACE_LEVEL=off|frame|tile|all` (aliases `0`/`coarse`/`verbose`) controls trace
+//!   granularity (default: `tile`; also caps `track_event` system sessions if explicitly set):
+//!   - `off`: disables tracing.
 //!   - `frame`: API submits, presents, shader compiles, render passes, clears, resolves,
 //!     compute dispatches, barriers, and native `GpuRenderStageEvent` tracks.
 //!   - `tile`: adds per-worker `SuperTile`, `ParGeom`, `TransferBand`, `ComputeWG`, and CP `Draw` spans.

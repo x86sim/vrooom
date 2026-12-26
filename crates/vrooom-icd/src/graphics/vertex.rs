@@ -319,7 +319,7 @@ pub fn gather_vertex_inputs_soa_descs(
                             in_attrs[s0 + lane] = 0.0;
                             in_attrs[s1 + lane] = 0.0;
                             in_attrs[s2 + lane] = 0.0;
-                            in_attrs[s3 + lane] = 1.0;
+                            in_attrs[s3 + lane] = 0.0;
                         }
                     }
                     continue;
@@ -408,7 +408,7 @@ pub fn gather_vertex_inputs_soa_descs(
                             in_attrs[s0 + lane] = 0.0;
                             in_attrs[s1 + lane] = 0.0;
                             in_attrs[s2 + lane] = 0.0;
-                            in_attrs[s3 + lane] = 1.0;
+                            in_attrs[s3 + lane] = 0.0;
                         }
                     }
                     continue;
@@ -503,16 +503,11 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
             | sys::VK_FORMAT_R32G32B32A32_UINT
             | sys::VK_FORMAT_R32G32B32A32_SINT
     );
-    let mut out = if is_int {
-        [
-            f32::from_bits(0),
-            f32::from_bits(0),
-            f32::from_bits(0),
-            f32::from_bits(1),
-        ]
-    } else {
-        [0.0f32, 0.0, 0.0, 1.0]
-    };
+    // Only missing components get the default alpha, even on a failed fetch.
+    let mut out = [0.0; 4];
+    if !format_info(fmt).is_some_and(|info| info.component_count == 4) {
+        out[3] = if is_int { f32::from_bits(1) } else { 1.0 };
+    }
     if vb.ptr.is_null() {
         return out;
     }

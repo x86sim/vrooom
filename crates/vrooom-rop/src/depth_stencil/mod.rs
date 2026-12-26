@@ -22,7 +22,9 @@
 //!   fast attachment clears, compare/stencil ops, and linear wave accessors.
 //! - [`tile`]: Portable `fearless_simd` 1× L1-cached quad-linear Early-Z & DS tile kernels.
 //! - [`msaa_hiz`]: 4× MSAA Early-Z/DS/resolve and hierarchical-Z (`HiZTable`).
+//! - [`depth_bounds`]: Vulkan depth bounds test against stored attachment depth.
 
+mod depth_bounds;
 mod msaa_hiz;
 mod scalar;
 mod tile;
@@ -30,6 +32,10 @@ mod tile;
 #[cfg(test)]
 mod tests;
 
+pub use depth_bounds::{
+    apply_depth_bounds_attachment_1x, apply_depth_bounds_attachment_msaa4,
+    apply_depth_bounds_tile_1x, apply_depth_bounds_tile_msaa4, DepthBounds,
+};
 pub use msaa_hiz::{
     ds_wave_attachment_msaa4_generic, ds_wave_tile_msaa4, ds_wave_tile_msaa4_s8,
     early_z_tile_msaa4, resolve_depth_stencil_attachment_msaa4, stencil_face_allows_early_z_reject,

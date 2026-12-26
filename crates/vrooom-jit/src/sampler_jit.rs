@@ -121,6 +121,7 @@ pub struct SamplerCacheKey {
     pub ycbcr_enable: bool,
     pub layout_kind: u8,
     pub is_uncached_ro: bool,
+    pub has_pixel_stride: bool,
 }
 
 impl SamplerCacheKey {
@@ -164,6 +165,7 @@ impl SamplerCacheKey {
             layout_kind: img.layout_kind,
             is_uncached_ro: (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) != 0
                 && SharedCachePool::is_tex_cache_enabled(),
+            has_pixel_stride: u32::from(img.plane_pixel_strides[0]) > img.bpp,
         }
     }
 
@@ -197,6 +199,7 @@ impl SamplerCacheKey {
         h.update_u8(u8::from(self.ycbcr_enable));
         h.update_u8(self.layout_kind);
         h.update_u8(u8::from(self.is_uncached_ro));
+        h.update_u8(u8::from(self.has_pixel_stride));
         h.finalize()
     }
 }
@@ -384,6 +387,7 @@ fn lod_is_noop_single_mip(key: &SamplerCacheKey) -> bool {
 /// with zero Rust FFI fallback calls.
 fn can_jit_specialize_inline(key: &SamplerCacheKey) -> bool {
     if key.is_uncached_ro
+        || key.has_pixel_stride
         || !lod_is_noop_single_mip(key)
         || key.is_stencil
         || key.ycbcr_enable
@@ -431,7 +435,8 @@ fn can_jit_specialize_inline(key: &SamplerCacheKey) -> bool {
 /// dominant single-mip 2D `RGBA8`/`BGRA8` (`UNORM` & `SRGB`) cases (faster than Cranelift's
 /// scalar 4-lane loop with zero JIT compile latency).
 fn select_fast_simd_single_mip(key: &SamplerCacheKey) -> Option<SpecializedSampleFn> {
-    if !lod_is_noop_single_mip(key)
+    if key.has_pixel_stride
+        || !lod_is_noop_single_mip(key)
         || key.is_stencil
         || key.ycbcr_enable
         || key.layout_kind != 0
@@ -508,6 +513,7 @@ pub fn dynamic_quad_kernel(
 /// (`UNORM` & `SRGB`), covering conditional/loop/compute samples that bypass wave batching.
 fn select_fast_simd_mip_rgba8(key: &SamplerCacheKey) -> Option<SpecializedSampleFn> {
     if key.is_uncached_ro
+        || key.has_pixel_stride
         || key.is_stencil
         || key.ycbcr_enable
         || key.layout_kind != 0
@@ -546,6 +552,7 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
         return vrooom_sample_wave_kill;
     }
     if key.is_dref
+        || key.has_pixel_stride
         || key.is_arrayed
         || key.ycbcr_enable
         || key.has_offset
@@ -993,15 +1000,11 @@ fn build_cranelift_sampler_kernel(
         let non_null = fb.ins().icmp_imm_u(IntCC::NotEqual, data_ptr, 0);
         fb.ins().brif(non_null, body_blk, &[], null_blk, &[]);
 
-        // Null / out-of-bounds image fast exit -> write (0, 0, 0, 1)
+        // A null descriptor returns zero in all four components.
         fb.switch_to_block(null_blk);
-        let z0 = fb.ins().f32const(0.0);
-        let one = fb.ins().f32const(1.0);
-        for l in 0..4i32 {
-            fb.ins().store(MemFlagsData::new(), z0, out_ptr, (0 * 4 + l) * 4);
-            fb.ins().store(MemFlagsData::new(), z0, out_ptr, (1 * 4 + l) * 4);
-            fb.ins().store(MemFlagsData::new(), z0, out_ptr, (2 * 4 + l) * 4);
-            fb.ins().store(MemFlagsData::new(), one, out_ptr, (3 * 4 + l) * 4);
+        let zero = fb.ins().f32const(0.0);
+        for i in 0..16 {
+            fb.ins().store(MemFlagsData::new(), zero, out_ptr, i * 4);
         }
         fb.ins().return_(&[]);
 
@@ -1628,5 +1631,96 @@ mod tests {
         assert_eq!(cache.live_entry_count(), 0);
         arena.reclaim_retired();
         assert_eq!(arena.stats().total_live_allocs, 0);
+
+        // Strided linear plane view (e.g. R8_UNORM with plane_pixel_strides[0] == 2) must
+        // bypass inline JIT / fast wave samplers and step by pixel_stride == 2 cleanly.
+        let mut interleaved = [10u8, 250, 20, 250, 30, 250, 40, 250]; // 2x2 Cb(even), Cr(odd)
+        let mut desc_s = Box::new(DescriptorTable::default());
+        desc_s.images[0][0] = DescriptorImageBinding {
+            ptr: interleaved.as_mut_ptr(),
+            size: interleaved.len() as u64,
+            width: 2,
+            height: 2,
+            depth: 1,
+            format: VK_FORMAT_R8_UNORM,
+            bpp: 1,
+            view_type: 1,
+            base_mip: 0,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+            layer_stride: interleaved.len() as u64,
+            mip_strides: {
+                let mut s = [0u32; 16];
+                s[0] = 4; // 2 texels * pixel_stride 2
+                s
+            },
+            plane_pixel_strides: [2, 0, 0, 0],
+            ..Default::default()
+        };
+        desc_s.samplers[0][0] = DescriptorSamplerBinding {
+            mag_filter: 0, // NEAREST
+            min_filter: 0, // NEAREST
+            mipmap_mode: 0,
+            address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            ..Default::default()
+        };
+        let key_s =
+            SamplerCacheKey::from_bindings(&desc_s.images[0][0], &desc_s.samplers[0][0], &site);
+        assert!(key_s.has_pixel_stride);
+        assert!(!can_jit_specialize_inline(&key_s));
+        assert!(select_fast_simd_single_mip(&key_s).is_none());
+        let hs = cache.get_or_compile_for_shader(key_s, &shader_refs);
+        assert!(!hs.is_jit_specialized);
+        assert!(!hs.is_fast_path);
+        let us = [0.25f32, 0.75, 0.25, 0.75];
+        let vs = [0.25f32, 0.25, 0.75, 0.75];
+        let mut out_s = [0.0f32; 16];
+        unsafe {
+            (hs.entry_fn)(
+                &*desc_s,
+                0,
+                0,
+                us.as_ptr(),
+                vs.as_ptr(),
+                core::ptr::null(),
+                0,
+                out_s.as_mut_ptr(),
+            );
+        }
+        for (i, exp) in [10.0f32, 20.0, 30.0, 40.0].iter().enumerate() {
+            assert!(
+                (out_s[i] - exp / 255.0).abs() < 1e-4,
+                "strided R8_UNORM lane {i}: expected {}, got {}",
+                exp / 255.0,
+                out_s[i]
+            );
+        }
+        // Wave sampler must also read the strided texels (not solid black!).
+        let mut req = vrooom_tex::abi::TexWaveRequest {
+            img: &desc_s.images[0][0],
+            samp: &desc_s.samplers[0][0],
+            lane_count: 4,
+            flags: 0,
+            lod_offset: 0.0,
+            active_quad_mask: 0x1,
+            _pad0: 0,
+            _pad: [0; 8],
+            data: [[0.0; vrooom_tex::abi::MAX_WAVE_LANES]; 4],
+        };
+        req.data[0][..4].copy_from_slice(&us);
+        req.data[1][..4].copy_from_slice(&vs);
+        unsafe { (hs.wave_fn)(&mut req) };
+        for (i, exp) in [10.0f32, 20.0, 30.0, 40.0].iter().enumerate() {
+            assert!(
+                (req.data[0][i] - exp / 255.0).abs() < 1e-4,
+                "strided wave R8_UNORM lane {i}: expected {}, got {}",
+                exp / 255.0,
+                req.data[0][i]
+            );
+        }
+        drop(hs);
+        shader_refs.lock().unwrap().clear();
     }
 }

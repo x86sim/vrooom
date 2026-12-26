@@ -71,7 +71,7 @@
         </ul>
         <p>
           How does a hungry worker find a Super-Tile that has triangles waiting without scanning
-          16,384 slots? A lock-free <strong>L2 &rarr; L1 &rarr; L0 bitmask tree</strong>! One
+          65,536 slots? A lock-free <strong>L2 &rarr; L1 &rarr; L0 bitmask tree</strong>! One
           <code>trailing_zeros()</code> on a single <code>u64</code> L2 root points straight to a
           non-empty L1 word and down to a ready Super-Tile in nanoseconds.
         </p>
@@ -173,11 +173,12 @@
         </p>
         <p>
           Meanwhile, compute dispatches run on dedicated per-worker <strong><code>ComputeUnit</code>s</strong>,
-          each armed with <strong>64 KiB of Local Data Share (LDS)</strong> and a <strong>2 MiB
-          coroutine spill slab</strong>. When a compute wave hits <code>OpControlBarrier</code>
+          each armed with <strong>64 KiB of Local Data Share (LDS)</strong>, a <strong>2 MiB
+          coroutine spill slab</strong>, and variable subgroup sizes (<code>4/8/16/32/64</code> via
+          <code>VK_EXT_subgroup_size_control</code>). When a compute wave hits <code>OpControlBarrier</code>
           (<code>barrier()</code> in GLSL), Cranelift cleanly suspends that wave into its spill
-          slot until every wave in the workgroup catches up—while keeping <code>subgroupBarrier()</code>
-          100% inline with zero yield!
+          slot (tagged with a per-strip <code>saved_phase</code> sentinel) until every wave in the
+          workgroup catches up—while keeping <code>subgroupBarrier()</code> 100% inline with zero yield!
         </p>
       </article>
     </div>

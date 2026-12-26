@@ -16,6 +16,7 @@
 //! super-tile rasterization/clear execution.
 
 use super::*;
+use crate::state_ring::StateRing;
 use vrooom_sched::PoisonExt;
 
 // ============================================================================
@@ -118,7 +119,7 @@ pub struct GraphicsArena {
     pub screen_cache: ScreenTileCacheManager,
     pub geom_batch: ParallelGeomBatch,
     pub transfer_batch: ParallelTransferBatch,
-    pub(super) states: Box<[UnsafeCell<GraphicsDrawState>; GRAPHICS_STATE_RING_CAP]>,
+    states: StateRing<GraphicsDrawState, GRAPHICS_STATE_RING_CAP>,
     pub(super) in_flight_tile_waves: CachePadded<AtomicU64>,
     pub(super) tile_drain_waiters: CachePadded<AtomicUsize>,
     pub(super) spin_iters: u32,
@@ -136,13 +137,6 @@ impl GraphicsArena {
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(vrooom_sched::DEFAULT_SPIN_ITERS);
-        let mut states_v: Vec<UnsafeCell<GraphicsDrawState>> =
-            Vec::with_capacity(GRAPHICS_STATE_RING_CAP);
-        for _ in 0..GRAPHICS_STATE_RING_CAP {
-            states_v.push(UnsafeCell::new(GraphicsDrawState::default()));
-        }
-        let states_raw = Box::into_raw(states_v.into_boxed_slice())
-            as *mut [UnsafeCell<GraphicsDrawState>; GRAPHICS_STATE_RING_CAP];
 
         Arc::new(Self {
             st_size,
@@ -159,7 +153,7 @@ impl GraphicsArena {
             screen_cache: ScreenTileCacheManager::from_env_with_size(st_size),
             geom_batch: ParallelGeomBatch::new(),
             transfer_batch: ParallelTransferBatch::new(),
-            states: unsafe { Box::from_raw(states_raw) },
+            states: StateRing::new(),
             in_flight_tile_waves: CachePadded(AtomicU64::new(0)),
             tile_drain_waiters: CachePadded(AtomicUsize::new(0)),
             spin_iters,
@@ -465,12 +459,12 @@ impl GraphicsArena {
     }
 
     pub unsafe fn state_mut(&self, slot: usize) -> &mut GraphicsDrawState {
-        &mut *self.states[slot].get()
+        self.states.prepare(slot)
     }
 
     #[inline]
     pub unsafe fn state_ref(&self, slot: usize) -> &GraphicsDrawState {
-        &*self.states[slot].get()
+        self.states.read(slot)
     }
 
     /// Increment in-flight work counter before publishing `count` super-tile `BinBlock`s.
@@ -618,7 +612,7 @@ impl GraphicsArena {
                         self.clear_pool.release_ref_local(worker_id, entry.state_slot);
                         continue;
                     }
-                    let state = unsafe { &*self.states[entry.state_slot as usize].get() };
+                    let state = unsafe { self.state_ref(entry.state_slot as usize) };
                     let tri = unsafe { self.tri_pool.get(entry.tri_idx) };
 
                     if let Some(ref pipe) = state.pipeline {

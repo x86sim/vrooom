@@ -1757,7 +1757,7 @@ pub fn write_color_pixel_fast(ptr: *mut u8, format: sys::VkFormat, rgba: [f32; 4
             sys::VK_FORMAT_R32G32B32A32_SINT => {
                 write_rt_const::<{ sys::VK_FORMAT_R32G32B32A32_SINT }>(ptr, rgba)
             }
-            _ => write_rt_const::<{ sys::VK_FORMAT_R8G8B8A8_UNORM }>(ptr, rgba),
+            _ => {}
         }
     }
 }
@@ -1890,7 +1890,17 @@ pub fn read_color_pixel_fast(ptr: *const u8, format: sys::VkFormat) -> [f32; 4] 
             sys::VK_FORMAT_R32G32B32A32_SINT => {
                 read_rt_const::<{ sys::VK_FORMAT_R32G32B32A32_SINT }>(ptr)
             }
-            _ => read_rt_const::<{ sys::VK_FORMAT_R8G8B8A8_UNORM }>(ptr),
+            sys::VK_FORMAT_R10X6_UNORM_PACK16 => {
+                let r = ((u16::from_le_bytes([*ptr, *ptr.add(1)]) >> 6) as f32) * (1.0 / 1023.0);
+                [r, 0.0, 0.0, 1.0]
+            }
+            sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16 => {
+                let r = ((u16::from_le_bytes([*ptr, *ptr.add(1)]) >> 6) as f32) * (1.0 / 1023.0);
+                let g =
+                    ((u16::from_le_bytes([*ptr.add(2), *ptr.add(3)]) >> 6) as f32) * (1.0 / 1023.0);
+                [r, g, 0.0, 1.0]
+            }
+            _ => [0.0, 0.0, 0.0, 1.0],
         }
     }
 }

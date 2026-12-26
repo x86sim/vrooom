@@ -765,7 +765,7 @@ impl GraphicsArena {
     }
 
     pub(super) fn execute_one_geom_shard(&self, worker_id: usize, params: &GeomBatchParams, shard_id: usize) {
-        let state = unsafe { &*self.states[params.state_slot].get() };
+        let state = unsafe { self.state_ref(params.state_slot) };
         let Some(ref pipe) = state.pipeline else {
             self.geom_batch.shard_bucket_masks[shard_id].store(0, Ordering::Release);
             return;

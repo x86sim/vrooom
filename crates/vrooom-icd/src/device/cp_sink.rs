@@ -92,7 +92,7 @@ impl CpShared {
     #[inline]
     pub fn wake_cp(&self) {
         core::sync::atomic::fence(Ordering::SeqCst);
-        if self.cp_sleeping.load(Ordering::Relaxed) {
+        if self.cp_sleeping.load(Ordering::SeqCst) {
             self.wake_notify.notify_all();
         }
     }
@@ -104,6 +104,7 @@ impl CpShared {
             return;
         }
         self.idle_waiters.fetch_add(1, Ordering::SeqCst);
+        core::sync::atomic::fence(Ordering::SeqCst);
         let mut g = self.idle_lock.lock().unpoisoned();
         while self.completed_submit_seq.load(Ordering::Acquire) < target_seq
             && !self.shutdown.load(Ordering::Acquire)
@@ -413,9 +414,7 @@ pub(super) struct CpState {
     pub(super) dynamic_depth_bias_enable: Option<bool>,
     pub(super) dynamic_primitive_restart_enable: Option<bool>,
     pub(super) dynamic_logic_op: Option<sys::VkLogicOp>,
-    #[allow(dead_code)]
     pub(super) dynamic_depth_bounds_test_enable: Option<bool>,
-    #[allow(dead_code)]
     pub(super) dynamic_depth_bounds: Option<(f32, f32)>,
     pub(super) dynamic_sample_locations: Option<SampleLocations>,
     pub(super) subpass_sample_locations: [Option<SampleLocations>; MAX_SUBPASSES],
@@ -476,6 +475,36 @@ pub(super) struct CpTokenSink<'a> {
 }
 
 impl CpTokenSink<'_> {
+    /// Resolve static/dynamic depth-bounds state for the current graphics pipeline.
+    #[inline]
+    pub(super) fn effective_depth_bounds(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> DepthBounds {
+        let dm = pipe.dynamic_state_mask;
+        let enable = if (dm & DYN_DEPTH_BOUNDS_TEST_ENABLE) != 0 {
+            self.state
+                .dynamic_depth_bounds_test_enable
+                .unwrap_or(pipe.depth_bounds_test_enable)
+        } else {
+            pipe.depth_bounds_test_enable
+        };
+        let (min, max) = if (dm & DYN_DEPTH_BOUNDS) != 0 {
+            self.state
+                .dynamic_depth_bounds
+                .unwrap_or((pipe.min_depth_bounds, pipe.max_depth_bounds))
+        } else {
+            (pipe.min_depth_bounds, pipe.max_depth_bounds)
+        };
+        DepthBounds {
+            enable: enable
+                && self.state.active_depth_enabled
+                && format_has_depth(self.state.active_depth.format),
+            min,
+            max,
+        }
+    }
+
     #[inline(always)]
     pub(super) fn invalidate_gfx_state_slot(&mut self) {
         self.state.gfx_state_dirty = true;
@@ -977,6 +1006,29 @@ impl CpTokenSink<'_> {
         let nv = Some(raw as sys::VkLogicOp);
         if self.state.dynamic_logic_op != nv {
             self.state.dynamic_logic_op = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_depth_bounds_test_enable(&mut self, raw: u32) {
+        let nv = Some(raw != 0);
+        if self.state.dynamic_depth_bounds_test_enable != nv {
+            self.state.dynamic_depth_bounds_test_enable = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_depth_bounds(&mut self, min: f32, max: f32) {
+        let changed = match self.state.dynamic_depth_bounds {
+            Some((old_min, old_max)) => {
+                old_min.to_bits() != min.to_bits() || old_max.to_bits() != max.to_bits()
+            }
+            None => true,
+        };
+        if changed {
+            self.state.dynamic_depth_bounds = Some((min, max));
             self.state.gfx_state_dirty = true;
         }
     }
@@ -1802,12 +1854,12 @@ impl TokenSink for CpTokenSink<'_> {
             }
             CmdOpcode::SetDepthBoundsTestEnable => {
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
-                    self.state.dynamic_depth_bounds_test_enable = Some(raw != 0);
+                    self.exec_set_depth_bounds_test_enable(raw);
                 }
             }
             CmdOpcode::SetDepthBounds => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdSetDepthBoundsPayload>() } {
-                    self.state.dynamic_depth_bounds = Some((p.min_depth_bounds, p.max_depth_bounds));
+                    self.exec_set_depth_bounds(p.min_depth_bounds, p.max_depth_bounds);
                 }
             }
             CmdOpcode::SetPatchControlPointsEXT => {}

@@ -14,6 +14,15 @@
 
 //! Pointer resolution, access chains, descriptor buffer address loading, low-level
 //! masked/raw memory element accessors, FS pull-varying interpolation, and GS inputs.
+//!
+//! ## Sections
+//! - `resolve_ptr` / `clone_ptr_fresh`: pointer lookup & fresh variable cloning
+//! - `emit_access_chain` / `emit_ptr_access_chain` / `apply_access_chain_indices`:
+//!   structured & pointer access chains across Local/Buffer/Workgroup/RawAddr/StageIO
+//! - `load_buffer_base_and_size*` / `resolve_dyn_buffer_lane_addrs`: descriptor address & bounds
+//! - `emit_masked_*` / `emit_raw_*`: branchless bounded SIMD memory element accessors
+//! - `emit_fs_pull_varying*` / `emit_fs_centroid_bary` / `emit_fs_bary_at_delta` /
+//!   `compute_gs_in_vert_ptr` / `emit_gs_lane0_guarded`: pull-model FS barycentrics & GS vertex loads
 
 use super::*;
 
@@ -43,9 +52,11 @@ impl<'a> WaveLowerer<'a> {
                 vars,
                 comp_offset: 0,
                 dyn_comp_offset: None,
+                dyn_oob: None,
                 dyn_stride: 0,
                 dyn_max_offset: 0,
                 pointee_ty,
+                ptr_bounds: self.local_ptr_bounds.get(&id).cloned(),
             });
         }
         if let Some(gv) = self.spv.global_vars.get(&id) {
@@ -292,23 +303,52 @@ impl<'a> WaveLowerer<'a> {
             {
                 if is_first_class_ptr_sc(*storage_class) {
                     let pointee_ty = *pointee_ty;
-                    let comps = self.eval_val(id)?.as_components();
-                    if comps.len() >= 4 {
-                        let addrs = [
-                            self.new_opt_tracked_var(types::I64, comps[0]),
-                            self.new_opt_tracked_var(types::I64, comps[1]),
-                            self.new_opt_tracked_var(types::I64, comps[2]),
-                            self.new_opt_tracked_var(types::I64, comps[3]),
-                        ];
-                        let bounds = self.phi_ptr_bounds.get(&id).copied();
-                        return Ok(PtrVal::RawAddr {
-                            addrs,
-                            bounds,
-                            pointee_ty,
-                            matrix_stride: 0,
-                            row_major: false,
-                            is_image: *storage_class == StorageClass::Image,
-                        });
+                    let is_bda = *storage_class == StorageClass::PhysicalStorageBuffer;
+                    // Read phi variables directly (without calling `eval_val`, which forbids
+                    // materializing non-BDA pointers as raw integers); only BDA pointers may
+                    // reside in `ssa_vars`.
+                    let comps_opt: Option<Vec<Value>> =
+                        if let Some(vars) = self.phi_vars.get(&id).cloned() {
+                            Some(vars.into_iter().map(|v| self.fb.use_var(v)).collect())
+                        } else if is_bda {
+                            self.eval_val(id).ok().map(|v| v.as_components())
+                        } else {
+                            None
+                        };
+                    if let Some(comps) = comps_opt {
+                        if comps.len() >= 4 {
+                            let addrs = [
+                                self.new_opt_tracked_var(types::I64, comps[0]),
+                                self.new_opt_tracked_var(types::I64, comps[1]),
+                                self.new_opt_tracked_var(types::I64, comps[2]),
+                                self.new_opt_tracked_var(types::I64, comps[3]),
+                            ];
+                            let bounds = if let Some(b) = self.phi_ptr_bounds.get(&id).copied() {
+                                Some(b)
+                            } else if !is_bda {
+                                // Fail closed: non-BDA pointers without tracked bounds must
+                                // never fall back to `bounds: None` (unbounded raw address).
+                                let z = self.fb.ins().iconst(types::I64, 0);
+                                let zb = [
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                ];
+                                Some((zb, zb))
+                            } else {
+                                None
+                            };
+                            return Ok(PtrVal::RawAddr {
+                                addrs,
+                                bounds,
+                                pointee_ty,
+                                matrix_stride: 0,
+                                row_major: false,
+                                is_image: *storage_class == StorageClass::Image,
+                                is_readonly: *storage_class == StorageClass::PushConstant,
+                            });
+                        }
                     }
                 }
             }
@@ -322,6 +362,7 @@ impl<'a> WaveLowerer<'a> {
                 {
                     if is_first_class_ptr_sc(*storage_class) {
                         let pointee_ty = *pointee_ty;
+                        let is_bda = *storage_class == StorageClass::PhysicalStorageBuffer;
                         let comps = self.eval_const(&c)?.as_components();
                         if comps.len() >= 4 {
                             let addrs = [
@@ -330,13 +371,29 @@ impl<'a> WaveLowerer<'a> {
                                 self.new_opt_tracked_var(types::I64, comps[2]),
                                 self.new_opt_tracked_var(types::I64, comps[3]),
                             ];
+                            // Non-BDA `OpConstantNull` / `OpUndef` pointers carry empty `[0, 0)`
+                            // bounds so `OpSelect(cond, %wg_ptr, %null_wg)` preserves the live
+                            // arm's bounds instead of dropping `bounds` to `None`.
+                            let bounds = if !is_bda {
+                                let z = self.fb.ins().iconst(types::I64, 0);
+                                let zb = [
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                ];
+                                Some((zb, zb))
+                            } else {
+                                None
+                            };
                             return Ok(PtrVal::RawAddr {
                                 addrs,
-                                bounds: None,
+                                bounds,
                                 pointee_ty,
                                 matrix_stride: 0,
                                 row_major: false,
-                                is_image: false,
+                                is_image: *storage_class == StorageClass::Image,
+                                is_readonly: *storage_class == StorageClass::PushConstant,
                             });
                         }
                     }
@@ -355,8 +412,26 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
+    /// Extract a compile-time `u32` constant for logical component `comp` of either a scalar
+    /// `OpConstant` or an `OpConstantComposite` vector.
+    pub(super) fn const_u32_component(&self, id: u32, comp: usize) -> Option<u32> {
+        match self.spv.consts.get(&id) {
+            Some(SpirvConst::Scalar { bits, .. }) => Some(*bits as u32),
+            Some(SpirvConst::Composite { constituents, .. }) => {
+                let cid = *constituents.get(comp).or_else(|| constituents.last())?;
+                self.const_u32(cid)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn eval_index_i32x4(&mut self, idx_id: u32) -> Result<Value, CompileError> {
         let comps = self.eval_val(idx_id)?.as_components();
+        if comps.is_empty() {
+            return Err(CompileError::Unsupported(
+                "index operand has 0 components".into(),
+            ));
+        }
         if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
             let mut v = self.splat_i32(0);
             for lane in 0..4u8 {
@@ -364,8 +439,12 @@ impl<'a> WaveLowerer<'a> {
                 v = self.fb.ins().insertlane(v, r, lane);
             }
             Ok(v)
-        } else {
+        } else if self.fb.func.dfg.value_type(comps[0]) == types::I32X4 {
             Ok(comps[0])
+        } else {
+            Err(CompileError::Unsupported(
+                "index operand must be integer scalar".into(),
+            ))
         }
     }
 
@@ -405,11 +484,17 @@ impl<'a> WaveLowerer<'a> {
                 vars,
                 comp_offset,
                 dyn_comp_offset,
+                dyn_oob,
                 dyn_stride,
                 dyn_max_offset,
                 pointee_ty,
+                ptr_bounds,
             } => {
                 let d = dyn_comp_offset.map(|v| {
+                    let val = self.fb.use_var(v);
+                    self.new_opt_tracked_var(types::I32X4, val)
+                });
+                let oob = dyn_oob.map(|v| {
                     let val = self.fb.use_var(v);
                     self.new_opt_tracked_var(types::I32X4, val)
                 });
@@ -417,9 +502,11 @@ impl<'a> WaveLowerer<'a> {
                     vars,
                     comp_offset,
                     dyn_comp_offset: d,
+                    dyn_oob: oob,
                     dyn_stride,
                     dyn_max_offset,
                     pointee_ty,
+                    ptr_bounds,
                 }
             }
             PtrVal::Buffer {
@@ -492,6 +579,7 @@ impl<'a> WaveLowerer<'a> {
                 matrix_stride,
                 row_major,
                 is_image,
+                is_readonly,
             } => {
                 let mut new_addrs = addrs;
                 for lane in 0..4 {
@@ -516,6 +604,7 @@ impl<'a> WaveLowerer<'a> {
                     matrix_stride,
                     row_major,
                     is_image,
+                    is_readonly,
                 }
             }
             PtrVal::Builtin {
@@ -1240,6 +1329,7 @@ impl<'a> WaveLowerer<'a> {
                 PtrVal::Local {
                     comp_offset,
                     dyn_comp_offset,
+                    dyn_oob,
                     dyn_stride,
                     dyn_max_offset,
                     pointee_ty,
@@ -1249,25 +1339,46 @@ impl<'a> WaveLowerer<'a> {
                     if let Some(c) = self.const_u32(idx_id) {
                         let c = c as usize;
                         match self.spv.types.get(&cur_ty).cloned() {
-                            Some(SpirvType::Vector { elem_ty, .. }) => {
+                            Some(SpirvType::Vector { elem_ty, count }) => {
+                                if c >= count as usize {
+                                    return Err(CompileError::Unsupported(format!(
+                                        "local vector index {c} out of bounds (len {count})"
+                                    )));
+                                }
                                 *comp_offset += c;
                                 *pointee_ty = elem_ty;
                             }
-                            Some(SpirvType::Matrix { col_ty, .. }) => {
+                            Some(SpirvType::Matrix { col_ty, col_count }) => {
+                                if c >= col_count as usize {
+                                    return Err(CompileError::Unsupported(format!(
+                                        "local matrix column index {c} out of bounds (len {col_count})"
+                                    )));
+                                }
                                 let col_len = self.type_component_types(col_ty).len();
                                 *comp_offset += c * col_len;
                                 *pointee_ty = col_ty;
                             }
-                            Some(SpirvType::Array { elem_ty, .. }) => {
+                            Some(SpirvType::Array {
+                                elem_ty,
+                                len_const_id,
+                                ..
+                            }) => {
+                                let len = self.spv.const_as_u32(len_const_id).unwrap_or(0) as usize;
+                                if c >= len {
+                                    return Err(CompileError::Unsupported(format!(
+                                        "local array index {c} out of bounds (len {len})"
+                                    )));
+                                }
                                 let elem_len = self.type_component_types(elem_ty).len();
                                 *comp_offset += c * elem_len;
                                 *pointee_ty = elem_ty;
                             }
                             Some(SpirvType::Struct { member_tys, .. }) => {
                                 let &mty = member_tys.get(c).ok_or_else(|| {
-                                    CompileError::Unsupported(
-                                        "local struct member index out of bounds".into(),
-                                    )
+                                    CompileError::Unsupported(format!(
+                                        "OpAccessChain local struct member index {c} out of bounds (len {})",
+                                        member_tys.len()
+                                    ))
                                 })?;
                                 for &m in &member_tys[..c] {
                                     *comp_offset += self.type_component_types(m).len();
@@ -1277,7 +1388,7 @@ impl<'a> WaveLowerer<'a> {
                             _ => {}
                         }
                     } else {
-                        let idx_v = self.eval_val(idx_id)?.as_scalar()?;
+                        let idx_v = self.eval_index_i32x4(idx_id)?;
                         let (elem_stride, dim_len, next_ty) =
                             match self.spv.types.get(&cur_ty).cloned() {
                                 Some(SpirvType::Vector { elem_ty, count }) => {
@@ -1294,7 +1405,7 @@ impl<'a> WaveLowerer<'a> {
                                     ..
                                 }) => (
                                     self.type_component_types(elem_ty).len(),
-                                    self.const_u32(len_const_id).unwrap_or(1) as usize,
+                                    self.spv.const_as_u32(len_const_id).unwrap_or(0) as usize,
                                     elem_ty,
                                 ),
                                 other => {
@@ -1303,17 +1414,41 @@ impl<'a> WaveLowerer<'a> {
                                     )));
                                 }
                             };
+                        if dim_len == 0 {
+                            return Err(CompileError::Unsupported(
+                                "dynamic index on zero-length local aggregate".into(),
+                            ));
+                        }
+                        // Bounds-check every dynamic dimension BEFORE flattening into
+                        // `dyn_comp_offset` and clamp OOB lanes to 0 so `arr[dyn_i].a[dyn_j]`
+                        // can never alias a sibling struct member (e.g. a logical pointer).
+                        let dim_v = self.splat_i32(dim_len as i32);
+                        let zero_v = self.splat_i32(0);
+                        let in_bounds = self.fb.ins().icmp(IntCC::UnsignedLessThan, idx_v, dim_v);
+                        let is_oob = self.fb.ins().bnot(in_bounds);
+                        let clamped_idx = self.fb.ins().bitselect(in_bounds, idx_v, zero_v);
+                        *dyn_oob = Some(match *dyn_oob {
+                            Some(prev_oob) => {
+                                let prev = self.fb.use_var(prev_oob);
+                                let next = self.fb.ins().bor(prev, is_oob);
+                                self.fb.def_var(prev_oob, next);
+                                self.record_var_def(prev_oob);
+                                prev_oob
+                            }
+                            None => self.new_opt_tracked_var(types::I32X4, is_oob),
+                        });
                         let delta = if elem_stride == 1 {
-                            idx_v
+                            clamped_idx
                         } else {
                             let s = self.splat_i32(elem_stride as i32);
-                            self.fb.ins().imul(idx_v, s)
+                            self.fb.ins().imul(clamped_idx, s)
                         };
                         *dyn_comp_offset = Some(match *dyn_comp_offset {
                             Some(prev_var) => {
                                 let prev = self.fb.use_var(prev_var);
                                 let next = self.fb.ins().iadd(prev, delta);
                                 self.fb.def_var(prev_var, next);
+                                self.record_var_def(prev_var);
                                 prev_var
                             }
                             None => self.new_opt_tracked_var(types::I32X4, delta),
@@ -1803,13 +1938,7 @@ impl<'a> WaveLowerer<'a> {
                 }
             }
         }
-        if let PtrVal::RawAddr { addrs, .. } = &ptr {
-            let vals: Vec<Value> = addrs.iter().map(|&v| self.fb.use_var(v)).collect();
-            self.define_ssa(res_id, res_ty, SimdVal::Vector(vals));
-        } else {
-            self.ssa_types.insert(res_id, res_ty);
-        }
-        self.ptrs.insert(res_id, ptr);
+        self.define_ptr(res_id, res_ty, ptr);
         Ok(())
     }
 
@@ -1866,7 +1995,9 @@ impl<'a> WaveLowerer<'a> {
         let zero_ptr = self.fb.ins().iconst(self.ptr_ty, 0);
         let zero_64 = self.fb.ins().iconst(types::I64, 0);
         let base_ptr = self.fb.ins().select(in_bounds, raw_ptr, zero_ptr);
-        let size_u64 = self.fb.ins().select(in_bounds, raw_size, zero_64);
+        let ptr_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
+        let eff_ok = self.fb.ins().band(in_bounds, ptr_nz);
+        let size_u64 = self.fb.ins().select(eff_ok, raw_size, zero_64);
         (base_ptr, size_u64)
     }
 
@@ -1923,10 +2054,13 @@ impl<'a> WaveLowerer<'a> {
             .fb
             .ins()
             .load(self.ptr_ty, flags, self.desc_table_ptr, ptr_off);
-        let size_u64 = self
+        let raw_size = self
             .fb
             .ins()
             .load(types::I64, flags, self.desc_table_ptr, size_off);
+        let ptr_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
+        let zero_64 = self.fb.ins().iconst(types::I64, 0);
+        let size_u64 = self.fb.ins().select(ptr_nz, raw_size, zero_64);
         (base_ptr, size_u64)
     }
 
@@ -2052,7 +2186,7 @@ impl<'a> WaveLowerer<'a> {
             .ins()
             .symbol_value(self.ptr_ty, self.math.zero_page);
         let safe = self.fb.ins().select(ok, addr, zeros);
-        self.emit_mem_load_at(safe, kind, flags)
+        self.emit_mem_load_at_with_flags(safe, kind, flags)
     }
 
     /// Read a function variable or phi. Outside loops all definitions that reach here are lowered
@@ -2469,7 +2603,16 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
-    pub(super) fn emit_mem_load_at(&mut self, addr: Value, kind: MemElemKind, mf: MemFlagsData) -> Value {
+    pub(super) fn emit_mem_load_at(&mut self, addr: Value, kind: MemElemKind) -> Value {
+        self.emit_mem_load_at_with_flags(addr, kind, MemFlagsData::new())
+    }
+
+    pub(super) fn emit_mem_load_at_with_flags(
+        &mut self,
+        addr: Value,
+        kind: MemElemKind,
+        mf: MemFlagsData,
+    ) -> Value {
         match kind {
             MemElemKind::U8 => {
                 let b = self.fb.ins().load(types::I8, mf, addr, 0);
@@ -2510,7 +2653,7 @@ impl<'a> WaveLowerer<'a> {
             }
             MemElemKind::F16 => {
                 let fv = self.fb.ins().splat(types::F32X4, val);
-                let hv = self.emit_f32x4_to_f16x4_rte(fv);
+                let hv = self.emit_f32x4_to_f16x4_preserve_nan(fv);
                 let hu = self.fb.ins().extractlane(hv, 0);
                 let h = self.fb.ins().ireduce(types::I16, hu);
                 self.fb.ins().store(mf, h, addr, 0);
@@ -2521,7 +2664,12 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
-    pub(super) fn emit_masked_load_elem(
+    /// Branchless 4-lane scalar gather fallback. Relies on `buf_size_u64 == 0` whenever
+    /// `base_ptr == 0` (enforced by `load_buffer_base_and_size` / prologue) and redirects any
+    /// OOB lane to `ZERO_UBO_PAGE`. Inactive lanes never leak into stores, atomics, subgroup ops,
+    /// or merged PHIs (all of which mask by `exec_mask_var`), while `end_u64 <= buf_size_u64`
+    /// strictly guarantees memory safety for every lane.
+    fn emit_masked_load_elem_gather(
         &mut self,
         base_ptr: Value,
         buf_size_u64: Value,
@@ -2530,22 +2678,6 @@ impl<'a> WaveLowerer<'a> {
         byte_width: u32,
         out: &mut Vec<Value>,
     ) {
-        if kind == MemElemKind::F16 {
-            // Load 4 raw u16 lanes first, then convert all 4 lanes in one inline SIMD pass (0 FFI!).
-            let start = out.len();
-            self.emit_masked_load_elem(
-                base_ptr,
-                buf_size_u64,
-                byte_offset_v,
-                MemElemKind::U16,
-                2,
-                out,
-            );
-            let h_v = out[start];
-            out[start] = self.emit_f16x4_to_f32x4(h_v);
-            return;
-        }
-        let mask = self.fb.use_var(self.exec_mask_var);
         let scalar_ty = match kind {
             MemElemKind::F16 | MemElemKind::F32 => types::F32,
             MemElemKind::I64 => types::I64,
@@ -2565,6 +2697,7 @@ impl<'a> WaveLowerer<'a> {
 
         // One offset for the four lanes: one load.
         if self.is_uniform(byte_offset_v) {
+            let mask = self.fb.use_var(self.exec_mask_var);
             let off_i32 = self.fb.ins().extractlane(byte_offset_v, 0);
             let off_u64 = self.fb.ins().uextend(types::I64, off_i32);
             let end_u64 = self.fb.ins().iadd_imm_u(off_u64, byte_width as i64);
@@ -2587,21 +2720,15 @@ impl<'a> WaveLowerer<'a> {
         }
 
         for lane in 0..4u8 {
-            let m_lane = self.fb.ins().extractlane(mask, lane);
             let off_i32 = self.fb.ins().extractlane(byte_offset_v, lane);
             let off_u64 = self.fb.ins().uextend(types::I64, off_i32);
             let end_u64 = self.fb.ins().iadd_imm_u(off_u64, byte_width as i64);
-            let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_lane, 0);
             let in_bounds = self
                 .fb
                 .ins()
                 .icmp(IntCC::UnsignedLessThanOrEqual, end_u64, buf_size_u64);
-            let ptr_non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
-            let ok0 = self.fb.ins().band(active, in_bounds);
-            let ok = self.fb.ins().band(ok0, ptr_non_null);
-
             let addr = self.fb.ins().iadd(base_ptr, off_u64);
-            let loaded = self.emit_mem_load_or_zero(ok, addr, kind, MemFlagsData::new());
+            let loaded = self.emit_mem_load_or_zero(in_bounds, addr, kind, MemFlagsData::new());
             if kind == MemElemKind::I64 {
                 i64_lanes[lane as usize] = loaded;
             } else {
@@ -2615,6 +2742,320 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
+    /// Coalesced load for contiguous `f16vec2` (4 bytes: `.x` at `off`, `.y` at `off + 2`).
+    /// Fast path: when all 4 lanes share a uniform in-bounds offset (e.g. quantized block scales),
+    /// issues 1 scalar 32-bit load and ONE `emit_f16x4_to_f32x4` call (converting both `.x` and `.y`
+    /// simultaneously), then broadcasts both components.
+    pub(super) fn emit_masked_load_f16vec2(
+        &mut self,
+        base_ptr: Value,
+        buf_size_u64: Value,
+        byte_offset_v: Value,
+        out: &mut Vec<Value>,
+    ) {
+        let o0 = self.fb.ins().extractlane(byte_offset_v, 0);
+        let o0_v = self.fb.ins().splat(types::I32X4, o0);
+        let diff = self.fb.ins().bxor(byte_offset_v, o0_v);
+        let any_diff = self.fb.ins().vany_true(diff);
+        let is_unif = self.fb.ins().icmp_imm_u(IntCC::Equal, any_diff, 0);
+        let o0_u64 = self.fb.ins().uextend(types::I64, o0);
+        let end4 = self.fb.ins().iadd_imm_u(o0_u64, 4);
+        let in_bounds = self
+            .fb
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, end4, buf_size_u64);
+        let fast_ok = self.fb.ins().band(is_unif, in_bounds);
+
+        let fast_blk = self.fb.create_block();
+        let slow_blk = self.fb.create_block();
+        self.fb.set_cold_block(slow_blk);
+        let join_blk = self.fb.create_block();
+        self.fb.append_block_param(join_blk, types::F32X4);
+        self.fb.append_block_param(join_blk, types::F32X4);
+        self.fb.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+
+        self.fb.switch_to_block(fast_blk);
+        self.maybe_seal(fast_blk);
+        let addr = self.fb.ins().iadd(base_ptr, o0_u64);
+        let packed = self.fb.ins().load(types::I32, MemFlagsData::new(), addr, 0);
+        let lo16 = self.fb.ins().band_imm_u(packed, 0xFFFF);
+        let hi16 = self.fb.ins().ushr_imm_u(packed, 16);
+        let z = self.zero_vec(types::I32X4);
+        let v0 = self.fb.ins().insertlane(z, lo16, 0);
+        let v1 = self.fb.ins().insertlane(v0, hi16, 1);
+        let f_pair = self.emit_f16x4_to_f32x4(v1);
+        let fx_s = self.fb.ins().extractlane(f_pair, 0);
+        let fy_s = self.fb.ins().extractlane(f_pair, 1);
+        let fx = self.fb.ins().splat(types::F32X4, fx_s);
+        let fy = self.fb.ins().splat(types::F32X4, fy_s);
+        self.fb.ins().jump(join_blk, &[fx.into(), fy.into()]);
+
+        self.fb.switch_to_block(slow_blk);
+        self.maybe_seal(slow_blk);
+        let mut h_tmp = Vec::with_capacity(2);
+        self.emit_masked_load_elem_gather(
+            base_ptr,
+            buf_size_u64,
+            byte_offset_v,
+            MemElemKind::U16,
+            2,
+            &mut h_tmp,
+        );
+        let d2 = self.splat_i32(2);
+        let off1 = self.fb.ins().iadd(byte_offset_v, d2);
+        self.emit_masked_load_elem_gather(
+            base_ptr,
+            buf_size_u64,
+            off1,
+            MemElemKind::U16,
+            2,
+            &mut h_tmp,
+        );
+        let slow_fx = self.emit_f16x4_to_f32x4(h_tmp[0]);
+        let slow_fy = self.emit_f16x4_to_f32x4(h_tmp[1]);
+        self.fb.ins().jump(join_blk, &[slow_fx.into(), slow_fy.into()]);
+
+        self.fb.switch_to_block(join_blk);
+        self.maybe_seal(join_blk);
+        let params = self.fb.block_params(join_blk);
+        out.push(params[0]);
+        out.push(params[1]);
+    }
+
+    pub(super) fn emit_masked_load_elem(
+        &mut self,
+        base_ptr: Value,
+        buf_size_u64: Value,
+        byte_offset_v: Value,
+        kind: MemElemKind,
+        byte_width: u32,
+        out: &mut Vec<Value>,
+    ) {
+        match kind {
+            MemElemKind::I32 | MemElemKind::F32 => {
+                // Fast path: 4 contiguous 32-bit lanes `[o0, o0+4, o0+8, o0+12]` -> 1× 128-bit load.
+                let vec_ty = if kind == MemElemKind::F32 {
+                    types::F32X4
+                } else {
+                    types::I32X4
+                };
+                let o0 = self.fb.ins().extractlane(byte_offset_v, 0);
+                let o0_v = self.fb.ins().splat(types::I32X4, o0);
+                let ramp = self.const_i32x4([0, 4, 8, 12]);
+                let expected = self.fb.ins().iadd(o0_v, ramp);
+                let diff = self.fb.ins().bxor(byte_offset_v, expected);
+                let any_diff = self.fb.ins().vany_true(diff);
+                let pat_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, any_diff, 0);
+                let o0_u64 = self.fb.ins().uextend(types::I64, o0);
+                let end16 = self.fb.ins().iadd_imm_u(o0_u64, 16);
+                let cap_4g = self.fb.ins().iconst(types::I64, 0x1_0000_0000i64);
+                let cap = self.fb.ins().umin(buf_size_u64, cap_4g);
+                let in_b = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, end16, cap);
+                let fast_ok = self.fb.ins().band(pat_ok, in_b);
+
+                let fast_blk = self.fb.create_block();
+                let slow_blk = self.fb.create_block();
+                self.fb.set_cold_block(slow_blk);
+                let join_blk = self.fb.create_block();
+                self.fb.append_block_param(join_blk, vec_ty);
+                self.fb.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+
+                self.fb.switch_to_block(fast_blk);
+                self.maybe_seal(fast_blk);
+                let addr = self.fb.ins().iadd(base_ptr, o0_u64);
+                let v = self.fb.ins().load(vec_ty, MemFlagsData::new(), addr, 0);
+                self.fb.ins().jump(join_blk, &[v.into()]);
+
+                self.fb.switch_to_block(slow_blk);
+                self.maybe_seal(slow_blk);
+                let mut tmp = Vec::with_capacity(1);
+                self.emit_masked_load_elem_gather(
+                    base_ptr,
+                    buf_size_u64,
+                    byte_offset_v,
+                    kind,
+                    byte_width,
+                    &mut tmp,
+                );
+                self.fb.ins().jump(join_blk, &[tmp[0].into()]);
+
+                self.fb.switch_to_block(join_blk);
+                self.maybe_seal(join_blk);
+                out.push(self.fb.block_params(join_blk)[0]);
+            }
+            MemElemKind::U16 | MemElemKind::I16 => {
+                // Fast path: stride-4 16-bit lanes `[o0, o0+4, o0+8, o0+12]` (e.g. packed u16vec2
+                // weight nibbles in quantized matvec) -> 1× 128-bit load + mask/sign-extend.
+                let o0 = self.fb.ins().extractlane(byte_offset_v, 0);
+                let o0_v = self.fb.ins().splat(types::I32X4, o0);
+                let ramp = self.const_i32x4([0, 4, 8, 12]);
+                let expected = self.fb.ins().iadd(o0_v, ramp);
+                let diff = self.fb.ins().bxor(byte_offset_v, expected);
+                let any_diff = self.fb.ins().vany_true(diff);
+                let pat_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, any_diff, 0);
+                let o0_u64 = self.fb.ins().uextend(types::I64, o0);
+                let end16 = self.fb.ins().iadd_imm_u(o0_u64, 16);
+                let cap_4g = self.fb.ins().iconst(types::I64, 0x1_0000_0000i64);
+                let cap = self.fb.ins().umin(buf_size_u64, cap_4g);
+                let in_b = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, end16, cap);
+                let fast_ok = self.fb.ins().band(pat_ok, in_b);
+
+                let fast_blk = self.fb.create_block();
+                let slow_blk = self.fb.create_block();
+                self.fb.set_cold_block(slow_blk);
+                let join_blk = self.fb.create_block();
+                self.fb.append_block_param(join_blk, types::I32X4);
+                self.fb.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+
+                self.fb.switch_to_block(fast_blk);
+                self.maybe_seal(fast_blk);
+                let addr = self.fb.ins().iadd(base_ptr, o0_u64);
+                let raw = self.fb.ins().load(types::I32X4, MemFlagsData::new(), addr, 0);
+                let v = if kind == MemElemKind::U16 {
+                    let mask16 = self.splat_i32(0xFFFF);
+                    self.fb.ins().band(raw, mask16)
+                } else {
+                    let sh = self.fb.ins().ishl_imm_u(raw, 16);
+                    self.fb.ins().sshr_imm_u(sh, 16)
+                };
+                self.fb.ins().jump(join_blk, &[v.into()]);
+
+                self.fb.switch_to_block(slow_blk);
+                self.maybe_seal(slow_blk);
+                let mut tmp = Vec::with_capacity(1);
+                self.emit_masked_load_elem_gather(
+                    base_ptr,
+                    buf_size_u64,
+                    byte_offset_v,
+                    kind,
+                    byte_width,
+                    &mut tmp,
+                );
+                self.fb.ins().jump(join_blk, &[tmp[0].into()]);
+
+                self.fb.switch_to_block(join_blk);
+                self.maybe_seal(join_blk);
+                out.push(self.fb.block_params(join_blk)[0]);
+            }
+            MemElemKind::F16 => {
+                // Fast path: uniform f16 offset across all 4 lanes (e.g. quantized block scale `d`)
+                // -> 1 scalar u16 load + broadcast, followed by 1 shared SIMD f16->f32 conversion.
+                let o0 = self.fb.ins().extractlane(byte_offset_v, 0);
+                let o0_v = self.fb.ins().splat(types::I32X4, o0);
+                let diff = self.fb.ins().bxor(byte_offset_v, o0_v);
+                let any_diff = self.fb.ins().vany_true(diff);
+                let pat_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, any_diff, 0);
+                let o0_u64 = self.fb.ins().uextend(types::I64, o0);
+                let end2 = self.fb.ins().iadd_imm_u(o0_u64, 2);
+                let in_b = self
+                    .fb
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThanOrEqual, end2, buf_size_u64);
+                let fast_ok = self.fb.ins().band(pat_ok, in_b);
+
+                let fast_blk = self.fb.create_block();
+                let slow_blk = self.fb.create_block();
+                self.fb.set_cold_block(slow_blk);
+                let join_blk = self.fb.create_block();
+                self.fb.append_block_param(join_blk, types::I32X4);
+                self.fb.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+
+                self.fb.switch_to_block(fast_blk);
+                self.maybe_seal(fast_blk);
+                let addr = self.fb.ins().iadd(base_ptr, o0_u64);
+                let h = self.fb.ins().load(types::I16, MemFlagsData::new(), addr, 0);
+                let hu = self.fb.ins().uextend(types::I32, h);
+                let hv = self.fb.ins().splat(types::I32X4, hu);
+                self.fb.ins().jump(join_blk, &[hv.into()]);
+
+                self.fb.switch_to_block(slow_blk);
+                self.maybe_seal(slow_blk);
+                let mut tmp = Vec::with_capacity(1);
+                self.emit_masked_load_elem_gather(
+                    base_ptr,
+                    buf_size_u64,
+                    byte_offset_v,
+                    MemElemKind::U16,
+                    2,
+                    &mut tmp,
+                );
+                self.fb.ins().jump(join_blk, &[tmp[0].into()]);
+
+                self.fb.switch_to_block(join_blk);
+                self.maybe_seal(join_blk);
+                let h_v = self.fb.block_params(join_blk)[0];
+                out.push(self.emit_f16x4_to_f32x4(h_v));
+            }
+            MemElemKind::U8 | MemElemKind::I8 => {
+                // Fast path: 4 contiguous bytes `[o0, o0+1, o0+2, o0+3]` -> 1× 32-bit load + widen.
+                let o0 = self.fb.ins().extractlane(byte_offset_v, 0);
+                let o0_v = self.fb.ins().splat(types::I32X4, o0);
+                let ramp = self.const_i32x4([0, 1, 2, 3]);
+                let expected = self.fb.ins().iadd(o0_v, ramp);
+                let diff = self.fb.ins().bxor(byte_offset_v, expected);
+                let any_diff = self.fb.ins().vany_true(diff);
+                let pat_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, any_diff, 0);
+                let o0_u64 = self.fb.ins().uextend(types::I64, o0);
+                let end4 = self.fb.ins().iadd_imm_u(o0_u64, 4);
+                let cap_4g = self.fb.ins().iconst(types::I64, 0x1_0000_0000i64);
+                let cap = self.fb.ins().umin(buf_size_u64, cap_4g);
+                let in_b = self.fb.ins().icmp(IntCC::UnsignedLessThanOrEqual, end4, cap);
+                let fast_ok = self.fb.ins().band(pat_ok, in_b);
+
+                let fast_blk = self.fb.create_block();
+                let slow_blk = self.fb.create_block();
+                self.fb.set_cold_block(slow_blk);
+                let join_blk = self.fb.create_block();
+                self.fb.append_block_param(join_blk, types::I32X4);
+                self.fb.ins().brif(fast_ok, fast_blk, &[], slow_blk, &[]);
+
+                self.fb.switch_to_block(fast_blk);
+                self.maybe_seal(fast_blk);
+                let addr = self.fb.ins().iadd(base_ptr, o0_u64);
+                let raw32 = self.fb.ins().load(types::I32, MemFlagsData::new(), addr, 0);
+                let z = self.zero_vec(types::I32X4);
+                let v32 = self.fb.ins().insertlane(z, raw32, 0);
+                let le = MemFlagsData::new().with_endianness(cranelift_codegen::ir::Endianness::Little);
+                let b16 = self.fb.ins().bitcast(types::I8X16, le, v32);
+                let v = if kind == MemElemKind::U8 {
+                    let w16 = self.fb.ins().uwiden_low(b16);
+                    self.fb.ins().uwiden_low(w16)
+                } else {
+                    let w16 = self.fb.ins().swiden_low(b16);
+                    self.fb.ins().swiden_low(w16)
+                };
+                self.fb.ins().jump(join_blk, &[v.into()]);
+
+                self.fb.switch_to_block(slow_blk);
+                self.maybe_seal(slow_blk);
+                let mut tmp = Vec::with_capacity(1);
+                self.emit_masked_load_elem_gather(
+                    base_ptr,
+                    buf_size_u64,
+                    byte_offset_v,
+                    kind,
+                    byte_width,
+                    &mut tmp,
+                );
+                self.fb.ins().jump(join_blk, &[tmp[0].into()]);
+
+                self.fb.switch_to_block(join_blk);
+                self.maybe_seal(join_blk);
+                out.push(self.fb.block_params(join_blk)[0]);
+            }
+            MemElemKind::I64 => {
+                self.emit_masked_load_elem_gather(
+                    base_ptr,
+                    buf_size_u64,
+                    byte_offset_v,
+                    kind,
+                    byte_width,
+                    out,
+                );
+            }
+        }
+    }
+
     pub(super) fn emit_masked_store_elem(
         &mut self,
         base_ptr: Value,
@@ -2625,8 +3066,9 @@ impl<'a> WaveLowerer<'a> {
         vals: &[Value],
     ) {
         if kind == MemElemKind::F16 {
-            // Convert all 4 f32 lanes -> f16 bits in one inline SIMD pass, then store as u16 (0 FFI!).
-            let h_v = self.emit_f32x4_to_f16x4_rte(vals[0]);
+            // Convert all 4 f32 lanes -> f16 bits in one inline SIMD pass (preserving sNaN bits
+            // so load -> subgroup/copy -> store round-trips all 65,536 u16 values bit-exact).
+            let h_v = self.emit_f32x4_to_f16x4_preserve_nan(vals[0]);
             self.emit_masked_store_elem(
                 base_ptr,
                 buf_size_u64,
@@ -2654,9 +3096,7 @@ impl<'a> WaveLowerer<'a> {
                 .fb
                 .ins()
                 .icmp(IntCC::UnsignedLessThanOrEqual, end_u64, buf_size_u64);
-            let ptr_non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
-            let ok0 = self.fb.ins().band(active, in_bounds);
-            let ok = self.fb.ins().band(ok0, ptr_non_null);
+            let ok = self.fb.ins().band(active, in_bounds);
 
             let store_blk = self.fb.create_block();
             let join_blk = self.fb.create_block();
@@ -3119,6 +3559,9 @@ impl<'a> WaveLowerer<'a> {
         w1_v: Value,
         w2_v: Value,
     ) -> Value {
+        let flat_eff = flat
+            || self.fb.func.dfg.value_type(w1_v) != types::F32X4
+            || self.fb.func.dfg.value_type(w2_v) != types::F32X4;
         let ro_flags = MemFlagsData::trusted().with_readonly();
         let zero_i = self.fb.ins().iconst(types::I32, 0);
         let max_s = self
@@ -3140,7 +3583,7 @@ impl<'a> WaveLowerer<'a> {
             let off = self.fb.ins().imul_imm_u(s64, 12);
             let addr = self.fb.ins().iadd(self.fs_tri_ptr, off);
             let p0 = self.fb.ins().load(types::F32, ro_flags, addr, base_v_off);
-            let val = if flat {
+            let val = if flat_eff {
                 p0
             } else {
                 let p10 = self

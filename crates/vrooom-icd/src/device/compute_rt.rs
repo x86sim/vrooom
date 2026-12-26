@@ -16,6 +16,7 @@
 //! `AccelerationStructureState`, and ray-tracing `AsCmdJob` execution.
 
 use super::*;
+use crate::state_ring::StateRing;
 
 // ============================================================================
 // Fixed-Size Zero-Alloc Compute Unit Array & Wave Execution Arena
@@ -38,10 +39,13 @@ impl<const N: usize> AlignedBytes<N> {
 }
 
 /// Dedicated Compute Unit (CU) exclusively owned by a single worker thread (or the CP
-/// inline fallback slot), holding its own 64-byte-aligned 64 KiB LDS and coroutine spill slab.
+/// inline fallback slot), holding its own 64-byte-aligned 64 KiB LDS, coroutine spill slab,
+/// and L1-resident cross-strip subgroup scratchpad.
 pub struct ComputeUnit {
     pub lds: Box<AlignedBytes<CU_LDS_BYTES>>,
     pub spill: Box<AlignedBytes<CU_SPILL_BYTES>>,
+    /// Double-buffered (ping-pong write/read) L1 scratchpads for cross-strip subgroup phases.
+    pub sg_scratch: [Box<SubgroupScratch>; 2],
 }
 
 impl ComputeUnit {
@@ -49,6 +53,10 @@ impl ComputeUnit {
         Self {
             lds: AlignedBytes::<CU_LDS_BYTES>::new_zeroed_box(),
             spill: AlignedBytes::<CU_SPILL_BYTES>::new_zeroed_box(),
+            sg_scratch: [
+                SubgroupScratch::new_zeroed_box(),
+                SubgroupScratch::new_zeroed_box(),
+            ],
         }
     }
 }
@@ -105,7 +113,7 @@ pub struct ComputeWaveJob {
 /// the fixed Compute Unit (CU) array (`num_workers + 1` CUs: one per worker + CP fallback).
 /// Zero heap allocation during `vkCmdDispatch` execution across all worker threads.
 pub struct ComputeArena {
-    pub(super) states: Box<[UnsafeCell<ComputeDispatchState>; STATE_RING_CAP]>,
+    states: StateRing<ComputeDispatchState, STATE_RING_CAP>,
     pub(super) waves: Box<[UnsafeCell<ComputeWaveJob>; WAVE_RING_CAP]>,
     pub(super) free_wave_slots: BoundedRing<u32, WAVE_RING_CAP>,
     pub(super) cus: Box<[UnsafeCell<ComputeUnit>]>,
@@ -118,14 +126,6 @@ unsafe impl Sync for ComputeArena {}
 impl ComputeArena {
     pub fn new(num_workers: usize) -> Arc<Self> {
         let num_workers = num_workers.max(1);
-        let mut states_v: Vec<UnsafeCell<ComputeDispatchState>> =
-            Vec::with_capacity(STATE_RING_CAP);
-        for _ in 0..STATE_RING_CAP {
-            states_v.push(UnsafeCell::new(ComputeDispatchState::default()));
-        }
-        let states_raw = Box::into_raw(states_v.into_boxed_slice())
-            as *mut [UnsafeCell<ComputeDispatchState>; STATE_RING_CAP];
-
         let mut waves_v: Vec<UnsafeCell<ComputeWaveJob>> = Vec::with_capacity(WAVE_RING_CAP);
         for _ in 0..WAVE_RING_CAP {
             waves_v.push(UnsafeCell::new(ComputeWaveJob::default()));
@@ -144,7 +144,7 @@ impl ComputeArena {
         }
 
         Arc::new(Self {
-            states: unsafe { Box::from_raw(states_raw) },
+            states: StateRing::new(),
             waves: unsafe { Box::from_raw(waves_raw) },
             free_wave_slots,
             cus: cus_v.into_boxed_slice(),
@@ -165,7 +165,7 @@ impl ComputeArena {
 
     /// Borrow state slot mutably for zero-stack-copy in-place population.
     pub unsafe fn state_mut(&self, slot: usize) -> &mut ComputeDispatchState {
-        &mut *self.states[slot].get()
+        self.states.prepare(slot)
     }
 
     /// Acquire a free wave slot, populate it, and return its index.
@@ -193,28 +193,40 @@ impl ComputeArena {
     /// cross-core coherence traffic and full cooperative `OpControlBarrier` phase-stepping.
     pub fn execute_cu_workgroups(&self, cu_id: usize, state_slot: usize) {
         let cu = unsafe { &mut *self.cus[cu_id.min(self.cus.len() - 1)].get() };
-        let state = unsafe { &*self.states[state_slot].get() };
+        let state = unsafe { self.states.read(state_slot) };
         let Some(ref shader) = state.shader else {
             return;
         };
 
         let total_wgs = state.total_wgs;
         let wg_inv = state.wg_invocations;
-        let wave_width = state.wave_width;
+        // Clamp wave_width to the workgroup's rounded-up strip count so small workgroups
+        // (e.g. 32-thread GEMV) do not loop over dead strips on every barrier phase.
+        let wave_width = wg_inv
+            .div_ceil(4)
+            .saturating_mul(4)
+            .clamp(4, state.wave_width.max(4));
         let gx = state.num_workgroups[0].max(1) as u64;
         let gy = state.num_workgroups[1].max(1) as u64;
         let gxy = gx * gy;
 
         let lds_bytes = (shader.workgroup_mem_bytes as usize).min(CU_LDS_BYTES);
         let spill_stride = shader.spill_frame_bytes as u32;
-        let total_strips = ((wg_inv + 3) / 4) as usize;
-        let needed_spill = total_strips.saturating_mul(spill_stride as usize);
+        let needs_coro = shader.needs_coroutine();
+        let sg_size = shader.subgroup_size.clamp(4, 64);
+        let needed_strips = if shader.has_control_barrier {
+            ((wg_inv + 3) / 4) as usize
+        } else if shader.has_cross_strip_subgroup_ops {
+            ((sg_size + 3) / 4) as usize
+        } else {
+            0
+        };
+        let needed_spill = needed_strips.saturating_mul(spill_stride as usize);
 
         // Zero-alloc for all shaders fitting within the pre-allocated 2 MiB CU spill slab;
         // fallback heap buffer capped at 8 MiB per CU to prevent multi-GiB dispatch OOM.
         const MAX_CU_OVERFLOW_SPILL: usize = 8 * 1024 * 1024;
-        let mut overflow_spill: Vec<u8> = if shader.has_control_barrier && needed_spill > CU_SPILL_BYTES
-        {
+        let mut overflow_spill: Vec<u8> = if needs_coro && needed_spill > CU_SPILL_BYTES {
             if needed_spill > MAX_CU_OVERFLOW_SPILL {
                 return;
             }
@@ -250,7 +262,7 @@ impl ComputeArena {
                 break;
             }
             let rem = total_wgs - approx_cur;
-            let wg_chunk = (rem / (num_workers * 4)).clamp(1, 32);
+            let wg_chunk = (rem / (num_workers * 4)).clamp(1, 128);
             let wg_start = state.next_wg.fetch_add(wg_chunk, Ordering::AcqRel);
             if wg_start >= total_wgs {
                 break;
@@ -265,9 +277,16 @@ impl ComputeArena {
                 if lds_bytes > 0 {
                     cu.lds.0[..lds_bytes].fill(0);
                 }
+                #[cfg(feature = "hardened")]
+                if needs_coro && needed_spill > 0 {
+                    unsafe {
+                        core::ptr::write_bytes(spill_base_ptr, 0, needed_spill);
+                    }
+                }
 
-                if !shader.has_control_barrier {
-                    // Tier 1: Barrier-free workgroup — run all waves straight through on this CU.
+                if !needs_coro {
+                    // Tier 1: Barrier- and cross-strip-subgroup-free workgroup — run all waves
+                    // straight through on this CU with zero coroutine overhead.
                     let mut base = 0u32;
                     while base < wg_inv {
                         let lanes = (wg_inv - base).min(wave_width);
@@ -294,14 +313,17 @@ impl ComputeArena {
                             workgroup_mem_size: CU_LDS_BYTES as u32,
                             spill_stride: 0,
                             spill_ptr: core::ptr::null_mut(),
+                            sg_scratch_write: core::ptr::null_mut(),
+                            sg_scratch_read: core::ptr::null(),
                         };
                         unsafe {
                             (shader.entry_fn)(&mut ctx);
                         }
                         base += wave_width;
                     }
-                } else {
-                    // Tier 2: Cooperative coroutine phase-stepping across all waves/strips of this WG.
+                } else if !shader.has_cross_strip_subgroup_ops {
+                    // Tier 2a: Workgroup-barrier coroutine only (subgroup_size == 4 or no
+                    // cross-strip subgroup ops) — step all waves uniformly per workgroup phase.
                     let mut phase = 0u32;
                     #[cfg(feature = "hardened")]
                     let mut phase_iters = 0u32;
@@ -346,6 +368,8 @@ impl ComputeArena {
                                 workgroup_mem_size: CU_LDS_BYTES as u32,
                                 spill_stride,
                                 spill_ptr: wave_spill_ptr,
+                                sg_scratch_write: core::ptr::null_mut(),
+                                sg_scratch_read: core::ptr::null(),
                             };
                             let yielded = unsafe { (shader.entry_fn)(&mut ctx) };
                             if yielded != 0 {
@@ -357,6 +381,115 @@ impl ComputeArena {
                             break;
                         }
                         phase = next_phase;
+                    }
+                } else {
+                    // Tier 2b: Per-subgroup cooperative stepper (`subgroup_size ∈ {8,16,32,64}`).
+                    // Each subgroup steps its `K = sg_size / 4` strips in lockstep through any
+                    // number of L1-resident `SG_PHASE_BIT` yields until it either finishes (`0`)
+                    // or pauses at a workgroup-wide `OpControlBarrier` (bit 30 == 0).
+                    let num_sgs = wg_inv.div_ceil(sg_size) as usize;
+                    let mut sg_phases = [0u32; 256];
+                    let mut sg_done = [false; 256];
+                    let sg_ptrs = [
+                        cu.sg_scratch[0].as_mut() as *mut SubgroupScratch,
+                        cu.sg_scratch[1].as_mut() as *mut SubgroupScratch,
+                    ];
+                    #[cfg(feature = "hardened")]
+                    let mut total_phase_iters = 0u32;
+                    #[allow(unused_labels)]
+                    'wg_loop: loop {
+                        let mut any_wg_barrier = 0u32;
+                        for sg in 0..num_sgs.min(256) {
+                            if sg_done[sg] {
+                                continue;
+                            }
+                            let sg_base = (sg as u32) * sg_size;
+                            let sg_lanes = (wg_inv - sg_base).min(sg_size);
+                            let sg_wave_w = (sg_lanes + 3) & !3;
+                            let exec_mask = if sg_lanes == 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << sg_lanes) - 1
+                            };
+                            // Clear subgroup scratch metadata before every subgroup so divergent
+                            // early exits from a previous subgroup can never leak stale masks.
+                            for buf in &mut cu.sg_scratch {
+                                #[cfg(feature = "hardened")]
+                                {
+                                    unsafe {
+                                        core::ptr::write_bytes(
+                                            buf.as_mut() as *mut SubgroupScratch,
+                                            0,
+                                            1,
+                                        );
+                                    }
+                                }
+                                #[cfg(not(feature = "hardened"))]
+                                {
+                                    buf.strip_active = [0u64; 16];
+                                    buf.strip_pred = [0u64; 16];
+                                }
+                            }
+                            let wave_spill_ptr = if spill_stride > 0 {
+                                if shader.has_control_barrier {
+                                    unsafe {
+                                        spill_base_ptr
+                                            .add(((sg_base / 4) as usize) * (spill_stride as usize))
+                                    }
+                                } else {
+                                    // No workgroup barrier: every subgroup reuses offset 0 in L1!
+                                    spill_base_ptr
+                                }
+                            } else {
+                                core::ptr::null_mut()
+                            };
+                            let mut sg_buf = 0usize;
+                            loop {
+                                #[cfg(feature = "hardened")]
+                                {
+                                    total_phase_iters += 1;
+                                    if total_phase_iters > 4_000_000 {
+                                        break 'wg_loop;
+                                    }
+                                }
+                                let mut ctx = ComputeWaveContext {
+                                    wave_width: sg_wave_w,
+                                    local_linear_base: sg_base,
+                                    exec_mask,
+                                    workgroup_id: [wx, wy, wz],
+                                    _pad0: 0,
+                                    num_workgroups: state.num_workgroups,
+                                    _pad1: 0,
+                                    local_size: shader.local_size,
+                                    _pad2: 0,
+                                    descriptors: &state.descriptors as *const DescriptorTable,
+                                    push_constants: state.push_constants.as_ptr(),
+                                    push_constants_size: state.push_constants_size,
+                                    resume_phase: sg_phases[sg],
+                                    workgroup_mem: cu.lds.0.as_mut_ptr(),
+                                    workgroup_mem_size: CU_LDS_BYTES as u32,
+                                    spill_stride,
+                                    spill_ptr: wave_spill_ptr,
+                                    sg_scratch_write: sg_ptrs[sg_buf],
+                                    sg_scratch_read: sg_ptrs[sg_buf ^ 1] as *const SubgroupScratch,
+                                };
+                                let yielded = unsafe { (shader.entry_fn)(&mut ctx) };
+                                sg_phases[sg] = yielded;
+                                if (yielded & SG_PHASE_BIT) != 0 {
+                                    sg_buf ^= 1;
+                                    continue;
+                                }
+                                if yielded == 0 {
+                                    sg_done[sg] = true;
+                                } else {
+                                    any_wg_barrier = yielded;
+                                }
+                                break;
+                            }
+                        }
+                        if any_wg_barrier == 0 {
+                            break;
+                        }
                     }
                 }
             }
@@ -376,7 +509,7 @@ impl ComputeArena {
         let _ = self.free_wave_slots.try_push(slot);
 
         let cu = unsafe { &mut *self.cus[cu_id.min(self.cus.len() - 1)].get() };
-        let state = unsafe { &*self.states[job.state_slot as usize].get() };
+        let state = unsafe { self.states.read(job.state_slot as usize) };
         let Some(ref shader) = state.shader else {
             return;
         };
@@ -399,6 +532,8 @@ impl ComputeArena {
             workgroup_mem_size: CU_LDS_BYTES as u32,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         unsafe {
             (shader.entry_fn)(&mut ctx);
@@ -631,6 +766,13 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 if dst_ptr.is_null() {
                     continue;
                 }
+                if dst.ptr.is_null() {
+                    let mut guard = pools.accel_structs.lock().unpoisoned();
+                    if let Some(a) = guard.get_mut(entry.dst_as.slot(), entry.dst_as.generation()) {
+                        a.ptr = dst_ptr;
+                        a.size = dst_size;
+                    }
+                }
                 vrooom_jit::register_as_range(dst_ptr as u64, dst_size);
                 if entry.is_tlas {
                     let mut tgeoms = entry.tlas_geoms.clone();
@@ -673,18 +815,21 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                         let bufs = pools.buffers.lock().unpoisoned();
                         let as_guard = pools.accel_structs.lock().unpoisoned();
                         resolved_host_insts.reserve(tgeoms.len());
+                        const MAX_HOST_TLAS_INSTS: u32 = 1 << 24;
                         for g in &mut tgeoms {
-                            let mut resolved =
-                                Vec::with_capacity(g.primitive_count as usize);
-                            if g.primitive_count > 0 && g.data != 0 {
+                            let prim_count = g.primitive_count.min(MAX_HOST_TLAS_INSTS) as usize;
+                            let mut resolved = Vec::new();
+                            if prim_count > 0 && g.data != 0 && resolved.try_reserve_exact(prim_count).is_ok() {
                                 let base = unsafe {
                                     (g.data as *const u8).add(g.primitive_offset as usize)
                                 };
-                                for idx in 0..g.primitive_count as usize {
+                                for idx in 0..prim_count {
                                     let mut raw = unsafe {
                                         if g.array_of_pointers {
-                                            let pp =
-                                                *(base.add(idx * 8) as *const *const vrooom_jit::rt::VkAsInstanceRaw);
+                                            let pp = core::ptr::read_unaligned(
+                                                base.add(idx * 8)
+                                                    as *const *const vrooom_jit::rt::VkAsInstanceRaw,
+                                            );
                                             if pp.is_null() {
                                                 vrooom_jit::rt::VkAsInstanceRaw::default()
                                             } else {
@@ -710,7 +855,12 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                                     resolved.push(raw);
                                 }
                             }
-                            g.data = resolved.as_ptr() as u64;
+                            g.primitive_count = resolved.len() as u32;
+                            g.data = if resolved.is_empty() {
+                                0
+                            } else {
+                                resolved.as_ptr() as u64
+                            };
                             g.array_of_pointers = false;
                             g.primitive_offset = 0;
                             resolved_host_insts.push(resolved);
@@ -739,6 +889,16 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                                     .checked_mul(ind_stride as u64)
                                     .and_then(|off| ind_addr.checked_add(off))
                                 else {
+                                    match g {
+                                        vrooom_jit::rt::BlasGeomInput::Triangles {
+                                            primitive_count,
+                                            ..
+                                        }
+                                        | vrooom_jit::rt::BlasGeomInput::Aabbs {
+                                            primitive_count,
+                                            ..
+                                        } => *primitive_count = 0,
+                                    }
                                     continue;
                                 };
                                 if !entry.is_host
@@ -811,6 +971,16 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             if let (Some(s), Some(d)) = (src_opt, dst_opt) {
                 let (s_ptr, s_size) = resolve_as_ptr_size(pools, &s);
                 let (d_ptr, d_size) = resolve_as_ptr_size(pools, &d);
+                if !d_ptr.is_null() {
+                    if d.ptr.is_null() {
+                        let mut guard = pools.accel_structs.lock().unpoisoned();
+                        if let Some(a) = guard.get_mut(dst.slot(), dst.generation()) {
+                            a.ptr = d_ptr;
+                            a.size = d_size;
+                        }
+                    }
+                    vrooom_jit::register_as_range(d_ptr as u64, d_size);
+                }
                 unsafe {
                     vrooom_jit::rt::copy_as_bounded(s_ptr, s_size, d_ptr, d_size);
                 }
@@ -858,6 +1028,16 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             };
             if let Some(d) = dst_opt {
                 let (d_ptr, d_size) = resolve_as_ptr_size(pools, &d);
+                if !d_ptr.is_null() {
+                    if d.ptr.is_null() {
+                        let mut guard = pools.accel_structs.lock().unpoisoned();
+                        if let Some(a) = guard.get_mut(dst.slot(), dst.generation()) {
+                            a.ptr = d_ptr;
+                            a.size = d_size;
+                        }
+                    }
+                    vrooom_jit::register_as_range(d_ptr as u64, d_size);
+                }
                 unsafe {
                     vrooom_jit::rt::deserialize_as_ext(*src_addr as *const u8, d_ptr, d_size, *is_host);
                 }

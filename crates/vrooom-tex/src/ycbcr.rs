@@ -37,6 +37,7 @@ pub const VK_FORMAT_G8_B8R8_2PLANE_420_UNORM: u32 = 1000156003;
 pub const VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM: u32 = 1000156004;
 pub const VK_FORMAT_G8_B8R8_2PLANE_422_UNORM: u32 = 1000156005;
 pub const VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM: u32 = 1000156006;
+pub const VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16: u32 = 1000156013;
 
 const VK_SAMPLER_YCBCR_MODEL_RGB_IDENTITY: u8 = 0;
 const VK_SAMPLER_YCBCR_MODEL_YCBCR_IDENTITY: u8 = 1;
@@ -50,13 +51,16 @@ const VK_FILTER_LINEAR: u8 = 1;
 
 #[inline]
 pub const fn is_supported_ycbcr_format(fmt: u32) -> bool {
-    fmt >= VK_FORMAT_G8B8G8R8_422_UNORM && fmt <= VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM
+    (fmt >= VK_FORMAT_G8B8G8R8_422_UNORM && fmt <= VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM)
+        || fmt == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
 }
 
 #[inline]
 pub const fn ycbcr_plane_count(fmt: u32) -> u8 {
     match fmt {
-        VK_FORMAT_G8_B8R8_2PLANE_420_UNORM | VK_FORMAT_G8_B8R8_2PLANE_422_UNORM => 2,
+        VK_FORMAT_G8_B8R8_2PLANE_420_UNORM
+        | VK_FORMAT_G8_B8R8_2PLANE_422_UNORM
+        | VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 => 2,
         VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM
         | VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM
         | VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM => 3,
@@ -68,7 +72,9 @@ pub const fn ycbcr_plane_count(fmt: u32) -> u8 {
 #[inline]
 pub const fn ycbcr_chroma_div(fmt: u32) -> (u8, u8) {
     match fmt {
-        VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM | VK_FORMAT_G8_B8R8_2PLANE_420_UNORM => (2, 2),
+        VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM
+        | VK_FORMAT_G8_B8R8_2PLANE_420_UNORM
+        | VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 => (2, 2),
         VK_FORMAT_G8B8G8R8_422_UNORM
         | VK_FORMAT_B8G8R8G8_422_UNORM
         | VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM
@@ -112,6 +118,11 @@ fn channel_bit_depths(fmt: u32) -> [u32; 4] {
         58 | 64 => [10, 10, 10, 2],
         // R16 / R16G16 / R16G16B16A16 UNORM
         70 | 77 | 91 => [16, 16, 16, 16],
+        // P010 and R10X6 plane-compatible formats (10-bit values packed in upper 10 bits of 16-bit LE words)
+        VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        | 1000156007 // VK_FORMAT_R10X6_UNORM_PACK16
+        | 1000156008 // VK_FORMAT_R10X6G10X6_UNORM_2PACK16
+        => [10, 10, 10, 10],
         _ => [8, 8, 8, 8],
     }
 }
@@ -225,6 +236,35 @@ unsafe fn read_plane_u8(
 }
 
 #[inline]
+unsafe fn read_plane_u16_hi10(
+    ptr: *const u8,
+    size: u64,
+    layer_stride: u64,
+    row_stride: u32,
+    layer: u32,
+    x: i32,
+    y: i32,
+    pixel_stride: usize,
+    comp_byte_off: usize,
+) -> f32 {
+    if ptr.is_null() {
+        return 0.0;
+    }
+    let off = (layer as u64)
+        .saturating_mul(layer_stride)
+        .saturating_add((y as u64).saturating_mul(row_stride as u64))
+        .saturating_add((x as u64).saturating_mul(pixel_stride as u64))
+        .saturating_add(comp_byte_off as u64);
+    if off.checked_add(2).is_none_or(|e| e > size) {
+        return 0.0;
+    }
+    let lo = *ptr.add(off as usize);
+    let hi = *ptr.add(off as usize + 1);
+    let raw10 = u16::from_le_bytes([lo, hi]) >> 6;
+    raw10 as f32 / 1023.0
+}
+
+#[inline]
 unsafe fn fetch_raw_luma(
     img: &DescriptorImageBinding,
     layer: u32,
@@ -255,7 +295,29 @@ unsafe fn fetch_raw_luma(
             if (wx & 1) == 0 { *p.add(1) } else { *p.add(3) }
         };
         byte as f32 / 255.0
+    } else if img.format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 {
+        let pstride = if img.plane_pixel_strides[0] != 0 {
+            img.plane_pixel_strides[0] as usize
+        } else {
+            2
+        };
+        read_plane_u16_hi10(
+            img.ptr,
+            img.size,
+            img.layer_stride,
+            img.mip_strides[0],
+            abs_layer,
+            wx,
+            wy,
+            pstride,
+            0,
+        )
     } else {
+        let pstride = if img.plane_pixel_strides[0] != 0 {
+            img.plane_pixel_strides[0] as usize
+        } else {
+            1
+        };
         read_plane_u8(
             img.ptr,
             img.size,
@@ -264,7 +326,7 @@ unsafe fn fetch_raw_luma(
             abs_layer,
             wx,
             wy,
-            1,
+            pstride,
             0,
         )
     }
@@ -300,10 +362,83 @@ unsafe fn fetch_raw_chroma(
         } else {
             ((*p.add(2)) as f32 / 255.0, (*p) as f32 / 255.0)
         }
+    } else if img.format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 {
+        let planes = (img.chroma_flags >> 2) & 0x3;
+        if planes == 2 {
+            let pstride = if img.plane_pixel_strides[1] != 0 {
+                img.plane_pixel_strides[1] as usize
+            } else {
+                4
+            };
+            let cb = read_plane_u16_hi10(
+                img.plane_ptrs[0],
+                img.plane_sizes[0],
+                img.plane_layer_strides[0],
+                img.plane_strides[0],
+                abs_layer,
+                wx,
+                wy,
+                pstride,
+                0,
+            );
+            let cr = read_plane_u16_hi10(
+                img.plane_ptrs[0],
+                img.plane_sizes[0],
+                img.plane_layer_strides[0],
+                img.plane_strides[0],
+                abs_layer,
+                wx,
+                wy,
+                pstride,
+                2,
+            );
+            (cr, cb)
+        } else {
+            // 3-plane P010 descriptor (e.g. Android AHardwareBuffer_lockPlanes with
+            // pixel_stride = [2, 4, 4] and distinct Cb / Cr base pointers).
+            let ps_cb = if img.plane_pixel_strides[1] != 0 {
+                img.plane_pixel_strides[1] as usize
+            } else {
+                2
+            };
+            let ps_cr = if img.plane_pixel_strides[2] != 0 {
+                img.plane_pixel_strides[2] as usize
+            } else {
+                2
+            };
+            let cb = read_plane_u16_hi10(
+                img.plane_ptrs[0],
+                img.plane_sizes[0],
+                img.plane_layer_strides[0],
+                img.plane_strides[0],
+                abs_layer,
+                wx,
+                wy,
+                ps_cb,
+                0,
+            );
+            let cr = read_plane_u16_hi10(
+                img.plane_ptrs[1],
+                img.plane_sizes[1],
+                img.plane_layer_strides[1],
+                img.plane_strides[1],
+                abs_layer,
+                wx,
+                wy,
+                ps_cr,
+                0,
+            );
+            (cr, cb)
+        }
     } else {
         let planes = (img.chroma_flags >> 2) & 0x3;
         if planes == 2 {
             // Plane 1 is B8R8 interleaved (byte 0 = Cb/B, byte 1 = Cr/R).
+            let pstride = if img.plane_pixel_strides[1] != 0 {
+                img.plane_pixel_strides[1] as usize
+            } else {
+                2
+            };
             let cb = read_plane_u8(
                 img.plane_ptrs[0],
                 img.plane_sizes[0],
@@ -312,7 +447,7 @@ unsafe fn fetch_raw_chroma(
                 abs_layer,
                 wx,
                 wy,
-                2,
+                pstride,
                 0,
             );
             let cr = read_plane_u8(
@@ -323,12 +458,24 @@ unsafe fn fetch_raw_chroma(
                 abs_layer,
                 wx,
                 wy,
-                2,
+                pstride,
                 1,
             );
             (cr, cb)
         } else {
-            // Plane 1 = Cb/B (1B), Plane 2 = Cr/R (1B).
+            // Plane 1 = Cb/B, Plane 2 = Cr/R. Honor plane_pixel_strides so Android
+            // AHardwareBuffer_lockPlanes semi-planar NV12/NV21 (pixel_stride = [1, 2, 2])
+            // steps by 2 bytes per chroma sample instead of alternating Cb/Cr.
+            let ps_cb = if img.plane_pixel_strides[1] != 0 {
+                img.plane_pixel_strides[1] as usize
+            } else {
+                1
+            };
+            let ps_cr = if img.plane_pixel_strides[2] != 0 {
+                img.plane_pixel_strides[2] as usize
+            } else {
+                1
+            };
             let cb = read_plane_u8(
                 img.plane_ptrs[0],
                 img.plane_sizes[0],
@@ -337,7 +484,7 @@ unsafe fn fetch_raw_chroma(
                 abs_layer,
                 wx,
                 wy,
-                1,
+                ps_cb,
                 0,
             );
             let cr = read_plane_u8(
@@ -348,7 +495,7 @@ unsafe fn fetch_raw_chroma(
                 abs_layer,
                 wx,
                 wy,
-                1,
+                ps_cr,
                 0,
             );
             (cr, cb)
@@ -630,5 +777,93 @@ mod tests {
             [8, 8, 8, 8],
         );
         assert!((white[0] - 1.0).abs() < 1e-5 && (white[1] - 1.0).abs() < 1e-5 && (white[2] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn v5_21_ahb_semiplanar_nv12_pixel_strides_and_p010_sampling() {
+        // 1. Android AHardwareBuffer_lockPlanes for Y8CB8CR8_420 returns 3 planes with
+        // pixel_stride = [1, 2, 2] over an interleaved NV12 UV plane (Cb at +0, Cr at +1).
+        let y_plane: [u8; 8] = [100, 100, 200, 200, 100, 100, 200, 200]; // 4x2
+        let mut uv_interleaved: [u8; 4] = [30, 210, 60, 240]; // 2x1 chroma: (Cb=30,Cr=210), (Cb=60,Cr=240)
+        let mut img_nv12 = DescriptorImageBinding::default();
+        img_nv12.ptr = y_plane.as_ptr() as *mut u8;
+        img_nv12.size = y_plane.len() as u64;
+        img_nv12.width = 4;
+        img_nv12.height = 2;
+        img_nv12.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        img_nv12.layout_kind = IMG_LAYOUT_YCBCR_MULTIPLANE;
+        img_nv12.chroma_flags = 1 | 2 | (3 << 2); // 4:2:0, 3 AHB lockPlanes
+        img_nv12.mip_strides[0] = 4;
+        img_nv12.layer_stride = 8;
+        img_nv12.plane_ptrs = [
+            uv_interleaved.as_mut_ptr(),
+            unsafe { uv_interleaved.as_mut_ptr().add(1) },
+        ];
+        img_nv12.plane_sizes = [4, 3];
+        img_nv12.plane_strides = [4, 4];
+        img_nv12.plane_layer_strides = [4, 4];
+        img_nv12.plane_pixel_strides = [1, 2, 2, 0];
+
+        let mut samp = DescriptorSamplerBinding::default();
+        samp.unnormalized = 1;
+        samp.ycbcr_model = VK_SAMPLER_YCBCR_MODEL_RGB_IDENTITY; // return raw [Cr, Y, Cb, 1]
+        samp.ycbcr_range = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+
+        let p0 = unsafe { sample_ycbcr_2d(&img_nv12, &samp, 0, 0, 0.5, 0.5, 0, 0, false, |_, _| [0.0; 4]) };
+        let p1 = unsafe { sample_ycbcr_2d(&img_nv12, &samp, 0, 0, 2.5, 0.5, 0, 0, false, |_, _| [0.0; 4]) };
+        assert!((p0[0] - 210.0 / 255.0).abs() < 1e-5, "chroma 0 Cr mismatch: {p0:?}");
+        assert!((p0[1] - 100.0 / 255.0).abs() < 1e-5, "chroma 0 Y mismatch: {p0:?}");
+        assert!((p0[2] - 30.0 / 255.0).abs() < 1e-5, "chroma 0 Cb mismatch: {p0:?}");
+        assert!((p1[0] - 240.0 / 255.0).abs() < 1e-5, "chroma 1 Cr mismatch (must not alternate/stretch): {p1:?}");
+        assert!((p1[1] - 200.0 / 255.0).abs() < 1e-5, "chroma 1 Y mismatch: {p1:?}");
+        assert!((p1[2] - 60.0 / 255.0).abs() < 1e-5, "chroma 1 Cb mismatch (must not alternate/stretch): {p1:?}");
+
+        // 2. 16-bit LE P010 (upper 10 bits = val10 << 6): test both 2-plane and 3-plane AHB layouts.
+        let mut y_p010 = Vec::new();
+        for &v10 in &[64u16, 64, 940, 940, 64, 64, 940, 940] {
+            y_p010.extend_from_slice(&(v10 << 6).to_le_bytes());
+        }
+        let mut uv_p010 = Vec::new();
+        // chroma 0: Cb=512, Cr=512 (neutral); chroma 1: Cb=256, Cr=768
+        for &v10 in &[512u16, 512, 256, 768] {
+            uv_p010.extend_from_slice(&(v10 << 6).to_le_bytes());
+        }
+        for planes in [2u8, 3u8] {
+            let mut img_p010 = DescriptorImageBinding::default();
+            img_p010.ptr = y_p010.as_mut_ptr();
+            img_p010.size = y_p010.len() as u64;
+            img_p010.width = 4;
+            img_p010.height = 2;
+            img_p010.format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+            img_p010.layout_kind = IMG_LAYOUT_YCBCR_MULTIPLANE;
+            img_p010.chroma_flags = 1 | 2 | (planes << 2);
+            img_p010.mip_strides[0] = 8; // 4 * 2B
+            img_p010.layer_stride = 16;
+            img_p010.plane_ptrs = if planes == 2 {
+                [uv_p010.as_mut_ptr(), core::ptr::null_mut()]
+            } else {
+                [uv_p010.as_mut_ptr(), unsafe { uv_p010.as_mut_ptr().add(2) }]
+            };
+            img_p010.plane_sizes = if planes == 2 { [8, 0] } else { [8, 6] };
+            img_p010.plane_strides = [8, 8];
+            img_p010.plane_layer_strides = [8, 8];
+            img_p010.plane_pixel_strides = if planes == 2 { [2, 4, 0, 0] } else { [2, 4, 4, 0] };
+
+            // Raw identity check on chroma 1 (Y=940, Cb=256, Cr=768 in 10-bit).
+            samp.ycbcr_model = VK_SAMPLER_YCBCR_MODEL_RGB_IDENTITY;
+            let raw1 = unsafe { sample_ycbcr_2d(&img_p010, &samp, 0, 0, 2.5, 0.5, 0, 0, false, |_, _| [0.0; 4]) };
+            assert!((raw1[0] - 768.0 / 1023.0).abs() < 1e-4, "P010 planes={planes} Cr: {raw1:?}");
+            assert!((raw1[1] - 940.0 / 1023.0).abs() < 1e-4, "P010 planes={planes} Y: {raw1:?}");
+            assert!((raw1[2] - 256.0 / 1023.0).abs() < 1e-4, "P010 planes={planes} Cb: {raw1:?}");
+
+            // ITU_NARROW BT.709 black (Y=64, Cb=512, Cr=512 in 10-bit -> RGB=(0,0,0)).
+            samp.ycbcr_model = VK_SAMPLER_YCBCR_MODEL_YCBCR_709;
+            samp.ycbcr_range = 1; // ITU_NARROW
+            let blk = unsafe { sample_ycbcr_2d(&img_p010, &samp, 0, 0, 0.5, 0.5, 0, 0, false, |_, _| [0.0; 4]) };
+            assert!(
+                blk[0].abs() < 1e-4 && blk[1].abs() < 1e-4 && blk[2].abs() < 1e-4,
+                "P010 planes={planes} ITU_NARROW black mismatch: {blk:?}"
+            );
+        }
     }
 }

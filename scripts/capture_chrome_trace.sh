@@ -97,7 +97,7 @@ COMPAT_DIR="/tmp/vrooom_compat_layer_build"
 mkdir -p "$COMPAT_DIR"
 if [[ ! -f "$COMPAT_DIR/libVkLayer_vrooom_compat.so" || "$COMPAT_SRC" -nt "$COMPAT_DIR/libVkLayer_vrooom_compat.so" ]]; then
     echo "[capture] Building VK_LAYER_VROOOM_compat ..." >&2
-    gcc -O2 -shared -fPIC -Wall -Wextra "$COMPAT_SRC" -lpthread -o "$COMPAT_DIR/libVkLayer_vrooom_compat.so"
+    gcc -O2 -shared -fPIC -Wall -Wextra -I"$ROOT/third_party/Vulkan-Headers/include" "$COMPAT_SRC" -lpthread -o "$COMPAT_DIR/libVkLayer_vrooom_compat.so"
 fi
 cp -f "$COMPAT_JSON" "$COMPAT_DIR/VkLayer_vrooom_compat.json"
 

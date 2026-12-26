@@ -17,6 +17,8 @@
 
 use core::cell::UnsafeCell;
 
+use fearless_simd::prelude::*;
+
 use vrooom_rast::{PixelRect, SampleLocations, TriangleSetup, Z_ORDER_QUAD_OFFSETS};
 use vrooom_sched::{
     box_zeroed_array, morton_st_idx, morton_tile_idx, CachePadded, SuperTileSize, MAX_SUPER_TILES,
@@ -96,6 +98,7 @@ pub unsafe fn early_z_tile_msaa4(
     let is_d32 =
         format == sys::VK_FORMAT_D32_SFLOAT || format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
     let (dz_s, flat_z) = sample_depth_deltas(tri, samples);
+    let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
     let base_lane = (quad_base as usize) * 4;
     let mut surviving = 0u64;
     let mut m = live_mask;
@@ -121,7 +124,9 @@ pub unsafe fn early_z_tile_msaa4(
         }
         let s0_idx = ((tlane >> 2) << 4) + (tlane & 3);
         let is_packed = (packed & (1u64 << tlane)) != 0;
-        let z_center_raw = tri.eval_depth_unclamped(px as f32 + 0.5, py as f32 + 0.5);
+        let cx = (qx as f32) + ((tlane & 1) as f32) + 0.5;
+        let cy = (qy as f32) + (((tlane >> 1) & 1) as f32) + 0.5;
+        let z_center_raw = TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy);
         let z_center_clamped = z_center_raw.clamp(tri.z_clamp_min, tri.z_clamp_max);
         if is_packed && flat_z {
             let (src_z, dst_z) = if is_d32 {
@@ -240,6 +245,7 @@ pub unsafe fn ds_wave_tile_msaa4(
             );
         }
 
+        let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
         let mut surviving = 0u64;
         let mut wrote_any = false;
         let mut z_min = f32::INFINITY;
@@ -273,7 +279,9 @@ pub unsafe fn ds_wave_tile_msaa4(
                 let z = out_depth[lane];
                 (z, z)
             } else {
-                let raw = tri.eval_depth_unclamped(px as f32 + 0.5, py as f32 + 0.5);
+                let cx = (qx as f32) + ((tlane & 1) as f32) + 0.5;
+                let cy = (qy as f32) + (((tlane >> 1) & 1) as f32) + 0.5;
+                let raw = TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy);
                 (raw, raw.clamp(tri.z_clamp_min, tri.z_clamp_max))
             };
             let z_center = if is_d32 {
@@ -448,6 +456,7 @@ pub unsafe fn ds_wave_tile_msaa4(
             false,
         );
     }
+    let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
     let mut surviving = 0u64;
     let mut wrote_any = false;
     let mut dirty = false;
@@ -482,7 +491,9 @@ pub unsafe fn ds_wave_tile_msaa4(
             let z = out_depth[lane];
             (z, z)
         } else {
-            let raw = tri.eval_depth_unclamped(px as f32 + 0.5, py as f32 + 0.5);
+            let cx = (qx as f32) + ((tlane & 1) as f32) + 0.5;
+            let cy = (qy as f32) + (((tlane >> 1) & 1) as f32) + 0.5;
+            let raw = TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy);
             (raw, raw.clamp(tri.z_clamp_min, tri.z_clamp_max))
         };
         let z_center = if is_d32 {
@@ -1037,6 +1048,7 @@ pub unsafe fn ds_wave_attachment_msaa4_generic(
     let max_samples = att.samples.clamp(1, 4) as usize;
     let sample_mask_max = (1u8 << max_samples) - 1;
 
+    let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
     let mut surviving = 0u64;
     let mut wrote_any = false;
     let mut z_min = f32::INFINITY;
@@ -1071,7 +1083,9 @@ pub unsafe fn ds_wave_attachment_msaa4_generic(
             let z = out_depth[lane];
             (z, z)
         } else {
-            let raw = tri.eval_depth_unclamped(px as f32 + 0.5, py as f32 + 0.5);
+            let cx = (qx as f32) + ((tlane & 1) as f32) + 0.5;
+            let cy = (qy as f32) + (((tlane >> 1) & 1) as f32) + 0.5;
+            let raw = TriangleSetup::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy);
             (raw, raw.clamp(tri.z_clamp_min, tri.z_clamp_max))
         };
         let mut pass_cov = 0u8;
@@ -1147,6 +1161,738 @@ pub unsafe fn ds_wave_attachment_msaa4_generic(
     }
 }
 
+
+#[inline(always)]
+unsafe fn load_u32_vec<S: Simd>(simd: S, p: *const u8, off: usize, wb: usize) -> S::u32s {
+    S::u8s::from_slice(simd, core::slice::from_raw_parts(p.add(off), wb)).bitcast::<S::u32s>()
+}
+
+#[inline(always)]
+unsafe fn store_u32_vec<S: Simd>(_simd: S, v: S::u32s, d: *mut u8, off: usize, wb: usize) {
+    v.bitcast::<S::u8s>()
+        .store_slice(core::slice::from_raw_parts_mut(d.add(off), wb));
+}
+
+/// Canonicalize any NaN lane (including signaling NaNs) to a quiet NaN while leaving all
+/// non-NaN lanes (`±0.0`, `±Inf`, finite, subnormal) bit-for-bit unchanged.
+///
+/// AVX-512 `VRANGEPS` (`_mm512_range_ps`) and AArch64 NEON `FMINNM`/`FMAXNM` follow IEEE
+/// 754-2008 `minNum`/`maxNum`, which return `qNaN` when either input is an `sNaN` rather than
+/// selecting the other finite operand. Quieting NaNs first ensures a 4-sample `MIN`/`MAX`
+/// reduction never drops a valid sample when another sample carries an `sNaN` bit pattern.
+#[inline(always)]
+fn quiet_nan_vec<S: Simd>(simd: S, x: S::f32s) -> S::f32s {
+    let qnan = S::f32s::splat(simd, f32::NAN);
+    x.simd_eq(x).select(x, qnan)
+}
+
+#[inline(always)]
+fn f32_min_ignore_nan(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else {
+        a.min(b)
+    }
+}
+
+#[inline(always)]
+fn f32_max_ignore_nan(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else {
+        a.max(b)
+    }
+}
+
+#[inline(always)]
+fn resolve_d24_depth_vec<S: Simd, const D_MODE: u32>(
+    simd: S,
+    v0: S::u32s,
+    v1: S::u32s,
+    v2: S::u32s,
+    v3: S::u32s,
+    dm: S::u32s,
+) -> S::u32s {
+    let a = v0 & dm;
+    if D_MODE == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+        return a;
+    }
+    let b = v1 & dm;
+    let c = v2 & dm;
+    let e = v3 & dm;
+    match D_MODE {
+        sys::VK_RESOLVE_MODE_AVERAGE_BIT => (((a + b) + c + e) + S::u32s::splat(simd, 2)) >> 2,
+        sys::VK_RESOLVE_MODE_MIN_BIT => a.min(b).min(c).min(e),
+        sys::VK_RESOLVE_MODE_MAX_BIT => a.max(b).max(c).max(e),
+        _ => a,
+    }
+}
+
+#[inline(always)]
+fn resolve_d24_depth_scalar<const D_MODE: u32>(v0: u32, v1: u32, v2: u32, v3: u32) -> u32 {
+    const DM: u32 = 0x00FF_FFFF;
+    let a = v0 & DM;
+    if D_MODE == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+        return a;
+    }
+    let b = v1 & DM;
+    let c = v2 & DM;
+    let e = v3 & DM;
+    match D_MODE {
+        sys::VK_RESOLVE_MODE_AVERAGE_BIT => (a + b + c + e + 2) >> 2,
+        sys::VK_RESOLVE_MODE_MIN_BIT => a.min(b).min(c).min(e),
+        sys::VK_RESOLVE_MODE_MAX_BIT => a.max(b).max(c).max(e),
+        _ => a,
+    }
+}
+
+/// Resolve the upper 8-bit stencil lane in-place (`[31:24]`), avoiding redundant `>> 24` / `<< 24`
+/// shifts since unsigned comparison on `s << 24` is order-preserving.
+#[inline(always)]
+fn resolve_s8_hi_vec<S: Simd, const S_MODE: u32>(
+    v0: S::u32s,
+    v1: S::u32s,
+    v2: S::u32s,
+    v3: S::u32s,
+    smask: S::u32s,
+) -> S::u32s {
+    let a = v0 & smask;
+    if S_MODE == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+        return a;
+    }
+    let b = v1 & smask;
+    let c = v2 & smask;
+    let e = v3 & smask;
+    match S_MODE {
+        sys::VK_RESOLVE_MODE_MIN_BIT => a.min(b).min(c).min(e),
+        sys::VK_RESOLVE_MODE_MAX_BIT => a.max(b).max(c).max(e),
+        _ => a,
+    }
+}
+
+#[inline(always)]
+fn resolve_s8_hi_scalar<const S_MODE: u32>(v0: u32, v1: u32, v2: u32, v3: u32) -> u32 {
+    const SM: u32 = 0xFF00_0000;
+    let a = v0 & SM;
+    if S_MODE == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+        return a;
+    }
+    let b = v1 & SM;
+    let c = v2 & SM;
+    let e = v3 & SM;
+    match S_MODE {
+        sys::VK_RESOLVE_MODE_MIN_BIT => a.min(b).min(c).min(e),
+        sys::VK_RESOLVE_MODE_MAX_BIT => a.max(b).max(c).max(e),
+        _ => a,
+    }
+}
+
+#[inline(always)]
+unsafe fn resolve_d32f_row_mode<S: Simd, const D_MODE: u32>(
+    simd: S,
+    s0: *const u8,
+    s1: *const u8,
+    s2: *const u8,
+    s3: *const u8,
+    d: *mut u8,
+    count: usize,
+) {
+    let w = S::u32s::LEN;
+    let wb = w * 4;
+    let mut i = 0usize;
+    while i + w <= count {
+        let off = i * 4;
+        let d0 = load_u32_vec(simd, s0, off, wb).bitcast::<S::f32s>();
+        let d1 = load_u32_vec(simd, s1, off, wb).bitcast::<S::f32s>();
+        let d2 = load_u32_vec(simd, s2, off, wb).bitcast::<S::f32s>();
+        let d3 = load_u32_vec(simd, s3, off, wb).bitcast::<S::f32s>();
+        let od = match D_MODE {
+            sys::VK_RESOLVE_MODE_AVERAGE_BIT => ((d0 + d1) + d2 + d3) * 0.25,
+            sys::VK_RESOLVE_MODE_MIN_BIT => {
+                let q0 = quiet_nan_vec(simd, d0);
+                let q1 = quiet_nan_vec(simd, d1);
+                let q2 = quiet_nan_vec(simd, d2);
+                let q3 = quiet_nan_vec(simd, d3);
+                q0.min_precise(q1).min_precise(q2).min_precise(q3)
+            }
+            sys::VK_RESOLVE_MODE_MAX_BIT => {
+                let q0 = quiet_nan_vec(simd, d0);
+                let q1 = quiet_nan_vec(simd, d1);
+                let q2 = quiet_nan_vec(simd, d2);
+                let q3 = quiet_nan_vec(simd, d3);
+                q0.max_precise(q1).max_precise(q2).max_precise(q3)
+            }
+            _ => d0,
+        };
+        store_u32_vec(simd, od.bitcast::<S::u32s>(), d, off, wb);
+        i += w;
+    }
+    while i < count {
+        let off = i * 4;
+        let d0 = f32::from_bits((s0.add(off) as *const u32).read_unaligned());
+        let d1 = f32::from_bits((s1.add(off) as *const u32).read_unaligned());
+        let d2 = f32::from_bits((s2.add(off) as *const u32).read_unaligned());
+        let d3 = f32::from_bits((s3.add(off) as *const u32).read_unaligned());
+        let od = match D_MODE {
+            sys::VK_RESOLVE_MODE_AVERAGE_BIT => ((d0 + d1) + d2 + d3) * 0.25,
+            sys::VK_RESOLVE_MODE_MIN_BIT => {
+                f32_min_ignore_nan(f32_min_ignore_nan(f32_min_ignore_nan(d0, d1), d2), d3)
+            }
+            sys::VK_RESOLVE_MODE_MAX_BIT => {
+                f32_max_ignore_nan(f32_max_ignore_nan(f32_max_ignore_nan(d0, d1), d2), d3)
+            }
+            _ => d0,
+        };
+        (d.add(off) as *mut u32).write_unaligned(od.to_bits());
+        i += 1;
+    }
+}
+
+/// `VK_FORMAT_X8_D24_UNORM_PACK32`: zeroes the unused upper byte (matching
+/// `write_depth_stencil_sample`) and skips destination loads.
+#[inline(always)]
+unsafe fn resolve_x8d24_row_mode<S: Simd, const D_MODE: u32>(
+    simd: S,
+    s0: *const u8,
+    s1: *const u8,
+    s2: *const u8,
+    s3: *const u8,
+    d: *mut u8,
+    count: usize,
+) {
+    let dm = S::u32s::splat(simd, 0x00FF_FFFF);
+    let w = S::u32s::LEN;
+    let wb = w * 4;
+    let mut i = 0usize;
+    if D_MODE == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+        while i + w <= count {
+            let off = i * 4;
+            let v0 = load_u32_vec(simd, s0, off, wb);
+            store_u32_vec(simd, v0 & dm, d, off, wb);
+            i += w;
+        }
+        while i < count {
+            let off = i * 4;
+            let v0 = (s0.add(off) as *const u32).read_unaligned();
+            (d.add(off) as *mut u32).write_unaligned(v0 & 0x00FF_FFFF);
+            i += 1;
+        }
+        return;
+    }
+    while i + w <= count {
+        let off = i * 4;
+        let v0 = load_u32_vec(simd, s0, off, wb);
+        let v1 = load_u32_vec(simd, s1, off, wb);
+        let v2 = load_u32_vec(simd, s2, off, wb);
+        let v3 = load_u32_vec(simd, s3, off, wb);
+        let od = resolve_d24_depth_vec::<S, D_MODE>(simd, v0, v1, v2, v3, dm);
+        store_u32_vec(simd, od, d, off, wb);
+        i += w;
+    }
+    while i < count {
+        let off = i * 4;
+        let v0 = (s0.add(off) as *const u32).read_unaligned();
+        let v1 = (s1.add(off) as *const u32).read_unaligned();
+        let v2 = (s2.add(off) as *const u32).read_unaligned();
+        let v3 = (s3.add(off) as *const u32).read_unaligned();
+        (d.add(off) as *mut u32)
+            .write_unaligned(resolve_d24_depth_scalar::<D_MODE>(v0, v1, v2, v3));
+        i += 1;
+    }
+}
+
+/// `VK_FORMAT_D24_UNORM_S8_UINT` depth-only resolve: preserves destination stencil `[31:24]`.
+#[inline(always)]
+unsafe fn resolve_d24s8_depth_only<S: Simd, const D_MODE: u32>(
+    simd: S,
+    s0: *const u8,
+    s1: *const u8,
+    s2: *const u8,
+    s3: *const u8,
+    d: *mut u8,
+    count: usize,
+) {
+    let dm = S::u32s::splat(simd, 0x00FF_FFFF);
+    let smask = S::u32s::splat(simd, 0xFF00_0000);
+    let w = S::u32s::LEN;
+    let wb = w * 4;
+    let mut i = 0usize;
+    if D_MODE == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+        while i + w <= count {
+            let off = i * 4;
+            let v0 = load_u32_vec(simd, s0, off, wb);
+            let cur = load_u32_vec(simd, d, off, wb);
+            store_u32_vec(simd, (v0 & dm) | (cur & smask), d, off, wb);
+            i += w;
+        }
+        while i < count {
+            let off = i * 4;
+            let v0 = (s0.add(off) as *const u32).read_unaligned();
+            let cur = (d.add(off) as *const u32).read_unaligned();
+            (d.add(off) as *mut u32).write_unaligned((v0 & 0x00FF_FFFF) | (cur & 0xFF00_0000));
+            i += 1;
+        }
+        return;
+    }
+    while i + w <= count {
+        let off = i * 4;
+        let v0 = load_u32_vec(simd, s0, off, wb);
+        let v1 = load_u32_vec(simd, s1, off, wb);
+        let v2 = load_u32_vec(simd, s2, off, wb);
+        let v3 = load_u32_vec(simd, s3, off, wb);
+        let cur = load_u32_vec(simd, d, off, wb);
+        let od = resolve_d24_depth_vec::<S, D_MODE>(simd, v0, v1, v2, v3, dm);
+        store_u32_vec(simd, od | (cur & smask), d, off, wb);
+        i += w;
+    }
+    while i < count {
+        let off = i * 4;
+        let v0 = (s0.add(off) as *const u32).read_unaligned();
+        let v1 = (s1.add(off) as *const u32).read_unaligned();
+        let v2 = (s2.add(off) as *const u32).read_unaligned();
+        let v3 = (s3.add(off) as *const u32).read_unaligned();
+        let cur = (d.add(off) as *const u32).read_unaligned();
+        let od = resolve_d24_depth_scalar::<D_MODE>(v0, v1, v2, v3);
+        (d.add(off) as *mut u32).write_unaligned(od | (cur & 0xFF00_0000));
+        i += 1;
+    }
+}
+
+/// `VK_FORMAT_D24_UNORM_S8_UINT` stencil-only resolve: preserves destination depth `[23:0]`.
+#[inline(always)]
+unsafe fn resolve_d24s8_stencil_only<S: Simd, const S_MODE: u32>(
+    simd: S,
+    s0: *const u8,
+    s1: *const u8,
+    s2: *const u8,
+    s3: *const u8,
+    d: *mut u8,
+    count: usize,
+) {
+    let dm = S::u32s::splat(simd, 0x00FF_FFFF);
+    let smask = S::u32s::splat(simd, 0xFF00_0000);
+    let w = S::u32s::LEN;
+    let wb = w * 4;
+    let mut i = 0usize;
+    if S_MODE == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
+        while i + w <= count {
+            let off = i * 4;
+            let v0 = load_u32_vec(simd, s0, off, wb);
+            let cur = load_u32_vec(simd, d, off, wb);
+            store_u32_vec(simd, (cur & dm) | (v0 & smask), d, off, wb);
+            i += w;
+        }
+        while i < count {
+            let off = i * 4;
+            let v0 = (s0.add(off) as *const u32).read_unaligned();
+            let cur = (d.add(off) as *const u32).read_unaligned();
+            (d.add(off) as *mut u32).write_unaligned((cur & 0x00FF_FFFF) | (v0 & 0xFF00_0000));
+            i += 1;
+        }
+        return;
+    }
+    while i + w <= count {
+        let off = i * 4;
+        let v0 = load_u32_vec(simd, s0, off, wb);
+        let v1 = load_u32_vec(simd, s1, off, wb);
+        let v2 = load_u32_vec(simd, s2, off, wb);
+        let v3 = load_u32_vec(simd, s3, off, wb);
+        let cur = load_u32_vec(simd, d, off, wb);
+        let os = resolve_s8_hi_vec::<S, S_MODE>(v0, v1, v2, v3, smask);
+        store_u32_vec(simd, (cur & dm) | os, d, off, wb);
+        i += w;
+    }
+    while i < count {
+        let off = i * 4;
+        let v0 = (s0.add(off) as *const u32).read_unaligned();
+        let v1 = (s1.add(off) as *const u32).read_unaligned();
+        let v2 = (s2.add(off) as *const u32).read_unaligned();
+        let v3 = (s3.add(off) as *const u32).read_unaligned();
+        let cur = (d.add(off) as *const u32).read_unaligned();
+        let os = resolve_s8_hi_scalar::<S_MODE>(v0, v1, v2, v3);
+        (d.add(off) as *mut u32).write_unaligned((cur & 0x00FF_FFFF) | os);
+        i += 1;
+    }
+}
+
+/// `VK_FORMAT_D24_UNORM_S8_UINT` full depth+stencil resolve: overwrites all 32 bits (no dst load).
+#[inline(always)]
+unsafe fn resolve_d24s8_both<S: Simd, const D_MODE: u32, const S_MODE: u32>(
+    simd: S,
+    s0: *const u8,
+    s1: *const u8,
+    s2: *const u8,
+    s3: *const u8,
+    d: *mut u8,
+    count: usize,
+) {
+    let dm = S::u32s::splat(simd, 0x00FF_FFFF);
+    let smask = S::u32s::splat(simd, 0xFF00_0000);
+    let w = S::u32s::LEN;
+    let wb = w * 4;
+    let mut i = 0usize;
+    while i + w <= count {
+        let off = i * 4;
+        let v0 = load_u32_vec(simd, s0, off, wb);
+        let v1 = load_u32_vec(simd, s1, off, wb);
+        let v2 = load_u32_vec(simd, s2, off, wb);
+        let v3 = load_u32_vec(simd, s3, off, wb);
+        let od = resolve_d24_depth_vec::<S, D_MODE>(simd, v0, v1, v2, v3, dm);
+        let os = resolve_s8_hi_vec::<S, S_MODE>(v0, v1, v2, v3, smask);
+        store_u32_vec(simd, od | os, d, off, wb);
+        i += w;
+    }
+    while i < count {
+        let off = i * 4;
+        let v0 = (s0.add(off) as *const u32).read_unaligned();
+        let v1 = (s1.add(off) as *const u32).read_unaligned();
+        let v2 = (s2.add(off) as *const u32).read_unaligned();
+        let v3 = (s3.add(off) as *const u32).read_unaligned();
+        let od = resolve_d24_depth_scalar::<D_MODE>(v0, v1, v2, v3);
+        let os = resolve_s8_hi_scalar::<S_MODE>(v0, v1, v2, v3);
+        (d.add(off) as *mut u32).write_unaligned(od | os);
+        i += 1;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn resolve_d24s8_both_dispatch_d<S: Simd, const S_MODE: u32>(
+    simd: S,
+    depth_mode: sys::VkResolveModeFlagBits,
+    s0: *const u8,
+    s1: *const u8,
+    s2: *const u8,
+    s3: *const u8,
+    d: *mut u8,
+    count: usize,
+) {
+    match depth_mode {
+        sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
+            resolve_d24s8_both::<S, { sys::VK_RESOLVE_MODE_AVERAGE_BIT }, S_MODE>(
+                simd, s0, s1, s2, s3, d, count,
+            );
+        }
+        sys::VK_RESOLVE_MODE_MIN_BIT => {
+            resolve_d24s8_both::<S, { sys::VK_RESOLVE_MODE_MIN_BIT }, S_MODE>(
+                simd, s0, s1, s2, s3, d, count,
+            );
+        }
+        sys::VK_RESOLVE_MODE_MAX_BIT => {
+            resolve_d24s8_both::<S, { sys::VK_RESOLVE_MODE_MAX_BIT }, S_MODE>(
+                simd, s0, s1, s2, s3, d, count,
+            );
+        }
+        _ => {
+            resolve_d24s8_both::<S, { sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT }, S_MODE>(
+                simd, s0, s1, s2, s3, d, count,
+            );
+        }
+    }
+}
+
+// Fast row-wise depth/stencil resolve for the common same-format 4x MSAA cases.
+// D32 depth keeps the scalar f32 operation order; D24 depth/stencil resolve in
+// exact integer space instead of round-tripping through f32/f64 per sample.
+// Format and resolve-mode dispatch are hoisted outside the inner SIMD loops.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn resolve_ds_row_simd<S: Simd>(
+    simd: S,
+    format: sys::VkFormat,
+    depth_mode: sys::VkResolveModeFlagBits,
+    stencil_mode: sys::VkResolveModeFlagBits,
+    do_d: bool,
+    do_s: bool,
+    s0: *const u8,
+    s1: *const u8,
+    s2: *const u8,
+    s3: *const u8,
+    d: *mut u8,
+    count: usize,
+) {
+    if format == sys::VK_FORMAT_D32_SFLOAT {
+        match depth_mode {
+            sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
+                resolve_d32f_row_mode::<S, { sys::VK_RESOLVE_MODE_AVERAGE_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+            sys::VK_RESOLVE_MODE_MIN_BIT => {
+                resolve_d32f_row_mode::<S, { sys::VK_RESOLVE_MODE_MIN_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+            sys::VK_RESOLVE_MODE_MAX_BIT => {
+                resolve_d32f_row_mode::<S, { sys::VK_RESOLVE_MODE_MAX_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+            _ => {
+                resolve_d32f_row_mode::<S, { sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+        }
+        return;
+    }
+
+    if format == sys::VK_FORMAT_X8_D24_UNORM_PACK32 {
+        match depth_mode {
+            sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
+                resolve_x8d24_row_mode::<S, { sys::VK_RESOLVE_MODE_AVERAGE_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+            sys::VK_RESOLVE_MODE_MIN_BIT => {
+                resolve_x8d24_row_mode::<S, { sys::VK_RESOLVE_MODE_MIN_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+            sys::VK_RESOLVE_MODE_MAX_BIT => {
+                resolve_x8d24_row_mode::<S, { sys::VK_RESOLVE_MODE_MAX_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+            _ => {
+                resolve_x8d24_row_mode::<S, { sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+        }
+        return;
+    }
+
+    // VK_FORMAT_D24_UNORM_S8_UINT
+    if do_d && do_s {
+        match stencil_mode {
+            sys::VK_RESOLVE_MODE_MIN_BIT => {
+                resolve_d24s8_both_dispatch_d::<S, { sys::VK_RESOLVE_MODE_MIN_BIT }>(
+                    simd, depth_mode, s0, s1, s2, s3, d, count,
+                );
+            }
+            sys::VK_RESOLVE_MODE_MAX_BIT => {
+                resolve_d24s8_both_dispatch_d::<S, { sys::VK_RESOLVE_MODE_MAX_BIT }>(
+                    simd, depth_mode, s0, s1, s2, s3, d, count,
+                );
+            }
+            _ => {
+                resolve_d24s8_both_dispatch_d::<S, { sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT }>(
+                    simd, depth_mode, s0, s1, s2, s3, d, count,
+                );
+            }
+        }
+    } else if do_d {
+        match depth_mode {
+            sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
+                resolve_d24s8_depth_only::<S, { sys::VK_RESOLVE_MODE_AVERAGE_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+            sys::VK_RESOLVE_MODE_MIN_BIT => {
+                resolve_d24s8_depth_only::<S, { sys::VK_RESOLVE_MODE_MIN_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+            sys::VK_RESOLVE_MODE_MAX_BIT => {
+                resolve_d24s8_depth_only::<S, { sys::VK_RESOLVE_MODE_MAX_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+            _ => {
+                resolve_d24s8_depth_only::<S, { sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+        }
+    } else {
+        match stencil_mode {
+            sys::VK_RESOLVE_MODE_MIN_BIT => {
+                resolve_d24s8_stencil_only::<S, { sys::VK_RESOLVE_MODE_MIN_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+            sys::VK_RESOLVE_MODE_MAX_BIT => {
+                resolve_d24s8_stencil_only::<S, { sys::VK_RESOLVE_MODE_MAX_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+            _ => {
+                resolve_d24s8_stencil_only::<S, { sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT }>(
+                    simd, s0, s1, s2, s3, d, count,
+                );
+            }
+        }
+    }
+}
+
+crate::define_simd_dispatch! {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn resolve_ds_row_fast(
+        format: sys::VkFormat,
+        depth_mode: sys::VkResolveModeFlagBits,
+        stencil_mode: sys::VkResolveModeFlagBits,
+        do_d: bool,
+        do_s: bool,
+        s0: *const u8,
+        s1: *const u8,
+        s2: *const u8,
+        s3: *const u8,
+        d: *mut u8,
+        count: usize,
+    ) => resolve_ds_row_simd
+}
+
+/// Returns `true` when `(src, dst, depth_mode, stencil_mode)` can take the 32bpp SIMD /
+/// tile-aware fast-clear MSAA4 resolve path.
+#[inline(always)]
+pub(super) fn ds_resolve_uses_simd_fast_path(
+    src: &ActiveAttachment,
+    dst: &ActiveAttachment,
+    depth_mode: sys::VkResolveModeFlagBits,
+    stencil_mode: sys::VkResolveModeFlagBits,
+) -> bool {
+    let fast_format = matches!(
+        src.format,
+        sys::VK_FORMAT_D32_SFLOAT
+            | sys::VK_FORMAT_D24_UNORM_S8_UINT
+            | sys::VK_FORMAT_X8_D24_UNORM_PACK32
+    );
+    let depth_mode_ok = matches!(
+        depth_mode,
+        sys::VK_RESOLVE_MODE_NONE
+            | sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+            | sys::VK_RESOLVE_MODE_AVERAGE_BIT
+            | sys::VK_RESOLVE_MODE_MIN_BIT
+            | sys::VK_RESOLVE_MODE_MAX_BIT
+    );
+    let stencil_mode_ok = matches!(
+        stencil_mode,
+        sys::VK_RESOLVE_MODE_NONE
+            | sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+            | sys::VK_RESOLVE_MODE_MIN_BIT
+            | sys::VK_RESOLVE_MODE_MAX_BIT
+    );
+    fast_format
+        && src.format == dst.format
+        && src.samples == 4
+        && src.sample_stride > 0
+        && src.bpp == 4
+        && dst.bpp == 4
+        && depth_mode_ok
+        && stencil_mode_ok
+}
+
+/// Fill a rectangular run `[x_lo, x_lo + rw) × [y_lo, y_hi)` in a 32bpp destination attachment
+/// with a fast-cleared depth/stencil word (zero MSAA reads, unaligned-safe).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_ds_clear_run_32(
+    dst: &ActiveAttachment,
+    format: sys::VkFormat,
+    do_d: bool,
+    do_s: bool,
+    x_lo: usize,
+    y_lo: i32,
+    y_hi: i32,
+    rw: usize,
+    clear_word: u32,
+) {
+    let dst_stride = dst.row_stride as usize;
+    if format == sys::VK_FORMAT_D24_UNORM_S8_UINT && !(do_d && do_s) {
+        let (keep_mask, clear_bits) = if do_d {
+            (0xFF00_0000u32, clear_word & 0x00FF_FFFF)
+        } else {
+            (0x00FF_FFFFu32, clear_word & 0xFF00_0000)
+        };
+        for py in y_lo..y_hi {
+            let d_row = dst.ptr.add((py as usize) * dst_stride + x_lo * 4);
+            for i in 0..rw {
+                let p = d_row.add(i * 4) as *mut u32;
+                let cur = p.read_unaligned();
+                p.write_unaligned((cur & keep_mask) | clear_bits);
+            }
+        }
+        return;
+    }
+    let word = if format == sys::VK_FORMAT_X8_D24_UNORM_PACK32 {
+        clear_word & 0x00FF_FFFF
+    } else {
+        clear_word
+    };
+    let pair = (word as u64) | ((word as u64) << 32);
+    let pairs = rw >> 1;
+    let rem = rw & 1;
+    for py in y_lo..y_hi {
+        let d_row = dst.ptr.add((py as usize) * dst_stride + x_lo * 4);
+        let d64 = d_row as *mut u64;
+        for i in 0..pairs {
+            d64.add(i).write_unaligned(pair);
+        }
+        if rem != 0 {
+            (d64.add(pairs) as *mut u32).write_unaligned(word);
+        }
+    }
+}
+
+/// Resolve a rectangular 32bpp 4× MSAA region `[x_lo, x_lo + count) × [y_lo, y_hi)` using direct
+/// plane-0 row copies for full-word `SAMPLE_ZERO` resolves and SIMD rows for all other modes.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn resolve_ds_rect_fast(
+    src: &ActiveAttachment,
+    dst: &ActiveAttachment,
+    depth_mode: sys::VkResolveModeFlagBits,
+    stencil_mode: sys::VkResolveModeFlagBits,
+    do_d: bool,
+    do_s: bool,
+    x_lo: usize,
+    y_lo: i32,
+    y_hi: i32,
+    count: usize,
+) {
+    let direct_copy = (src.format == sys::VK_FORMAT_D32_SFLOAT
+        && depth_mode == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT)
+        || (src.format == sys::VK_FORMAT_D24_UNORM_S8_UINT
+            && do_d
+            && do_s
+            && depth_mode == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+            && stencil_mode == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+    let src_stride = src.row_stride as usize;
+    let dst_stride = dst.row_stride as usize;
+    if direct_copy {
+        let bytes = count * 4;
+        for py in y_lo..y_hi {
+            let s_off = (py as usize) * src_stride + x_lo * 4;
+            let d_off = (py as usize) * dst_stride + x_lo * 4;
+            core::ptr::copy_nonoverlapping(src.ptr.add(s_off), dst.ptr.add(d_off), bytes);
+        }
+        return;
+    }
+    let ss = src.sample_stride as usize;
+    for py in y_lo..y_hi {
+        let s_off = (py as usize) * src_stride + x_lo * 4;
+        let d_off = (py as usize) * dst_stride + x_lo * 4;
+        resolve_ds_row_fast(
+            src.format,
+            depth_mode,
+            stencil_mode,
+            do_d,
+            do_s,
+            src.ptr.add(s_off),
+            src.ptr.add(ss + s_off),
+            src.ptr.add(ss * 2 + s_off),
+            src.ptr.add(ss * 3 + s_off),
+            dst.ptr.add(d_off),
+            count,
+        );
+    }
+}
+
 /// Resolve a 4× MSAA depth/stencil attachment (`src`) into a 1× depth/stencil attachment (`dst`)
 /// over `area`, supporting independent Vulkan 1.2 depth & stencil resolve modes
 /// (`SAMPLE_ZERO`, `AVERAGE`, `MIN`, `MAX`, `NONE`).
@@ -1180,6 +1926,80 @@ pub unsafe fn resolve_depth_stencil_attachment_msaa4(
         return;
     }
     let n_samples = src.samples.clamp(1, 4) as usize;
+    // Fast 32bpp SIMD + tile-aware fast-clear resolve path (same format, 4 samples, 4 bpp).
+    if ds_resolve_uses_simd_fast_path(src, dst, depth_mode, stencil_mode) {
+        if let Some(fc) = fast_clear.filter(|fc| fc.is_active()) {
+            let (tx0, ty0, tx1, ty1) = bounds.tile_bounds();
+            for ty in ty0..ty1 {
+                let tile_y0 = ty * 8;
+                let y_lo = tile_y0.max(bounds.min_y);
+                let y_hi = (tile_y0 + 8).min(bounds.max_y);
+                let mut tx = tx0;
+                while tx < tx1 {
+                    if let Some((clear_word, _)) = fc.lookup_tile_ds(tx as u32, ty as u32, src) {
+                        let run_tx0 = tx;
+                        tx += 1;
+                        while tx < tx1 && fc.lookup_tile_ds(tx as u32, ty as u32, src).is_some() {
+                            tx += 1;
+                        }
+                        let x_lo = (run_tx0 * 8).max(bounds.min_x);
+                        let x_hi = (tx * 8).min(bounds.max_x);
+                        let rw = (x_hi - x_lo) as usize;
+                        if rw > 0 {
+                            fill_ds_clear_run_32(
+                                dst,
+                                src.format,
+                                do_d,
+                                do_s,
+                                x_lo as usize,
+                                y_lo,
+                                y_hi,
+                                rw,
+                                clear_word,
+                            );
+                        }
+                    } else {
+                        let run_tx0 = tx;
+                        tx += 1;
+                        while tx < tx1 && fc.lookup_tile_ds(tx as u32, ty as u32, src).is_none() {
+                            tx += 1;
+                        }
+                        let x_lo = (run_tx0 * 8).max(bounds.min_x);
+                        let x_hi = (tx * 8).min(bounds.max_x);
+                        let rw = (x_hi - x_lo) as usize;
+                        if rw > 0 {
+                            resolve_ds_rect_fast(
+                                src,
+                                dst,
+                                depth_mode,
+                                stencil_mode,
+                                do_d,
+                                do_s,
+                                x_lo as usize,
+                                y_lo,
+                                y_hi,
+                                rw,
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            resolve_ds_rect_fast(
+                src,
+                dst,
+                depth_mode,
+                stencil_mode,
+                do_d,
+                do_s,
+                bounds.min_x as usize,
+                bounds.min_y,
+                bounds.max_y,
+                (bounds.max_x - bounds.min_x) as usize,
+            );
+        }
+        return;
+    }
     for py in bounds.min_y..bounds.max_y {
         for px in bounds.min_x..bounds.max_x {
             let ux = px as u32;
@@ -1215,8 +2035,8 @@ pub unsafe fn resolve_depth_stencil_attachment_msaa4(
                     for s in 1..n_samples {
                         let (ds, _) = read_depth_stencil_sample(src, ux, uy, s);
                         sum += ds;
-                        mn = mn.min(ds);
-                        mx = mx.max(ds);
+                        mn = f32_min_ignore_nan(mn, ds);
+                        mx = f32_max_ignore_nan(mx, ds);
                     }
                     out_d = match depth_mode {
                         sys::VK_RESOLVE_MODE_AVERAGE_BIT => sum / (n_samples as f32),

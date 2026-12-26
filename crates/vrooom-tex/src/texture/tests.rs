@@ -25,6 +25,26 @@ use crate::abi::{
 };
 
 #[test]
+fn robust_oob_alpha_depends_on_format_components() {
+    let mut img = DescriptorImageBinding::default();
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    assert_eq!(robust_oob_texel(&img, false), [0.0, 0.0, 0.0, 0.0]);
+    img.format = VK_FORMAT_R8_UNORM;
+    assert_eq!(robust_oob_texel(&img, false), [0.0, 0.0, 0.0, 1.0]);
+    img.format = VK_FORMAT_R8G8_UNORM;
+    assert_eq!(robust_oob_texel(&img, false), [0.0, 0.0, 0.0, 1.0]);
+    img.format = VK_FORMAT_A8_UNORM;
+    assert_eq!(robust_oob_texel(&img, false), [0.0, 0.0, 0.0, 0.0]);
+    img.format = VK_FORMAT_R8G8B8A8_UINT;
+    assert_eq!(robust_oob_texel(&img, true), [0.0, 0.0, 0.0, 0.0]);
+    img.format = VK_FORMAT_R8_UINT;
+    assert_eq!(
+        robust_oob_texel(&img, true),
+        [0.0, 0.0, 0.0, f32::from_bits(1)]
+    );
+}
+
+#[test]
 fn simd_srgb_ch_accuracy_and_roundtrip() {
     let mut out = [0.0f32; 256];
     test_srgb_ch_all_256(&mut out);
@@ -873,4 +893,242 @@ fn level_2d_vector_path_matches_general() {
         }
     }
     assert!(taken > 200_000, "the vector path took {taken} cases only");
+}
+
+#[test]
+fn cubearray_dref_explicit_lod_preserves_layer_and_lod() {
+    // 2 cube layers (12 faces), 2 mip levels (2x2 + 1x1) of D32_SFLOAT.
+    // Mip 0 holds 0.75 for cube 0 and 0.85 for cube 1; mip 1 holds 0.25 for cube 0 and 0.15 for cube 1.
+    // With dref = 0.5 and VK_COMPARE_OP_LESS (dref < texel): mip 0 => 1.0, mip 1 => 0.0.
+    // Distinguish cube 0 vs cube 1 with dref = 0.80 on mip 0 (0.75 => 0.0, 0.85 => 1.0)
+    // and dref = 0.20 on mip 1 (0.25 => 1.0, 0.15 => 0.0).
+    let layer_stride_f32 = 5usize; // 4 texels mip 0 + 1 texel mip 1
+    let mut data = vec![0.0f32; 12 * layer_stride_f32];
+    for face in 0..6 {
+        let base0 = face * layer_stride_f32;
+        data[base0..base0 + 4].fill(0.75);
+        data[base0 + 4] = 0.25;
+        let base1 = (6 + face) * layer_stride_f32;
+        data[base1..base1 + 4].fill(0.85);
+        data[base1 + 4] = 0.15;
+    }
+
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = data.as_ptr() as *mut u8;
+    img.size = (data.len() * 4) as u64;
+    img.width = 2;
+    img.height = 2;
+    img.depth = 1;
+    img.format = VK_FORMAT_D32_SFLOAT;
+    img.bpp = 4;
+    img.mip_count = 2;
+    img.layer_count = 12;
+    img.view_type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    img.mip_offsets[0] = 0;
+    img.mip_offsets[1] = 16;
+    img.mip_strides[0] = 8;
+    img.mip_strides[1] = 4;
+    img.layer_stride = (layer_stride_f32 * 4) as u64;
+
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.compare_enable = 1;
+    samp.compare_op = 1; // VK_COMPARE_OP_LESS
+    samp.max_lod = 1.0;
+
+    let mut desc = Box::new(crate::DescriptorTable::default());
+    desc.images[0][0] = img;
+    desc.samplers[0][0] = samp;
+
+    let flags =
+        SAMPLE_FLAG_EXPLICIT_LOD | SAMPLE_FLAG_DREF | SAMPLE_FLAG_ARRAYED | SAMPLE_FLAG_DIM_CUBE;
+    let u4 = [1.0f32; 4];
+    let v4 = [0.0f32; 4];
+    let cases = [
+        // (cube_layer, lod, dref, expected_compare)
+        (0.0f32, 0.0f32, 0.80f32, 0.0f32), // cube 0 mip 0 = 0.75: 0.80 < 0.75 -> 0
+        (1.0f32, 0.0f32, 0.80f32, 1.0f32), // cube 1 mip 0 = 0.85: 0.80 < 0.85 -> 1
+        (0.0f32, 1.0f32, 0.20f32, 1.0f32), // cube 0 mip 1 = 0.25: 0.20 < 0.25 -> 1
+        (1.0f32, 1.0f32, 0.20f32, 0.0f32), // cube 1 mip 1 = 0.15: 0.20 < 0.15 -> 0
+    ];
+    for (layer, lod, dref, expected) in cases {
+        let extra4 = [dref; 4];
+        let mut out = [0.0f32; 64];
+        // out[0..4] = w, out[4..8] = cube_layer, out[12..16] = explicit_lod
+        out[4..8].fill(layer);
+        out[12..16].fill(lod);
+        vrooom_sample_2d_quad(
+            &*desc,
+            0,
+            0,
+            u4.as_ptr(),
+            v4.as_ptr(),
+            extra4.as_ptr(),
+            flags,
+            out.as_mut_ptr(),
+        );
+        for lane in 0..4 {
+            assert_eq!(
+                out[lane], expected,
+                "layer={layer} lod={lod} dref={dref} lane={lane}"
+            );
+        }
+    }
+}
+
+#[test]
+fn robust_image_fetch_quad() {
+    let mut table = crate::abi::DescriptorTable::default();
+    let mut data = [0xffu8; 8];
+    let fetch = |table: &crate::abi::DescriptorTable, flags, extra: [i32; 4]| {
+        let mut out = [f32::NAN; 16];
+        vrooom_image_fetch_quad(
+            table,
+            0,
+            [0, -1, 1, 0].as_ptr(),
+            [0, 0, 0, 1].as_ptr(),
+            extra.as_ptr(),
+            flags,
+            out.as_mut_ptr(),
+        );
+        out
+    };
+    for (format, bpp) in [
+        (VK_FORMAT_R8G8B8A8_UNORM, 4),
+        (VK_FORMAT_A8B8G8R8_UNORM_PACK32, 4),
+        (VK_FORMAT_B8G8R8A8_UNORM, 4),
+        (VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4),
+        (VK_FORMAT_R16G16B16A16_SFLOAT, 8),
+    ] {
+        let img = &mut table.images[0][0];
+        img.ptr = data.as_mut_ptr();
+        img.size = data.len() as u64;
+        img.width = 1;
+        img.height = 1;
+        img.depth = 1;
+        img.view_type = 1;
+        img.format = format;
+        img.bpp = bpp;
+        img.mip_strides[0] = bpp;
+        if bpp == 8 {
+            data[6..].copy_from_slice(&0x3c00u16.to_ne_bytes());
+        }
+        let out = fetch(&table, 0, [0; 4]);
+        assert_eq!(&out[12..], &[1.0, 0.0, 0.0, 0.0], "format {format}");
+    }
+    for flags in [
+        SAMPLE_FLAG_EXPLICIT_LOD,
+        SAMPLE_FLAG_ARRAYED,
+        SAMPLE_FLAG_HAS_SAMPLE,
+    ] {
+        table.images[0][0].swizzle = [2, 0, 0, 0]; // ONE, G, B, A
+        let out = fetch(&table, flags, [-1, 1, 1, -1]);
+        assert_eq!(out[..4], [1.0; 4]);
+        assert_eq!(out[4..], [0.0; 12]);
+    }
+}
+
+#[test]
+fn robustness2_ycbcr_implicit_alpha() {
+    for format in (1000156000..=1000156008)
+        .chain(1000156010..=1000156018)
+        .chain(1000156020..=1000156033)
+        .chain(1000330000..=1000330003)
+    {
+        let img = DescriptorImageBinding {
+            format,
+            ..Default::default()
+        };
+        assert_eq!(
+            robust_oob_texel(&img, false),
+            [0.0, 0.0, 0.0, 1.0],
+            "YCbCr/plane format {format} has no alpha component"
+        );
+    }
+}
+
+#[test]
+fn robustness2_null_image_queries_and_sampling() {
+    let table = crate::abi::DescriptorTable::default();
+    let mut size = [-1; 4];
+    vrooom_image_query_size(&table, 0, i32::MAX, size.as_mut_ptr());
+    assert_eq!(size, [0; 4]);
+    assert_eq!(vrooom_image_query_samples(&table, 0), 0);
+    let uv = [0.0; 4];
+    let mut out = [f32::NAN; 16];
+    unsafe {
+        vrooom_sample_2d_single_mip_fast::<false, false, false>(
+            &table,
+            0,
+            0,
+            uv.as_ptr(),
+            uv.as_ptr(),
+            core::ptr::null(),
+            0,
+            out.as_mut_ptr(),
+        );
+    }
+    assert_eq!(out, [0.0; 16]);
+    let mut req = TexWaveRequest {
+        img: &table.images[0][0],
+        samp: &table.samplers[0][0],
+        lane_count: 4,
+        active_quad_mask: 1,
+        data: [[1.0; 64]; 4],
+        ..unsafe { core::mem::zeroed() }
+    };
+    unsafe { vrooom_sample_wave_fallback(&mut req) };
+    for channel in req.data {
+        assert_eq!(channel[..4], [0.0; 4]);
+    }
+}
+
+#[test]
+fn v5_12_unsupported_1_and_3_byte_formats_do_not_oob_read_or_write() {
+    use crate::texture::formats::{resolve_texel_read_fn, resolve_texel_write_fn};
+    // Exact 1-byte and 3-byte heap allocations so Valgrind/ASan immediately catches any
+    // 4-byte _ => RGBA8 fallback OOB read or write.
+    let mut b1 = vec![0xA5u8; 1];
+    let mut b3 = vec![0x11u8, 0x22u8, 0x33u8];
+
+    // S8_UINT (127): 1-byte read succeeds safely; unsupported write must be a no-op (no 4B OOB).
+    let rfn_s8 = resolve_texel_read_fn(127);
+    let wfn_s8 = resolve_texel_write_fn(127);
+    let s8_rgba = unsafe { rfn_s8(b1.as_ptr()) };
+    assert_eq!(s8_rgba[0].to_bits(), 0xA5);
+    unsafe { wfn_s8(b1.as_mut_ptr(), [1.0, 0.5, 0.25, 1.0]) };
+    assert_eq!(b1[0], 0xA5);
+
+    // R8_USCALED (11): unsupported 1-byte read/write must not fall back to 4B RGBA8.
+    let rfn1 = resolve_texel_read_fn(11);
+    let wfn1 = resolve_texel_write_fn(11);
+    let rgba1 = unsafe { rfn1(b1.as_ptr()) };
+    assert_eq!(rgba1, [0.0, 0.0, 0.0, 1.0]);
+    unsafe { wfn1(b1.as_mut_ptr(), [1.0, 0.5, 0.25, 1.0]) };
+    assert_eq!(b1[0], 0xA5);
+
+    let rfn3 = resolve_texel_read_fn(23); // VK_FORMAT_R8G8B8_UNORM
+    let wfn3 = resolve_texel_write_fn(23);
+    let rgba3 = unsafe { rfn3(b3.as_ptr()) };
+    assert_eq!(rgba3, [0.0, 0.0, 0.0, 1.0]);
+    unsafe { wfn3(b3.as_mut_ptr(), [1.0, 0.5, 0.25, 1.0]) };
+    assert_eq!(b3, [0x11, 0x22, 0x33]);
+
+    // PR34-3: P010 plane-compatible R10X6_UNORM_PACK16 / R10X6G10X6_UNORM_2PACK16 roundtrip.
+    let mut r10 = [0u8; 2];
+    let w_r10 = resolve_texel_write_fn(1000156007);
+    let r_r10 = resolve_texel_read_fn(1000156007);
+    unsafe { w_r10(r10.as_mut_ptr(), [512.0 / 1023.0, 0.0, 0.0, 1.0]) };
+    assert_eq!(u16::from_le_bytes(r10), 512u16 << 6);
+    let got_r10 = unsafe { r_r10(r10.as_ptr()) };
+    assert!((got_r10[0] - 512.0 / 1023.0).abs() < 1e-5 && got_r10[3] == 1.0);
+
+    let mut rg10 = [0u8; 4];
+    let w_rg10 = resolve_texel_write_fn(1000156008);
+    let r_rg10 = resolve_texel_read_fn(1000156008);
+    unsafe { w_rg10(rg10.as_mut_ptr(), [256.0 / 1023.0, 768.0 / 1023.0, 0.0, 1.0]) };
+    let got_rg10 = unsafe { r_rg10(rg10.as_ptr()) };
+    assert!((got_rg10[0] - 256.0 / 1023.0).abs() < 1e-5 && (got_rg10[1] - 768.0 / 1023.0).abs() < 1e-5);
 }

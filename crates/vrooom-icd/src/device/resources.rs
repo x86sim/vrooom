@@ -54,7 +54,7 @@ pub struct DeviceMemoryState {
     pub ahb_format: u32,
     pub ahb_stride_pixels: u32,
     pub memory_object_id: u64,
-    tracked_budget_id: u64,
+    tracked_budget_key: SharedBudgetKey,
     pub imported: bool,
     pub is_uncached_external: bool,
     /// The application's own pages (`VK_EXT_external_memory_host`): used in place, never unmapped.
@@ -79,11 +79,21 @@ type IoctlRequest = libc::c_ulong;
 #[cfg(not(target_env = "gnu"))]
 type IoctlRequest = libc::c_int;
 
+/// Typed deduplication key for `VK_EXT_memory_budget` shared/imported memory refcounting,
+/// keeping `(st_dev, st_ino)` file descriptors and Android `AHardwareBuffer` pointers disjoint.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum SharedBudgetKey {
+    None,
+    Fd { dev: u64, ino: u64 },
+    #[cfg(target_os = "android")]
+    Ahb(u64),
+}
+
 /// Live device-memory bytes tracked across all `DeviceMemoryState` instances for `VK_EXT_memory_budget`.
 static TOTAL_ALLOCATED_MEM_BYTES: AtomicU64 = AtomicU64::new(0);
-/// Refcount table deduplicating external/shared `memory_object_id`s (exported + re-imported FDs or
+/// Refcount table deduplicating external/shared memory objects (exported + re-imported FDs or
 /// AHBs) so they are not double-counted in `VK_EXT_memory_budget` `heapUsage`.
-static SHARED_MEM_BUDGET_REFS: std::sync::OnceLock<Mutex<HashMap<u64, (usize, u64)>>> =
+static SHARED_MEM_BUDGET_REFS: std::sync::OnceLock<Mutex<HashMap<SharedBudgetKey, (usize, u64)>>> =
     std::sync::OnceLock::new();
 
 #[inline]
@@ -104,17 +114,17 @@ fn sub_budget_bytes(bytes: u64) {
     }
 }
 
-fn track_budget_alloc(budget_id: u64, bytes: u64) {
+fn track_budget_alloc(budget_key: SharedBudgetKey, bytes: u64) {
     if bytes == 0 {
         return;
     }
-    if budget_id == 0 {
+    if budget_key == SharedBudgetKey::None {
         add_budget_bytes(bytes);
         return;
     }
     let map = SHARED_MEM_BUDGET_REFS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut g = map.lock().unpoisoned();
-    match g.entry(budget_id) {
+    match g.entry(budget_key) {
         std::collections::hash_map::Entry::Occupied(mut e) => {
             e.get_mut().0 += 1;
         }
@@ -125,17 +135,17 @@ fn track_budget_alloc(budget_id: u64, bytes: u64) {
     }
 }
 
-fn track_budget_free(budget_id: u64, bytes: u64) {
+fn track_budget_free(budget_key: SharedBudgetKey, bytes: u64) {
     if bytes == 0 {
         return;
     }
-    if budget_id == 0 {
+    if budget_key == SharedBudgetKey::None {
         sub_budget_bytes(bytes);
         return;
     }
     if let Some(map) = SHARED_MEM_BUDGET_REFS.get() {
         let mut g = map.lock().unpoisoned();
-        if let std::collections::hash_map::Entry::Occupied(mut e) = g.entry(budget_id) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = g.entry(budget_key) {
             let entry = e.get_mut();
             if entry.0 <= 1 {
                 let tracked_sz = entry.1;
@@ -177,7 +187,7 @@ impl DeviceMemoryState {
             return None;
         }
         vrooom_jit::register_device_memory_range(ptr as u64, alloc_size as u64);
-        track_budget_alloc(0, alloc_size as u64);
+        track_budget_alloc(SharedBudgetKey::None, alloc_size as u64);
         Some(Self {
             ptr: ptr as *mut u8,
             size: alloc_size,
@@ -190,7 +200,7 @@ impl DeviceMemoryState {
             ahb_format: 0,
             ahb_stride_pixels: 0,
             memory_object_id: 0,
-            tracked_budget_id: 0,
+            tracked_budget_key: SharedBudgetKey::None,
             imported: false,
             is_uncached_external: false,
             host_owned: false,
@@ -205,7 +215,7 @@ impl DeviceMemoryState {
             return None;
         }
         vrooom_jit::register_device_memory_range(ptr as u64, size as u64);
-        track_budget_alloc(0, size as u64);
+        track_budget_alloc(SharedBudgetKey::None, size as u64);
         Some(Self {
             ptr: ptr as *mut u8,
             size,
@@ -218,7 +228,7 @@ impl DeviceMemoryState {
             ahb_format: 0,
             ahb_stride_pixels: 0,
             memory_object_id: 0,
-            tracked_budget_id: 0,
+            tracked_budget_key: SharedBudgetKey::None,
             imported: true,
             is_uncached_external: false,
             host_owned: true,
@@ -260,13 +270,19 @@ impl DeviceMemoryState {
             return None;
         }
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
-        let mem_id = if unsafe { libc::fstat(fd, &mut st) } == 0 {
-            st.st_ino
+        let (mem_id, budget_key) = if unsafe { libc::fstat(fd, &mut st) } == 0 && st.st_ino != 0 {
+            (
+                st.st_ino as u64,
+                SharedBudgetKey::Fd {
+                    dev: st.st_dev as u64,
+                    ino: st.st_ino as u64,
+                },
+            )
         } else {
-            0
+            (0, SharedBudgetKey::None)
         };
         vrooom_jit::register_device_memory_range(ptr as u64, alloc_size as u64);
-        track_budget_alloc(mem_id, alloc_size as u64);
+        track_budget_alloc(budget_key, alloc_size as u64);
         Some(Self {
             ptr: ptr as *mut u8,
             size: alloc_size,
@@ -279,7 +295,7 @@ impl DeviceMemoryState {
             ahb_format: 0,
             ahb_stride_pixels: 0,
             memory_object_id: mem_id,
-            tracked_budget_id: mem_id,
+            tracked_budget_key: budget_key,
             imported: false,
             is_uncached_external: false,
             host_owned: false,
@@ -292,13 +308,22 @@ impl DeviceMemoryState {
         }
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
         let fstat_ok = unsafe { libc::fstat(fd, &mut st) } == 0;
-        let (mut file_size, mem_id) = if fstat_ok {
+        let (mut file_size, mem_id, budget_key) = if fstat_ok {
+            let key = if st.st_ino != 0 {
+                SharedBudgetKey::Fd {
+                    dev: st.st_dev as u64,
+                    ino: st.st_ino as u64,
+                }
+            } else {
+                SharedBudgetKey::None
+            };
             (
                 if st.st_size > 0 { st.st_size as usize } else { 0 },
-                st.st_ino,
+                st.st_ino as u64,
+                key,
             )
         } else {
-            (0, 0)
+            (0, 0, SharedBudgetKey::None)
         };
         if file_size == 0 {
             let end = unsafe { libc::lseek(fd, 0, libc::SEEK_END) };
@@ -359,7 +384,7 @@ impl DeviceMemoryState {
             return None;
         }
         vrooom_jit::register_device_memory_range(ptr as u64, map_size as u64);
-        track_budget_alloc(mem_id, map_size as u64);
+        track_budget_alloc(budget_key, map_size as u64);
         Some(Self {
             ptr: ptr as *mut u8,
             size: map_size,
@@ -372,7 +397,7 @@ impl DeviceMemoryState {
             ahb_format: 0,
             ahb_stride_pixels: 0,
             memory_object_id: mem_id,
-            tracked_budget_id: mem_id,
+            tracked_budget_key: budget_key,
             imported: true,
             is_uncached_external: false,
             host_owned: false,
@@ -395,8 +420,13 @@ impl DeviceMemoryState {
             && ahb_format != crate::android::AHARDWAREBUFFER_FORMAT_BLOB
             && !crate::android::is_ycbcr_ahb_format(ahb_format);
         let ahb_id = ahb as u64;
+        let budget_key = if ahb_id != 0 {
+            SharedBudgetKey::Ahb(ahb_id)
+        } else {
+            SharedBudgetKey::None
+        };
         vrooom_jit::register_device_memory_range(ptr as u64, size as u64);
-        track_budget_alloc(ahb_id, size as u64);
+        track_budget_alloc(budget_key, size as u64);
         Self {
             ptr,
             size,
@@ -409,30 +439,54 @@ impl DeviceMemoryState {
             ahb_format,
             ahb_stride_pixels,
             memory_object_id: ahb_id,
-            tracked_budget_id: ahb_id,
+            tracked_budget_key: budget_key,
             imported: true,
             is_uncached_external,
             host_owned: false,
         }
     }
 
+    /// Returns true when `/dev/udmabuf` can actually be opened for exporting memfds as real `dma-buf` FDs.
+    pub fn udmabuf_available() -> bool {
+        static AVAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAIL.get_or_init(|| {
+            let fd = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+                true
+            } else {
+                false
+            }
+        })
+    }
+
     pub fn export_fd(&self, handle_type: sys::VkExternalMemoryHandleTypeFlagBits) -> Option<i32> {
         let fd = self.fd?;
         if handle_type == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT {
-            let udev = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-            if udev >= 0 {
-                let req = UdmabufCreate {
-                    memfd: fd as u32,
-                    flags: UDMABUF_FLAGS_CLOEXEC,
-                    offset: 0,
-                    size: self.size as u64,
-                };
-                let dmabuf_fd = unsafe { libc::ioctl(udev, UDMABUF_CREATE_IOCTL as IoctlRequest, &req) };
-                unsafe { libc::close(udev) };
-                if dmabuf_fd >= 0 {
-                    return Some(dmabuf_fd);
-                }
+            // An imported non-memfd descriptor (`F_GET_SEALS < 0`) is already a real dma-buf FD;
+            // duplicate it directly instead of passing it to `/dev/udmabuf`.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let is_memfd = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) } >= 0;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let is_memfd = !self.imported;
+            if !is_memfd {
+                let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+                return (dup >= 0).then_some(dup);
             }
+            let udev = unsafe { libc::open(c"/dev/udmabuf".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+            if udev < 0 {
+                // Never silently return a raw memfd when a real dma-buf FD was requested.
+                return None;
+            }
+            let req = UdmabufCreate {
+                memfd: fd as u32,
+                flags: UDMABUF_FLAGS_CLOEXEC,
+                offset: 0,
+                size: self.size as u64,
+            };
+            let dmabuf_fd = unsafe { libc::ioctl(udev, UDMABUF_CREATE_IOCTL as IoctlRequest, &req) };
+            unsafe { libc::close(udev) };
+            return (dmabuf_fd >= 0).then_some(dmabuf_fd);
         }
         let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
         (dup >= 0).then_some(dup)
@@ -442,7 +496,7 @@ impl DeviceMemoryState {
 impl Drop for DeviceMemoryState {
     fn drop(&mut self) {
         if self.size > 0 {
-            track_budget_free(self.tracked_budget_id, self.size as u64);
+            track_budget_free(self.tracked_budget_key, self.size as u64);
         }
         if !self.ptr.is_null() && self.size > 0 {
             vrooom_jit::unregister_device_memory_range(self.ptr as u64, self.size as u64);
@@ -505,13 +559,14 @@ unsafe impl Send for BufferState {}
 unsafe impl Sync for BufferState {}
 
 pub type ShaderCacheKey = (String, Vec<(u32, u64)>, Vec<(u32, u32, u32)>);
+pub type ComputeShaderCacheKey = (String, Vec<(u32, u64)>, Vec<(u32, u32, u32)>, u32);
 
 pub struct ShaderModuleState {
     pub words: Vec<u32>,
     pub vs_cache: Mutex<HashMap<ShaderCacheKey, Arc<CompiledVertexShader>>>,
     pub gs_cache: Mutex<HashMap<ShaderCacheKey, Arc<CompiledGeometryShader>>>,
     pub fs_cache: Mutex<HashMap<ShaderCacheKey, Arc<CompiledFragmentShader>>>,
-    pub cs_cache: Mutex<HashMap<ShaderCacheKey, Arc<CompiledComputeShader>>>,
+    pub cs_cache: Mutex<HashMap<ComputeShaderCacheKey, Arc<CompiledComputeShader>>>,
 }
 
 impl ShaderModuleState {

@@ -45,7 +45,7 @@ fn main() {
             } else if path.ends_with(".frag.spv") {
                 compile_fragment_shader_in_arena(arena, &words, "main", &none, &[]).map(|s| s.code_hash)
             } else {
-                compile_compute_shader_in_arena(arena, &words, "main", &none, &[]).map(|s| s.code_hash)
+                compile_compute_shader_in_arena(arena, &words, "main", &none, &[], 4).map(|s| s.code_hash)
             }
         };
         let arena = JitArenaPool::new();

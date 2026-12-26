@@ -72,6 +72,8 @@ pub struct ImageState {
     pub plane_alloc_sizes: [u64; 3],
     pub plane_ptrs: [*mut u8; 3],
     pub plane_sizes: [u64; 3],
+    /// Per-plane bound `VkDeviceMemory` handles for disjoint multi-plane DMA-BUF sync.
+    pub plane_mems: [Option<GenHandle>; 3],
     /// Non-zero Android external format ID from `VkExternalFormatANDROID` (e.g. `Y8Cb8Cr8_420`).
     pub external_format: u64,
     /// Owned `DeviceMemoryState` slot for `VK_ANDROID_native_buffer` swapchain images, freed on `vkDestroyImage`.
@@ -108,13 +110,28 @@ pub fn vk_format_block_bytes(fmt: sys::VkFormat) -> u32 {
     }
 }
 
-/// Returns true if `fmt` is a block-compressed format (BC1–BC7, ETC2/EAC, or ASTC LDR).
+/// Returns `(block_w, block_h, layout_kind, block_bytes)` for `fmt`.
+/// Single source of truth for both `ImageState` layout and `vkCreateImageView`
+/// format-compatibility validation.
 #[inline]
-pub fn vk_format_is_block_compressed(fmt: sys::VkFormat) -> bool {
+pub fn vk_format_layout_and_block(fmt: sys::VkFormat) -> (u8, u8, u8, u32) {
     let fmt_u32 = fmt as u32;
-    bc::is_bc_format(fmt_u32)
-        || etc2::is_etc2_eac_format(fmt_u32)
-        || astc::astc_ldr_info(fmt_u32).is_some()
+    let is_p010 = fmt == sys::VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+    if is_p010
+        || (ycbcr::is_supported_ycbcr_format(fmt_u32) && ycbcr::ycbcr_plane_count(fmt_u32) > 1)
+    {
+        (1, 1, IMG_LAYOUT_YCBCR_MULTIPLANE, 4)
+    } else if etc2::is_etc2_eac_format(fmt_u32) {
+        (4, 4, IMG_LAYOUT_ETC2_EAC, etc2::etc2_eac_block_bytes(fmt_u32))
+    } else if let Some((bw, bh, _)) = astc::astc_ldr_info(fmt_u32) {
+        (bw as u8, bh as u8, IMG_LAYOUT_ASTC_LDR, 16)
+    } else if bc::is_bc_format(fmt_u32) {
+        (4, 4, IMG_LAYOUT_BC, bc::bc_block_bytes(fmt_u32))
+    } else if ycbcr::is_supported_ycbcr_format(fmt_u32) {
+        (2, 1, IMG_LAYOUT_YCBCR_PACKED422, 4)
+    } else {
+        (1, 1, IMG_LAYOUT_LINEAR, vk_format_block_bytes(fmt))
+    }
 }
 
 impl ImageState {
@@ -134,6 +151,47 @@ impl ImageState {
         } else {
             None
         }
+    }
+
+    /// Maps either a Vulkan YCbCr plane aspect (`PLANE_{0,1,2}_BIT`) or a DRM format modifier
+    /// memory-plane aspect (`MEMORY_PLANE_{0,1,2}_BIT_EXT`) to plane index `0..=2`.
+    /// Used by subresource layout, memory requirements, and disjoint bind entrypoints.
+    #[inline]
+    pub fn memory_plane_index_from_aspect(aspect_mask: u32) -> Option<usize> {
+        if let Some(p) = Self::plane_index_from_aspect(aspect_mask) {
+            return Some(p);
+        }
+        if (aspect_mask & sys::VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT) != 0 {
+            Some(0)
+        } else if (aspect_mask & sys::VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT) != 0 {
+            Some(1)
+        } else if (aspect_mask & sys::VK_IMAGE_ASPECT_MEMORY_PLANE_2_BIT_EXT) != 0 {
+            Some(2)
+        } else {
+            None
+        }
+    }
+
+    /// Collects all unique bound `VkDeviceMemory` handles (primary, native buffer, and disjoint
+    /// per-plane bindings) so `DMA_BUF_IOCTL_SYNC` covers every plane without duplicate ioctls.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn unique_bound_mems(&self) -> [Option<GenHandle>; 5] {
+        let mut out = [None; 5];
+        let mut len = 0usize;
+        let candidates = [
+            self.bound_mem,
+            self.native_buffer_mem,
+            self.plane_mems[0],
+            self.plane_mems[1],
+            self.plane_mems[2],
+        ];
+        for cand in candidates.into_iter().flatten() {
+            if !out[..len].contains(&Some(cand)) {
+                out[len] = Some(cand);
+                len += 1;
+            }
+        }
+        out
     }
 
     #[inline]
@@ -208,7 +266,7 @@ impl ImageState {
                 plane_strides[p] = pstride;
                 plane_pixel_strides[p] = pbpp;
                 plane_layer_strides[p] = player_stride;
-                plane_offsets[p] = cur_off;
+                plane_offsets[p] = if is_disjoint { 0 } else { cur_off };
                 plane_alloc_sizes[p] = palloc;
                 cur_off = (cur_off.saturating_add(palloc).saturating_add(63)) & !63;
             }
@@ -247,6 +305,7 @@ impl ImageState {
                 plane_alloc_sizes,
                 plane_ptrs: [core::ptr::null_mut(); 3],
                 plane_sizes: [0; 3],
+                plane_mems: [None; 3],
                 external_format: 0,
                 native_buffer_mem: None,
                 bound_mem: None,
@@ -311,7 +370,7 @@ impl ImageState {
             plane_count: 1,
             chroma_div_x,
             chroma_div_y,
-            is_disjoint: false,
+            is_disjoint,
             layer_stride,
             mip_offsets,
             mip_strides,
@@ -328,6 +387,7 @@ impl ImageState {
             plane_alloc_sizes,
             plane_ptrs: [core::ptr::null_mut(); 3],
             plane_sizes: [0; 3],
+            plane_mems: [None; 3],
             external_format: 0,
             native_buffer_mem: None,
             bound_mem: None,
@@ -385,6 +445,7 @@ impl ImageState {
             plane_alloc_sizes: [0; 3],
             plane_ptrs: [core::ptr::null_mut(); 3],
             plane_sizes: [0; 3],
+            plane_mems: [None; 3],
             external_format: 0,
             native_buffer_mem: None,
             bound_mem: None,
@@ -401,12 +462,12 @@ impl ImageState {
         let m = mip.min(self.mip_levels.saturating_sub(1));
         let l = layer.min(self.array_layers.saturating_sub(1));
         if self.plane_count > 1 {
-            let p = Self::plane_index_from_aspect(aspect_mask)
+            let p = Self::memory_plane_index_from_aspect(aspect_mask)
                 .unwrap_or(0)
                 .min((self.plane_count - 1) as usize);
             let (_, ph) = self.plane_dims(p);
             let stride = self.plane_strides[p] as u64;
-            let base = if self.is_disjoint { 0 } else { self.plane_offsets[p] };
+            let base = self.plane_offsets[p];
             let off = base.saturating_add((l as u64).saturating_mul(self.plane_layer_strides[p]));
             let sz = stride.saturating_mul(ph as u64);
             return sys::VkSubresourceLayout {
@@ -514,6 +575,7 @@ impl ImageState {
                     plane_sizes: [0; 2],
                     plane_layer_strides: [0; 2],
                     plane_strides: [0; 2],
+                    plane_pixel_strides: [self.plane_pixel_strides[p].min(255) as u8, 0, 0, 0],
                 };
             }
         }
@@ -645,6 +707,12 @@ impl ImageState {
             plane_sizes: [self.plane_sizes[1], self.plane_sizes[2]],
             plane_layer_strides: [self.plane_layer_strides[1], self.plane_layer_strides[2]],
             plane_strides: [self.plane_strides[1], self.plane_strides[2]],
+            plane_pixel_strides: [
+                self.plane_pixel_strides[0].min(255) as u8,
+                self.plane_pixel_strides[1].min(255) as u8,
+                self.plane_pixel_strides[2].min(255) as u8,
+                0,
+            ],
         }
     }
 }
@@ -721,6 +789,7 @@ impl BufferViewState {
             plane_sizes: [0; 2],
             plane_layer_strides: [0; 2],
             plane_strides: [0; 2],
+            plane_pixel_strides: [0; 4],
         }
     }
 }
@@ -909,6 +978,9 @@ pub struct GraphicsPipelineLibraryPart {
     pub depth_test_enable: bool,
     pub depth_write_enable: bool,
     pub depth_compare_op: sys::VkCompareOp,
+    pub depth_bounds_test_enable: bool,
+    pub min_depth_bounds: f32,
+    pub max_depth_bounds: f32,
     pub stencil_test_enable: bool,
     pub stencil_front: StencilFaceState,
     pub stencil_back: StencilFaceState,
@@ -980,6 +1052,9 @@ impl Default for GraphicsPipelineLibraryPart {
             depth_test_enable: false,
             depth_write_enable: false,
             depth_compare_op: sys::VK_COMPARE_OP_ALWAYS,
+            depth_bounds_test_enable: false,
+            min_depth_bounds: 0.0,
+            max_depth_bounds: 1.0,
             stencil_test_enable: false,
             stencil_front: StencilFaceState::default(),
             stencil_back: StencilFaceState::default(),
@@ -1074,6 +1149,9 @@ impl GraphicsPipelineLibraryPart {
             self.depth_test_enable = other.depth_test_enable;
             self.depth_write_enable = other.depth_write_enable;
             self.depth_compare_op = other.depth_compare_op;
+            self.depth_bounds_test_enable = other.depth_bounds_test_enable;
+            self.min_depth_bounds = other.min_depth_bounds;
+            self.max_depth_bounds = other.max_depth_bounds;
             self.stencil_test_enable = other.stencil_test_enable;
             self.stencil_front = other.stencil_front;
             self.stencil_back = other.stencil_back;
@@ -1147,6 +1225,9 @@ pub struct GraphicsPipelineState {
     pub depth_test_enable: bool,
     pub depth_write_enable: bool,
     pub depth_compare_op: sys::VkCompareOp,
+    pub depth_bounds_test_enable: bool,
+    pub min_depth_bounds: f32,
+    pub max_depth_bounds: f32,
     pub stencil_test_enable: bool,
     pub stencil_front: StencilFaceState,
     pub stencil_back: StencilFaceState,
@@ -1268,6 +1349,7 @@ pub struct GraphicsDrawState {
     pub depth_test_enable: bool,
     pub depth_write_enable: bool,
     pub depth_compare_op: sys::VkCompareOp,
+    pub depth_bounds: DepthBounds,
     pub stencil_test_enable: bool,
     pub stencil_front: StencilFaceState,
     pub stencil_back: StencilFaceState,
@@ -1346,6 +1428,7 @@ impl Default for GraphicsDrawState {
             depth_test_enable: false,
             depth_write_enable: false,
             depth_compare_op: sys::VK_COMPARE_OP_LESS,
+            depth_bounds: DepthBounds::DISABLED,
             stencil_test_enable: false,
             stencil_front: StencilFaceState::default(),
             stencil_back: StencilFaceState::default(),

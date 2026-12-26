@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! VROOOM Texture Sampling, Compressed Decoders (ASTC/ETC2), Y'CbCr Conversion,
+//! VROOOM Texture Sampling, Compressed Decoders (BC1–BC7/ASTC/ETC2), Y'CbCr Conversion,
 //! Shared Tile Cache, and Descriptor ABI crate (zero Cranelift / zero WSI dependencies).
 //!
 //! ## Module Map
