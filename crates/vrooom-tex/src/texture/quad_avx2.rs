@@ -594,6 +594,12 @@ unsafe fn sample_quad_of<F: Format>(
         let zero = _mm_setzero_ps();
         // The LOD without its logarithm: only its sign is needed at first.
         let explicit = flags & SAMPLE_FLAG_EXPLICIT_LOD != 0;
+        if !explicit {
+            // The sampler's and the shader's bias together, at most `maxSamplerLodBias`
+            // (`clamp_lod_bias`).
+            let most = _mm_set1_ps(super::MAX_SAMPLER_LOD_BIAS);
+            bias = _mm_min_ps(_mm_max_ps(bias, _mm_sub_ps(zero, most)), most);
+        }
         let rho_sq = if explicit {
             _mm_set1_ps(1.0)
         } else {
@@ -617,8 +623,9 @@ unsafe fn sample_quad_of<F: Format>(
                 bias
             } else {
                 let lambda = _mm_mul_ps(_mm_set1_ps(0.5), log2(rho_sq));
+                // No footprint is magnified without end, whatever the bias (`footprint_log2`).
                 let flat = _mm_cmple_ps(rho_sq, _mm_set1_ps(1e-20));
-                _mm_add_ps(_mm_andnot_ps(flat, lambda), bias)
+                _mm_blendv_ps(_mm_add_ps(lambda, bias), _mm_set1_ps(f32::NEG_INFINITY), flat)
             };
             return match minified::<F>(s, u, v, lambda) {
                 Some(quad) => {
