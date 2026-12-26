@@ -12,7 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Atomic operations, integer dot products, subgroup operations, and integer/float comparisons.
+//! Atomic memory operations (`emit_atomic`), SIMD integer dot products
+//! (`OpSDot`/`OpUDot`/`OpSUDot`/`*AccSat`), lane packing helpers, and integer/float comparisons.
+//!
+//! ## Sections
+//! - `emit_atomic`: SSBO/LDS/RawAddr/Image atomic lowering
+//! - `emit_active_bitmask_i32` / `extract_4_lanes` / `pack_4_lanes`: SIMD4 lane utilities
+//! - `emit_packed_4x8_dot_i32x4` / `emit_integer_dot_product`: SIMD integer dot & AccSat
+//! - `emit_icmp` / `emit_fcmp`: integer and float comparisons
 
 use super::*;
 
@@ -64,9 +71,15 @@ impl<'a> WaveLowerer<'a> {
                 set,
                 binding,
                 dyn_binding,
+                is_readonly_ubo,
                 byte_offset,
                 ..
             } => {
+                if is_readonly_ubo {
+                    return Err(CompileError::Unsupported(
+                        "atomic op on read-only Uniform buffer pointer is not permitted".into(),
+                    ));
+                }
                 if let Some(dv) = dyn_binding {
                     let raw = self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, atomic_bytes);
                     AtomicTarget::DynChecked(raw)
@@ -88,30 +101,42 @@ impl<'a> WaveLowerer<'a> {
                     byte_offset: bo,
                 }
             }
-            PtrVal::RawAddr { addrs, bounds, .. } => AtomicTarget::Raw(
-                [
-                    self.fb.use_var(addrs[0]),
-                    self.fb.use_var(addrs[1]),
-                    self.fb.use_var(addrs[2]),
-                    self.fb.use_var(addrs[3]),
-                ],
-                bounds.map(|(bv, ev)| {
-                    (
-                        [
-                            self.fb.use_var(bv[0]),
-                            self.fb.use_var(bv[1]),
-                            self.fb.use_var(bv[2]),
-                            self.fb.use_var(bv[3]),
-                        ],
-                        [
-                            self.fb.use_var(ev[0]),
-                            self.fb.use_var(ev[1]),
-                            self.fb.use_var(ev[2]),
-                            self.fb.use_var(ev[3]),
-                        ],
-                    )
-                }),
-            ),
+            PtrVal::RawAddr {
+                addrs,
+                bounds,
+                is_readonly,
+                ..
+            } => {
+                if is_readonly {
+                    return Err(CompileError::Unsupported(
+                        "atomic op on read-only pointer is not permitted".into(),
+                    ));
+                }
+                AtomicTarget::Raw(
+                    [
+                        self.fb.use_var(addrs[0]),
+                        self.fb.use_var(addrs[1]),
+                        self.fb.use_var(addrs[2]),
+                        self.fb.use_var(addrs[3]),
+                    ],
+                    bounds.map(|(bv, ev)| {
+                        (
+                            [
+                                self.fb.use_var(bv[0]),
+                                self.fb.use_var(bv[1]),
+                                self.fb.use_var(bv[2]),
+                                self.fb.use_var(bv[3]),
+                            ],
+                            [
+                                self.fb.use_var(ev[0]),
+                                self.fb.use_var(ev[1]),
+                                self.fb.use_var(ev[2]),
+                                self.fb.use_var(ev[3]),
+                            ],
+                        )
+                    }),
+                )
+            }
             _ => {
                 return Err(CompileError::Unsupported(
                     "atomic op requires a storage buffer, workgroup, image texel, or BDA pointer"
@@ -135,7 +160,7 @@ impl<'a> WaveLowerer<'a> {
             let eight_u64 = self.fb.ins().iconst(types::I64, 8);
             let val_lanes: [Value; 4] = if let Some(vid) = val_id {
                 let cs = self.eval_val(vid)?.as_components();
-                if cs.len() < 4 {
+                if cs.len() < 4 || self.fb.func.dfg.value_type(cs[0]) != types::I64 {
                     return Err(CompileError::Unsupported(
                         "64-bit atomic value operand must be a 64-bit scalar".into(),
                     ));
@@ -149,7 +174,7 @@ impl<'a> WaveLowerer<'a> {
             };
             let cmp_lanes: [Value; 4] = if let Some(cid) = cmp_id {
                 let cs = self.eval_val(cid)?.as_components();
-                if cs.len() < 4 {
+                if cs.len() < 4 || self.fb.func.dfg.value_type(cs[0]) != types::I64 {
                     return Err(CompileError::Unsupported(
                         "64-bit atomic comparator operand must be a 64-bit scalar".into(),
                     ));
@@ -468,6 +493,9 @@ impl<'a> WaveLowerer<'a> {
         is_packed: bool,
         signed: bool,
     ) -> Vec<[Value; 4]> {
+        if comps.is_empty() {
+            return Vec::new();
+        }
         if is_packed {
             let v = comps[0];
             let mut out = Vec::with_capacity(4);
@@ -513,6 +541,167 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
+    /// Returns true on x86-64 hosts whose Cranelift ISA enables AVX-VNNI or AVX512-VNNI
+    /// (allowing Cranelift ISLE to fold mixed-signedness 4x8-bit dot-accumulate into `vpdpbusd`).
+    #[cfg(target_arch = "x86_64")]
+    fn x86_has_vnni() -> bool {
+        static HAS_VNNI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS_VNNI.get_or_init(|| {
+            crate::jit_arena::cached_native_isa("speed")
+                .map(|isa| {
+                    let mut avx = false;
+                    let mut avx_vnni = false;
+                    let mut avx512vl = false;
+                    let mut avx512vnni = false;
+                    for flag in isa.isa_flags() {
+                        match flag.name {
+                            "has_avx" => avx = flag.as_bool().unwrap_or(false),
+                            "has_avx_vnni" => avx_vnni = flag.as_bool().unwrap_or(false),
+                            "has_avx512vl" => avx512vl = flag.as_bool().unwrap_or(false),
+                            "has_avx512vnni" => avx512vnni = flag.as_bool().unwrap_or(false),
+                            _ => {}
+                        }
+                    }
+                    (avx && avx_vnni) || (avx512vl && avx512vnni)
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    /// Pure Cranelift SIMD IR lowering for non-saturating 4x8-bit packed `OpSDot`/`OpUDot`/`OpSUDot`
+    /// returning 4 lanes in `I32X4` (zero scalar lane extraction, zero Rust callouts).
+    ///
+    /// - On AArch64: emits Cranelift's `smull`/`umull` + `saddlp`/`uaddlp` + `addp` tree, which
+    ///   Cranelift ISLE automatically folds with a following `iadd` into hardware `sdot`/`usdot`
+    ///   when `FEAT_DotProd`/`FEAT_I8MM` are available.
+    /// - On x86-64: emits Cranelift's `vpdpbusd` tree for mixed signedness on VNNI hosts, and
+    ///   otherwise emits Cranelift's `vpmaddwd` + `vphaddd` tree (exact for all three signedness
+    ///   modes since `[-128, 127]` and `[0, 255]` both fit losslessly in signed `i16`).
+    fn emit_packed_4x8_dot_i32x4(
+        &mut self,
+        a_vec: Value,
+        b_vec: Value,
+        a_signed: bool,
+        b_signed: bool,
+    ) -> Value {
+        let mf = MemFlagsData::new().with_endianness(cranelift_codegen::ir::Endianness::Little);
+        let a_i8 = self.fb.ins().bitcast(types::I8X16, mf, a_vec);
+        let b_i8 = self.fb.ins().bitcast(types::I8X16, mf, b_vec);
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            if a_signed && b_signed {
+                let a_lo = self.fb.ins().swiden_low(a_i8);
+                let b_lo = self.fb.ins().swiden_low(b_i8);
+                let lo = self.fb.ins().imul(a_lo, b_lo);
+                let a_hi = self.fb.ins().swiden_high(a_i8);
+                let b_hi = self.fb.ins().swiden_high(b_i8);
+                let hi = self.fb.ins().imul(a_hi, b_hi);
+                let lo_l = self.fb.ins().swiden_low(lo);
+                let lo_h = self.fb.ins().swiden_high(lo);
+                let p_lo = self.fb.ins().iadd_pairwise(lo_l, lo_h);
+                let hi_l = self.fb.ins().swiden_low(hi);
+                let hi_h = self.fb.ins().swiden_high(hi);
+                let p_hi = self.fb.ins().iadd_pairwise(hi_l, hi_h);
+                return self.fb.ins().iadd_pairwise(p_lo, p_hi);
+            }
+            if a_signed && !b_signed {
+                // Put unsigned `b` first in `imul(uwiden(b), swiden(a))` to match AArch64 `usdot`.
+                let b_lo = self.fb.ins().uwiden_low(b_i8);
+                let a_lo = self.fb.ins().swiden_low(a_i8);
+                let lo = self.fb.ins().imul(b_lo, a_lo);
+                let b_hi = self.fb.ins().uwiden_high(b_i8);
+                let a_hi = self.fb.ins().swiden_high(a_i8);
+                let hi = self.fb.ins().imul(b_hi, a_hi);
+                let lo_l = self.fb.ins().swiden_low(lo);
+                let lo_h = self.fb.ins().swiden_high(lo);
+                let p_lo = self.fb.ins().iadd_pairwise(lo_l, lo_h);
+                let hi_l = self.fb.ins().swiden_low(hi);
+                let hi_h = self.fb.ins().swiden_high(hi);
+                let p_hi = self.fb.ins().iadd_pairwise(hi_l, hi_h);
+                return self.fb.ins().iadd_pairwise(p_lo, p_hi);
+            }
+            // Unsigned * unsigned: `u8 * u8` fits in unsigned `u16` (`[0, 65025]`), so widen
+            // products unsigned (`uaddlp16`).
+            let a_lo = self.fb.ins().uwiden_low(a_i8);
+            let b_lo = self.fb.ins().uwiden_low(b_i8);
+            let lo = self.fb.ins().imul(a_lo, b_lo);
+            let a_hi = self.fb.ins().uwiden_high(a_i8);
+            let b_hi = self.fb.ins().uwiden_high(b_i8);
+            let hi = self.fb.ins().imul(a_hi, b_hi);
+            let lo_l = self.fb.ins().uwiden_low(lo);
+            let lo_h = self.fb.ins().uwiden_high(lo);
+            let p_lo = self.fb.ins().iadd_pairwise(lo_l, lo_h);
+            let hi_l = self.fb.ins().uwiden_low(hi);
+            let hi_h = self.fb.ins().uwiden_high(hi);
+            let p_hi = self.fb.ins().iadd_pairwise(hi_l, hi_h);
+            return self.fb.ins().iadd_pairwise(p_lo, p_hi);
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            #[cfg(target_arch = "x86_64")]
+            if a_signed && !b_signed && Self::x86_has_vnni() {
+                // Exact Cranelift x64 ISLE `vpdpbusd` tree (`a` signed, `b` unsigned).
+                let a_lo = self.fb.ins().swiden_low(a_i8);
+                let b_lo = self.fb.ins().uwiden_low(b_i8);
+                let lo = self.fb.ins().imul(a_lo, b_lo);
+                let a_hi = self.fb.ins().swiden_high(a_i8);
+                let b_hi = self.fb.ins().uwiden_high(b_i8);
+                let hi = self.fb.ins().imul(a_hi, b_hi);
+                let lo_l = self.fb.ins().swiden_low(lo);
+                let lo_h = self.fb.ins().swiden_high(lo);
+                let p_lo = self.fb.ins().iadd_pairwise(lo_l, lo_h);
+                let hi_l = self.fb.ins().swiden_low(hi);
+                let hi_h = self.fb.ins().swiden_high(hi);
+                let p_hi = self.fb.ins().iadd_pairwise(hi_l, hi_h);
+                return self.fb.ins().iadd_pairwise(p_lo, p_hi);
+            }
+
+            // Exact Cranelift x64 `pmaddwd` + `phaddd` tree:
+            // Widen each byte to signed `i16` (`[-128, 127]` or `[0, 255]`, both lossless in `i16`),
+            // then `iadd_pairwise(imul(swiden_low, swiden_low), imul(swiden_high, swiden_high))`
+            // lowers to a single `vpmaddwd` per half and `iadd_pairwise(p_lo, p_hi)` to `vphaddd`.
+            let a_lo = if a_signed {
+                self.fb.ins().swiden_low(a_i8)
+            } else {
+                self.fb.ins().uwiden_low(a_i8)
+            };
+            let b_lo = if b_signed {
+                self.fb.ins().swiden_low(b_i8)
+            } else {
+                self.fb.ins().uwiden_low(b_i8)
+            };
+            let a_hi = if a_signed {
+                self.fb.ins().swiden_high(a_i8)
+            } else {
+                self.fb.ins().uwiden_high(a_i8)
+            };
+            let b_hi = if b_signed {
+                self.fb.ins().swiden_high(b_i8)
+            } else {
+                self.fb.ins().uwiden_high(b_i8)
+            };
+            let a_lo_l = self.fb.ins().swiden_low(a_lo);
+            let b_lo_l = self.fb.ins().swiden_low(b_lo);
+            let m_lo_l = self.fb.ins().imul(a_lo_l, b_lo_l);
+            let a_lo_h = self.fb.ins().swiden_high(a_lo);
+            let b_lo_h = self.fb.ins().swiden_high(b_lo);
+            let m_lo_h = self.fb.ins().imul(a_lo_h, b_lo_h);
+            let p_lo = self.fb.ins().iadd_pairwise(m_lo_l, m_lo_h);
+
+            let a_hi_l = self.fb.ins().swiden_low(a_hi);
+            let b_hi_l = self.fb.ins().swiden_low(b_hi);
+            let m_hi_l = self.fb.ins().imul(a_hi_l, b_hi_l);
+            let a_hi_h = self.fb.ins().swiden_high(a_hi);
+            let b_hi_h = self.fb.ins().swiden_high(b_hi);
+            let m_hi_h = self.fb.ins().imul(a_hi_h, b_hi_h);
+            let p_hi = self.fb.ins().iadd_pairwise(m_hi_l, m_hi_h);
+
+            self.fb.ins().iadd_pairwise(p_lo, p_hi)
+        }
+    }
+
     pub(super) fn emit_integer_dot_product(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
@@ -543,6 +732,74 @@ impl<'a> WaveLowerer<'a> {
         };
         let (res_w, res_signed) = self.int_scalar_info(rt).unwrap_or((32, acc_signed));
 
+        // Fast pure-SIMD Cranelift IR path for `<= 32-bit` dot products, including 32-bit
+        // saturating accumulate (`Op*DotAccSat`) on 8-bit / packed 4x8-bit inputs (where
+        // |dot| <= 16 * 255 * 255 << i32::MAX, so intermediate dot never overflows 32 bits).
+        let fast_non_sat = !is_accsat && res_w <= 32;
+        let fast_accsat_32 = is_accsat
+            && res_w == 32
+            && (is_packed || (elem_w == 8 && a_comps.len().min(b_comps.len()) <= 16));
+        if (fast_non_sat || fast_accsat_32)
+            && !a_comps.is_empty()
+            && !b_comps.is_empty()
+            && self.fb.func.dfg.value_type(a_comps[0]) == types::I32X4
+            && self.fb.func.dfg.value_type(b_comps[0]) == types::I32X4
+        {
+            let acc_v_opt = if fast_accsat_32 {
+                let acc_comps = self.eval_val(ops[4])?.as_components();
+                if !acc_comps.is_empty() && self.fb.func.dfg.value_type(acc_comps[0]) == types::I32X4 {
+                    Some(acc_comps[0])
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if fast_non_sat || acc_v_opt.is_some() {
+                let dot = if is_packed {
+                    self.emit_packed_4x8_dot_i32x4(a_comps[0], b_comps[0], a_signed, b_signed)
+                } else {
+                    let count = a_comps.len().min(b_comps.len());
+                    let mut sum = self.splat_i32(0);
+                    for c in 0..count {
+                        let av = self.normalize_small_int_vec(a_comps[c], elem_w, a_signed);
+                        let bv = self.normalize_small_int_vec(b_comps[c], elem_w, b_signed);
+                        let prod = self.fb.ins().imul(av, bv);
+                        sum = if c == 0 {
+                            prod
+                        } else {
+                            self.fb.ins().iadd(sum, prod)
+                        };
+                    }
+                    sum
+                };
+                let res_v = if let Some(acc_v) = acc_v_opt {
+                    // Put `dot` on LHS so Cranelift ISLE can fold `iadd(iadd_pairwise(..), acc)`
+                    // into hardware sdot/usdot/vpdpbusd before the saturating clamp!
+                    let sum = self.fb.ins().iadd(dot, acc_v);
+                    if acc_signed {
+                        // Signed i32 saturation: overflow iff sign(acc) == sign(dot) != sign(sum).
+                        let x_acc = self.fb.ins().bxor(sum, acc_v);
+                        let x_dot = self.fb.ins().bxor(sum, dot);
+                        let ovf_bits = self.fb.ins().band(x_acc, x_dot);
+                        let ovf_mask = self.fb.ins().sshr_imm_u(ovf_bits, 31);
+                        let acc_sign = self.fb.ins().sshr_imm_u(acc_v, 31);
+                        let max_i32 = self.splat_i32(i32::MAX);
+                        let clamp_val = self.fb.ins().bxor(acc_sign, max_i32);
+                        self.fb.ins().bitselect(ovf_mask, clamp_val, sum)
+                    } else {
+                        // Unsigned u32 saturation: overflow iff sum <u acc_v.
+                        let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, acc_v);
+                        self.fb.ins().bor(sum, ovf)
+                    }
+                } else {
+                    self.normalize_small_int_vec(dot, res_w, res_signed)
+                };
+                self.define_ssa(rid, rt, SimdVal::Scalar(res_v));
+                return Ok(());
+            }
+        }
+
         let a_elems = self.extract_dot_elements_i64(&a_comps, elem_w, is_packed, a_signed);
         let b_elems = self.extract_dot_elements_i64(&b_comps, elem_w, is_packed, b_signed);
         let count = a_elems.len().min(b_elems.len());
@@ -564,8 +821,17 @@ impl<'a> WaveLowerer<'a> {
             }
         } else {
             let acc_comps = self.eval_val(ops[4])?.as_components();
-            let acc_is_64 =
-                !acc_comps.is_empty() && self.fb.func.dfg.value_type(acc_comps[0]) == types::I64;
+            if acc_comps.is_empty() {
+                return Err(CompileError::Unsupported(
+                    "Op*DotAccSat accumulator has 0 components".into(),
+                ));
+            }
+            let acc_is_64 = self.fb.func.dfg.value_type(acc_comps[0]) == types::I64;
+            if acc_is_64 && acc_comps.len() < 4 {
+                return Err(CompileError::Unsupported(
+                    "Op*DotAccSat 64-bit accumulator has < 4 lanes".into(),
+                ));
+            }
             let a_ptr = self
                 .fb
                 .ins()
@@ -615,466 +881,6 @@ impl<'a> WaveLowerer<'a> {
         Ok(())
     }
 
-    pub(super) fn emit_subgroup_op(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
-        let (rt, rid) = self.inst_result_pair(inst)?;
-        let ops = &inst.operands;
-        let out = match inst.op {
-            Op::GroupNonUniformElect => {
-                let first = self.emit_first_active_lane_i32();
-                let neg1 = self.fb.ins().iconst(types::I32, -1);
-                let zero = self.fb.ins().iconst(types::I32, 0);
-                let mut v = self.splat_i32(0);
-                for lane in 0..4u8 {
-                    let is_first = self.fb.ins().icmp_imm_u(IntCC::Equal, first, lane as i64);
-                    let m = self.fb.ins().select(is_first, neg1, zero);
-                    v = self.fb.ins().insertlane(v, m, lane);
-                }
-                SimdVal::Scalar(v)
-            }
-            Op::GroupNonUniformAll
-            | Op::GroupNonUniformAny
-            | Op::GroupNonUniformQuadAllKHR
-            | Op::GroupNonUniformQuadAnyKHR => {
-                let pred_op_idx = if matches!(
-                    inst.op,
-                    Op::GroupNonUniformQuadAllKHR | Op::GroupNonUniformQuadAnyKHR
-                ) {
-                    2
-                } else {
-                    3
-                };
-                let pred = self.eval_val(ops[pred_op_idx])?.as_scalar()?;
-                let active_bits = self.emit_active_bitmask_i32();
-                let zero = self.fb.ins().iconst(types::I32, 0);
-                let mut pred_bits = zero;
-                for lane in 0..4u8 {
-                    let p = self.fb.ins().extractlane(pred, lane);
-                    let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, p, 0);
-                    let b = self.fb.ins().iconst(types::I32, 1i64 << lane);
-                    let add = self.fb.ins().select(on, b, zero);
-                    pred_bits = self.fb.ins().bor(pred_bits, add);
-                }
-                let masked = self.fb.ins().band(pred_bits, active_bits);
-                let is_all = matches!(
-                    inst.op,
-                    Op::GroupNonUniformAll | Op::GroupNonUniformQuadAllKHR
-                );
-                let res_b = if is_all {
-                    self.fb.ins().icmp(IntCC::Equal, masked, active_bits)
-                } else {
-                    self.fb.ins().icmp_imm_u(IntCC::NotEqual, masked, 0)
-                };
-                let neg1 = self.fb.ins().iconst(types::I32, -1);
-                let s = self.fb.ins().select(res_b, neg1, zero);
-                SimdVal::Scalar(self.fb.ins().splat(types::I32X4, s))
-            }
-            Op::GroupNonUniformAllEqual => {
-                let comps = self.eval_val(ops[3])?.as_components();
-                let first = self.emit_first_active_lane_i32();
-                let mask = self.fb.use_var(self.exec_mask_var);
-                let mut all_eq = self.fb.ins().iconst(types::I8, 1);
-                let mut pos = 0usize;
-                while pos < comps.len() {
-                    let (lanes, sty, step) = self.extract_4_lanes(&comps, pos);
-                    let ref_val = self.select_lane_4(lanes, first);
-                    for lane in 0..4u8 {
-                        let m = self.fb.ins().extractlane(mask, lane);
-                        let active = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m, 0);
-                        let eq = if sty == types::F32 {
-                            self.fb
-                                .ins()
-                                .fcmp(FloatCC::Equal, lanes[lane as usize], ref_val)
-                        } else {
-                            self.fb
-                                .ins()
-                                .icmp(IntCC::Equal, lanes[lane as usize], ref_val)
-                        };
-                        let one = self.fb.ins().iconst(types::I8, 1);
-                        let lane_ok = self.fb.ins().select(active, eq, one);
-                        all_eq = self.fb.ins().band(all_eq, lane_ok);
-                    }
-                    pos += step;
-                }
-                let neg1 = self.fb.ins().iconst(types::I32, -1);
-                let zero = self.fb.ins().iconst(types::I32, 0);
-                let s = self.fb.ins().select(all_eq, neg1, zero);
-                SimdVal::Scalar(self.fb.ins().splat(types::I32X4, s))
-            }
-            Op::GroupNonUniformBroadcast
-            | Op::GroupNonUniformBroadcastFirst
-            | Op::GroupNonUniformQuadBroadcast => {
-                let comps = self.eval_val(ops[3])?.as_components();
-                let mut out_comps = Vec::with_capacity(comps.len());
-                if inst.op == Op::GroupNonUniformBroadcastFirst {
-                    let target_idx = self.emit_first_active_lane_i32();
-                    let mut pos = 0usize;
-                    while pos < comps.len() {
-                        let (lanes, sty, step) = self.extract_4_lanes(&comps, pos);
-                        let chosen = self.select_lane_4(lanes, target_idx);
-                        self.pack_4_lanes([chosen, chosen, chosen, chosen], sty, &mut out_comps);
-                        pos += step;
-                    }
-                } else {
-                    let id_v = self.eval_val(ops[4])?.as_scalar()?;
-                    let id_lanes = [
-                        self.fb.ins().extractlane(id_v, 0),
-                        self.fb.ins().extractlane(id_v, 1),
-                        self.fb.ins().extractlane(id_v, 2),
-                        self.fb.ins().extractlane(id_v, 3),
-                    ];
-                    let mut pos = 0usize;
-                    while pos < comps.len() {
-                        let (lanes, sty, step) = self.extract_4_lanes(&comps, pos);
-                        let out_l = [
-                            self.select_lane_4(lanes, id_lanes[0]),
-                            self.select_lane_4(lanes, id_lanes[1]),
-                            self.select_lane_4(lanes, id_lanes[2]),
-                            self.select_lane_4(lanes, id_lanes[3]),
-                        ];
-                        self.pack_4_lanes(out_l, sty, &mut out_comps);
-                        pos += step;
-                    }
-                }
-                if out_comps.len() == 1 {
-                    SimdVal::Scalar(out_comps[0])
-                } else {
-                    SimdVal::Vector(out_comps)
-                }
-            }
-            Op::GroupNonUniformBallot => {
-                let pred = self.eval_val(ops[3])?.as_scalar()?;
-                let active_bits = self.emit_active_bitmask_i32();
-                let zero = self.fb.ins().iconst(types::I32, 0);
-                let mut pred_bits = zero;
-                for lane in 0..4u8 {
-                    let p = self.fb.ins().extractlane(pred, lane);
-                    let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, p, 0);
-                    let b = self.fb.ins().iconst(types::I32, 1i64 << lane);
-                    let add = self.fb.ins().select(on, b, zero);
-                    pred_bits = self.fb.ins().bor(pred_bits, add);
-                }
-                let ballot = self.fb.ins().band(pred_bits, active_bits);
-                let x = self.fb.ins().splat(types::I32X4, ballot);
-                let z = self.splat_i32(0);
-                SimdVal::Vector(vec![x, z, z, z])
-            }
-            Op::GroupNonUniformInverseBallot => {
-                let bv = self.eval_val(ops[3])?.as_components();
-                if bv.is_empty() {
-                    return Err(CompileError::Unsupported(
-                        "GroupNonUniformInverseBallot requires non-empty ballot vector".into(),
-                    ));
-                }
-                let neg1 = self.fb.ins().iconst(types::I32, -1);
-                let zero = self.fb.ins().iconst(types::I32, 0);
-                let mut v = self.splat_i32(0);
-                for lane in 0..4u8 {
-                    let w = self.fb.ins().extractlane(bv[0], lane);
-                    let bit = self.fb.ins().band_imm_u(w, 1i64 << lane);
-                    let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, bit, 0);
-                    let m = self.fb.ins().select(on, neg1, zero);
-                    v = self.fb.ins().insertlane(v, m, lane);
-                }
-                SimdVal::Scalar(v)
-            }
-            Op::GroupNonUniformBallotBitExtract => {
-                let bv = self.eval_val(ops[3])?.as_components();
-                if bv.len() < 4 {
-                    return Err(CompileError::Unsupported(
-                        "GroupNonUniformBallotBitExtract requires uvec4 ballot".into(),
-                    ));
-                }
-                let idx_v = self.eval_val(ops[4])?.as_scalar()?;
-                let neg1 = self.fb.ins().iconst(types::I32, -1);
-                let zero = self.fb.ins().iconst(types::I32, 0);
-                let mut v = self.splat_i32(0);
-                for lane in 0..4u8 {
-                    let idx = self.fb.ins().extractlane(idx_v, lane);
-                    let word_idx = self.fb.ins().ushr_imm_u(idx, 5);
-                    let bit_idx = self.fb.ins().band_imm_u(idx, 31);
-                    let w0 = self.fb.ins().extractlane(bv[0], lane);
-                    let w1 = self.fb.ins().extractlane(bv[1], lane);
-                    let w2 = self.fb.ins().extractlane(bv[2], lane);
-                    let w3 = self.fb.ins().extractlane(bv[3], lane);
-                    let word = self.select_lane_4([w0, w1, w2, w3], word_idx);
-                    let shifted = self.fb.ins().ushr(word, bit_idx);
-                    let bit = self.fb.ins().band_imm_u(shifted, 1);
-                    let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, bit, 0);
-                    let m = self.fb.ins().select(on, neg1, zero);
-                    v = self.fb.ins().insertlane(v, m, lane);
-                }
-                SimdVal::Scalar(v)
-            }
-            Op::GroupNonUniformBallotBitCount => {
-                let group_op = ops[3];
-                let bv = self.eval_val(ops[4])?.as_components();
-                if bv.is_empty() {
-                    return Err(CompileError::Unsupported(
-                        "GroupNonUniformBallotBitCount requires non-empty ballot vector".into(),
-                    ));
-                }
-                let le_masks = [1i64, 3, 7, 15];
-                let lt_masks = [0i64, 1, 3, 7];
-                let mut v = self.splat_i32(0);
-                for lane in 0..4u8 {
-                    let w0 = self.fb.ins().extractlane(bv[0], lane);
-                    let m = match group_op {
-                        1 => le_masks[lane as usize],
-                        2 => lt_masks[lane as usize],
-                        _ => 0xF,
-                    };
-                    let bits = self.fb.ins().band_imm_u(w0, m);
-                    let cnt = self.fb.ins().popcnt(bits);
-                    v = self.fb.ins().insertlane(v, cnt, lane);
-                }
-                SimdVal::Scalar(v)
-            }
-            Op::GroupNonUniformBallotFindLSB | Op::GroupNonUniformBallotFindMSB => {
-                let is_lsb = inst.op == Op::GroupNonUniformBallotFindLSB;
-                let bv = self.eval_val(ops[3])?.as_components();
-                let c31 = self.fb.ins().iconst(types::I32, 31);
-                let mut v = self.splat_i32(0);
-                for lane in 0..4u8 {
-                    let w0 = self.fb.ins().extractlane(bv[0], lane);
-                    let bits = self.fb.ins().band_imm_u(w0, 0xF);
-                    let r = if is_lsb {
-                        self.fb.ins().ctz(bits)
-                    } else {
-                        let lz = self.fb.ins().clz(bits);
-                        self.fb.ins().isub(c31, lz)
-                    };
-                    v = self.fb.ins().insertlane(v, r, lane);
-                }
-                SimdVal::Scalar(v)
-            }
-            Op::GroupNonUniformShuffle
-            | Op::GroupNonUniformShuffleXor
-            | Op::GroupNonUniformShuffleUp
-            | Op::GroupNonUniformShuffleDown
-            | Op::GroupNonUniformQuadSwap
-            | Op::GroupNonUniformRotateKHR => {
-                let comps = self.eval_val(ops[3])?.as_components();
-                let mut src_lanes = [Value::from_u32(0); 4];
-                if inst.op == Op::GroupNonUniformQuadSwap {
-                    let dir = self.const_u32(ops[4]).unwrap_or(0);
-                    let xor_m = match dir {
-                        0 => 1u8,
-                        1 => 2u8,
-                        _ => 3u8,
-                    };
-                    for lane in 0..4u8 {
-                        src_lanes[lane as usize] =
-                            self.fb.ins().iconst(types::I32, (lane ^ xor_m) as i64);
-                    }
-                } else if inst.op == Op::GroupNonUniformRotateKHR {
-                    let delta_v = self.eval_val(ops[4])?.as_scalar()?;
-                    let cs = ops
-                        .get(5)
-                        .and_then(|&cid| self.const_u32(cid))
-                        .unwrap_or(4)
-                        .clamp(1, 4);
-                    let cs_mask = (cs - 1) as i64;
-                    let base_mask = !cs_mask;
-                    for lane in 0..4u8 {
-                        let d = self.fb.ins().extractlane(delta_v, lane);
-                        let lane_base = (lane as i64) & base_mask;
-                        let sum = self.fb.ins().iadd_imm_u(d, lane as i64);
-                        let wrapped = self.fb.ins().band_imm_u(sum, cs_mask);
-                        src_lanes[lane as usize] = self.fb.ins().bor_imm_u(wrapped, lane_base);
-                    }
-                } else {
-                    let arg_v = self.eval_val(ops[4])?.as_scalar()?;
-                    for lane in 0..4u8 {
-                        let a = self.fb.ins().extractlane(arg_v, lane);
-                        let l_const = self.fb.ins().iconst(types::I32, lane as i64);
-                        src_lanes[lane as usize] = match inst.op {
-                            Op::GroupNonUniformShuffle => a,
-                            Op::GroupNonUniformShuffleXor => self.fb.ins().bxor(l_const, a),
-                            Op::GroupNonUniformShuffleUp => self.fb.ins().isub(l_const, a),
-                            _ => self.fb.ins().iadd(l_const, a),
-                        };
-                    }
-                }
-                let mut out_comps = Vec::with_capacity(comps.len());
-                let mut pos = 0usize;
-                while pos < comps.len() {
-                    let (lanes, sty, step) = self.extract_4_lanes(&comps, pos);
-                    let mut out_l = [lanes[0]; 4];
-                    for lane in 0..4 {
-                        out_l[lane] = self.select_lane_4(lanes, src_lanes[lane]);
-                    }
-                    self.pack_4_lanes(out_l, sty, &mut out_comps);
-                    pos += step;
-                }
-                if out_comps.len() == 1 {
-                    SimdVal::Scalar(out_comps[0])
-                } else {
-                    SimdVal::Vector(out_comps)
-                }
-            }
-            _ => {
-                // Arithmetic / Bitwise / Logical Subgroup Reductions & Scans
-                let group_op = ops[3];
-                let comps = self.eval_val(ops[4])?.as_components();
-                let cluster_size = ops
-                    .get(5)
-                    .and_then(|&cid| self.const_u32(cid))
-                    .unwrap_or(4);
-                let mask = self.fb.use_var(self.exec_mask_var);
-                let mut active_b = [Value::from_u32(0); 4];
-                for lane in 0..4u8 {
-                    let m = self.fb.ins().extractlane(mask, lane);
-                    active_b[lane as usize] = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m, 0);
-                }
-
-                let op_kind = inst.op;
-                let int_bits = self.int_scalar_info(rt).map(|(w, _)| w).unwrap_or(32);
-                let mut out_comps = Vec::with_capacity(comps.len());
-                let mut pos = 0usize;
-                while pos < comps.len() {
-                    let (raw, sty, step) = self.extract_4_lanes(&comps, pos);
-                    let id_val = match (op_kind, sty) {
-                        (Op::GroupNonUniformFAdd, types::F64) => self.fb.ins().f64const(0.0),
-                        (Op::GroupNonUniformFAdd, _) => self.fb.ins().f32const(0.0),
-                        (Op::GroupNonUniformFMul, types::F64) => self.fb.ins().f64const(1.0),
-                        (Op::GroupNonUniformFMul, _) => self.fb.ins().f32const(1.0),
-                        (Op::GroupNonUniformFMin, types::F64) => {
-                            self.fb.ins().f64const(f64::INFINITY)
-                        }
-                        (Op::GroupNonUniformFMin, _) => self.fb.ins().f32const(f32::INFINITY),
-                        (Op::GroupNonUniformFMax, types::F64) => {
-                            self.fb.ins().f64const(f64::NEG_INFINITY)
-                        }
-                        (Op::GroupNonUniformFMax, _) => self.fb.ins().f32const(f32::NEG_INFINITY),
-                        (Op::GroupNonUniformIMul, _) => self.fb.ins().iconst(sty, 1),
-                        (Op::GroupNonUniformSMin, types::I64) => self.fb.ins().iconst(sty, i64::MAX),
-                        (Op::GroupNonUniformSMin, _) => {
-                            let max_v = match int_bits {
-                                8 => i8::MAX as i64,
-                                16 => i16::MAX as i64,
-                                _ => i32::MAX as i64,
-                            };
-                            self.fb.ins().iconst(sty, max_v)
-                        }
-                        (Op::GroupNonUniformSMax, types::I64) => self.fb.ins().iconst(sty, i64::MIN),
-                        (Op::GroupNonUniformSMax, _) => {
-                            let min_v = match int_bits {
-                                8 => i8::MIN as i64,
-                                16 => i16::MIN as i64,
-                                _ => i32::MIN as i64,
-                            };
-                            self.fb.ins().iconst(sty, min_v)
-                        }
-                        (Op::GroupNonUniformUMin, _) => {
-                            let umax_v = match int_bits {
-                                8 => u8::MAX as i64,
-                                16 => u16::MAX as i64,
-                                _ => -1,
-                            };
-                            self.fb.ins().iconst(sty, umax_v)
-                        }
-                        (
-                            Op::GroupNonUniformBitwiseAnd | Op::GroupNonUniformLogicalAnd,
-                            _,
-                        ) => self.fb.ins().iconst(sty, -1),
-                        _ => self.fb.ins().iconst(sty, 0),
-                    };
-                    let mut v = [id_val; 4];
-                    for lane in 0..4 {
-                        v[lane] = self.fb.ins().select(active_b[lane], raw[lane], id_val);
-                    }
-                    let combine = |fb: &mut FunctionBuilder<'a>, a: Value, b: Value| -> Value {
-                        match op_kind {
-                            Op::GroupNonUniformIAdd => fb.ins().iadd(a, b),
-                            Op::GroupNonUniformFAdd => fb.ins().fadd(a, b),
-                            Op::GroupNonUniformIMul => fb.ins().imul(a, b),
-                            Op::GroupNonUniformFMul => fb.ins().fmul(a, b),
-                            Op::GroupNonUniformSMin => {
-                                let c = fb.ins().icmp(IntCC::SignedLessThan, a, b);
-                                fb.ins().select(c, a, b)
-                            }
-                            Op::GroupNonUniformUMin => {
-                                let c = fb.ins().icmp(IntCC::UnsignedLessThan, a, b);
-                                fb.ins().select(c, a, b)
-                            }
-                            Op::GroupNonUniformFMin => {
-                                // SPIR-V `OpGroupNonUniformFMin` ignores NaN if the other operand is non-NaN.
-                                let a_nan = fb.ins().fcmp(FloatCC::Unordered, a, a);
-                                let b_nan = fb.ins().fcmp(FloatCC::Unordered, b, b);
-                                let mn = fb.ins().fmin(a, b);
-                                let r1 = fb.ins().select(b_nan, a, mn);
-                                fb.ins().select(a_nan, b, r1)
-                            }
-                            Op::GroupNonUniformSMax => {
-                                let c = fb.ins().icmp(IntCC::SignedGreaterThan, a, b);
-                                fb.ins().select(c, a, b)
-                            }
-                            Op::GroupNonUniformUMax => {
-                                let c = fb.ins().icmp(IntCC::UnsignedGreaterThan, a, b);
-                                fb.ins().select(c, a, b)
-                            }
-                            Op::GroupNonUniformFMax => {
-                                // SPIR-V `OpGroupNonUniformFMax` ignores NaN if the other operand is non-NaN.
-                                let a_nan = fb.ins().fcmp(FloatCC::Unordered, a, a);
-                                let b_nan = fb.ins().fcmp(FloatCC::Unordered, b, b);
-                                let mx = fb.ins().fmax(a, b);
-                                let r1 = fb.ins().select(b_nan, a, mx);
-                                fb.ins().select(a_nan, b, r1)
-                            }
-                            Op::GroupNonUniformBitwiseAnd | Op::GroupNonUniformLogicalAnd => {
-                                fb.ins().band(a, b)
-                            }
-                            Op::GroupNonUniformBitwiseOr | Op::GroupNonUniformLogicalOr => {
-                                fb.ins().bor(a, b)
-                            }
-                            _ => fb.ins().bxor(a, b),
-                        }
-                    };
-                    let res_l = match group_op {
-                        1 => {
-                            // InclusiveScan
-                            let s0 = v[0];
-                            let s1 = combine(&mut self.fb, s0, v[1]);
-                            let s2 = combine(&mut self.fb, s1, v[2]);
-                            let s3 = combine(&mut self.fb, s2, v[3]);
-                            [s0, s1, s2, s3]
-                        }
-                        2 => {
-                            // ExclusiveScan
-                            let s0 = id_val;
-                            let s1 = v[0];
-                            let s2 = combine(&mut self.fb, v[0], v[1]);
-                            let s3 = combine(&mut self.fb, s2, v[2]);
-                            [s0, s1, s2, s3]
-                        }
-                        3 if cluster_size == 1 => v,
-                        3 if cluster_size == 2 => {
-                            let a = combine(&mut self.fb, v[0], v[1]);
-                            let b = combine(&mut self.fb, v[2], v[3]);
-                            [a, a, b, b]
-                        }
-                        _ => {
-                            // Reduce (or ClusteredReduce with cluster_size >= 4)
-                            let r01 = combine(&mut self.fb, v[0], v[1]);
-                            let r23 = combine(&mut self.fb, v[2], v[3]);
-                            let r = combine(&mut self.fb, r01, r23);
-                            [r, r, r, r]
-                        }
-                    };
-                    self.pack_4_lanes(res_l, sty, &mut out_comps);
-                    pos += step;
-                }
-                if out_comps.len() == 1 {
-                    SimdVal::Scalar(out_comps[0])
-                } else {
-                    SimdVal::Vector(out_comps)
-                }
-            }
-        };
-        let out = self.normalize_int_result(out, rt);
-        self.define_ssa(rid, rt, out);
-        Ok(())
-    }
 
     pub(super) fn emit_icmp(&mut self, inst: &SpirvInst, cc: IntCC) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;

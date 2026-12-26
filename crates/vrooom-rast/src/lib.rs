@@ -21,6 +21,7 @@
 //! - [`setup`]: `ClipVertex`, `TriangleSetup`, portable `fearless_simd` `pretransform_wave_soa`,
 //!   and fixed-size `TriangleSetupPool`.
 //! - [`clip`]: Sutherland–Hodgman clip-space triangle clipper and point/line quad expanders.
+//! - [`wave_interp`]: Portable `fearless_simd` perspective varying pre-evaluation across 2×2 quads.
 
 pub const TILE_SIZE: i32 = 8;
 pub const TILE_SHIFT: u32 = 3;
@@ -304,7 +305,8 @@ mod wave_interp;
 mod tests;
 
 pub use clip::{
-    clip_and_expand_line_vulkan, clip_and_expand_line_vulkan_mode, clip_triangle_vulkan,
+    clip_and_expand_line_vulkan, clip_and_expand_line_vulkan_mode,
+    clip_and_expand_line_vulkan_with_interp, clip_triangle_vulkan,
     clip_triangle_vulkan_full, clip_triangle_vulkan_guard_band, clip_triangle_vulkan_opts,
     clip_triangle_vulkan_with_interp, expand_point_vulkan, ExpandedQuadVerts, MAX_CLIP_POLY_VERTS,
 };

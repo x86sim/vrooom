@@ -234,6 +234,8 @@ const fn format_channel_count(fmt: u32) -> usize {
         | VK_FORMAT_R8_SINT
         | VK_FORMAT_R8_SRGB
         | VK_FORMAT_R16_UNORM
+        | VK_FORMAT_R10X6_UNORM_PACK16
+        | 1000156017 // VK_FORMAT_R12X4_UNORM_PACK16
         | VK_FORMAT_R16_SNORM
         | VK_FORMAT_R16_UINT
         | VK_FORMAT_R16_SINT
@@ -260,6 +262,8 @@ const fn format_channel_count(fmt: u32) -> usize {
         | VK_FORMAT_R8G8_SINT
         | VK_FORMAT_R8G8_SRGB
         | VK_FORMAT_R16G16_UNORM
+        | VK_FORMAT_R10X6G10X6_UNORM_2PACK16
+        | 1000156018 // VK_FORMAT_R12X4G12X4_UNORM_2PACK16
         | VK_FORMAT_R16G16_SNORM
         | VK_FORMAT_R16G16_UINT
         | VK_FORMAT_R16G16_SINT
@@ -282,9 +286,30 @@ const fn format_channel_count(fmt: u32) -> usize {
         | 144 // VK_FORMAT_BC6H_SFLOAT_BLOCK
         | 147 // VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK
         | 148 // VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK
+        | 1000156000..=1000156006 // Packed and multi-planar 8-bit YCbCr
+        | 1000156010..=1000156016 // Packed and multi-planar 10-bit YCbCr (incl. P010)
+        | 1000156020..=1000156033 // Packed and multi-planar 12/16-bit YCbCr
+        | 1000330000..=1000330003 // 2-plane 444 YCbCr
         => 3,
         _ => 4,
     }
+}
+
+/// `robustImageAccess2` out-of-bounds texel: zero in every present component,
+/// with missing components substituted as in conversion to RGBA. Alpha is
+/// therefore 1 only when the format has no alpha component (R/RG/RGB); an
+/// RGBA (or A8) format returns alpha 0. The view swizzle still applies.
+#[inline]
+pub(super) fn robust_oob_texel(img: &DescriptorImageBinding, is_int: bool) -> [f32; 4] {
+    let has_alpha = img.format == VK_FORMAT_A8_UNORM || format_channel_count(img.format) == 4;
+    let alpha = if has_alpha {
+        0.0
+    } else if is_int {
+        f32::from_bits(1)
+    } else {
+        1.0
+    };
+    apply_swizzle([0.0, 0.0, 0.0, alpha], img.swizzle, is_int)
 }
 
 #[cold]
@@ -587,10 +612,15 @@ pub(super) fn texel_byte_offset_sample(
                 .saturating_mul(img.layer_stride)
                 .saturating_add(s_idx.saturating_mul(img.sample_stride))
         };
+        let pstride = if img.layout_kind == IMG_LAYOUT_LINEAR {
+            (img.plane_pixel_strides[0] as u64).max(img.bpp as u64)
+        } else {
+            img.bpp as u64
+        };
         slice_off
             .saturating_add(img.mip_offsets[abs_mip])
             .saturating_add((y as u64).saturating_mul(stride))
-            .saturating_add((x as u64).saturating_mul(img.bpp as u64))
+            .saturating_add((x as u64).saturating_mul(pstride))
     };
 
     if off.saturating_add(img.bpp as u64) > img.size {
@@ -865,6 +895,16 @@ unsafe fn read_texel_fmt<const FMT: u32>(p: *const u8) -> [f32; 4] {
                 1.0,
             ]
         }
+        VK_FORMAT_R10X6_UNORM_PACK16 => {
+            let v = core::ptr::read_unaligned(p as *const u16) >> 6;
+            [v as f32 * (1.0 / 1023.0), 0.0, 0.0, 1.0]
+        }
+        VK_FORMAT_R10X6G10X6_UNORM_2PACK16 => {
+            let q = p as *const u16;
+            let r = core::ptr::read_unaligned(q) >> 6;
+            let g = core::ptr::read_unaligned(q.add(1)) >> 6;
+            [r as f32 * (1.0 / 1023.0), g as f32 * (1.0 / 1023.0), 0.0, 1.0]
+        }
         VK_FORMAT_R16G16_SNORM => {
             let q = p as *const u16;
             [
@@ -996,14 +1036,15 @@ unsafe fn read_texel_fmt<const FMT: u32>(p: *const u8) -> [f32; 4] {
             let v = core::ptr::read_unaligned(p as *const u16);
             [(v as f32) * (1.0 / 65_535.0), 0.0, 0.0, 1.0]
         }
-        _ => [
-            (*p) as f32 * (1.0 / 255.0),
-            (*p.add(1)) as f32 * (1.0 / 255.0),
-            (*p.add(2)) as f32 * (1.0 / 255.0),
-            (*p.add(3)) as f32 * (1.0 / 255.0),
-        ],
+        _ => [0.0, 0.0, 0.0, 1.0],
     }
 }
+
+unsafe fn read_texel_unsupported(_p: *const u8) -> [f32; 4] {
+    [0.0, 0.0, 0.0, 1.0]
+}
+
+unsafe fn write_texel_unsupported(_p: *mut u8, _rgba: [f32; 4]) {}
 
 unsafe fn read_texel_stencil_s8(p: *const u8) -> [f32; 4] {
     [f32::from_bits((*p) as u32), 0.0, 0.0, f32::from_bits(1)]
@@ -1087,6 +1128,8 @@ pub fn resolve_texel_read_fn(fmt: u32) -> TexelReadFn {
         VK_FORMAT_B10G11R11_UFLOAT_PACK32 => read_texel_fmt::<VK_FORMAT_B10G11R11_UFLOAT_PACK32>,
         VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 => read_texel_fmt::<VK_FORMAT_E5B9G9R9_UFLOAT_PACK32>,
         VK_FORMAT_R16_UNORM => read_texel_fmt::<VK_FORMAT_R16_UNORM>,
+        VK_FORMAT_R10X6_UNORM_PACK16 => read_texel_fmt::<VK_FORMAT_R10X6_UNORM_PACK16>,
+        VK_FORMAT_R10X6G10X6_UNORM_2PACK16 => read_texel_fmt::<VK_FORMAT_R10X6G10X6_UNORM_2PACK16>,
         VK_FORMAT_R16_SNORM => read_texel_fmt::<VK_FORMAT_R16_SNORM>,
         VK_FORMAT_R16_UINT => read_texel_fmt::<VK_FORMAT_R16_UINT>,
         VK_FORMAT_R16_SINT => read_texel_fmt::<VK_FORMAT_R16_SINT>,
@@ -1115,7 +1158,7 @@ pub fn resolve_texel_read_fn(fmt: u32) -> TexelReadFn {
         }
         VK_FORMAT_D16_UNORM | VK_FORMAT_D16_UNORM_S8_UINT => read_texel_fmt::<VK_FORMAT_D16_UNORM>,
         VK_FORMAT_S8_UINT => read_texel_stencil_s8,
-        _ => read_texel_fmt::<VK_FORMAT_R8G8B8A8_UNORM>,
+        _ => read_texel_unsupported,
     }
 }
 
@@ -1302,6 +1345,29 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
             core::ptr::write_unaligned(q, f32_to_u16(rgba[0]));
             core::ptr::write_unaligned(q.add(1), f32_to_u16(rgba[1]));
         }
+        VK_FORMAT_R10X6_UNORM_PACK16 => {
+            let v = if rgba[0].is_nan() {
+                0u16
+            } else {
+                (rgba[0].clamp(0.0, 1.0) * 1023.0 + 0.5) as u16
+            };
+            core::ptr::write_unaligned(p as *mut u16, v << 6);
+        }
+        VK_FORMAT_R10X6G10X6_UNORM_2PACK16 => {
+            let q = p as *mut u16;
+            let r = if rgba[0].is_nan() {
+                0u16
+            } else {
+                (rgba[0].clamp(0.0, 1.0) * 1023.0 + 0.5) as u16
+            };
+            let g = if rgba[1].is_nan() {
+                0u16
+            } else {
+                (rgba[1].clamp(0.0, 1.0) * 1023.0 + 0.5) as u16
+            };
+            core::ptr::write_unaligned(q, r << 6);
+            core::ptr::write_unaligned(q.add(1), g << 6);
+        }
         VK_FORMAT_R16G16_SNORM => {
             let q = p as *mut u16;
             core::ptr::write_unaligned(q, f32_to_snorm16(rgba[0]));
@@ -1355,12 +1421,7 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
                 core::ptr::write_unaligned(u.add(c), rgba[c].to_bits());
             }
         }
-        _ => {
-            *p = f32_to_u8(rgba[0]);
-            *p.add(1) = f32_to_u8(rgba[1]);
-            *p.add(2) = f32_to_u8(rgba[2]);
-            *p.add(3) = f32_to_u8(rgba[3]);
-        }
+        _ => {}
     }
 }
 
@@ -1417,6 +1478,8 @@ pub fn resolve_texel_write_fn(fmt: u32) -> TexelWriteFn {
         VK_FORMAT_B10G11R11_UFLOAT_PACK32 => write_texel_fmt::<VK_FORMAT_B10G11R11_UFLOAT_PACK32>,
         VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 => write_texel_fmt::<VK_FORMAT_E5B9G9R9_UFLOAT_PACK32>,
         VK_FORMAT_R16_UNORM => write_texel_fmt::<VK_FORMAT_R16_UNORM>,
+        VK_FORMAT_R10X6_UNORM_PACK16 => write_texel_fmt::<VK_FORMAT_R10X6_UNORM_PACK16>,
+        VK_FORMAT_R10X6G10X6_UNORM_2PACK16 => write_texel_fmt::<VK_FORMAT_R10X6G10X6_UNORM_2PACK16>,
         VK_FORMAT_R16_SNORM => write_texel_fmt::<VK_FORMAT_R16_SNORM>,
         VK_FORMAT_R16_UINT | VK_FORMAT_R16_SINT => write_texel_fmt::<VK_FORMAT_R16_UINT>,
         VK_FORMAT_R16_SFLOAT => write_texel_fmt::<VK_FORMAT_R16_SFLOAT>,
@@ -1439,7 +1502,7 @@ pub fn resolve_texel_write_fn(fmt: u32) -> TexelWriteFn {
         VK_FORMAT_R32G32B32A32_SFLOAT
         | VK_FORMAT_R32G32B32A32_UINT
         | VK_FORMAT_R32G32B32A32_SINT => write_texel_fmt::<VK_FORMAT_R32G32B32A32_UINT>,
-        _ => write_texel_fmt::<VK_FORMAT_R8G8B8A8_UNORM>,
+        _ => write_texel_unsupported,
     }
 }
 
@@ -1482,11 +1545,7 @@ pub(super) unsafe fn read_texel_with_fn_sample(
         }
     }
     let Some(off) = texel_byte_offset_sample(img, mip, layer, sample, x, y, z) else {
-        return if is_int {
-            [0.0, 0.0, 0.0, f32::from_bits(1)]
-        } else {
-            [0.0, 0.0, 0.0, 1.0]
-        };
+        return robust_oob_texel(img, is_int);
     };
     let raw = read_fn(img.ptr.add(off));
     apply_swizzle(raw, img.swizzle, is_int)
@@ -1505,7 +1564,7 @@ pub(super) unsafe fn read_uncached_texel_cached(
     x: i32,
     y: i32,
 ) -> Option<[f32; 4]> {
-    if img.ptr.is_null() {
+    if img.ptr.is_null() || u32::from(img.plane_pixel_strides[0]) > img.bpp {
         return None;
     }
     let (w_shift, h_shift) = tex_tile_shifts_for_bpp(img.bpp)?;
@@ -1513,11 +1572,7 @@ pub(super) unsafe fn read_uncached_texel_cached(
     let mw = mip_dim(img.width, abs_mip);
     let mh = mip_dim(img.height, abs_mip);
     if x < 0 || y < 0 || (x as u32) >= mw || (y as u32) >= mh {
-        return Some(if is_int {
-            [0.0, 0.0, 0.0, f32::from_bits(1)]
-        } else {
-            [0.0, 0.0, 0.0, 1.0]
-        });
+        return Some(robust_oob_texel(img, is_int));
     }
     let abs_layer = img.base_layer.saturating_add(layer);
     let slice_off = (abs_layer as u64)
@@ -1568,7 +1623,7 @@ pub(super) unsafe fn read_special_layout_texel(
         1
     };
     if x < 0 || y < 0 || z < 0 || x >= mw || y >= mh || z >= md {
-        return [0.0, 0.0, 0.0, 1.0];
+        return robust_oob_texel(img, is_int);
     }
     let bw = (img.block_w as u32).max(1);
     let bh = (img.block_h as u32).max(1);
@@ -1584,18 +1639,30 @@ pub(super) unsafe fn read_special_layout_texel(
         ((img.base_layer + layer) as u64).saturating_mul(img.layer_stride)
     };
     let block_bytes = img.bpp as u64;
-    let req_bytes = match img.layout_kind {
-        IMG_LAYOUT_ETC2_EAC => crate::etc2::etc2_eac_block_bytes(img.format) as u64,
-        IMG_LAYOUT_ASTC_LDR => 16u64,
-        IMG_LAYOUT_BC => crate::bc::bc_block_bytes(img.format) as u64,
-        IMG_LAYOUT_YCBCR_PACKED422 => 4u64,
-        _ => block_bytes,
+    let (req_bytes, dims_ok) = match img.layout_kind {
+        IMG_LAYOUT_ETC2_EAC => (
+            crate::etc2::etc2_eac_block_bytes(img.format) as u64,
+            bw == 4 && bh == 4,
+        ),
+        IMG_LAYOUT_ASTC_LDR => (
+            16u64,
+            crate::astc::astc_ldr_info(img.format)
+                .is_some_and(|(ebw, ebh, _)| ebw as u32 == bw && ebh as u32 == bh),
+        ),
+        IMG_LAYOUT_BC => (
+            crate::bc::bc_block_bytes(img.format) as u64,
+            bw == 4 && bh == 4,
+        ),
+        IMG_LAYOUT_YCBCR_PACKED422 => (4u64, bw == 2 && bh == 1),
+        _ => (block_bytes, true),
     };
     let off = slice_off
         .saturating_add(img.mip_offsets[abs_mip])
         .saturating_add((by as u64).saturating_mul(stride))
         .saturating_add((bx as u64).saturating_mul(block_bytes));
-    if block_bytes < req_bytes || off.saturating_add(req_bytes) > img.size {
+    if !dims_ok || block_bytes < req_bytes || off.saturating_add(req_bytes) > img.size {
+        // Invalid backing/layout safety fallback (also reached by sampled taps),
+        // not a coordinate out-of-bounds fetch: keep opaque-black expansion.
         return [0.0, 0.0, 0.0, 1.0];
     }
     let ptr = img.ptr.add(off as usize);

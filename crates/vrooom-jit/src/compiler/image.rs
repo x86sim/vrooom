@@ -214,6 +214,11 @@ impl<'a> WaveLowerer<'a> {
         };
 
         let coord = self.eval_val(ops[3])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "image sample coordinate operand has 0 components".into(),
+            ));
+        }
         let (u_v, v_v, w_v, cube_arr_v, proj_q_v) = if is_proj {
             let q_idx = match dim {
                 0 => 1usize,
@@ -435,6 +440,15 @@ impl<'a> WaveLowerer<'a> {
             if let Some(bid) = bias_id {
                 let bv = self.eval_val(bid)?.as_scalar()?;
                 self.fb.ins().store(MemFlagsData::new(), bv, out_ptr, 48);
+            } else if cube_arr_v.is_some() && is_explicit && grad_ids.is_none() {
+                // `out_ptr + 16` holds the cube-array layer; explicit LOD is mutually exclusive
+                // with `Bias`, so reuse `out_ptr + 48`.
+                let lod_v = if let Some(lid) = lod_id {
+                    self.eval_val(lid)?.as_scalar()?
+                } else {
+                    self.splat_f32(0.0)
+                };
+                self.fb.ins().store(MemFlagsData::new(), lod_v, out_ptr, 48);
             }
         }
         if let Some((dx_id, dy_id)) = grad_ids {
@@ -657,6 +671,11 @@ impl<'a> WaveLowerer<'a> {
         let is_arrayed = self.is_image_arrayed(image_ty);
         let is_cube = dim == 3;
         let coord = self.eval_val(ops[3])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "image gather coordinate operand has 0 components".into(),
+            ));
+        }
         let u_v = coord[0];
         let v_v = coord.get(1).copied().unwrap_or_else(|| self.splat_f32(0.0));
         let w_v = if (is_arrayed || is_cube) && coord.len() >= 3 {
@@ -887,6 +906,11 @@ impl<'a> WaveLowerer<'a> {
                 }
             };
         let coord = self.eval_val(ops[3])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "OpImageQueryLod coordinate operand has 0 components".into(),
+            ));
+        }
         let u_v = coord[0];
         let v_v = coord.get(1).copied().unwrap_or_else(|| self.splat_f32(0.0));
         let w_v = coord.get(2).copied().unwrap_or_else(|| self.splat_f32(0.0));
@@ -975,6 +999,11 @@ impl<'a> WaveLowerer<'a> {
         let is_buf = dim == 5;
         let is_subpass = dim == 6;
         let coord = self.eval_val(ops[3])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "OpImageFetch/Read coordinate operand has 0 components".into(),
+            ));
+        }
         let (mut x_v, mut y_v) = if is_subpass && self.stage == CompileStage::Fragment {
             // Dim::SubpassData (`subpassLoad`): coord is relative offset to integer gl_FragCoord.xy
             let fx = self.fb.ins().fcvt_to_sint_sat(types::I32X4, self.fs_px_v);
@@ -1252,6 +1281,11 @@ impl<'a> WaveLowerer<'a> {
         let is_3d = dim == 2;
         let is_cube = dim == 3;
         let coord = self.eval_val(ops[1])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "OpImageWrite coordinate operand has 0 components".into(),
+            ));
+        }
         let x_v = coord[0];
         let y_v = coord
             .get(1)
@@ -1435,7 +1469,16 @@ impl<'a> WaveLowerer<'a> {
         );
         let safe_ext = self.fb.ins().select(ext_ok, ext_elem, inline_ptr);
         let img_ptr = self.fb.ins().select(is_inline, inline_ptr, safe_ext);
-        (img_ptr, valid)
+        // An allocated table slot can hold a null descriptor. Its size, levels
+        // and sample count are all zero, regardless of the ABI defaults.
+        let data = self.fb.ins().load(
+            self.ptr_ty,
+            ro,
+            img_ptr,
+            offset_of!(DescriptorImageBinding, ptr) as i32,
+        );
+        let bound = self.fb.ins().icmp_imm_u(IntCC::NotEqual, data, 0);
+        (img_ptr, self.fb.ins().band(valid, bound))
     }
 
     /// `emit_static_img_ptr` for an index all lanes share but only the running shader knows. An index
@@ -1617,6 +1660,13 @@ impl<'a> WaveLowerer<'a> {
             img_ptr,
             offset_of!(DescriptorImageBinding, chroma_flags) as i32,
         );
+        let pixel_stride_u8 = self.fb.ins().load(
+            types::I8,
+            ro,
+            img_ptr,
+            offset_of!(DescriptorImageBinding, plane_pixel_strides) as i32,
+        );
+        let pixel_stride_i32 = self.fb.ins().uextend(types::I32, pixel_stride_u8);
 
         let c15 = self.fb.ins().iconst(types::I32, 15);
         let base_mip = self.fb.ins().umin(base_mip_raw, c15);
@@ -1665,6 +1715,11 @@ impl<'a> WaveLowerer<'a> {
 
         let ptr_ok = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ptr, 0);
         let layout_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, layout_kind, 0);
+        let pixel_stride_ok = self.fb.ins().icmp(
+            IntCC::UnsignedLessThanOrEqual,
+            pixel_stride_i32,
+            bpp_i32,
+        );
         let uncached_bit = self.fb.ins().band_imm_u(chroma_flags, 0x80u8 as i64);
         let cached_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, uncached_bit, 0);
         let vt_2d = self.fb.ins().icmp_imm_u(IntCC::Equal, view_type, 1); // VK_IMAGE_VIEW_TYPE_2D
@@ -1687,6 +1742,7 @@ impl<'a> WaveLowerer<'a> {
 
         let mut ok = self.fb.ins().band(valid, ptr_ok);
         ok = self.fb.ins().band(ok, layout_ok);
+        ok = self.fb.ins().band(ok, pixel_stride_ok);
         ok = self.fb.ins().band(ok, cached_ok);
         ok = self.fb.ins().band(ok, vt_ok);
         ok = self.fb.ins().band(ok, w_ok);
@@ -2858,6 +2914,13 @@ impl<'a> WaveLowerer<'a> {
             img_ptr,
             offset_of!(DescriptorImageBinding, chroma_flags) as i32,
         );
+        let pixel_stride_u8 = self.fb.ins().load(
+            types::I8,
+            ro,
+            img_ptr,
+            offset_of!(DescriptorImageBinding, plane_pixel_strides) as i32,
+        );
+        let pixel_stride_i32 = self.fb.ins().uextend(types::I32, pixel_stride_u8);
 
         let min_f = self.fb.ins().load(
             types::I32,
@@ -2919,6 +2982,12 @@ impl<'a> WaveLowerer<'a> {
         ok = self.fb.ins().band(ok, c_ptr);
         let c_lay = self.fb.ins().icmp_imm_u(IntCC::Equal, layout_kind, 0);
         ok = self.fb.ins().band(ok, c_lay);
+        let c_pstride = self.fb.ins().icmp(
+            IntCC::UnsignedLessThanOrEqual,
+            pixel_stride_i32,
+            bpp_i32,
+        );
+        ok = self.fb.ins().band(ok, c_pstride);
         let unc = self.fb.ins().band_imm_u(chroma_flags, 0x80u8 as i64);
         let c_unc = self.fb.ins().icmp_imm_u(IntCC::Equal, unc, 0);
         ok = self.fb.ins().band(ok, c_unc);
@@ -3301,7 +3370,8 @@ impl<'a> WaveLowerer<'a> {
             );
             let one = self.fb.ins().iconst(types::I32, 1);
             let clamped = self.fb.ins().umax(raw, one);
-            let s = self.fb.ins().select(valid, clamped, one);
+            let zero = self.fb.ins().iconst(types::I32, 0);
+            let s = self.fb.ins().select(valid, clamped, zero);
             let s_v = self.fb.ins().splat(types::I32X4, s);
             self.define_ssa(rid, rt, SimdVal::Scalar(s_v));
             return Ok(());
@@ -3676,6 +3746,11 @@ impl<'a> WaveLowerer<'a> {
             flags_u32 |= SAMPLE_FLAG_DIM_BUFFER;
         }
         let coord = self.eval_val(ops[3])?.as_components();
+        if coord.is_empty() {
+            return Err(CompileError::Unsupported(
+                "OpImageTexelPointer coordinate operand has 0 components".into(),
+            ));
+        }
         let x_v = coord[0];
         let y_v = coord.get(1).copied().unwrap_or_else(|| self.splat_i32(0));
         let z_v = coord.get(2).copied().unwrap_or_else(|| self.splat_i32(0));
@@ -3713,7 +3788,7 @@ impl<'a> WaveLowerer<'a> {
         }
         let img_sb4_v = self.emit_sb_i32x4(set, binding, dyn_binding);
         let flags_v = self.fb.ins().iconst(types::I32, flags_u32 as i64);
-        let addrs: [Variable; 4] = std::array::from_fn(|lane| {
+        let addrs_vals: [Value; 4] = std::array::from_fn(|lane| {
             let sb_s = self.fb.ins().extractlane(img_sb4_v, lane as u8);
             let xs = self.fb.ins().extractlane(x_v, lane as u8);
             let ys = self.fb.ins().extractlane(y_v, lane as u8);
@@ -3723,32 +3798,24 @@ impl<'a> WaveLowerer<'a> {
                 self.math.image_texel_ptr,
                 &[self.desc_table_ptr, sb_s, xs, ys, zs, ss, flags_v],
             );
-            let ptr_val = self.fb.inst_results(call)[0];
-            self.new_opt_tracked_var(types::I64, ptr_val)
+            self.fb.inst_results(call)[0]
         });
         let zero_i64 = self.fb.ins().iconst(types::I64, 0);
-        let bound_lo: [Variable; 4] = std::array::from_fn(|lane| {
-            let v = self.fb.use_var(addrs[lane]);
-            self.new_opt_tracked_var(types::I64, v)
-        });
-        let bound_hi: [Variable; 4] = std::array::from_fn(|lane| {
-            let v = self.fb.use_var(addrs[lane]);
+        let bound_lo_vals = addrs_vals;
+        let bound_hi_vals: [Value; 4] = std::array::from_fn(|lane| {
+            let v = addrs_vals[lane];
             let is_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, v, 0);
             let hi_nz = self.fb.ins().iadd_imm_u(v, elem_bytes);
-            let hi = self.fb.ins().select(is_nz, hi_nz, zero_i64);
-            self.new_opt_tracked_var(types::I64, hi)
+            self.fb.ins().select(is_nz, hi_nz, zero_i64)
         });
-        self.ssa_types.insert(rid, rt);
-        self.ptrs.insert(
+        self.define_raw_addr_ptr(
             rid,
-            PtrVal::RawAddr {
-                addrs,
-                bounds: Some((bound_lo, bound_hi)),
-                pointee_ty: elem_ty,
-                matrix_stride: 0,
-                row_major: false,
-                is_image: true,
-            },
+            rt,
+            addrs_vals,
+            Some((bound_lo_vals, bound_hi_vals)),
+            elem_ty,
+            true,
+            false,
         );
         Ok(())
     }

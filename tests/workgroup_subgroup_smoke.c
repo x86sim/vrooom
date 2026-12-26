@@ -107,7 +107,7 @@ static void destroy_buf(VkDevice dev, BufAlloc* b) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: %s <workgroup_subgroup.comp.spv> <workgroup_1024.comp.spv>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <workgroup_subgroup.comp.spv> <workgroup_1024.comp.spv> [workgroup_subgroup_var.comp.spv]\n", argv[0]);
         return 2;
     }
 
@@ -130,9 +130,13 @@ int main(int argc, char** argv) {
     pd_count = 1;
     VK_CHECK(vkEnumeratePhysicalDevices(inst, &pd_count, &pd));
 
-    // Verify Milestone 3e limits, subgroup properties, and Vulkan 1.2 subgroup features.
+    // Verify Milestone 3e limits, subgroup properties, subgroup size control, and Vulkan 1.2/1.3 features.
+    VkPhysicalDeviceSubgroupSizeControlProperties sg_sc_props = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+    };
     VkPhysicalDeviceSubgroupProperties sg_props = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+        .pNext = &sg_sc_props,
     };
     VkPhysicalDeviceProperties2 props2 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -141,6 +145,7 @@ int main(int argc, char** argv) {
     vkGetPhysicalDeviceProperties2(pd, &props2);
 
     printf("Device: %s\n", props2.properties.deviceName);
+    int is_vrooom = strstr(props2.properties.deviceName, "VROOOM") != NULL;
     CHECK_EQ(props2.properties.limits.maxComputeSharedMemorySize, 65536, "maxComputeSharedMemorySize");
     CHECK_EQ(props2.properties.limits.maxComputeWorkGroupInvocations, 1024, "maxComputeWorkGroupInvocations");
     CHECK_EQ(props2.properties.limits.maxComputeWorkGroupSize[0], 1024, "maxComputeWorkGroupSize[0]");
@@ -153,9 +158,20 @@ int main(int argc, char** argv) {
         | VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT
         | VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
     CHECK_EQ(sg_props.supportedOperations & req_ops, req_ops, "supportedOperations");
+    if (is_vrooom) {
+        CHECK_EQ(sg_sc_props.minSubgroupSize, 4, "minSubgroupSize");
+        CHECK_EQ(sg_sc_props.maxSubgroupSize, 64, "maxSubgroupSize");
+        CHECK_EQ(sg_sc_props.maxComputeWorkgroupSubgroups, 256, "maxComputeWorkgroupSubgroups");
+        CHECK_EQ((sg_sc_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0, 1,
+                 "requiredSubgroupSizeStages COMPUTE");
+    }
 
+    VkPhysicalDeviceSubgroupSizeControlFeatures sg_sc_feats = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+    };
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = &sg_sc_feats,
     };
     VkPhysicalDeviceFeatures2 f2 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
@@ -164,6 +180,10 @@ int main(int argc, char** argv) {
     vkGetPhysicalDeviceFeatures2(pd, &f2);
     CHECK_EQ(f12.shaderSubgroupExtendedTypes, VK_TRUE, "shaderSubgroupExtendedTypes");
     CHECK_EQ(f12.subgroupBroadcastDynamicId, VK_TRUE, "subgroupBroadcastDynamicId");
+    if (is_vrooom) {
+        CHECK_EQ(sg_sc_feats.subgroupSizeControl, VK_TRUE, "subgroupSizeControl");
+        CHECK_EQ(sg_sc_feats.computeFullSubgroups, VK_TRUE, "computeFullSubgroups");
+    }
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
@@ -172,8 +192,14 @@ int main(int argc, char** argv) {
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
+    VkPhysicalDeviceSubgroupSizeControlFeatures enable_sg_sc = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+        .subgroupSizeControl = sg_sc_feats.subgroupSizeControl,
+        .computeFullSubgroups = sg_sc_feats.computeFullSubgroups,
+    };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext = &enable_sg_sc,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
     };
@@ -488,6 +514,121 @@ int main(int argc, char** argv) {
         CHECK_EQ(checks2[wg], 0x900D0000u | wg, "64 KiB LDS isolation & far-end read");
     }
     printf("PASS: 256 WGs x 1024 threads x 64 KiB LDS + 10-step barrier-in-loop reduction\n");
+
+    // =========================================================================
+    // Test 3: VK_EXT_subgroup_size_control (requiredSubgroupSize 4/8/16/32/64 +
+    //         ALLOW_VARYING_SUBGROUP_SIZE_BIT + barrier + do-while loop)
+    // =========================================================================
+    if (argc >= 4 && sg_sc_feats.subgroupSizeControl == VK_TRUE) {
+        size_t spv3_sz = 0;
+        uint32_t* spv3 = read_spv(argv[3], &spv3_sz);
+        VkShaderModuleCreateInfo smci3 = {
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = spv3_sz,
+            .pCode = spv3,
+        };
+        VkShaderModule sm3 = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateShaderModule(dev, &smci3, NULL, &sm3));
+        free(spv3);
+
+        BufAlloc out3_buf = create_buf(dev, 16 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        VkDescriptorSetAllocateInfo dsai3 = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = dpool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &dsl2,
+        };
+        VkDescriptorSet dset3 = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateDescriptorSets(dev, &dsai3, &dset3));
+        VkDescriptorBufferInfo dbi3 = { .buffer = out3_buf.buf, .offset = 0, .range = VK_WHOLE_SIZE };
+        VkWriteDescriptorSet write3 = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = dset3,
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &dbi3,
+        };
+        vkUpdateDescriptorSets(dev, 1, &write3, 0, NULL);
+
+        // 0 = ALLOW_VARYING_SUBGROUP_SIZE_BIT; non-zero = explicit requiredSubgroupSize.
+        const uint32_t test_sizes[6] = { 4, 8, 16, 32, 64, 0 };
+        for (size_t idx = 0; idx < 6; ++idx) {
+            uint32_t req_sz = test_sizes[idx];
+            if (req_sz != 0
+                && ((sg_sc_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0
+                    || req_sz < sg_sc_props.minSubgroupSize
+                    || req_sz > sg_sc_props.maxSubgroupSize)) {
+                continue;
+            }
+            VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_info = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+                .requiredSubgroupSize = req_sz,
+            };
+            VkPipelineShaderStageCreateFlags stage_flags = req_sz != 0
+                ? (sg_sc_feats.computeFullSubgroups == VK_TRUE
+                    ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+                    : 0)
+                : VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+            VkComputePipelineCreateInfo cpci3 = {
+                .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                .stage = {
+                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    .pNext = req_sz != 0 ? &req_info : NULL,
+                    .flags = stage_flags,
+                    .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                    .module = sm3,
+                    .pName = "main",
+                },
+                .layout = pl2,
+            };
+            VkPipeline pipe3 = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci3, NULL, &pipe3));
+
+            memset(out3_buf.mapped, 0, 16 * sizeof(uint32_t));
+            VK_CHECK(vkResetCommandPool(dev, cmd_pool, 0));
+            VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe3);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl2, 0, 1, &dset3, 0, NULL);
+            vkCmdDispatch(cmd, 1u, 1u, 1u);
+            VK_CHECK(vkEndCommandBuffer(cmd));
+            VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+            VK_CHECK(vkQueueWaitIdle(queue));
+
+            const uint32_t* v = (const uint32_t*)out3_buf.mapped;
+            uint32_t sg_sz = v[0];
+            if (req_sz != 0) {
+                CHECK_EQ(sg_sz, req_sz, "variable gl_SubgroupSize");
+            } else {
+                if (sg_sz < sg_sc_props.minSubgroupSize || sg_sz > sg_sc_props.maxSubgroupSize || (sg_sz & (sg_sz - 1u)) != 0u) {
+                    fprintf(stderr, "FAIL [ALLOW_VARYING gl_SubgroupSize]: got %u\n", sg_sz);
+                    return 1;
+                }
+            }
+            uint32_t num_sg = 128u / sg_sz;
+            uint32_t exp_sum = sg_sz * (sg_sz + 1u) / 2u;
+            uint32_t exp_bal_x = (sg_sz >= 32u) ? 0x55555555u : (0x55555555u & ((1u << sg_sz) - 1u));
+            uint32_t exp_bal_y = (sg_sz == 64u) ? 0x55555555u : 0u;
+            CHECK_EQ(v[1], num_sg, "variable gl_NumSubgroups");
+            CHECK_EQ(v[2], exp_sum, "variable subgroupAdd");
+            CHECK_EQ(v[3], exp_bal_x, "variable subgroupBallot.x");
+            CHECK_EQ(v[4], exp_bal_y, "variable subgroupBallot.y");
+            CHECK_EQ(v[5], 100u + sg_sz - 1u, "variable subgroupBroadcast");
+            CHECK_EQ(v[6], 200u + sg_sz - 1u, "variable subgroupShuffleXor");
+            CHECK_EQ(v[7], num_sg * exp_sum, "variable barrier total_wg");
+            CHECK_EQ(v[8], 2u * sg_sz, "variable do-while subgroupAdd");
+            CHECK_EQ(v[9], exp_sum, "variable subgroupInclusiveAdd (last lane)");
+            CHECK_EQ(v[10], 0u, "variable sg_id (sg 0)");
+            CHECK_EQ(v[11], sg_sz - 1u, "variable lane (sg 0 last)");
+            CHECK_EQ(v[12], num_sg - 1u, "variable sg_id (lid 127)");
+            CHECK_EQ(v[13], sg_sz - 1u, "variable lane (lid 127)");
+
+            vkDestroyPipeline(dev, pipe3, NULL);
+        }
+        destroy_buf(dev, &out3_buf);
+        vkDestroyShaderModule(dev, sm3, NULL);
+        printf("PASS: VK_EXT_subgroup_size_control (required 4/8/16/32/64 + ALLOW_VARYING + barrier + do-while)\n");
+    }
 
     vkDestroyCommandPool(dev, cmd_pool, NULL);
     vkDestroyDescriptorPool(dev, dpool, NULL);

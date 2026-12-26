@@ -169,6 +169,10 @@ impl CpTokenSink<'_> {
                     if binding_idx >= cap {
                         continue;
                     }
+                    if e.handle_a == 0 {
+                        ds.write_buffer(binding_idx, DescriptorBufferBinding::default(), 0, false);
+                        continue;
+                    }
                     let buf_h = GenHandle(e.handle_a);
                     if let Some(buf) = unsafe {
                         pools
@@ -201,7 +205,11 @@ impl CpTokenSink<'_> {
                     let wants_img = dt != sys::VK_DESCRIPTOR_TYPE_SAMPLER;
                     let wants_samp = dt == sys::VK_DESCRIPTOR_TYPE_SAMPLER
                         || dt == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                    if wants_img && e.handle_a != 0 {
+                    // A null view replaces the previous image even when the layout is
+                    // unchanged. A combined descriptor can still supply a new sampler.
+                    if wants_img && e.handle_a == 0 {
+                        ds.write_image(binding_idx, DescriptorImageBinding::default());
+                    } else if wants_img {
                         let vh = GenHandle(e.handle_a);
                         if let Some(view) = unsafe {
                             pools
@@ -234,6 +242,10 @@ impl CpTokenSink<'_> {
                     // Texel buffer view write (lock-free via ConcurrentSlab).
                     let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
                     if binding_idx >= cap {
+                        continue;
+                    }
+                    if e.handle_a == 0 {
+                        ds.write_image(binding_idx, DescriptorImageBinding::default());
                         continue;
                     }
                     let bvh = GenHandle(e.handle_a);
@@ -289,6 +301,10 @@ impl CpTokenSink<'_> {
                     // Acceleration structure write
                     let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
                     if binding_idx >= cap {
+                        continue;
+                    }
+                    if e.handle_a == 0 {
+                        ds.write_buffer(binding_idx, DescriptorBufferBinding::default(), 0, false);
                         continue;
                     }
                     let ash = GenHandle(e.handle_a);

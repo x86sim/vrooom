@@ -15,8 +15,8 @@
 //! Milestone 2 Software Graphics Pipeline Execution Engine:
 //! - Vulkan graphics object states (`ImageState`, `ImageViewState`, `RenderPassState`,
 //!   `FramebufferState`, `GraphicsPipelineState`)
-//! - Fixed-size zero-alloc `GraphicsArena` hosting `TileRunScheduler<8192>` and
-//!   `TriangleSetupPool<4096>`
+//! - Fixed-size zero-alloc `GraphicsArena` hosting `SuperTileScheduler<65536>`,
+//!   demand-zeroed `TriangleSetupPool<65536>`, and lazy `StateRing<GraphicsDrawState, 1024>`
 //! - Super-tile-sharded parallel geometry, binning, and tile rasterizer
 //! - Pull-model Cranelift Fragment Shader execution + ROP (depth test, alpha blend, format pack)
 //! - Vertex input SOA gatherer + `vkCmdCopyImageToBuffer` + attachment clears.
@@ -91,13 +91,15 @@ use vrooom_vk::formats::format_info;
 use vrooom_vk::{sys, GenHandle};
 
 use crate::depth_stencil::{
-    apply_stencil_op, cached_depth_tile_layout, clear_depth_stencil_attachment, depth_stencil_bpp,
+    apply_depth_bounds_attachment_1x, apply_depth_bounds_attachment_msaa4,
+    apply_depth_bounds_tile_1x, apply_depth_bounds_tile_msaa4, apply_stencil_op,
+    cached_depth_tile_layout, clear_depth_stencil_attachment, depth_stencil_bpp,
     ds_wave_attachment_msaa4_generic, ds_wave_tile_1x, ds_wave_tile_msaa4, ds_wave_tile_msaa4_s8,
     early_ds_tile_1x, early_z_tile_1x, early_z_tile_msaa4, format_has_depth, format_has_stencil,
     is_cached_depth_32_format, mask_stencil_write, quantize_d16, quantize_d24,
     resolve_depth_stencil_attachment_msaa4, stencil_compare,
-    stencil_face_allows_early_z_reject, AttachmentTrackKey, DepthTileSummary, DsWaveFn,
-    EarlyZWaveFn, HiZResult, HiZTable, StencilFaceState,
+    stencil_face_allows_early_z_reject, AttachmentTrackKey, DepthBounds, DepthTileSummary,
+    DsWaveFn, EarlyZWaveFn, HiZResult, HiZTable, StencilFaceState,
 };
 use crate::device::BufferState;
 use crate::rop::{

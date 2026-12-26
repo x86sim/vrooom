@@ -109,6 +109,74 @@ int main(void) {
     VkFormatProperties fmt_props = {0};
     vkGetPhysicalDeviceFormatProperties(pd, VK_FORMAT_R8G8B8A8_UNORM, &fmt_props);
     assert(fmt_props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
+    const VkFormat formats[] = {
+        VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_D32_SFLOAT,
+        VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM,
+    };
+    const uint32_t planes[] = {1, 1, 2, 3};
+    for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
+        VkDrmFormatModifierPropertiesEXT modifier = {0};
+        VkDrmFormatModifierPropertiesListEXT list = {
+            .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+            .drmFormatModifierCount = 1,
+            .pDrmFormatModifierProperties = &modifier,
+        };
+        VkFormatProperties2 props = {
+            .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &list,
+        };
+        vkGetPhysicalDeviceFormatProperties2(pd, formats[i], &props);
+        assert(list.drmFormatModifierCount == 1 && modifier.drmFormatModifier == 0);
+        assert(modifier.drmFormatModifierPlaneCount == planes[i]);
+        assert(modifier.drmFormatModifierTilingFeatures == props.formatProperties.linearTilingFeatures);
+
+        VkDrmFormatModifierProperties2EXT modifier2 = {0};
+        VkDrmFormatModifierPropertiesList2EXT list2 = {
+            .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT,
+            .drmFormatModifierCount = 1,
+            .pDrmFormatModifierProperties = &modifier2,
+        };
+        VkFormatProperties3 features = {
+            .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3, .pNext = &list2,
+        };
+        props.pNext = &features;
+        vkGetPhysicalDeviceFormatProperties2(pd, formats[i], &props);
+        assert(list2.drmFormatModifierCount == 1 && modifier2.drmFormatModifier == 0);
+        assert(modifier2.drmFormatModifierPlaneCount == planes[i]);
+        assert(modifier2.drmFormatModifierTilingFeatures == features.linearTilingFeatures);
+    }
+
+    // A zero handle type must leave the external output alone. Unsupported
+    // handle types must fail even when no external output was requested.
+    VkPhysicalDeviceExternalImageFormatInfo external = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+    };
+    VkPhysicalDeviceImageFormatInfo2 image_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+        .pNext = &external,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .type = VK_IMAGE_TYPE_2D,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+    };
+    VkExternalImageFormatProperties external_props = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+    };
+    VkImageFormatProperties2 image_props = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+        .pNext = &external_props,
+    };
+    VK_CHECK(vkGetPhysicalDeviceImageFormatProperties2(pd, &image_info, &image_props));
+    assert(image_props.imageFormatProperties.maxExtent.width > 0);
+    assert(external_props.externalMemoryProperties.externalMemoryFeatures == 0);
+
+    external.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VK_CHECK(vkGetPhysicalDeviceImageFormatProperties2(pd, &image_info, &image_props));
+    assert(external_props.externalMemoryProperties.compatibleHandleTypes & external.handleType);
+
+    image_props.pNext = NULL;
+    external.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+    VkResult unsupported = vkGetPhysicalDeviceImageFormatProperties2(pd, &image_info, &image_props);
+    assert(unsupported == VK_ERROR_FORMAT_NOT_SUPPORTED);
 
     // Test Headless surface creation via loader extension dispatch
     PFN_vkCreateHeadlessSurfaceEXT pfn_create_headless =

@@ -235,9 +235,9 @@ unsafe fn rt_wave_impl<const FMT: u32, const MODE: u8>(
         let mut tmp = TileU32([0u32; 64]);
         if MODE == MODE_OPAQUE_FULL {
             if FMT == sys::VK_FORMAT_B8G8R8A8_UNORM {
-                rt_tile_opaque_full_fast::<true, true>(&mut tmp, u64::MAX, rt_color_soa);
+                rt_tile_opaque_fast::<true, true, false>(&mut tmp, u64::MAX, rt_color_soa, 0);
             } else {
-                rt_tile_opaque_full_fast::<false, true>(&mut tmp, u64::MAX, rt_color_soa);
+                rt_tile_opaque_fast::<false, true, false>(&mut tmp, u64::MAX, rt_color_soa, 0);
             }
         } else {
             fetch_tile_32(att, tile_px_x, tile_px_y, true, &mut tmp);
@@ -771,15 +771,40 @@ fn clamp_unit_f32<S: Simd>(simd: S, x: S::f32s) -> S::f32s {
     }
 }
 
+/// Byte mask for a Vulkan color write mask in packed RGBA8/BGRA8 order.
+#[inline]
+fn write_mask_byte_mask<const IS_BGRA: bool>(write_mask: u32) -> u32 {
+    let mut px_mask = 0u32;
+    if write_mask & 1 != 0 {
+        px_mask |= if IS_BGRA { 0x00FF_0000 } else { 0x0000_00FF };
+    }
+    if write_mask & 2 != 0 {
+        px_mask |= 0x0000_FF00;
+    }
+    if write_mask & 4 != 0 {
+        px_mask |= if IS_BGRA { 0x0000_00FF } else { 0x00FF_0000 };
+    }
+    if write_mask & 8 != 0 {
+        px_mask |= 0xFF00_0000;
+    }
+    px_mask
+}
+
+/// Opaque UNORM8 write (full or partial color write mask via `const MASKED`).
+/// When `MASKED == false`, LLVM constant-folds away the destination read and byte blend
+/// on full-coverage chunks (`FULL || mc == chunk_bits`).
 #[inline(always)]
-fn rt_tile_opaque_full_simd<S: Simd, const IS_BGRA: bool, const FULL: bool>(
+fn rt_tile_opaque_simd<S: Simd, const IS_BGRA: bool, const FULL: bool, const MASKED: bool>(
     simd: S,
     tile: &mut TileU32,
     surviving_mask: u64,
     soa: &[f32; 256],
+    byte_mask: u32,
 ) {
     let c255 = S::f32s::splat(simd, 255.0);
     let half = S::f32s::splat(simd, 0.5);
+    let bm = S::u32s::splat(simd, byte_mask);
+    let nbm = S::u32s::splat(simd, !byte_mask);
     let w = S::f32s::LEN;
     let chunk_bits = (1u64 << w) - 1;
     let mut lane = 0usize;
@@ -799,7 +824,16 @@ fn rt_tile_opaque_full_simd<S: Simd, const IS_BGRA: bool, const FULL: bool>(
             let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
             let ai = S::i32s::truncate_from(a.mul_add(c255, half)).bitcast::<S::u32s>();
             let packed = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai);
-            if FULL || mc == chunk_bits {
+            if MASKED {
+                let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+                let merged = (packed & bm) | (d & nbm);
+                if FULL || mc == chunk_bits {
+                    merged.store_slice(&mut tile.0[lane..lane + w]);
+                } else {
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    lm.select(merged, d).store_slice(&mut tile.0[lane..lane + w]);
+                }
+            } else if FULL || mc == chunk_bits {
                 packed.store_slice(&mut tile.0[lane..lane + w]);
             } else {
                 let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
@@ -1099,7 +1133,7 @@ fn rt_tile_extra_blend_simd<S: Simd, const IS_BGRA: bool, const KIND: u8, const 
 }
 
 crate::define_simd_dispatch! {
-    pub(super) unsafe fn rt_tile_opaque_full_fast<const IS_BGRA: bool, const FULL: bool>(tile: &mut TileU32, surviving_mask: u64, soa: &[f32; 256]) => rt_tile_opaque_full_simd
+    pub(super) unsafe fn rt_tile_opaque_fast<const IS_BGRA: bool, const FULL: bool, const MASKED: bool>(tile: &mut TileU32, surviving_mask: u64, soa: &[f32; 256], byte_mask: u32) => rt_tile_opaque_simd
 }
 crate::define_simd_dispatch! {
     pub(super) unsafe fn rt_tile_alpha_over_fast<const IS_BGRA: bool, const SAME_ALPHA: bool, const FULL: bool>(tile: &mut TileU32, surviving_mask: u64, soa: &[f32; 256]) => rt_tile_alpha_over_simd
@@ -1190,26 +1224,16 @@ unsafe fn write_rt_tile_unorm8_scalar<const IS_BGRA: bool>(
                 *slot = blend_modulate_u32_fx16::<IS_BGRA, true>(src, *slot);
             }
             MODE_OPAQUE_MASKED => {
-                let mut px_mask = 0u32;
-                if (write_mask & 1) != 0 {
-                    px_mask |= if IS_BGRA { 0x00FF_0000 } else { 0x0000_00FF };
+                let px_mask = write_mask_byte_mask::<IS_BGRA>(write_mask);
+                if px_mask != 0 {
+                    let sp = pack_unorm8_rgba_u32::<IS_BGRA>(
+                        f32_to_u8_unorm(src[0]) as u32,
+                        f32_to_u8_unorm(src[1]) as u32,
+                        f32_to_u8_unorm(src[2]) as u32,
+                        f32_to_u8_unorm(src[3]) as u32,
+                    );
+                    *slot = (*slot & !px_mask) | (sp & px_mask);
                 }
-                if (write_mask & 2) != 0 {
-                    px_mask |= 0x0000_FF00;
-                }
-                if (write_mask & 4) != 0 {
-                    px_mask |= if IS_BGRA { 0x0000_00FF } else { 0x00FF_0000 };
-                }
-                if (write_mask & 8) != 0 {
-                    px_mask |= 0xFF00_0000;
-                }
-                let sp = pack_unorm8_rgba_u32::<IS_BGRA>(
-                    f32_to_u8_unorm(src[0]) as u32,
-                    f32_to_u8_unorm(src[1]) as u32,
-                    f32_to_u8_unorm(src[2]) as u32,
-                    f32_to_u8_unorm(src[3]) as u32,
-                );
-                *slot = (*slot & !px_mask) | (sp & px_mask);
             }
             MODE_LOGIC_OP => {
                 let dst_ptr = (slot as *mut u32) as *mut u8;
@@ -1276,7 +1300,19 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
         if surviving_mask == u64::MAX {
             match mode {
                 MODE_OPAQUE_FULL => {
-                    rt_tile_opaque_full_fast::<IS_BGRA, true>(tile, surviving_mask, soa);
+                    rt_tile_opaque_fast::<IS_BGRA, true, false>(tile, surviving_mask, soa, 0);
+                    return;
+                }
+                MODE_OPAQUE_MASKED => {
+                    let byte_mask = write_mask_byte_mask::<IS_BGRA>(blend.write_mask);
+                    if byte_mask != 0 {
+                        rt_tile_opaque_fast::<IS_BGRA, true, true>(
+                            tile,
+                            surviving_mask,
+                            soa,
+                            byte_mask,
+                        );
+                    }
                     return;
                 }
                 MODE_ALPHA_OVER => {
@@ -1332,7 +1368,19 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
         } else if surviving_mask != 0 {
             match mode {
                 MODE_OPAQUE_FULL => {
-                    rt_tile_opaque_full_fast::<IS_BGRA, false>(tile, surviving_mask, soa);
+                    rt_tile_opaque_fast::<IS_BGRA, false, false>(tile, surviving_mask, soa, 0);
+                    return;
+                }
+                MODE_OPAQUE_MASKED => {
+                    let byte_mask = write_mask_byte_mask::<IS_BGRA>(blend.write_mask);
+                    if byte_mask != 0 {
+                        rt_tile_opaque_fast::<IS_BGRA, false, true>(
+                            tile,
+                            surviving_mask,
+                            soa,
+                            byte_mask,
+                        );
+                    }
                     return;
                 }
                 MODE_ALPHA_OVER => {

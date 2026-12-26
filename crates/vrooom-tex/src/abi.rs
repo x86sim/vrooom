@@ -102,6 +102,9 @@ pub struct DescriptorImageBinding {
     pub plane_layer_strides: [u64; 2],
     /// Extra plane row byte strides (Plane 1, Plane 2).
     pub plane_strides: [u32; 2],
+    /// Per-plane pixel byte strides (`[Y, Cb/UV, Cr, 0]`); `0` uses the format default.
+    /// Required for Android `AHardwareBuffer_lockPlanes` semi-planar NV12/NV21/P010 layouts.
+    pub plane_pixel_strides: [u8; 4],
 }
 
 impl Default for DescriptorImageBinding {
@@ -136,6 +139,7 @@ impl Default for DescriptorImageBinding {
             plane_sizes: [0; 2],
             plane_layer_strides: [0; 2],
             plane_strides: [0; 2],
+            plane_pixel_strides: [0; 4],
         }
     }
 }

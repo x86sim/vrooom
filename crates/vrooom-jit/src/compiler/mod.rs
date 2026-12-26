@@ -35,8 +35,10 @@
 //! - [`helpers`]: Runtime math & texture helper declarations/imports (`MathHelperIds`, `MathHelperRefs`).
 //! - [`lower_core`]: `WaveLowerer` state, `SimdVal`/`PtrVal`/`ResourceVal`, f16 quantization,
 //!   ray-query helpers, and SSA/constant evaluation.
-//! - [`wave_cf`]: `emit_wave_function` (stage prologues/epilogues, pull-model FS barycentrics,
-//!   barrier coroutine), wave-tex prepasses, PHIs, structured CF (`emit_region*`), and function calls.
+//! - [`wave_entry`]: `emit_wave_function` (stage prologues/epilogues, pull-model FS barycentrics,
+//!   barrier coroutine save/restore/dispatch) and wave-batched texture prepasses.
+//! - [`structured_cf`]: PHIs, structured CF (`emit_region*`, loops, switches), helper call inlining,
+//!   and cross-strip subgroup synchronization helpers.
 //! - [`ptr`]: Pointer resolution, access chains, buffer base/size loaders, masked/raw memory
 //!   element ops, FS pull-varying interpolation, and GS input vertex helpers.
 //! - [`mem_ops`]: `emit_load`/`emit_store`, uniform RO loads, and typed/raw memory loads & stores.
@@ -44,18 +46,23 @@
 //!   and main SPIR-V opcode dispatch (`emit_inst`).
 //! - [`image`]: Image sample/gather/query/fetch/read/write, inline 2D fast paths, `OpArrayLength`,
 //!   and `OpImageTexelPointer`.
-//! - [`atomic_subgroup`]: Atomic ops, integer dot product, subgroup ops, and int/float comparisons.
+//! - [`dot_atomic`]: Atomic memory ops, SIMD integer dot products (`Op*Dot`/`*AccSat`), lane
+//!   packing helpers, and int/float comparisons.
+//! - [`subgroup`]: Narrow (W=4) and wide (`subgroup_size ∈ {8, 16, 32, 64}`) `OpGroupNonUniform*`
+//!   subgroup lowering over `SubgroupScratch`.
 //! - `tests`: Unit and end-to-end JIT shader execution tests.
 
 mod alu;
-mod atomic_subgroup;
+mod dot_atomic;
 mod helpers;
 mod image;
 mod lower_core;
 mod mem_ops;
 mod prepass;
 mod ptr;
-mod wave_cf;
+mod structured_cf;
+mod subgroup;
+mod wave_entry;
 
 #[cfg(test)]
 mod tests;
@@ -85,8 +92,8 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, ModuleE
 use crate::texture::{NO_TEX_PLAN, TEX_PLAN_BYTES};
 use crate::code_cache::{blob_struct, Blob, Reader, SavedFunction};
 use crate::jit_arena::{
-    cached_native_isa, dump_asm_enabled, dump_clif_enabled, hash_shader_content, perf_map, JitArenaPool,
-    JitCodeLease, JitLeaseReceiver,
+    cached_native_isa, dump_asm_enabled, dump_clif_enabled, hash_shader_content,
+    hash_shader_content_with_subgroup_size, perf_map, JitArenaPool, JitCodeLease, JitLeaseReceiver,
 };
 
 use vrooom_rast::{
@@ -102,9 +109,9 @@ use vrooom_spirv::{
 use crate::runtime::{
     ComputeWaveContext, ComputeWaveFn, DescriptorBufferBinding, DescriptorImageBinding,
     DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, FragmentWaveContext,
-    FragmentWaveFn, GeometryWaveContext, GeometryWaveFn, GsInVertex, TexWaveRequest,
-    VertexWaveContext, VertexWaveFn, FS_FLAG_SKIP_DEPTH, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS,
-    MAX_SAMPLE_SITES, RUNTIME_SYMBOLS,
+    FragmentWaveFn, GeometryWaveContext, GeometryWaveFn, GsInVertex, SubgroupScratch,
+    TexWaveRequest, VertexWaveContext, VertexWaveFn, FS_FLAG_SKIP_DEPTH, MAX_BINDINGS_PER_SET,
+    MAX_DESCRIPTOR_SETS, MAX_SAMPLE_SITES, RUNTIME_SYMBOLS, SG_PHASE_BIT,
 };
 use crate::sampler_jit::{
     CompiledSamplerHelper, SampleSiteDesc, SamplerCacheKey, SamplerHelperCache,
@@ -154,7 +161,9 @@ pub struct CompiledComputeShader {
     pub code_hash: [u8; 32],
     pub entry_fn: ComputeWaveFn,
     pub local_size: [u32; 3],
+    pub subgroup_size: u32,
     pub has_control_barrier: bool,
+    pub has_cross_strip_subgroup_ops: bool,
     pub workgroup_mem_bytes: u32,
     pub spill_frame_bytes: usize,
     pub sample_sites: Vec<SampleSiteDesc>,
@@ -165,6 +174,13 @@ unsafe impl Send for CompiledComputeShader {}
 unsafe impl Sync for CompiledComputeShader {}
 
 impl CompiledComputeShader {
+    /// True when execution requires the cooperative coroutine phase stepper (either for
+    /// workgroup-scoped `OpControlBarrier` or for `subgroup_size > 4` cross-strip subgroup ops).
+    #[inline]
+    pub fn needs_coroutine(&self) -> bool {
+        self.has_control_barrier || self.has_cross_strip_subgroup_ops
+    }
+
     pub fn resolve_sampler_sites(
         &self,
         desc_table: &mut DescriptorTable,
@@ -431,6 +447,7 @@ struct StageCompileOut {
     gs_writes_layer: bool,
     gs_writes_viewport_index: bool,
     has_control_barrier: bool,
+    has_cross_strip_subgroup_ops: bool,
     workgroup_mem_bytes: u32,
     spill_frame_bytes: usize,
     max_varying_scalars: usize,
@@ -500,6 +517,7 @@ stage_meta! {
     gs_writes_layer: bool,
     gs_writes_viewport_index: bool,
     has_control_barrier: bool,
+    has_cross_strip_subgroup_ops: bool,
     workgroup_mem_bytes: u32,
     spill_frame_bytes: usize,
     max_varying_scalars: usize,
@@ -1504,11 +1522,12 @@ fn compile_stage_internal(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
     inputs: Option<&Inputs>,
+    subgroup_size: u32,
 ) -> Result<StageCompileOut, CompileError> {
     let compile = || {
         compile_stage_once(
             arena, spirv_words, entry_point_name, model, stage, export_name, spec_overrides,
-            binding_remap, inputs,
+            binding_remap, inputs, subgroup_size,
         )
     };
     match compile() {
@@ -1543,14 +1562,26 @@ fn compile_stage_once(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
     inputs: Option<&Inputs>,
+    subgroup_size: u32,
 ) -> Result<StageCompileOut, CompileError> {
-    let hash = hash_shader_content(
-        stage as u8,
-        spirv_words,
-        entry_point_name,
-        spec_overrides,
-        binding_remap,
-    );
+    // A kernel's code is one for each subgroup size.
+    let hash = match stage {
+        CompileStage::Compute => hash_shader_content_with_subgroup_size(
+            stage as u8,
+            spirv_words,
+            entry_point_name,
+            spec_overrides,
+            binding_remap,
+            subgroup_size,
+        ),
+        _ => hash_shader_content(
+            stage as u8,
+            spirv_words,
+            entry_point_name,
+            spec_overrides,
+            binding_remap,
+        ),
+    };
     let hash = match inputs {
         Some(Inputs { known: Some((_, values)), .. }) => hash_values(hash, values),
         _ => hash,
@@ -1616,7 +1647,25 @@ fn compile_stage_once(
     } else {
         (false, false, false)
     };
-    if !spv.has_control_barrier {
+    let subgroup_size = if stage == CompileStage::Compute {
+        match subgroup_size {
+            4 | 8 | 16 | 32 | 64 => subgroup_size,
+            _ => {
+                return Err(CompileError::Unsupported(format!(
+                    "unsupported compute subgroup_size {subgroup_size} (expected 4|8|16|32|64)"
+                )));
+            }
+        }
+    } else {
+        4
+    };
+    let pre_has_cross_strip_sg = stage == CompileStage::Compute
+        && subgroup_size > 4
+        && spv
+            .functions
+            .get(&func_id_spv)
+            .is_some_and(|f| func_has_cross_strip_subgroup_ops(&spv, f, 0));
+    if !spv.has_control_barrier && !pre_has_cross_strip_sg {
         let mut func_ids: Vec<u32> = spv.functions.keys().copied().collect();
         func_ids.sort_unstable();
         for fid in func_ids {
@@ -1682,6 +1731,8 @@ fn compile_stage_once(
         full_color_output_mask,
         fs_writes_dual_src,
         fs_full_dual_src_output,
+        has_workgroup_barriers,
+        has_cross_strip_subgroup_ops,
         workgroup_mem_bytes,
         spill_frame_bytes,
         sample_sites,
@@ -1698,6 +1749,7 @@ fn compile_stage_once(
             FsVariant::General,
             fs_static.clone(),
             local_size,
+            subgroup_size,
             derivative_group_quads,
             rounding_mode_rtz_16,
             ptr_ty,
@@ -1735,6 +1787,8 @@ fn compile_stage_once(
             full_color_mask,
             lowerer.fs_writes_dual_src,
             full_dual_src,
+            lowerer.total_barriers_in_func > 0,
+            lowerer.has_cross_strip_subgroup_ops,
             lowerer.workgroup_mem_bytes,
             spill_bytes,
             core::mem::take(&mut lowerer.sample_sites),
@@ -1789,6 +1843,7 @@ fn compile_stage_once(
                 FsVariant::FullAffineNoDepth,
                 fs_static.clone(),
                 local_size,
+                4,
                 derivative_group_quads,
                 rounding_mode_rtz_16,
                 ptr_ty,
@@ -1840,6 +1895,7 @@ fn compile_stage_once(
                 FsVariant::FastPerspNoDepth,
                 fs_static.clone(),
                 local_size,
+                4,
                 derivative_group_quads,
                 rounding_mode_rtz_16,
                 ptr_ty,
@@ -1969,7 +2025,8 @@ fn compile_stage_once(
         gs_writes_prim_id,
         gs_writes_layer,
         gs_writes_viewport_index,
-        has_control_barrier: spv.has_control_barrier,
+        has_control_barrier: has_workgroup_barriers,
+        has_cross_strip_subgroup_ops,
         workgroup_mem_bytes,
         spill_frame_bytes,
         max_varying_scalars: final_max_varying_scalars,
@@ -2107,12 +2164,30 @@ pub fn compile_compute_shader_with_spec_and_remap(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
 ) -> Result<CompiledComputeShader, CompileError> {
+    compile_compute_shader_with_subgroup_size(
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        4,
+    )
+}
+
+/// Compile a SPIR-V compute shader for a specific subgroup size (`4 | 8 | 16 | 32 | 64`).
+pub fn compile_compute_shader_with_subgroup_size(
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    subgroup_size: u32,
+) -> Result<CompiledComputeShader, CompileError> {
     compile_compute_shader_uncached(
         JitArenaPool::default_global(),
         spirv_words,
         entry_point_name,
         spec_overrides,
         binding_remap,
+        subgroup_size,
     )
 }
 
@@ -2122,6 +2197,7 @@ fn compile_compute_shader_uncached(
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
+    subgroup_size: u32,
 ) -> Result<CompiledComputeShader, CompileError> {
     let out = compile_stage_internal(
         arena,
@@ -2133,6 +2209,7 @@ fn compile_compute_shader_uncached(
         spec_overrides,
         binding_remap,
         None,
+        subgroup_size,
     )?;
     let entry_fn: ComputeWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledComputeShader {
@@ -2140,7 +2217,9 @@ fn compile_compute_shader_uncached(
         code_hash: out.code_hash,
         entry_fn,
         local_size: out.local_size,
+        subgroup_size,
         has_control_barrier: out.has_control_barrier,
+        has_cross_strip_subgroup_ops: out.has_cross_strip_subgroup_ops,
         workgroup_mem_bytes: out.workgroup_mem_bytes,
         spill_frame_bytes: out.spill_frame_bytes,
         sample_sites: out.sample_sites,
@@ -2155,8 +2234,16 @@ pub fn compile_compute_shader_in_arena(
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
+    subgroup_size: u32,
 ) -> Result<Arc<CompiledComputeShader>, CompileError> {
-    let hash = hash_shader_content(0, spirv_words, entry_point_name, spec_overrides, binding_remap);
+    let hash = hash_shader_content_with_subgroup_size(
+        0,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        subgroup_size,
+    );
     arena.get_or_compile_compute(hash, || {
         compile_compute_shader_uncached(
             arena,
@@ -2164,6 +2251,7 @@ pub fn compile_compute_shader_in_arena(
             entry_point_name,
             spec_overrides,
             binding_remap,
+            subgroup_size,
         )
     })
 }
@@ -2218,6 +2306,7 @@ fn compile_vertex_shader_uncached(
         spec_overrides,
         binding_remap,
         None,
+        4,
     )?;
     let entry_fn: VertexWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledVertexShader {
@@ -2307,6 +2396,7 @@ fn compile_geometry_shader_uncached(
         spec_overrides,
         binding_remap,
         None,
+        4,
     )?;
     let entry_fn: GeometryWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledGeometryShader {
@@ -2402,6 +2492,7 @@ fn compile_fragment_shader_uncached(
         spec_overrides,
         binding_remap,
         inputs,
+        4,
     )?;
     let entry_fn: FragmentWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     let fast_affine_nodepth_fn: Option<FragmentWaveFn> =

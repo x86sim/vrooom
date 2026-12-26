@@ -14,6 +14,13 @@
 
 //! Generic 1D/2D/3D/Cube/Array texture sampling (`vrooom_sample_2d_quad*`), gather,
 //! LOD/size/sample queries, storage image fetch/write/texel-ptr, and SSBO atomics.
+//!
+//! ## Sections
+//! - Coordinate wrapping, mip/aniso LOD derivation, and cube-face selection helpers
+//! - `vrooom_sample_2d_quad` / `vrooom_sample_2d_quad_nu`: general 4-lane texture sampling
+//! - `vrooom_image_gather_quad*` / `vrooom_image_query_lod_quad*`: gather & LOD queries
+//! - `vrooom_image_fetch_quad*` / `vrooom_image_write_quad*`: storage image & buffer loads/stores
+//! - `vrooom_image_query_size` / `vrooom_image_texel_ptr` / `vrooom_atomic_u{32,64}`
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -313,6 +320,7 @@ pub(super) unsafe fn sample_level_2d_f16c(
         || img.samples > 1
         || img.view_type == VIEW_TYPE_BUFFER
         || img.bpp as usize != bpp
+        || u32::from(img.plane_pixel_strides[0]) > img.bpp
     {
         return None;
     }
@@ -506,6 +514,11 @@ pub(super) fn lookup_img_samp(
         return None;
     };
 
+    // A null view has no format or dimensions. Skip component substitution,
+    // address modes and depth comparison, even with a valid sampler.
+    if img.ptr.is_null() {
+        return None;
+    }
     let samp_ext = &dt.set_ext[sset];
     let samp: &'static DescriptorSamplerBinding = if samp_ext.samplers_ptr.is_null() {
         if sbind < MAX_BINDINGS_PER_SET {
@@ -598,12 +611,7 @@ pub extern "C" fn vrooom_sample_2d_quad(
     }
     let Some((img, samp)) = lookup_img_samp(desc, img_sb, samp_sb) else {
         unsafe {
-            for c in 0..4 {
-                let fill = if c == 3 { 1.0 } else { 0.0 };
-                for l in 0..4 {
-                    *out_rgba4.add(c * 4 + l) = fill;
-                }
-            }
+            core::ptr::write_bytes(out_rgba4, 0, 16);
         }
         return;
     };
@@ -657,6 +665,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !has_grad
         && !has_min_lod
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && img.format == VK_FORMAT_R16G16_SFLOAT
         && img.bpp == 4
@@ -726,7 +735,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
     let mut ox4 = [const_ox; 4];
     let mut oy4 = [const_oy; 4];
     let mut oz4 = [0i32; 4];
-    let mut dref_bias = [0.0f32; 4];
+    let mut dref_aux = [0.0f32; 4];
 
     let mut w_coord = [0.0f32; 4];
     let mut aux_lod_or_layer = [0.0f32; 4];
@@ -753,9 +762,9 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 min_lod_op[l] = *out_rgba4.add(8 + l);
             }
         }
-        if is_dref && has_bias {
+        if is_dref && (has_bias || (is_explicit && !has_grad && is_cube && is_arrayed)) {
             for l in 0..4 {
-                dref_bias[l] = *out_rgba4.add(12 + l);
+                dref_aux[l] = *out_rgba4.add(12 + l);
             }
         }
         if has_grad {
@@ -987,6 +996,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !(samp.anisotropy_enable != 0 && samp.max_anisotropy > 1.0)
         && samp.ycbcr_enable == 0
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && is_identity_swizzle(img.swizzle)
         && !img.ptr.is_null()
         && samp.address_u != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
@@ -1263,6 +1273,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !has_offset
         && samp.unnormalized == 0
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && is_identity_swizzle(img.swizzle)
         && !img.ptr.is_null()
@@ -1359,7 +1370,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         let (ox, oy, oz) = (ox4[lane], oy4[lane], oz4[lane]);
         let lane_bias = if has_bias {
             if is_dref {
-                dref_bias[lane]
+                dref_aux[lane]
             } else {
                 extra[lane]
             }
@@ -1370,7 +1381,11 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         let mut aniso_axis = (0.0f32, 0.0f32);
         let raw_lod = if is_explicit && !has_grad {
             let explicit_lod = if is_dref {
-                aux_lod_or_layer[lane]
+                if is_cube && is_arrayed {
+                    dref_aux[lane]
+                } else {
+                    aux_lod_or_layer[lane]
+                }
             } else {
                 extra[lane]
             };
@@ -1625,6 +1640,7 @@ pub extern "C" fn vrooom_image_gather_quad(
         && !has_dyn_offset
         && !has_dyn_comp
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && samp.unnormalized == 0
         && samp.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
@@ -2170,6 +2186,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
         && uniform_layer.is_some()
         && uniform_lod.is_some()
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && ((!has_sample && img.samples <= 1) || msaa_uniform_sample)
         && is_identity_swizzle(img.swizzle)
@@ -2281,7 +2298,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
                                 *out_rgba4.add(lane) = 0.0;
                                 *out_rgba4.add(4 + lane) = 0.0;
                                 *out_rgba4.add(8 + lane) = 0.0;
-                                *out_rgba4.add(12 + lane) = 1.0;
+                                *out_rgba4.add(12 + lane) = 0.0;
                             }
                         }
                         return;
@@ -2481,7 +2498,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
                                         *out_rgba4.add(lane) = 0.0;
                                         *out_rgba4.add(4 + lane) = 0.0;
                                         *out_rgba4.add(8 + lane) = 0.0;
-                                        *out_rgba4.add(12 + lane) = 1.0;
+                                        *out_rgba4.add(12 + lane) = 0.0;
                                     }
                                 }
                             }
@@ -2499,7 +2516,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
                                         *out_rgba4.add(lane) = 0.0;
                                         *out_rgba4.add(4 + lane) = 0.0;
                                         *out_rgba4.add(8 + lane) = 0.0;
-                                        *out_rgba4.add(12 + lane) = 1.0;
+                                        *out_rgba4.add(12 + lane) = 0.0;
                                     }
                                 }
                             }
@@ -2518,7 +2535,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
                                         *out_rgba4.add(lane) = 0.0;
                                         *out_rgba4.add(4 + lane) = 0.0;
                                         *out_rgba4.add(8 + lane) = 0.0;
-                                        *out_rgba4.add(12 + lane) = 1.0;
+                                        *out_rgba4.add(12 + lane) = 0.0;
                                     }
                                 }
                             }
@@ -2550,7 +2567,6 @@ pub extern "C" fn vrooom_image_fetch_quad(
 
     let read_fn = get_texel_read_fn(img);
     let is_int = is_integer_image(img);
-    let oob_a = if is_int { f32::from_bits(1) } else { 1.0 };
     let mip_limit = img.mip_count.max(1);
     let layer_limit = img.layer_count.max(1);
 
@@ -2623,17 +2639,12 @@ pub extern "C" fn vrooom_image_fetch_quad(
             };
             (ys[lane], lyr, 0)
         };
-        if oob {
+        let c = if oob {
+            robust_oob_texel(img, is_int)
+        } else {
             unsafe {
-                *out_rgba4.add(0 * 4 + lane) = 0.0;
-                *out_rgba4.add(1 * 4 + lane) = 0.0;
-                *out_rgba4.add(2 * 4 + lane) = 0.0;
-                *out_rgba4.add(3 * 4 + lane) = oob_a;
+                read_texel_with_fn_sample(img, read_fn, is_int, mip, layer, sample, xs[lane], y, z)
             }
-            continue;
-        }
-        let c = unsafe {
-            read_texel_with_fn_sample(img, read_fn, is_int, mip, layer, sample, xs[lane], y, z)
         };
         unsafe {
             *out_rgba4.add(0 * 4 + lane) = c[0];
@@ -2678,6 +2689,7 @@ pub extern "C" fn vrooom_image_write_quad(
         && !is_3d
         && !is_2d_arr
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
         && !img.ptr.is_null()
         && matches!(
             img.format,
@@ -2917,7 +2929,7 @@ pub extern "C" fn vrooom_image_write_quad(
 /// Query sample count for `OpImageQuerySamples` (`textureSamples` / `imageSamples`).
 pub extern "C" fn vrooom_image_query_samples(desc: *const DescriptorTable, img_sb: u32) -> i32 {
     let Some((img, _)) = lookup_img_samp(desc, img_sb, 0) else {
-        return 1;
+        return 0;
     };
     img.samples.max(1) as i32
 }

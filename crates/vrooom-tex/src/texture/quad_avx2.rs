@@ -511,6 +511,10 @@ fn kernel<'a>(
             unsafe { sample_quad_of::<F>(s, u, v, extra, out) }
         })
     }
+    // A plane view whose texels lie apart (`plane_pixel_strides`) takes the general sampler.
+    if u32::from(img.plane_pixel_strides[0]) > img.bpp {
+        return None;
+    }
     let (texel, sample) = match img.format {
         9 => of::<R8>(),
         16 => of::<Rg8>(),

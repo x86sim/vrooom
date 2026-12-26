@@ -342,6 +342,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(ycbcr_conversion);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_SAMPLER_YCBCR_CONVERSION, h.0);
         if h.matches_kind(HandleKind::SamplerYcbcrConversion) {
             let mut guard = dev.pools.ycbcr_conversions.lock().unpoisoned();
             guard.remove(h.slot(), h.generation());
@@ -1075,6 +1077,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(private_data_slot);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_PRIVATE_DATA_SLOT, h.0);
         if h.matches_kind(HandleKind::PrivateDataSlot) {
             dev.pools
                 .private_data_slots
@@ -1251,10 +1255,13 @@ impl VrooomDriver {
     }
 
     pub(crate) unsafe fn queue_begin_debug_utils_label_ext(
-        _queue: sys::VkQueue,
+        queue: sys::VkQueue,
         p_label_info: *const sys::VkDebugUtilsLabelEXT,
     ) {
-        let name = if !p_label_info.is_null() && !(*p_label_info).pLabelName.is_null() {
+        if queue.is_null() || p_label_info.is_null() {
+            return;
+        }
+        let name = if !(*p_label_info).pLabelName.is_null() {
             CStr::from_ptr((*p_label_info).pLabelName).to_string_lossy()
         } else {
             std::borrow::Cow::Borrowed("QueueLabel")
@@ -1262,15 +1269,21 @@ impl VrooomDriver {
         crate::perfetto::begin_debug_label(crate::perfetto::Category::Api, &name);
     }
 
-    pub(crate) unsafe fn queue_end_debug_utils_label_ext(_queue: sys::VkQueue) {
+    pub(crate) unsafe fn queue_end_debug_utils_label_ext(queue: sys::VkQueue) {
+        if queue.is_null() {
+            return;
+        }
         crate::perfetto::end_debug_label(crate::perfetto::Category::Api);
     }
 
     pub(crate) unsafe fn queue_insert_debug_utils_label_ext(
-        _queue: sys::VkQueue,
+        queue: sys::VkQueue,
         p_label_info: *const sys::VkDebugUtilsLabelEXT,
     ) {
-        let name = if !p_label_info.is_null() && !(*p_label_info).pLabelName.is_null() {
+        if queue.is_null() || p_label_info.is_null() {
+            return;
+        }
+        let name = if !(*p_label_info).pLabelName.is_null() {
             CStr::from_ptr((*p_label_info).pLabelName).to_string_lossy()
         } else {
             std::borrow::Cow::Borrowed("QueueMarker")

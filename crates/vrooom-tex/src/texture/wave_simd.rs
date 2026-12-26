@@ -3134,23 +3134,9 @@ unsafe fn sample_2d_single_mip_fast_quad_impl<
     out_rgba4: *mut f32,
 ) {
     let Some((img, samp)) = lookup_img_samp(desc, img_sb, samp_sb) else {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
+        core::ptr::write_bytes(out_rgba4, 0, 16);
         return;
     };
-    if img.ptr.is_null() {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
-        return;
-    }
     crate::hist::record_quad_sample(crate::hist::SamplePath::QuadSimd, img, samp, _flags);
     let abs_mip = img.base_mip.min((MAX_MIP_LEVELS - 1) as u32);
     let mw = mip_dim(img.width, abs_mip) as i32;

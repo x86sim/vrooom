@@ -15,6 +15,8 @@
 //! Command Processor draw execution (`execute_draw` and `execute_draw_one_view`).
 //!
 //! ## Sections
+//! - `run_cp_vs_wave` / `clip_and_submit_cp_tri` / `emit_soa_wave_tri_cp`: Shared CP-side VS wave
+//!   execution, frustum clipping + triangle-slot binning, and SOA strip/list emission helpers.
 //! - `execute_draw`: Multiview loop, dynamic rendering setup, and per-view dispatch.
 //! - `execute_draw_one_view`: Pipeline/descriptor snapshot, VS/GS dispatch, fast & general vertex fetch,
 //!   parallel geometry sharding (`PostTransformCache` + `geom_shard`), primitive assembly/clipping,
@@ -859,6 +861,7 @@ impl CpTokenSink<'_> {
                     dst_state.depth_write_enable =
                         eff_depth_write && self.state.active_depth_enabled;
                     dst_state.depth_compare_op = eff_depth_cmp;
+                    dst_state.depth_bounds = self.effective_depth_bounds(pipe.as_ref());
                     dst_state.stencil_test_enable =
                         eff_stencil_test && self.state.active_stencil_enabled;
                     dst_state.stencil_front = eff_stencil_front;
@@ -1865,29 +1868,29 @@ impl CpTokenSink<'_> {
                 let inst_gen = self.state.vs_scratch.vert_cache.gen;
 
                 let mut elem_cursor = 0u32;
-                while elem_cursor + 3 <= count {
+                while count.saturating_sub(elem_cursor) >= 3 {
                     let cur_pin = self.state.vs_scratch.vert_cache.next_pin();
                     let mut chunk_tri_count = 0usize;
                     let mut miss_count = 0usize;
 
-                    while elem_cursor + 3 <= count && chunk_tri_count < CHUNK_MAX_TRIS {
+                    while count.saturating_sub(elem_cursor) >= 3 && chunk_tri_count < CHUNK_MAX_TRIS {
                         let e0 = (first_elem as u64) + (elem_cursor as u64);
                         let r0 =
                             unsafe { read_index_val(ib_ptr, ib_size, e0, ib_is_u16, ib_is_u8) };
                         if eff_prim_restart && r0 == restart_val {
-                            elem_cursor += 1;
+                            elem_cursor = elem_cursor.saturating_add(1);
                             continue;
                         }
                         let r1 =
                             unsafe { read_index_val(ib_ptr, ib_size, e0 + 1, ib_is_u16, ib_is_u8) };
                         if eff_prim_restart && r1 == restart_val {
-                            elem_cursor += 2;
+                            elem_cursor = elem_cursor.saturating_add(2);
                             continue;
                         }
                         let r2 =
                             unsafe { read_index_val(ib_ptr, ib_size, e0 + 2, ib_is_u16, ib_is_u8) };
                         if eff_prim_restart && r2 == restart_val {
-                            elem_cursor += 3;
+                            elem_cursor = elem_cursor.saturating_add(3);
                             continue;
                         }
                         let v0 = (r0 as i32).wrapping_add(vertex_offset);
@@ -2306,7 +2309,7 @@ impl CpTokenSink<'_> {
             for inst_off in 0..instance_count {
                 let instance_idx = first_instance.wrapping_add(inst_off);
                 let mut local_v = 0u32;
-                while local_v + 3 <= count {
+                while count.saturating_sub(local_v) >= 3 {
                     let lanes = if is_tri_strip {
                         ((count - local_v) as usize).min(ww_serial)
                     } else {
@@ -2461,9 +2464,9 @@ impl CpTokenSink<'_> {
                         if lanes < ww_serial {
                             break;
                         }
-                        local_v += strip_step;
+                        local_v = local_v.saturating_add(strip_step);
                     } else {
-                        local_v += lanes as u32;
+                        local_v = local_v.saturating_add(lanes as u32);
                     }
                 }
             }
@@ -2805,8 +2808,13 @@ impl CpTokenSink<'_> {
                                             layer: 0,
                                             viewport_index: la.viewport_index,
                                         };
+                                        let (flat_mask, nopersp_mask) = pipe
+                                            .fs
+                                            .as_ref()
+                                            .map(|fs| (fs.flat_varying_mask, fs.nopersp_varying_mask))
+                                            .unwrap_or((0, 0));
                                         if let Some((q, next_stipple)) =
-                                            clip_and_expand_line_vulkan_mode(
+                                            clip_and_expand_line_vulkan_with_interp(
                                                 la,
                                                 lb,
                                                 active_varyings,
@@ -2817,6 +2825,8 @@ impl CpTokenSink<'_> {
                                                 cull_dist_count,
                                                 pipe.line_rasterization_mode,
                                                 cur_stipple,
+                                                flat_mask,
+                                                nopersp_mask,
                                             )
                                         {
                                             if is_strip_topo {

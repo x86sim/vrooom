@@ -428,7 +428,7 @@ pub(super) unsafe fn cp_cmd_set_depth_bounds_test_enable(
 ) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let raw = cp_read_pod::<u32>(pc);
-    sink.state.dynamic_depth_bounds_test_enable = Some(raw != 0);
+    sink.exec_set_depth_bounds_test_enable(raw);
     cp_tail_next(sink, next_pc, budget)
 }
 
@@ -439,7 +439,7 @@ pub(super) unsafe fn cp_cmd_set_depth_bounds(
 ) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let p = cp_read_pod::<CmdSetDepthBoundsPayload>(pc);
-    sink.state.dynamic_depth_bounds = Some((p.min_depth_bounds, p.max_depth_bounds));
+    sink.exec_set_depth_bounds(p.min_depth_bounds, p.max_depth_bounds);
     cp_tail_next(sink, next_pc, budget)
 }
 

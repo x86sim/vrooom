@@ -14,6 +14,15 @@
 
 //! Command Processor render pass, dynamic rendering, subpass resolve, parallel transfer,
 //! and attachment clear execution.
+//!
+//! ## Sections
+//! - `resolve_image_cmd_parallel` / `resolve_image_view` / `bind_subpass_attachments`:
+//!   MSAA resolve & subpass attachment setup
+//! - `dispatch_parallel_transfer`: parallel band transfer dispatch
+//! - `flush_screen_tile_caches` / `resolve_active_subpass` / `advance_subpass`:
+//!   tile-cache flush, subpass MSAA/external-YCbCr resolve, and subpass progression
+//! - `begin_render_pass` / `begin_rendering`: pass lifecycle & load/store ops
+//! - `try_in_band_clear_attachments` / `clear_attachments`: fast & direct clears
 
 use super::*;
 
@@ -282,7 +291,15 @@ impl CpTokenSink<'_> {
                     view.layer_count.min(rem)
                 };
                 let layer_off = (layer as u64).saturating_mul(img.plane_layer_strides[p]);
-                let ptr = if img.plane_ptrs[p].is_null() || layer_off >= img.plane_sizes[p] {
+                let plane_bpp = img.plane_bpps[p].max(1) as u64;
+                let plane_span = (ph as u64)
+                    .saturating_sub(1)
+                    .saturating_mul(img.plane_strides[p] as u64)
+                    .saturating_add((pw as u64).saturating_mul(plane_bpp));
+                let span_ok = layer_off
+                    .checked_add(plane_span)
+                    .is_some_and(|end| end <= img.plane_sizes[p]);
+                let ptr = if img.plane_ptrs[p].is_null() || !span_ok {
                     core::ptr::null_mut()
                 } else {
                     unsafe { img.plane_ptrs[p].add(layer_off as usize) }
@@ -342,7 +359,30 @@ impl CpTokenSink<'_> {
                 };
                 (off, img.layer_stride, cnt)
             };
-        let ptr = if img.bound_ptr.is_null() || sub_off >= img.bound_size {
+        let att_row_bytes = (mw as u64).checked_mul(img.bpp as u64);
+        let att_span = if mh > 0 && mw > 0 {
+            att_row_bytes.and_then(|rb| {
+                ((mh as u64) - 1)
+                    .checked_mul(row_stride as u64)
+                    .and_then(|v| v.checked_add(rb))
+            })
+        } else {
+            Some(0)
+        };
+        let extra_layers_span = (layer_count.saturating_sub(1) as u64).checked_mul(layer_stride);
+        let extra_samples_span = if img.samples > 1 {
+            (img.samples.saturating_sub(1) as u64).checked_mul(img.sample_stride)
+        } else {
+            Some(0)
+        };
+        let total_end = att_span
+            .and_then(|s| extra_layers_span.and_then(|l| s.checked_add(l)))
+            .and_then(|s| extra_samples_span.and_then(|ms| s.checked_add(ms)))
+            .and_then(|s| sub_off.checked_add(s));
+        let ptr = if img.bound_ptr.is_null()
+            || att_row_bytes.is_none_or(|rb| rb > (row_stride as u64))
+            || total_end.is_none_or(|end| end > img.bound_size)
+        {
             core::ptr::null_mut()
         } else {
             unsafe { img.bound_ptr.add(sub_off as usize) }
@@ -382,14 +422,17 @@ impl CpTokenSink<'_> {
         #[cfg(target_os = "android")]
         {
             let sync_img = |im: ImageState| {
-                let Some(mh) = im.bound_mem.or(im.native_buffer_mem) else {
-                    return;
-                };
-                let fd = {
+                let mem_handles = im.unique_bound_mems();
+                let mut fds = [None; 5];
+                {
                     let mems = self.shared.pools.memories.lock().unpoisoned();
-                    mems.get(mh.slot(), mh.generation()).and_then(|m| m.fd)
-                };
-                if let Some(fd) = fd {
+                    for (slot, mh) in mem_handles.into_iter().enumerate() {
+                        if let Some(mh) = mh {
+                            fds[slot] = mems.get(mh.slot(), mh.generation()).and_then(|m| m.fd);
+                        }
+                    }
+                }
+                for fd in fds.into_iter().flatten() {
                     unsafe { crate::android::dmabuf_sync_fd(fd, end) };
                 }
             };
@@ -1000,14 +1043,20 @@ impl CpTokenSink<'_> {
                                 == crate::android::AHARDWAREBUFFER_FORMAT_YCBCR_P010
                         });
                     let comp_bytes: usize = if dst_is_p010 { 2 } else { 1 };
-                    let (ptrs, rstrides, pstrides) = if let Some(im) = res_img {
+                    let cw = (w as usize).div_ceil(2);
+                    let resolve_planes = res_img.and_then(|im| {
                         if im.plane_count >= 3
                             && !im.plane_ptrs[0].is_null()
                             && !im.plane_ptrs[1].is_null()
                             && !im.plane_ptrs[2].is_null()
                         {
-                            (
+                            Some((
                                 im.plane_ptrs,
+                                [
+                                    im.plane_sizes[0] as usize,
+                                    im.plane_sizes[1] as usize,
+                                    im.plane_sizes[2] as usize,
+                                ],
                                 [
                                     im.plane_strides[0] as usize,
                                     im.plane_strides[1] as usize,
@@ -1018,61 +1067,60 @@ impl CpTokenSink<'_> {
                                     im.plane_pixel_strides[1].max(comp_bytes as u32) as usize,
                                     im.plane_pixel_strides[2].max(comp_bytes as u32) as usize,
                                 ],
-                            )
+                            ))
                         } else if im.plane_count == 2
                             && !im.plane_ptrs[0].is_null()
                             && !im.plane_ptrs[1].is_null()
+                            && (im.plane_sizes[1] as usize) >= comp_bytes * 2
+                            && cw
+                                .checked_mul(comp_bytes * 2)
+                                .is_some_and(|min_uv| (im.plane_strides[1] as usize) >= min_uv)
                         {
-                            (
+                            Some((
                                 [
                                     im.plane_ptrs[0],
                                     im.plane_ptrs[1],
                                     unsafe { im.plane_ptrs[1].add(comp_bytes) },
                                 ],
                                 [
+                                    im.plane_sizes[0] as usize,
+                                    im.plane_sizes[1] as usize,
+                                    (im.plane_sizes[1] as usize).saturating_sub(comp_bytes),
+                                ],
+                                [
                                     im.plane_strides[0] as usize,
                                     im.plane_strides[1] as usize,
                                     im.plane_strides[1] as usize,
                                 ],
-                                [comp_bytes, comp_bytes * 2, comp_bytes * 2],
-                            )
+                                [
+                                    im.plane_pixel_strides[0].max(comp_bytes as u32) as usize,
+                                    comp_bytes * 2,
+                                    comp_bytes * 2,
+                                ],
+                            ))
                         } else {
-                            let y_stride = dst.row_stride as usize;
-                            let uv_ptr = unsafe {
-                                dst.ptr.add(y_stride.saturating_mul(dst.height as usize))
-                            };
-                            (
-                                [dst.ptr, uv_ptr, unsafe { uv_ptr.add(comp_bytes) }],
-                                [y_stride, y_stride, y_stride],
-                                [comp_bytes, comp_bytes * 2, comp_bytes * 2],
-                            )
+                            None
                         }
-                    } else {
-                        let y_stride = dst.row_stride as usize;
-                        let uv_ptr =
-                            unsafe { dst.ptr.add(y_stride.saturating_mul(dst.height as usize)) };
-                        (
-                            [dst.ptr, uv_ptr, unsafe { uv_ptr.add(comp_bytes) }],
-                            [y_stride, y_stride, y_stride],
-                            [comp_bytes, comp_bytes * 2, comp_bytes * 2],
-                        )
-                    };
-                    unsafe {
-                        crate::android::resolve_color_to_external_ycbcr_planes(
-                            src.ptr,
-                            src.row_stride as usize,
-                            src.format,
-                            ptrs,
-                            rstrides,
-                            pstrides,
-                            dst_is_p010,
-                            w,
-                            h,
-                            bounds.min_x.max(0) as u32,
-                            bounds.min_y.max(0) as u32,
-                            bounds.max_x.max(0) as u32,
-                            bounds.max_y.max(0) as u32,
-                        );
+                    });
+                    if let Some((ptrs, sizes, rstrides, pstrides)) = resolve_planes {
+                        unsafe {
+                            crate::android::resolve_color_to_external_ycbcr_planes(
+                                src.ptr,
+                                src.row_stride as usize,
+                                src.format,
+                                ptrs,
+                                sizes,
+                                rstrides,
+                                pstrides,
+                                dst_is_p010,
+                                w,
+                                h,
+                                bounds.min_x.max(0) as u32,
+                                bounds.min_y.max(0) as u32,
+                                bounds.max_x.max(0) as u32,
+                                bounds.max_y.max(0) as u32,
+                            );
+                        }
                     }
                 }
                 continue;

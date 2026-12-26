@@ -13,6 +13,14 @@
 // limitations under the License.
 
 //! Physical device descriptor helpers, global entrypoints, and physical device queries.
+//!
+//! ## Sections
+//! - `zero_out_struct` / `fill_physical_device_properties` / `fill_feature_struct_node`:
+//!   Vulkan 1.4 & extension feature/property descriptors
+//! - `check_core_features_supported` / `validate_device_create_features`: device create validation
+//! - `compute_format_properties` / `is_supported_color_image_format`: format capability matrix
+//! - `VrooomDriver` instance & physical device queries (`enumerate_*`, `get_physical_device_*`,
+//!   `get_physical_device_external_*_properties`)
 
 use crate::*;
 
@@ -95,7 +103,7 @@ pub(crate) fn fill_physical_device_properties(
     l.maxFragmentDualSrcAttachments = 1;
     l.maxFragmentCombinedOutputResources = 16;
     l.maxComputeSharedMemorySize = 65536;
-    l.maxComputeWorkGroupCount = [65535, 65535, 65535];
+    l.maxComputeWorkGroupCount = [16_777_215, 65535, 65535];
     l.maxComputeWorkGroupInvocations = 1024;
     l.maxComputeWorkGroupSize = [1024, 1024, 64];
     l.subPixelPrecisionBits = 8;
@@ -167,6 +175,7 @@ pub(crate) fn fill_physical_device_features(features: &mut sys::VkPhysicalDevice
     features.drawIndirectFirstInstance = sys::VK_TRUE;
     features.depthClamp = sys::VK_TRUE;
     features.depthBiasClamp = sys::VK_TRUE;
+    features.depthBounds = sys::VK_TRUE;
     features.fillModeNonSolid = sys::VK_TRUE;
     features.wideLines = sys::VK_TRUE;
     features.largePoints = sys::VK_TRUE;
@@ -414,6 +423,13 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             let f = zero_out_struct::<sys::VkPhysicalDeviceImageRobustnessFeatures>(node);
             f.robustImageAccess = sys::VK_TRUE;
             feat_end!(sys::VkPhysicalDeviceImageRobustnessFeatures, robustImageAccess)
+        }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_KHR => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceRobustness2FeaturesKHR>(node);
+            f.robustBufferAccess2 = sys::VK_TRUE;
+            f.robustImageAccess2 = sys::VK_TRUE;
+            f.nullDescriptor = sys::VK_TRUE;
+            feat_end!(sys::VkPhysicalDeviceRobustness2FeaturesKHR, nullDescriptor)
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceInlineUniformBlockFeatures>(node);
@@ -1041,6 +1057,7 @@ pub(crate) struct PipeExecInfo {
     pub(crate) stage: sys::VkShaderStageFlags,
     pub(crate) name: &'static str,
     pub(crate) description: &'static str,
+    pub(crate) subgroup_size: u32,
     pub(crate) stats: Vec<(&'static str, &'static str, u64)>,
     pub(crate) summary: String,
 }
@@ -1052,8 +1069,14 @@ pub(crate) fn collect_pipeline_executables(ps: &PipelineState, wave_lanes: u32) 
             stage: sys::VK_SHADER_STAGE_COMPUTE_BIT,
             name: "Compute Shader",
             description: "VROOOM Cranelift SIMD compute wave kernel",
+            subgroup_size: cs.subgroup_size,
             stats: vec![
                 ("SIMD Wave Lanes", "Number of lanes executed per SIMD wave", wave_lanes as u64),
+                (
+                    "Subgroup Size",
+                    "Compiled compute subgroup width in invocations",
+                    cs.subgroup_size as u64,
+                ),
                 (
                     "Workgroup Shared Memory Bytes",
                     "LDS bytes allocated per workgroup",
@@ -1071,8 +1094,9 @@ pub(crate) fn collect_pipeline_executables(ps: &PipelineState, wave_lanes: u32) 
                 ),
             ],
             summary: format!(
-                "VROOOM Compute Kernel: local_size={:?}, wave_lanes={}, lds_bytes={}, spill_bytes={}, barrier={}, sample_sites={}\n",
+                "VROOOM Compute Kernel: local_size={:?}, subgroup_size={}, wave_lanes={}, lds_bytes={}, spill_bytes={}, barrier={}, sample_sites={}\n",
                 cs.local_size,
+                cs.subgroup_size,
                 wave_lanes,
                 cs.workgroup_mem_bytes,
                 cs.spill_frame_bytes,
@@ -1086,6 +1110,7 @@ pub(crate) fn collect_pipeline_executables(ps: &PipelineState, wave_lanes: u32) 
             stage: sys::VK_SHADER_STAGE_VERTEX_BIT,
             name: "Vertex Shader",
             description: "VROOOM Cranelift SIMD vertex wave kernel",
+            subgroup_size: 4,
             stats: vec![
                 ("SIMD Wave Lanes", "Number of lanes executed per SIMD wave", wave_lanes as u64),
                 (
@@ -1113,6 +1138,7 @@ pub(crate) fn collect_pipeline_executables(ps: &PipelineState, wave_lanes: u32) 
                 stage: sys::VK_SHADER_STAGE_GEOMETRY_BIT,
                 name: "Geometry Shader",
                 description: "VROOOM Cranelift geometry shader kernel",
+                subgroup_size: 4,
                 stats: vec![
                     ("Max Output Vertices", "Maximum vertices emitted per invocation", gs.max_vertices as u64),
                     ("Invocations", "Number of geometry shader invocations per primitive", gs.invocations as u64),
@@ -1136,6 +1162,7 @@ pub(crate) fn collect_pipeline_executables(ps: &PipelineState, wave_lanes: u32) 
                 stage: sys::VK_SHADER_STAGE_FRAGMENT_BIT,
                 name: "Fragment Shader",
                 description: "VROOOM Cranelift SIMD fragment wave kernel",
+                subgroup_size: 4,
                 stats: vec![
                     ("SIMD Wave Lanes", "Number of lanes executed per SIMD wave", wave_lanes as u64),
                     (
@@ -1349,6 +1376,21 @@ pub(crate) fn compute_format_properties(format: sys::VkFormat) -> sys::VkFormatP
         return out;
     }
 
+    if matches!(
+        format,
+        sys::VK_FORMAT_R10X6_UNORM_PACK16 | sys::VK_FORMAT_R10X6G10X6_UNORM_2PACK16
+    ) {
+        // P010 plane-compatible formats (Vulkan §48.1.3): sampled + transfer only.
+        let flags = sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
+            | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+            | sys::VK_FORMAT_FEATURE_BLIT_SRC_BIT
+            | sys::VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+            | sys::VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        out.linearTilingFeatures = flags;
+        out.optimalTilingFeatures = flags;
+        return out;
+    }
+
     if ycbcr::is_supported_ycbcr_format(fmt_u32) {
         let mut flags = sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
             | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
@@ -1456,13 +1498,12 @@ pub(crate) fn fill_queue_family_properties(props: &mut sys::VkQueueFamilyPropert
 pub(crate) fn host_memory_heap_size() -> u64 {
     const DEFAULT_HEAP: u64 = 8 * 1024 * 1024 * 1024;
     const MIN_HEAP: u64 = 1024 * 1024 * 1024;
-    const MAX_HEAP: u64 = 8 * 1024 * 1024 * 1024;
+    const MAX_HEAP: u64 = 64 * 1024 * 1024 * 1024;
     let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
     let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if pages > 0 && page_sz > 0 {
-        (pages as u64)
-            .saturating_mul(page_sz as u64)
-            .clamp(MIN_HEAP, MAX_HEAP)
+        let total = (pages as u64).saturating_mul(page_sz as u64);
+        ((total / 4).saturating_mul(3)).clamp(MIN_HEAP, MAX_HEAP)
     } else {
         DEFAULT_HEAP
     }
@@ -1471,7 +1512,7 @@ pub(crate) fn host_memory_heap_size() -> u64 {
 pub(crate) fn host_max_allocation_size() -> u64 {
     let heap = host_memory_heap_size();
     (heap / 2)
-        .clamp(2 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
+        .clamp(2 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
         .min(heap)
 }
 
@@ -1843,6 +1884,9 @@ impl VrooomDriver {
                 fc.roundingModeIndependence = sys::VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
                 fc.shaderSignedZeroInfNanPreserveFloat16 = sys::VK_TRUE;
                 fc.shaderSignedZeroInfNanPreserveFloat32 = sys::VK_TRUE;
+                fc.shaderDenormPreserveFloat16 = sys::VK_TRUE;
+                fc.shaderDenormPreserveFloat32 = sys::VK_TRUE;
+                fc.shaderRoundingModeRTEFloat16 = sys::VK_TRUE;
                 fc.shaderRoundingModeRTEFloat32 = sys::VK_TRUE;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES => {
@@ -1917,9 +1961,9 @@ impl VrooomDriver {
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES => {
                 let sc = zero_out_struct::<sys::VkPhysicalDeviceSubgroupSizeControlProperties>(node);
                 sc.minSubgroupSize = 4;
-                sc.maxSubgroupSize = 4;
+                sc.maxSubgroupSize = 64;
                 sc.maxComputeWorkgroupSubgroups = 256;
-                sc.requiredSubgroupSizeStages = subgroup_stages;
+                sc.requiredSubgroupSizeStages = sys::VK_SHADER_STAGE_COMPUTE_BIT;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR => {
                 let p = zero_out_struct::<sys::VkPhysicalDeviceAccelerationStructurePropertiesKHR>(
@@ -2093,16 +2137,23 @@ impl VrooomDriver {
                     hic.copyDstLayoutCount = n as u32;
                 }
             }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_KHR => {
+                let r = zero_out_struct::<sys::VkPhysicalDeviceRobustness2PropertiesKHR>(node);
+                // Bounds checks are per element against the descriptor range, so no
+                // range rounding is needed for either buffer class.
+                r.robustStorageBufferAccessSizeAlignment = 1;
+                r.robustUniformBufferAccessSizeAlignment = 1;
+            }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_PROPERTIES => {
                 let pr = zero_out_struct::<sys::VkPhysicalDevicePipelineRobustnessProperties>(node);
                 pr.defaultRobustnessStorageBuffers =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 pr.defaultRobustnessUniformBuffers =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 pr.defaultRobustnessVertexInputs =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 pr.defaultRobustnessImages =
-                    sys::VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_PROPERTIES => {
                 let lr = zero_out_struct::<sys::VkPhysicalDeviceLineRasterizationProperties>(node);
@@ -2177,6 +2228,9 @@ impl VrooomDriver {
                     sys::VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
                 p12.shaderSignedZeroInfNanPreserveFloat16 = sys::VK_TRUE;
                 p12.shaderSignedZeroInfNanPreserveFloat32 = sys::VK_TRUE;
+                p12.shaderDenormPreserveFloat16 = sys::VK_TRUE;
+                p12.shaderDenormPreserveFloat32 = sys::VK_TRUE;
+                p12.shaderRoundingModeRTEFloat16 = sys::VK_TRUE;
                 p12.shaderRoundingModeRTEFloat32 = sys::VK_TRUE;
                 p12.maxUpdateAfterBindDescriptorsInAllPools = 500_000;
                 p12.shaderUniformBufferArrayNonUniformIndexingNative = sys::VK_TRUE;
@@ -2217,9 +2271,9 @@ impl VrooomDriver {
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES => {
                 let p13 = zero_out_struct::<sys::VkPhysicalDeviceVulkan13Properties>(node);
                 p13.minSubgroupSize = 4;
-                p13.maxSubgroupSize = 4;
+                p13.maxSubgroupSize = 64;
                 p13.maxComputeWorkgroupSubgroups = 256;
-                p13.requiredSubgroupSizeStages = subgroup_stages;
+                p13.requiredSubgroupSizeStages = sys::VK_SHADER_STAGE_COMPUTE_BIT;
                 p13.maxInlineUniformBlockSize = 256;
                 p13.maxPerStageDescriptorInlineUniformBlocks = 4;
                 p13.maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4;
@@ -2292,13 +2346,13 @@ impl VrooomDriver {
                 p14.maxCombinedImageSamplerDescriptorCount = 1;
                 p14.fragmentShadingRateClampCombinerInputs = sys::VK_FALSE;
                 p14.defaultRobustnessStorageBuffers =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 p14.defaultRobustnessUniformBuffers =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 p14.defaultRobustnessVertexInputs =
-                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2;
                 p14.defaultRobustnessImages =
-                    sys::VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS;
+                    sys::VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2;
                 p14.optimalTilingLayoutUUID = *b"VROOOM-OPT-00001";
                 p14.identicalMemoryTypeRequirements = sys::VK_TRUE;
                 p14.pCopySrcLayouts = src_ptr;
@@ -2521,7 +2575,7 @@ impl VrooomDriver {
                 } else if list.drmFormatModifierCount >= 1 {
                     *list.pDrmFormatModifierProperties = sys::VkDrmFormatModifierPropertiesEXT {
                         drmFormatModifier: 0, // DRM_FORMAT_MOD_LINEAR
-                        drmFormatModifierPlaneCount: 1,
+                        drmFormatModifierPlaneCount: u32::from(ycbcr::ycbcr_plane_count(format as u32)),
                         drmFormatModifierTilingFeatures: props.linearTilingFeatures,
                     };
                     list.drmFormatModifierCount = 1;
@@ -2536,9 +2590,8 @@ impl VrooomDriver {
                 } else if list.drmFormatModifierCount >= 1 {
                     *list.pDrmFormatModifierProperties = sys::VkDrmFormatModifierProperties2EXT {
                         drmFormatModifier: 0, // DRM_FORMAT_MOD_LINEAR
-                        drmFormatModifierPlaneCount: 1,
-                        drmFormatModifierTilingFeatures: (props.linearTilingFeatures as u64)
-                            | sys::VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT,
+                        drmFormatModifierPlaneCount: u32::from(ycbcr::ycbcr_plane_count(format as u32)),
+                        drmFormatModifierTilingFeatures: lin64,
                     };
                     list.drmFormatModifierCount = 1;
                 }
@@ -2561,10 +2614,10 @@ impl VrooomDriver {
         }
         let fp = compute_format_properties(format);
         let feat = match tiling {
-            sys::VK_IMAGE_TILING_LINEAR => fp.linearTilingFeatures,
-            sys::VK_IMAGE_TILING_OPTIMAL | sys::VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT => {
-                fp.optimalTilingFeatures
+            sys::VK_IMAGE_TILING_LINEAR | sys::VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT => {
+                fp.linearTilingFeatures
             }
+            sys::VK_IMAGE_TILING_OPTIMAL => fp.optimalTilingFeatures,
             _ => 0,
         };
         if feat == 0 {
@@ -2682,6 +2735,7 @@ impl VrooomDriver {
             && !is_ycbcr
             && format != sys::VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
             && tiling != sys::VK_IMAGE_TILING_LINEAR
+            && tiling != sys::VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
             && (flags & sys::VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) == 0;
         *p_image_format_properties = sys::VkImageFormatProperties {
             maxExtent: max_extent,
@@ -2692,7 +2746,7 @@ impl VrooomDriver {
             } else {
                 sys::VK_SAMPLE_COUNT_1_BIT
             },
-            maxResourceSize: 1u64 << 31,
+            maxResourceSize: host_max_allocation_size(),
         };
         sys::VK_SUCCESS
     }
@@ -2796,14 +2850,34 @@ impl VrooomDriver {
         #[cfg(not(target_os = "android"))]
         let supported_types = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
             | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+        if req_handle_type != 0
+            && (!req_handle_type.is_power_of_two() || (req_handle_type & supported_types) == 0)
+        {
+            (*p_image_format_properties).imageFormatProperties = sys::VkImageFormatProperties::default();
+            return sys::VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
         walk_pnext_mut((*p_image_format_properties).pNext, |node| {
             if (*node).sType == sys::VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES {
                 let out = &mut *(node as *mut sys::VkExternalImageFormatProperties);
-                if req_handle_type == 0 || (req_handle_type & supported_types) != 0 {
+                if req_handle_type != 0 {
                     let is_ahb = req_handle_type
                         == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-                    let feats = sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
-                        | sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+                    let is_dmabuf = req_handle_type
+                        == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                    let udmabuf_ok = DeviceMemoryState::udmabuf_available();
+                    let can_export = !is_dmabuf || udmabuf_ok;
+                    let fd_exportable = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                        | if udmabuf_ok {
+                            sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                        } else {
+                            0
+                        };
+                    let feats = sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+                        | if can_export {
+                            sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+                        } else {
+                            0
+                        }
                         | if is_ahb {
                             sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
                         } else {
@@ -2813,17 +2887,19 @@ impl VrooomDriver {
                         externalMemoryFeatures: feats,
                         exportFromImportedHandleTypes: if is_ahb {
                             req_handle_type
+                        } else if can_export {
+                            fd_exportable
                         } else {
-                            supported_types
+                            0
                         },
                         compatibleHandleTypes: if is_ahb {
                             req_handle_type
+                        } else if can_export {
+                            fd_exportable
                         } else {
-                            supported_types
+                            req_handle_type
                         },
                     };
-                } else {
-                    out.externalMemoryProperties = sys::VkExternalMemoryProperties::default();
                 }
             } else if (*node).sType == sys::VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID {
                 let out = &mut *(node as *mut android::VkAndroidHardwareBufferUsageANDROID);
@@ -2872,12 +2948,44 @@ impl VrooomDriver {
                 exportFromImportedHandleTypes: 0,
                 compatibleHandleTypes: ht,
             };
-        } else if (ht & supported) != 0 {
+        } else if ht.is_power_of_two() && (ht & supported) != 0 {
+            let is_ahb =
+                ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+            let is_dmabuf = ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            let udmabuf_ok = DeviceMemoryState::udmabuf_available();
+            let can_export = !is_dmabuf || udmabuf_ok;
+            let fd_exportable = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                | if udmabuf_ok {
+                    sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                } else {
+                    0
+                };
             *out = sys::VkExternalMemoryProperties {
-                externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
-                    | sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
-                exportFromImportedHandleTypes: supported,
-                compatibleHandleTypes: supported,
+                externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+                    | if can_export {
+                        sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+                    } else {
+                        0
+                    }
+                    | if is_ahb {
+                        sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
+                    } else {
+                        0
+                    },
+                exportFromImportedHandleTypes: if is_ahb {
+                    ht
+                } else if can_export {
+                    fd_exportable
+                } else {
+                    0
+                },
+                compatibleHandleTypes: if is_ahb {
+                    ht
+                } else if can_export {
+                    fd_exportable
+                } else {
+                    ht
+                },
             };
         } else {
             *out = sys::VkExternalMemoryProperties::default();

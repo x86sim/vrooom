@@ -90,12 +90,12 @@ use vrooom_jit::{
     CompiledComputeShader, CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader,
     ComputeWaveContext, DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding,
     DescriptorSetExt, DescriptorTable, GeometryWaveContext, GsInVertex, GsOutVertex, JitArenaPool,
-    SamplerHelperCache, VertexWaveContext, XfbLayout, XfbSource, MAX_BINDINGS_PER_SET,
-    MAX_DESCRIPTOR_SETS, MAX_PUSH_CONSTANT_BYTES,
+    SamplerHelperCache, SubgroupScratch, VertexWaveContext, XfbLayout, XfbSource,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_PUSH_CONSTANT_BYTES, SG_PHASE_BIT,
 };
 use vrooom_spirv::GeomOutputTopology;
 use vrooom_rast::{
-    clip_and_expand_line_vulkan_mode, clip_outcode_opts, clip_triangle_vulkan_guard_band,
+    clip_and_expand_line_vulkan_with_interp, clip_outcode_opts, clip_triangle_vulkan_guard_band,
     compute_depth_bias_offset, evaluate_supertile_conservative, expand_point_vulkan,
     precheck_triangle, precheck_triangle_from_wave, precheck_triangle_pretransformed,
     pretransform_wave_soa, ClipVertex, CullMode, ExpandedQuadVerts, Fixed24_8, FrontFace,
@@ -115,7 +115,7 @@ use vrooom_vk::{sys, DispatchableHeader, GenHandle};
 use crate::depth_stencil::{
     clear_depth_stencil_attachment, depth_stencil_bpp, format_has_depth, format_has_stencil,
     read_depth_stencil_sample, resolve_depth_stencil_attachment_msaa4, resolve_ds_wave_fn,
-    resolve_early_z_fn, write_depth_stencil_sample, StencilFaceState,
+    resolve_early_z_fn, write_depth_stencil_sample, DepthBounds, StencilFaceState,
 };
 use crate::rop::{
     is_cached_color_32_format, read_color_pixel_fast, resolve_color_attachment_msaa4,
@@ -130,7 +130,8 @@ use crate::graphics::{
     GraphicsPipelineState, ImageState, ImageViewState, MsaaPackedTable, RenderPassState,
     ResolvedVertexBuffer, ScreenCacheFlushOpts, TrackedCleanColor, TransferTask, VertexAttrDesc,
     VertexBindingDesc, DYN_BLEND_CONSTANTS, DYN_CULL_MODE, DYN_DEPTH_BIAS, DYN_DEPTH_BIAS_ENABLE,
-    DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE, DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE,
+    DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE, DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE,
+    DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE,
     DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT, DYN_LINE_WIDTH, DYN_LOGIC_OP_EXT,
     DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY, DYN_RASTERIZER_DISCARD_ENABLE,
     DYN_SAMPLE_LOCATIONS_EXT, DYN_SCISSOR, DYN_SCISSOR_WITH_COUNT, DYN_STENCIL_COMPARE_MASK,
@@ -715,7 +716,7 @@ impl VrooomDevice {
                             .completed_submit_seq
                             .store(contiguous_retired, Ordering::Release);
                         core::sync::atomic::fence(Ordering::SeqCst);
-                        if cp_clone.idle_waiters.load(Ordering::Relaxed) > 0 {
+                        if cp_clone.idle_waiters.load(Ordering::SeqCst) > 0 {
                             let mut idle = cp_clone.idle_lock.lock().unpoisoned();
                             if contiguous_retired > *idle {
                                 *idle = contiguous_retired;
@@ -728,6 +729,7 @@ impl VrooomDevice {
                     }
                     let seq = cp_clone.wake_notify.lock.lock().unpoisoned();
                     cp_clone.cp_sleeping.store(true, Ordering::SeqCst);
+                    core::sync::atomic::fence(Ordering::SeqCst);
                     if !cp_clone.shutdown.load(Ordering::Acquire)
                         && cp_clone.submit_ring.approx_len() == 0
                     {

@@ -14,6 +14,13 @@
 
 //! High-level `OpLoad`/`OpStore` lowering, uniform read-only loads, and typed/raw
 //! aggregate memory loads and stores.
+//!
+//! ## Sections
+//! - `emit_load` / `load_from_ptr`: `SPV_KHR_variable_pointers` local-bounds loads, uniform
+//!   resources, local variables, stage blocks, SSBO/UBO/LDS/PushConstant/RawAddr loads
+//! - `emit_load_typed_mem` / `emit_load_typed_raw`: recursive aggregate & coalesced SIMD loads
+//! - `emit_store` / `emit_store_to_ptr`: bounded pointer-local stores, stage outputs, SSBO/LDS
+//!   and raw address stores (`emit_store_typed_mem` / `emit_store_typed_raw`)
 
 use super::*;
 
@@ -27,6 +34,105 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().fence();
         }
         let ptr = self.resolve_ptr(ptr_id)?;
+
+        // SPV_KHR_variable_pointers: loading a logical pointer (`StorageBuffer`/`Workgroup`/
+        // `Uniform`) is ONLY permitted from a typed `Function`/`Private` variable (or aggregate
+        // element thereof) carrying companion bounds, never from memory buffers or integer vars.
+        if let Some(SpirvType::Pointer {
+            storage_class: res_sc,
+            pointee_ty: res_pt,
+        }) = self.spv.types.get(&res_ty).cloned()
+        {
+            if res_sc != StorageClass::PhysicalStorageBuffer {
+                if let PtrVal::Local {
+                    vars,
+                    comp_offset,
+                    dyn_comp_offset,
+                    dyn_oob,
+                    dyn_stride,
+                    dyn_max_offset,
+                    pointee_ty,
+                    ptr_bounds: Some((b_vars, e_vars)),
+                } = ptr
+                {
+                    let matches_sc = matches!(
+                        self.spv.types.get(&pointee_ty),
+                        Some(SpirvType::Pointer { storage_class, .. }) if *storage_class == res_sc
+                    );
+                    if matches_sc
+                        && comp_offset + 4 <= vars.len()
+                        && b_vars.len() == vars.len()
+                        && e_vars.len() == vars.len()
+                    {
+                        let load_quad = |s: &mut Self, vs: &[Variable]| -> [Value; 4] {
+                            let mut acc = if let Some(dyn_var) = dyn_comp_offset {
+                                let dyn_v = s.fb.use_var(dyn_var);
+                                let step = if dyn_stride > 0 { dyn_stride } else { 4 };
+                                let avail_max = vs.len().saturating_sub(comp_offset + 4);
+                                let max_k = if dyn_stride > 0 {
+                                    dyn_max_offset.min(avail_max)
+                                } else {
+                                    avail_max
+                                };
+                                let mut acc = [
+                                    s.fb.use_var(vs[comp_offset]),
+                                    s.fb.use_var(vs[comp_offset + 1]),
+                                    s.fb.use_var(vs[comp_offset + 2]),
+                                    s.fb.use_var(vs[comp_offset + 3]),
+                                ];
+                                let mut k = step;
+                                while k <= max_k && comp_offset + k + 4 <= vs.len() {
+                                    let kv = s.splat_i32(k as i32);
+                                    let eq = s.fb.ins().icmp(IntCC::Equal, dyn_v, kv);
+                                    let cand = [
+                                        s.fb.use_var(vs[comp_offset + k]),
+                                        s.fb.use_var(vs[comp_offset + k + 1]),
+                                        s.fb.use_var(vs[comp_offset + k + 2]),
+                                        s.fb.use_var(vs[comp_offset + k + 3]),
+                                    ];
+                                    let blended = s.masked_select_slice(eq, &cand, &acc);
+                                    acc = [blended[0], blended[1], blended[2], blended[3]];
+                                    k += step;
+                                }
+                                acc
+                            } else {
+                                [
+                                    s.fb.use_var(vs[comp_offset]),
+                                    s.fb.use_var(vs[comp_offset + 1]),
+                                    s.fb.use_var(vs[comp_offset + 2]),
+                                    s.fb.use_var(vs[comp_offset + 3]),
+                                ]
+                            };
+                            if let Some(oob_var) = dyn_oob {
+                                let oob_m = s.fb.use_var(oob_var);
+                                let in_b = s.fb.ins().bnot(oob_m);
+                                let z64 = s.fb.ins().iconst(types::I64, 0);
+                                let zeros = [z64; 4];
+                                let masked = s.masked_select_slice(in_b, &acc, &zeros);
+                                acc = [masked[0], masked[1], masked[2], masked[3]];
+                            }
+                            acc
+                        };
+                        let addrs_vals = load_quad(self, &vars);
+                        let bv_vals = load_quad(self, &b_vars);
+                        let ev_vals = load_quad(self, &e_vars);
+                        self.define_raw_addr_ptr(
+                            res_id,
+                            res_ty,
+                            addrs_vals,
+                            Some((bv_vals, ev_vals)),
+                            res_pt,
+                            res_sc == StorageClass::Image,
+                            res_sc == StorageClass::PushConstant,
+                        );
+                        return Ok(());
+                    }
+                }
+                return Err(CompileError::Unsupported(format!(
+                    "OpLoad cannot load non-PhysicalStorageBuffer pointer type %{res_ty} from non-pointer-local storage"
+                )));
+            }
+        }
 
         if let PtrVal::UniformConstant {
             set,
@@ -94,15 +200,31 @@ impl<'a> WaveLowerer<'a> {
                 vars,
                 comp_offset,
                 dyn_comp_offset,
+                dyn_oob,
                 dyn_stride,
                 dyn_max_offset,
-                ..
+                pointee_ty,
+                ptr_bounds,
             } => {
+                // V5-9: Reject raw/aggregate/BDA reads overlapping any non-BDA logical pointer
+                // local so host VAs can never be leaked or re-tagged via OpLoad.
+                if self.type_contains_non_bda_ptr(pointee_ty)
+                    || self.type_contains_non_bda_ptr(res_ty)
+                    || (ptr_bounds.is_some()
+                        && (pointee_ty == 0
+                            || self.type_component_types(pointee_ty)
+                                != self.type_component_types(res_ty)))
+                {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpLoad cannot read non-PhysicalStorageBuffer pointer local %{pointee_ty} as %{res_ty}"
+                    )));
+                }
                 let comp_tys = self.type_component_types(res_ty);
                 let comp_count = comp_tys.len().max(1);
                 if let Some(dyn_var) = dyn_comp_offset {
                     let dyn_v = self.fb.use_var(dyn_var);
-                    let mut out: Vec<Value> = comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
+                    let zeros: Vec<Value> = comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
+                    let mut out = zeros.clone();
                     let step = if dyn_stride > 0 { dyn_stride } else { comp_count };
                     let avail_max = vars.len().saturating_sub(comp_offset + comp_count);
                     let max_k = if dyn_stride > 0 {
@@ -126,6 +248,11 @@ impl<'a> WaveLowerer<'a> {
                             out = self.masked_select_slice(eq, &cand, &out);
                         }
                         k += step;
+                    }
+                    if let Some(oob_var) = dyn_oob {
+                        let oob_m = self.fb.use_var(oob_var);
+                        let in_b = self.fb.ins().bnot(oob_m);
+                        out = self.masked_select_slice(in_b, &out, &zeros);
                     }
                     if out.len() == 1 {
                         SimdVal::Scalar(out[0])
@@ -739,14 +866,20 @@ impl<'a> WaveLowerer<'a> {
                         self.fb.ins().splat(types::I32X4, self.local_sz[2]),
                     ],
                     BuiltIn::LocalInvocationIndex => vec![self.local_idx_v],
-                    BuiltIn::SubgroupSize | BuiltIn::SubgroupMaxSize => vec![self.splat_i32(4)],
+                    BuiltIn::SubgroupSize | BuiltIn::SubgroupMaxSize => {
+                        vec![self.splat_i32(self.subgroup_size as i32)]
+                    }
                     BuiltIn::SubgroupLocalInvocationId => {
-                        let mut v = self.splat_i32(0);
-                        for lane in 0..4u8 {
-                            let c = self.fb.ins().iconst(types::I32, lane as i64);
-                            v = self.fb.ins().insertlane(v, c, lane);
+                        if self.stage == CompileStage::Compute && self.subgroup_size > 4 {
+                            vec![self.subgroup_local_id_v]
+                        } else {
+                            let mut v = self.splat_i32(0);
+                            for lane in 0..4u8 {
+                                let c = self.fb.ins().iconst(types::I32, lane as i64);
+                                v = self.fb.ins().insertlane(v, c, lane);
+                            }
+                            vec![v]
                         }
-                        vec![v]
                     }
                     BuiltIn::SubgroupId => {
                         if self.stage == CompileStage::Compute {
@@ -768,7 +901,8 @@ impl<'a> WaveLowerer<'a> {
                                 .saturating_mul(self.local_size[1])
                                 .saturating_mul(self.local_size[2])
                                 .max(1);
-                            vec![self.splat_i32(((wg_inv + 3) / 4) as i32)]
+                            let sg = self.subgroup_size.max(4);
+                            vec![self.splat_i32(wg_inv.div_ceil(sg) as i32)]
                         } else {
                             vec![self.splat_i32(1)]
                         }
@@ -778,20 +912,68 @@ impl<'a> WaveLowerer<'a> {
                     | BuiltIn::SubgroupLeMask
                     | BuiltIn::SubgroupGtMask
                     | BuiltIn::SubgroupGeMask => {
-                        let bits: [i32; 4] = match builtin {
-                            BuiltIn::SubgroupEqMask => [1, 2, 4, 8],
-                            BuiltIn::SubgroupLtMask => [0, 1, 3, 7],
-                            BuiltIn::SubgroupLeMask => [1, 3, 7, 15],
-                            BuiltIn::SubgroupGtMask => [14, 12, 8, 0],
-                            _ => [15, 14, 12, 8],
-                        };
-                        let mut v0 = self.splat_i32(0);
-                        for lane in 0..4u8 {
-                            let c = self.fb.ins().iconst(types::I32, bits[lane as usize] as i64);
-                            v0 = self.fb.ins().insertlane(v0, c, lane);
+                        if self.stage != CompileStage::Compute || self.subgroup_size <= 4 {
+                            let bits: [i32; 4] = match builtin {
+                                BuiltIn::SubgroupEqMask => [1, 2, 4, 8],
+                                BuiltIn::SubgroupLtMask => [0, 1, 3, 7],
+                                BuiltIn::SubgroupLeMask => [1, 3, 7, 15],
+                                BuiltIn::SubgroupGtMask => [14, 12, 8, 0],
+                                _ => [15, 14, 12, 8],
+                            };
+                            let mut v0 = self.splat_i32(0);
+                            for lane in 0..4u8 {
+                                let c = self.fb.ins().iconst(types::I32, bits[lane as usize] as i64);
+                                v0 = self.fb.ins().insertlane(v0, c, lane);
+                            }
+                            let z = self.splat_i32(0);
+                            vec![v0, z, z, z]
+                        } else {
+                            let g_mask: u64 = if self.subgroup_size >= 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << self.subgroup_size) - 1
+                            };
+                            let one64 = self.fb.ins().iconst(types::I64, 1);
+                            let all64 = self.fb.ins().iconst(types::I64, -1);
+                            let c63 = self.fb.ins().iconst(types::I64, 63);
+                            let gm_v = self.fb.ins().iconst(types::I64, g_mask as i64);
+                            let mut lo_v = self.splat_i32(0);
+                            let mut hi_v = self.splat_i32(0);
+                            for lane in 0..4u8 {
+                                let lid32 = self.fb.ins().extractlane(self.subgroup_local_id_v, lane);
+                                let lid64 = self.fb.ins().uextend(types::I64, lid32);
+                                let m64 = match builtin {
+                                    BuiltIn::SubgroupEqMask => self.fb.ins().ishl(one64, lid64),
+                                    BuiltIn::SubgroupLtMask => {
+                                        let sh = self.fb.ins().ishl(one64, lid64);
+                                        self.fb.ins().iadd_imm_u(sh, -1)
+                                    }
+                                    BuiltIn::SubgroupLeMask => {
+                                        let rsh = self.fb.ins().isub(c63, lid64);
+                                        self.fb.ins().ushr(all64, rsh)
+                                    }
+                                    BuiltIn::SubgroupGtMask => {
+                                        let rsh = self.fb.ins().isub(c63, lid64);
+                                        let le = self.fb.ins().ushr(all64, rsh);
+                                        let gt = self.fb.ins().bnot(le);
+                                        self.fb.ins().band(gt, gm_v)
+                                    }
+                                    _ => {
+                                        let sh = self.fb.ins().ishl(one64, lid64);
+                                        let lt = self.fb.ins().iadd_imm_u(sh, -1);
+                                        let ge = self.fb.ins().bnot(lt);
+                                        self.fb.ins().band(ge, gm_v)
+                                    }
+                                };
+                                let lo32 = self.fb.ins().ireduce(types::I32, m64);
+                                let hi64 = self.fb.ins().ushr_imm_u(m64, 32);
+                                let hi32 = self.fb.ins().ireduce(types::I32, hi64);
+                                lo_v = self.fb.ins().insertlane(lo_v, lo32, lane);
+                                hi_v = self.fb.ins().insertlane(hi_v, hi32, lane);
+                            }
+                            let z = self.splat_i32(0);
+                            vec![lo_v, hi_v, z, z]
                         }
-                        let z = self.splat_i32(0);
-                        vec![v0, z, z, z]
                     }
                     BuiltIn::VertexIndex => vec![self.vs_vertex_idx_v],
                     BuiltIn::InstanceIndex => vec![self.vs_instance_v],
@@ -1078,21 +1260,19 @@ impl<'a> WaveLowerer<'a> {
                 row_major,
                 ..
             } => {
-                if let Some(dv) = dyn_binding {
-                    let access_bytes = self
-                        .typed_mem_byte_extent(res_ty, matrix_stride, row_major)
+                if dyn_binding.is_some() {
+                    // Validate layout arithmetic, then check each element against its lane's range.
+                    self.typed_mem_byte_extent(res_ty, matrix_stride, row_major)
                         .ok_or_else(|| {
                             CompileError::Unsupported(
                                 "unbounded or overflowing dynamic descriptor load extent".into(),
                             )
-                        })?
-                        .max(1) as u64;
-                    let raw_vals =
-                        self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, access_bytes);
+                        })?;
+                    let (raw_vals, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&ptr)?;
                     let mut out = Vec::new();
                     self.emit_load_typed_raw(
                         raw_vals,
-                        None,
+                        bounds,
                         0,
                         res_ty,
                         matrix_stride,
@@ -1106,8 +1286,8 @@ impl<'a> WaveLowerer<'a> {
                     });
                 }
                 let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
-                if is_readonly_ubo {
-                    if let Some(base_off) = const_offset {
+                if let Some(base_off) = const_offset {
+                    if is_readonly_ubo {
                         if let Some(val) = self.try_emit_uniform_ro_load(
                             base_ptr,
                             size_u64,
@@ -1118,6 +1298,15 @@ impl<'a> WaveLowerer<'a> {
                         ) {
                             return Ok(val);
                         }
+                    } else if let Some(val) = self.try_emit_uniform_ssbo_load(
+                        base_ptr,
+                        size_u64,
+                        base_off,
+                        res_ty,
+                        matrix_stride,
+                        row_major,
+                    ) {
+                        return Ok(val);
                     }
                 }
                 let bo = self.fb.use_var(byte_offset);
@@ -1137,7 +1326,13 @@ impl<'a> WaveLowerer<'a> {
                 row_major,
                 ..
             } => {
-                let size_u64 = self.fb.ins().uextend(types::I64, self.push_const_size);
+                let raw_size_u64 = self.fb.ins().uextend(types::I64, self.push_const_size);
+                let pc_nz = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.push_const_ptr, 0);
+                let zero_64 = self.fb.ins().iconst(types::I64, 0);
+                let size_u64 = self.fb.ins().select(pc_nz, raw_size_u64, zero_64);
                 if let Some(base_off) = const_offset {
                     self.push_load = self.inputs.map(|_| (base_off, self.may_be_address(res_ty)));
                     let val = self.try_emit_uniform_ro_load(
@@ -1376,13 +1571,33 @@ impl<'a> WaveLowerer<'a> {
         matrix_stride: u32,
         row_major: bool,
     ) -> Option<u32> {
-        match self.spv.types.get(&ty_id) {
+        let mut memo = HashMap::new();
+        self.typed_mem_byte_extent_memo(ty_id, matrix_stride, row_major, 0, &mut memo)
+    }
+
+    fn typed_mem_byte_extent_memo(
+        &self,
+        ty_id: u32,
+        matrix_stride: u32,
+        row_major: bool,
+        depth: u32,
+        memo: &mut HashMap<(u32, u32, bool), Option<u32>>,
+    ) -> Option<u32> {
+        if depth > 64 {
+            return None;
+        }
+        let key = (ty_id, matrix_stride, row_major);
+        if let Some(&cached) = memo.get(&key) {
+            return cached;
+        }
+        let res = match self.spv.types.get(&ty_id) {
             Some(SpirvType::Struct {
                 member_tys,
                 member_offsets,
                 ..
             }) => {
                 let mut max_end = 0u32;
+                let mut ok = true;
                 for (m, &mty) in member_tys.iter().enumerate() {
                     let moff = member_offsets.get(m).copied().unwrap_or(0);
                     let ms = self
@@ -1397,10 +1612,19 @@ impl<'a> WaveLowerer<'a> {
                         .get(&(ty_id, m as u32))
                         .copied()
                         .unwrap_or(false);
-                    let ext = self.typed_mem_byte_extent(mty, ms, rm)?;
-                    max_end = max_end.max(moff.checked_add(ext)?);
+                    let Some(ext) =
+                        self.typed_mem_byte_extent_memo(mty, ms, rm, depth + 1, memo)
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(end) = moff.checked_add(ext) else {
+                        ok = false;
+                        break;
+                    };
+                    max_end = max_end.max(end);
                 }
-                Some(max_end)
+                if ok { Some(max_end) } else { None }
             }
             Some(SpirvType::Matrix { col_ty, col_count }) => {
                 let (elem_ty, rows) = match self.spv.types.get(col_ty) {
@@ -1410,81 +1634,134 @@ impl<'a> WaveLowerer<'a> {
                 let (_, esz) = self.mem_elem_kind(elem_ty);
                 let cols = *col_count;
                 let stride = if matrix_stride != 0 {
-                    matrix_stride
+                    Some(matrix_stride)
                 } else if row_major {
-                    cols.checked_mul(esz)?
+                    cols.checked_mul(esz)
                 } else {
-                    rows.checked_mul(esz)?
+                    rows.checked_mul(esz)
                 };
                 if cols == 0 || rows == 0 {
-                    return Some(0);
-                }
-                let last_off = if row_major {
-                    (rows - 1)
-                        .checked_mul(stride)?
-                        .checked_add((cols - 1).checked_mul(esz)?)?
+                    Some(0)
+                } else if let Some(stride) = stride {
+                    let last_off = if row_major {
+                        (rows - 1)
+                            .checked_mul(stride)
+                            .and_then(|a| (cols - 1).checked_mul(esz).and_then(|b| a.checked_add(b)))
+                    } else {
+                        (cols - 1)
+                            .checked_mul(stride)
+                            .and_then(|a| (rows - 1).checked_mul(esz).and_then(|b| a.checked_add(b)))
+                    };
+                    last_off.and_then(|o| o.checked_add(esz))
                 } else {
-                    (cols - 1)
-                        .checked_mul(stride)?
-                        .checked_add((rows - 1).checked_mul(esz)?)?
-                };
-                last_off.checked_add(esz)
+                    None
+                }
             }
             Some(SpirvType::Array {
                 elem_ty,
                 len_const_id,
                 stride,
             }) => {
-                let len = self.const_u32(*len_const_id)?;
-                if len == 0 {
-                    return Some(0);
-                }
-                let actual_stride = if *stride != 0 {
-                    *stride
+                if let Some(len) = self.const_u32(*len_const_id) {
+                    if len == 0 {
+                        Some(0)
+                    } else {
+                        let actual_stride = if *stride != 0 {
+                            *stride
+                        } else {
+                            self.spv.type_byte_size(*elem_ty)
+                        };
+                        self.typed_mem_byte_extent_memo(
+                            *elem_ty,
+                            matrix_stride,
+                            row_major,
+                            depth + 1,
+                            memo,
+                        )
+                        .and_then(|elem_ext| {
+                            (len - 1)
+                                .checked_mul(actual_stride)
+                                .and_then(|o| o.checked_add(elem_ext))
+                        })
+                    }
                 } else {
-                    self.spv.type_byte_size(*elem_ty)
-                };
-                let elem_ext = self.typed_mem_byte_extent(*elem_ty, matrix_stride, row_major)?;
-                (len - 1).checked_mul(actual_stride)?.checked_add(elem_ext)
+                    None
+                }
             }
             Some(SpirvType::RuntimeArray { .. }) => None,
             Some(SpirvType::Vector { elem_ty, count }) => {
                 let (_, esz) = self.mem_elem_kind(*elem_ty);
                 if *count == 0 {
-                    return Some(0);
-                }
-                let step = if row_major && matrix_stride != 0 {
-                    matrix_stride
+                    Some(0)
                 } else {
-                    esz
-                };
-                (*count - 1).checked_mul(step)?.checked_add(esz)
+                    let step = if row_major && matrix_stride != 0 {
+                        matrix_stride
+                    } else {
+                        esz
+                    };
+                    (*count - 1).checked_mul(step).and_then(|o| o.checked_add(esz))
+                }
             }
             _ => {
                 let (_, esz) = self.mem_elem_kind(ty_id);
                 Some(esz)
             }
-        }
+        };
+        memo.insert(key, res);
+        res
     }
 
     pub(super) fn emit_uniform_ro_load_elem(
         &mut self,
-        safe_ptr: Value,
-        delta: u32,
+        base_ptr: Value,
+        size_u64: Value,
+        zero_page_ptr: Value,
+        elem_off: u64,
         kind: MemElemKind,
+        esz: u32,
         out: &mut Vec<Value>,
     ) {
-        let len = kind.bytes();
-        if let Some((at, false)) = self.push_load {
-            if let Some(v) = self.built_in(Input::Push { offset: at + delta, len }, kind) {
+        let (at, len) = (elem_off as u32, kind.bytes());
+        if let Some((_, false)) = self.push_load {
+            if let Some(v) = self.built_in(Input::Push { offset: at, len }, kind) {
                 out.extend(v);
                 return;
             }
         }
         let first = out.len();
-        self.emit_uniform_ro_load_at(safe_ptr, delta, kind, out);
-        if let Some((at, true)) = self.push_load {
-            self.pushed.extend(out[first..].iter().map(|&v| (v, (at + delta, len))));
+        let end_u64 = elem_off + esz as u64;
+        let ok = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, size_u64, end_u64 as i64);
+        let addr = if elem_off == 0 {
+            base_ptr
+        } else {
+            self.fb.ins().iadd_imm_u(base_ptr, elem_off as i64)
+        };
+        let safe_ptr = self.fb.ins().select(ok, addr, zero_page_ptr);
+        // Per-element select: a partially in-bounds aggregate keeps its valid
+        // elements and zero-fills only the elements past the descriptor range
+        // (robustBufferAccess2), instead of zeroing the whole load. Readonly +
+        // can_move keeps LICM hoisting the uniform load out of the strip loop.
+        let mf = MemFlagsData::new()
+            .with_notrap()
+            .with_readonly()
+            .with_can_move();
+        let s = self.emit_mem_load_at_with_flags(safe_ptr, kind, mf);
+        match kind {
+            MemElemKind::F16 | MemElemKind::F32 => {
+                out.push(self.fb.ins().splat(types::F32X4, s));
+            }
+            MemElemKind::I64 => {
+                out.extend_from_slice(&[s, s, s, s]);
+            }
+            _ => {
+                out.push(self.fb.ins().splat(types::I32X4, s));
+            }
+        }
+        if let Some((_, true)) = self.push_load {
+            self.pushed.extend(out[first..].iter().map(|&v| (v, (at, len))));
         }
     }
 
@@ -1499,65 +1776,12 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
-    fn emit_uniform_ro_load_at(
+    fn emit_uniform_ro_load_typed(
         &mut self,
-        safe_ptr: Value,
-        delta: u32,
-        kind: MemElemKind,
-        out: &mut Vec<Value>,
-    ) {
-        // Pure read-only load (unaligned-safe, notrap, readonly, can_move) so egraph LICM hoists
-        // uniform UBO/PushConstant loads once per 64-lane wave instead of per-lane inside the strip loop.
-        let mf = MemFlagsData::new()
-            .with_notrap()
-            .with_readonly()
-            .with_can_move();
-        let off = delta as i32;
-        match kind {
-            MemElemKind::U8 => {
-                let b = self.fb.ins().load(types::I8, mf, safe_ptr, off);
-                let s = self.fb.ins().uextend(types::I32, b);
-                out.push(self.fb.ins().splat(types::I32X4, s));
-            }
-            MemElemKind::I8 => {
-                let b = self.fb.ins().load(types::I8, mf, safe_ptr, off);
-                let s = self.fb.ins().sextend(types::I32, b);
-                out.push(self.fb.ins().splat(types::I32X4, s));
-            }
-            MemElemKind::U16 => {
-                let h = self.fb.ins().load(types::I16, mf, safe_ptr, off);
-                let s = self.fb.ins().uextend(types::I32, h);
-                out.push(self.fb.ins().splat(types::I32X4, s));
-            }
-            MemElemKind::I16 => {
-                let h = self.fb.ins().load(types::I16, mf, safe_ptr, off);
-                let s = self.fb.ins().sextend(types::I32, h);
-                out.push(self.fb.ins().splat(types::I32X4, s));
-            }
-            MemElemKind::F16 => {
-                let h = self.fb.ins().load(types::I16, mf, safe_ptr, off);
-                let f = self.emit_f16_to_f32(h);
-                out.push(self.fb.ins().splat(types::F32X4, f));
-            }
-            MemElemKind::I32 => {
-                let s = self.fb.ins().load(types::I32, mf, safe_ptr, off);
-                out.push(self.fb.ins().splat(types::I32X4, s));
-            }
-            MemElemKind::F32 => {
-                let s = self.fb.ins().load(types::F32, mf, safe_ptr, off);
-                out.push(self.fb.ins().splat(types::F32X4, s));
-            }
-            MemElemKind::I64 => {
-                let s = self.fb.ins().load(types::I64, mf, safe_ptr, off);
-                out.extend_from_slice(&[s, s, s, s]);
-            }
-        }
-    }
-
-    pub(super) fn emit_uniform_ro_load_typed(
-        &mut self,
-        safe_ptr: Value,
-        delta: u32,
+        base_ptr: Value,
+        size_u64: Value,
+        zero_page_ptr: Value,
+        byte_off: u64,
         ty_id: u32,
         matrix_stride: u32,
         row_major: bool,
@@ -1570,7 +1794,7 @@ impl<'a> WaveLowerer<'a> {
                 ..
             }) => {
                 for (m, &mty) in member_tys.iter().enumerate() {
-                    let moff = member_offsets.get(m).copied().unwrap_or(0);
+                    let moff = member_offsets.get(m).copied().unwrap_or(0) as u64;
                     let ms = self
                         .spv
                         .member_matrix_strides
@@ -1583,7 +1807,16 @@ impl<'a> WaveLowerer<'a> {
                         .get(&(ty_id, m as u32))
                         .copied()
                         .unwrap_or(false);
-                    self.emit_uniform_ro_load_typed(safe_ptr, delta + moff, mty, ms, rm, out);
+                    self.emit_uniform_ro_load_typed(
+                        base_ptr,
+                        size_u64,
+                        zero_page_ptr,
+                        byte_off + moff,
+                        mty,
+                        ms,
+                        rm,
+                        out,
+                    );
                 }
             }
             Some(SpirvType::Matrix { col_ty, col_count }) => {
@@ -1608,9 +1841,12 @@ impl<'a> WaveLowerer<'a> {
                             c * stride + r * (esz as usize)
                         };
                         self.emit_uniform_ro_load_elem(
-                            safe_ptr,
-                            delta + elem_delta as u32,
+                            base_ptr,
+                            size_u64,
+                            zero_page_ptr,
+                            byte_off + elem_delta as u64,
                             kind,
+                            esz,
                             out,
                         );
                     }
@@ -1623,14 +1859,16 @@ impl<'a> WaveLowerer<'a> {
             }) => {
                 let len = self.const_u32(len_const_id).unwrap_or(1) as usize;
                 let actual_stride = if stride != 0 {
-                    stride
+                    stride as u64
                 } else {
-                    self.spv.type_byte_size(elem_ty)
+                    self.spv.type_byte_size(elem_ty) as u64
                 };
                 for i in 0..len {
                     self.emit_uniform_ro_load_typed(
-                        safe_ptr,
-                        delta + (i as u32) * actual_stride,
+                        base_ptr,
+                        size_u64,
+                        zero_page_ptr,
+                        byte_off + (i as u64) * actual_stride,
                         elem_ty,
                         matrix_stride,
                         row_major,
@@ -1641,17 +1879,33 @@ impl<'a> WaveLowerer<'a> {
             Some(SpirvType::Vector { elem_ty, count }) => {
                 let (kind, esz) = self.mem_elem_kind(elem_ty);
                 let step = if row_major && matrix_stride != 0 {
-                    matrix_stride
+                    matrix_stride as u64
                 } else {
-                    esz
+                    esz as u64
                 };
-                for i in 0..count {
-                    self.emit_uniform_ro_load_elem(safe_ptr, delta + i * step, kind, out);
+                for i in 0..(count as u64) {
+                    self.emit_uniform_ro_load_elem(
+                        base_ptr,
+                        size_u64,
+                        zero_page_ptr,
+                        byte_off + i * step,
+                        kind,
+                        esz,
+                        out,
+                    );
                 }
             }
             _ => {
-                let (kind, _) = self.mem_elem_kind(ty_id);
-                self.emit_uniform_ro_load_elem(safe_ptr, delta, kind, out);
+                let (kind, esz) = self.mem_elem_kind(ty_id);
+                self.emit_uniform_ro_load_elem(
+                    base_ptr,
+                    size_u64,
+                    zero_page_ptr,
+                    byte_off,
+                    kind,
+                    esz,
+                    out,
+                );
             }
         }
     }
@@ -1666,32 +1920,239 @@ impl<'a> WaveLowerer<'a> {
         row_major: bool,
     ) -> Option<SimdVal> {
         let extent = self.typed_mem_byte_extent(res_ty, matrix_stride, row_major)?;
-        if extent == 0 || extent > ZERO_UBO_PAGE.0.len() as u32 {
+        if extent == 0 {
             return None;
         }
         let end_u64 = (base_off as u64).checked_add(extent as u64)?;
         if end_u64 > i64::MAX as u64 {
             return None;
         }
-        let in_bounds = self
-            .fb
-            .ins()
-            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, size_u64, end_u64 as i64);
-        let ptr_non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
-        let ok = self.fb.ins().band(in_bounds, ptr_non_null);
-        let elem_base = if base_off == 0 {
-            base_ptr
-        } else {
-            self.fb.ins().iadd_imm_u(base_ptr, base_off as i64)
-        };
         let zero_page_ptr = self
             .fb
             .ins()
             .symbol_value(self.ptr_ty, self.math.zero_page);
-        let safe_ptr = self.fb.ins().select(ok, elem_base, zero_page_ptr);
-
         let mut out = Vec::new();
-        self.emit_uniform_ro_load_typed(safe_ptr, 0, res_ty, matrix_stride, row_major, &mut out);
+        self.emit_uniform_ro_load_typed(
+            base_ptr,
+            size_u64,
+            zero_page_ptr,
+            base_off as u64,
+            res_ty,
+            matrix_stride,
+            row_major,
+            &mut out,
+        );
+        if out.len() == 1 {
+            Some(SimdVal::Scalar(out[0]))
+        } else {
+            Some(SimdVal::Vector(out))
+        }
+    }
+
+    /// Block-free scalar+splat load for compile-time-constant-offset StorageBuffer accesses.
+    /// Like `try_emit_uniform_ro_load`, per-element bounds checks for exact
+    /// `robustBufferAccess2`, but plain `MemFlagsData::new()` respecting SSBO writes/atomics/barriers.
+    fn emit_uniform_ssbo_load_elem(
+        &mut self,
+        base_ptr: Value,
+        size_u64: Value,
+        zero_page_ptr: Value,
+        elem_off: u64,
+        kind: MemElemKind,
+        esz: u32,
+        out: &mut Vec<Value>,
+    ) {
+        let end_u64 = elem_off + esz as u64;
+        let ok = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, size_u64, end_u64 as i64);
+        let addr = if elem_off == 0 {
+            base_ptr
+        } else {
+            self.fb.ins().iadd_imm_u(base_ptr, elem_off as i64)
+        };
+        let safe_ptr = self.fb.ins().select(ok, addr, zero_page_ptr);
+        let s = self.emit_mem_load_at(safe_ptr, kind);
+        match kind {
+            MemElemKind::F16 | MemElemKind::F32 => {
+                out.push(self.fb.ins().splat(types::F32X4, s));
+            }
+            MemElemKind::I64 => {
+                out.extend_from_slice(&[s, s, s, s]);
+            }
+            _ => {
+                out.push(self.fb.ins().splat(types::I32X4, s));
+            }
+        }
+    }
+
+    fn emit_uniform_ssbo_load_typed(
+        &mut self,
+        base_ptr: Value,
+        size_u64: Value,
+        zero_page_ptr: Value,
+        byte_off: u64,
+        ty_id: u32,
+        matrix_stride: u32,
+        row_major: bool,
+        out: &mut Vec<Value>,
+    ) {
+        match self.spv.types.get(&ty_id).cloned() {
+            Some(SpirvType::Struct {
+                member_tys,
+                member_offsets,
+                ..
+            }) => {
+                for (m, &mty) in member_tys.iter().enumerate() {
+                    let moff = member_offsets.get(m).copied().unwrap_or(0) as u64;
+                    let ms = self
+                        .spv
+                        .member_matrix_strides
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(0);
+                    let rm = self
+                        .spv
+                        .member_row_major
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(false);
+                    self.emit_uniform_ssbo_load_typed(
+                        base_ptr,
+                        size_u64,
+                        zero_page_ptr,
+                        byte_off + moff,
+                        mty,
+                        ms,
+                        rm,
+                        out,
+                    );
+                }
+            }
+            Some(SpirvType::Matrix { col_ty, col_count }) => {
+                let (elem_ty, rows) = match self.spv.types.get(&col_ty).cloned() {
+                    Some(SpirvType::Vector { elem_ty, count }) => (elem_ty, count as usize),
+                    _ => (col_ty, 1),
+                };
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let cols = col_count as usize;
+                let stride = if matrix_stride != 0 {
+                    matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
+                } else {
+                    rows * (esz as usize)
+                };
+                for c in 0..cols {
+                    for r in 0..rows {
+                        let elem_delta = if row_major {
+                            r * stride + c * (esz as usize)
+                        } else {
+                            c * stride + r * (esz as usize)
+                        };
+                        self.emit_uniform_ssbo_load_elem(
+                            base_ptr,
+                            size_u64,
+                            zero_page_ptr,
+                            byte_off + elem_delta as u64,
+                            kind,
+                            esz,
+                            out,
+                        );
+                    }
+                }
+            }
+            Some(SpirvType::Array {
+                elem_ty,
+                len_const_id,
+                stride,
+            }) => {
+                let len = self.const_u32(len_const_id).unwrap_or(1) as usize;
+                let actual_stride = if stride != 0 {
+                    stride as u64
+                } else {
+                    self.spv.type_byte_size(elem_ty) as u64
+                };
+                for i in 0..len {
+                    self.emit_uniform_ssbo_load_typed(
+                        base_ptr,
+                        size_u64,
+                        zero_page_ptr,
+                        byte_off + (i as u64) * actual_stride,
+                        elem_ty,
+                        matrix_stride,
+                        row_major,
+                        out,
+                    );
+                }
+            }
+            Some(SpirvType::Vector { elem_ty, count }) => {
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let step = if row_major && matrix_stride != 0 {
+                    matrix_stride as u64
+                } else {
+                    esz as u64
+                };
+                for i in 0..(count as u64) {
+                    self.emit_uniform_ssbo_load_elem(
+                        base_ptr,
+                        size_u64,
+                        zero_page_ptr,
+                        byte_off + i * step,
+                        kind,
+                        esz,
+                        out,
+                    );
+                }
+            }
+            _ => {
+                let (kind, esz) = self.mem_elem_kind(ty_id);
+                self.emit_uniform_ssbo_load_elem(
+                    base_ptr,
+                    size_u64,
+                    zero_page_ptr,
+                    byte_off,
+                    kind,
+                    esz,
+                    out,
+                );
+            }
+        }
+    }
+
+    pub(super) fn try_emit_uniform_ssbo_load(
+        &mut self,
+        base_ptr: Value,
+        size_u64: Value,
+        base_off: u32,
+        res_ty: u32,
+        matrix_stride: u32,
+        row_major: bool,
+    ) -> Option<SimdVal> {
+        let extent = self.typed_mem_byte_extent(res_ty, matrix_stride, row_major)?;
+        if extent == 0 {
+            return None;
+        }
+        let end_u64 = (base_off as u64).checked_add(extent as u64)?;
+        if end_u64 > i64::MAX as u64 {
+            return None;
+        }
+        let zero_page_ptr = self
+            .fb
+            .ins()
+            .symbol_value(self.ptr_ty, self.math.zero_page);
+        let mut out = Vec::new();
+        self.emit_uniform_ssbo_load_typed(
+            base_ptr,
+            size_u64,
+            zero_page_ptr,
+            base_off as u64,
+            res_ty,
+            matrix_stride,
+            row_major,
+            &mut out,
+        );
         if out.len() == 1 {
             Some(SimdVal::Scalar(out[0]))
         } else {
@@ -1805,6 +2266,10 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     esz as usize
                 };
+                if kind == MemElemKind::F16 && count == 2 && elem_step == 2 {
+                    self.emit_masked_load_f16vec2(base_ptr, size_u64, byte_offset, out);
+                    return;
+                }
                 for i in 0..(count as usize) {
                     let off = if i == 0 {
                         byte_offset
@@ -2261,6 +2726,106 @@ impl<'a> WaveLowerer<'a> {
         let ptr_id = inst.operands[0];
         let val_id = inst.operands[1];
         let ptr = self.resolve_ptr(ptr_id)?;
+        if let Some(sc) = self.ptr_storage_class(val_id) {
+            if sc != StorageClass::PhysicalStorageBuffer {
+                // SPV_KHR_variable_pointers: logical pointers may only be stored into
+                // matching-storage-class `Function`/`Private` variables (or aggregate elements
+                // thereof), preserving bounds, never into memory buffers or integer variables.
+                if let PtrVal::Local {
+                    vars,
+                    comp_offset,
+                    dyn_comp_offset,
+                    dyn_oob,
+                    dyn_stride,
+                    dyn_max_offset,
+                    pointee_ty,
+                    ptr_bounds: Some((b_vars, e_vars)),
+                } = ptr
+                {
+                    self.verify_ptr_storage_class(pointee_ty, val_id, "OpStore")?;
+                    if comp_offset + 4 <= vars.len()
+                        && b_vars.len() == vars.len()
+                        && e_vars.len() == vars.len()
+                    {
+                        let vp = self.resolve_ptr(val_id)?;
+                        if self.ptr_is_readonly(&vp) {
+                            return Err(CompileError::Unsupported(format!(
+                                "OpStore cannot store read-only pointer %{val_id} into mutable pointer local"
+                            )));
+                        }
+                        let (addrs, bounds_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&vp)?;
+                        let (in_b, in_e) = bounds_opt.ok_or_else(|| {
+                            CompileError::Unsupported(format!(
+                                "OpStore requires bounded provenance for logical pointer %{val_id}"
+                            ))
+                        })?;
+                        let store_quad =
+                            |s: &mut Self, vs: &[Variable], new_vals: &[Value; 4]| {
+                                if let Some(dyn_var) = dyn_comp_offset {
+                                    let mut mask = s.fb.use_var(s.exec_mask_var);
+                                    if let Some(oob_var) = dyn_oob {
+                                        let oob_m = s.fb.use_var(oob_var);
+                                        let in_b = s.fb.ins().bnot(oob_m);
+                                        mask = s.fb.ins().band(mask, in_b);
+                                    }
+                                    let dyn_v = s.fb.use_var(dyn_var);
+                                    let step = if dyn_stride > 0 { dyn_stride } else { 4 };
+                                    let avail_max = vs.len().saturating_sub(comp_offset + 4);
+                                    let max_k = if dyn_stride > 0 {
+                                        dyn_max_offset.min(avail_max)
+                                    } else {
+                                        avail_max
+                                    };
+                                    let mut k = 0usize;
+                                    while k <= max_k && comp_offset + k + 4 <= vs.len() {
+                                        let kv = s.splat_i32(k as i32);
+                                        let eq = s.fb.ins().icmp(IntCC::Equal, dyn_v, kv);
+                                        let eff = s.fb.ins().band(mask, eq);
+                                        let old: Vec<Value> = vs[comp_offset + k..comp_offset + k + 4]
+                                            .iter()
+                                            .map(|&v| s.fb.use_var(v))
+                                            .collect();
+                                        let m = s.masked_select_slice(eff, new_vals, &old);
+                                        for i in 0..4 {
+                                            s.fb.def_var(vs[comp_offset + k + i], m[i]);
+                                        }
+                                        k += step;
+                                    }
+                                } else if s.is_uncond_local_lane() && dyn_oob.is_none() {
+                                    for i in 0..4 {
+                                        s.fb.def_var(vs[comp_offset + i], new_vals[i]);
+                                    }
+                                } else {
+                                    let mut mask = s.fb.use_var(s.exec_mask_var);
+                                    if let Some(oob_var) = dyn_oob {
+                                        let oob_m = s.fb.use_var(oob_var);
+                                        let in_b = s.fb.ins().bnot(oob_m);
+                                        mask = s.fb.ins().band(mask, in_b);
+                                    }
+                                    let old: Vec<Value> = vs[comp_offset..comp_offset + 4]
+                                        .iter()
+                                        .map(|&v| s.fb.use_var(v))
+                                        .collect();
+                                    let m = s.masked_select_slice(mask, new_vals, &old);
+                                    for i in 0..4 {
+                                        s.fb.def_var(vs[comp_offset + i], m[i]);
+                                    }
+                                }
+                            };
+                        store_quad(self, &vars, &addrs);
+                        store_quad(self, &b_vars, &in_b);
+                        store_quad(self, &e_vars, &in_e);
+                        if inst.operands.get(2).is_some_and(|&m| (m & 0x08) != 0) {
+                            self.fb.ins().fence();
+                        }
+                        return Ok(());
+                    }
+                }
+                return Err(CompileError::Unsupported(format!(
+                    "OpStore cannot store non-PhysicalStorageBuffer pointer %{val_id} ({sc:?}) into non-pointer-local storage"
+                )));
+            }
+        }
         let val = self.eval_val(val_id)?;
         let comps = val.as_components();
         self.emit_store_to_ptr(ptr, &comps)?;
@@ -2277,11 +2842,40 @@ impl<'a> WaveLowerer<'a> {
                 vars,
                 comp_offset,
                 dyn_comp_offset,
+                dyn_oob,
                 dyn_stride,
                 dyn_max_offset,
-                ..
+                pointee_ty,
+                ptr_bounds,
             } => {
-                let mask = self.fb.use_var(self.exec_mask_var);
+                // V5-9 / PR34-4: Reject raw/aggregate stores into non-BDA logical pointer locals
+                // and verify stored component types match pointee_ty when ptr_bounds is present.
+                if self.type_contains_non_bda_ptr(pointee_ty)
+                    || (ptr_bounds.is_some() && pointee_ty == 0)
+                {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpStore cannot write raw value into non-PhysicalStorageBuffer pointer local %{pointee_ty}"
+                    )));
+                }
+                if ptr_bounds.is_some() {
+                    let expected = self.type_component_types(pointee_ty);
+                    let comps_match = comps.len() == expected.len()
+                        && comps
+                            .iter()
+                            .zip(expected.iter())
+                            .all(|(&cv, &et)| self.fb.func.dfg.value_type(cv) == et);
+                    if !comps_match {
+                        return Err(CompileError::Unsupported(format!(
+                            "OpStore component type mismatch on pointer-bearing local %{pointee_ty}"
+                        )));
+                    }
+                }
+                let mut mask = self.fb.use_var(self.exec_mask_var);
+                if let Some(oob_var) = dyn_oob {
+                    let oob_m = self.fb.use_var(oob_var);
+                    let in_b = self.fb.ins().bnot(oob_m);
+                    mask = self.fb.ins().band(mask, in_b);
+                }
                 if let Some(dyn_var) = dyn_comp_offset {
                     let dyn_v = self.fb.use_var(dyn_var);
                     let len = comps.len().max(1);
@@ -2316,7 +2910,7 @@ impl<'a> WaveLowerer<'a> {
                         }
                         k += step;
                     }
-                } else if self.is_uncond_local_lane() {
+                } else if self.is_uncond_local_lane() && dyn_oob.is_none() {
                     for (i, &cv) in comps.iter().enumerate() {
                         if comp_offset + i < vars.len() {
                             self.fb.def_var(vars[comp_offset + i], cv);
@@ -3149,23 +3743,25 @@ impl<'a> WaveLowerer<'a> {
                 pointee_ty,
                 matrix_stride,
                 row_major,
+                is_readonly_ubo,
                 ..
             } => {
-                if let Some(dv) = dyn_binding {
-                    let access_bytes = self
-                        .typed_mem_byte_extent(pointee_ty, matrix_stride, row_major)
+                if is_readonly_ubo {
+                    return Ok(());
+                }
+                if dyn_binding.is_some() {
+                    // Validate layout arithmetic, then check each element against its lane's range.
+                    self.typed_mem_byte_extent(pointee_ty, matrix_stride, row_major)
                         .ok_or_else(|| {
                             CompileError::Unsupported(
                                 "unbounded or overflowing dynamic descriptor store extent".into(),
                             )
-                        })?
-                        .max(1) as u64;
-                    let raw_vals =
-                        self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, access_bytes);
+                        })?;
+                    let (raw_vals, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&ptr)?;
                     let mut cursor = 0usize;
                     self.emit_store_typed_raw(
                         raw_vals,
-                        None,
+                        bounds,
                         0,
                         pointee_ty,
                         matrix_stride,
@@ -3215,7 +3811,13 @@ impl<'a> WaveLowerer<'a> {
                 matrix_stride,
                 row_major,
                 is_image: _,
+                is_readonly,
             } => {
+                if is_readonly {
+                    return Err(CompileError::Unsupported(
+                        "OpStore to read-only pointer is not permitted".into(),
+                    ));
+                }
                 let raw_vals = [
                     self.fb.use_var(addrs[0]),
                     self.fb.use_var(addrs[1]),

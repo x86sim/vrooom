@@ -81,23 +81,9 @@ pub unsafe extern "C" fn vrooom_sample_2d_single_mip_fast<
     out_rgba4: *mut f32,
 ) {
     let Some((img, samp)) = lookup_img_samp(desc, img_sb, samp_sb) else {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
+        core::ptr::write_bytes(out_rgba4, 0, 16);
         return;
     };
-    if img.ptr.is_null() {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
-        return;
-    }
     crate::hist::record_quad_sample(crate::hist::SamplePath::QuadSimd, img, samp, _flags);
     let u = &*(u4 as *const [f32; 4]);
     let v = &*(v4 as *const [f32; 4]);
@@ -119,23 +105,9 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
     out_rgba4: *mut f32,
 ) {
     let Some((img, samp)) = lookup_img_samp(desc, img_sb, samp_sb) else {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
+        core::ptr::write_bytes(out_rgba4, 0, 16);
         return;
     };
-    if img.ptr.is_null() {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
-        return;
-    }
     crate::hist::record_quad_sample(crate::hist::SamplePath::QuadSimd, img, samp, flags);
     let u = &*(u4 as *const [f32; 4]);
     let v = &*(v4 as *const [f32; 4]);
@@ -588,23 +560,9 @@ pub unsafe extern "C" fn vrooom_sample_2d_single_mip_cached<
     out_rgba4: *mut f32,
 ) {
     let Some((img, samp)) = lookup_img_samp(desc, img_sb, samp_sb) else {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
+        core::ptr::write_bytes(out_rgba4, 0, 16);
         return;
     };
-    if img.ptr.is_null() {
-        for c in 0..4 {
-            let fill = if c == 3 { 1.0 } else { 0.0 };
-            for l in 0..4 {
-                *out_rgba4.add(c * 4 + l) = fill;
-            }
-        }
-        return;
-    }
     crate::hist::record_quad_sample(crate::hist::SamplePath::QuadSimd, img, samp, _flags);
     let u = &*(u4 as *const [f32; 4]);
     let v = &*(v4 as *const [f32; 4]);
@@ -904,7 +862,13 @@ pub(super) unsafe fn fill_wave_rgba(req: *mut TexWaveRequest, r: f32, g: f32, b:
 #[cold]
 #[inline(never)]
 pub(super) unsafe fn fill_wave_default(req: *mut TexWaveRequest) {
-    fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+    let img = (*req).img;
+    let alpha = if img.is_null() || (*img).ptr.is_null() {
+        0.0
+    } else {
+        1.0
+    };
+    fill_wave_rgba(req, 0.0, 0.0, 0.0, alpha);
 }
 
 /// Stub wave sampler used when `VROOOM_KILL=tex` is active.
@@ -930,8 +894,8 @@ unsafe fn sample_wave_fallback_inner(req: *mut TexWaveRequest) {
         return;
     }
     let r = &mut *req;
-    if r.img.is_null() || r.samp.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+    if r.img.is_null() || r.samp.is_null() || (*r.img).ptr.is_null() {
+        fill_wave_default(req);
         return;
     }
     let img = &*r.img;
@@ -1017,7 +981,7 @@ pub(super) unsafe fn wave_level_info(
     let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
     let mw = mip_dim(img.width, abs_mip) as i32;
     let mh = mip_dim(img.height, abs_mip) as i32;
-    if mw <= 0 || mh <= 0 || img.ptr.is_null() {
+    if mw <= 0 || mh <= 0 || img.ptr.is_null() || u32::from(img.plane_pixel_strides[0]) > img.bpp {
         return None;
     }
     let stride = img.mip_strides[abs_mip as usize] as usize;
@@ -1608,13 +1572,13 @@ pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const 
     }
     let r = &mut *req;
     if r.img.is_null() || r.samp.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+        fill_wave_default(req);
         return;
     }
     let img = &*r.img;
     let samp = &*r.samp;
     if img.ptr.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+        fill_wave_default(req);
         return;
     }
     let flags = r.flags;
@@ -1743,6 +1707,29 @@ pub fn select_wave_rgba8_aniso(bgra: bool, srgb: bool) -> crate::abi::WaveSample
     }
 }
 
+/// Exact block-coordinate divmod for ASTC block extents.
+///
+/// Dispatching to a const-generic divisor lets LLVM replace the runtime
+/// `div`/`rem` pair with reciprocal multiplication for the non-power-of-two
+/// ASTC extents (5, 6, 10, 12); 4 and 8 stay shifts. Unknown extents keep
+/// the generic runtime path.
+#[inline(always)]
+fn astc_block_divmod(x: u32, d: u32) -> (u32, u32) {
+    #[inline(always)]
+    fn divmod_const<const D: u32>(x: u32) -> (u32, u32) {
+        (x / D, x % D)
+    }
+    match d {
+        4 => (x >> 2, x & 3),
+        5 => divmod_const::<5>(x),
+        6 => divmod_const::<6>(x),
+        8 => (x >> 3, x & 7),
+        10 => divmod_const::<10>(x),
+        12 => divmod_const::<12>(x),
+        _ => (x / d, x % d),
+    }
+}
+
 pub(super) const COMPRESSED_CODEC_ETC2: u8 = 0;
 pub(super) const COMPRESSED_CODEC_ASTC: u8 = 1;
 pub(super) const COMPRESSED_CODEC_BC: u8 = 2;
@@ -1769,10 +1756,19 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
     let bh = (img.block_h as u32).max(1);
     let stride = img.mip_strides[abs_mip] as usize;
     let block_bytes = img.bpp as usize;
-    let req_bytes = match CODEC {
-        COMPRESSED_CODEC_ASTC => 16usize,
-        COMPRESSED_CODEC_BC => crate::bc::bc_block_bytes(img.format) as usize,
-        _ => crate::etc2::etc2_eac_block_bytes(img.format) as usize,
+    let fmt = img.format;
+    let (req_bytes, dims_ok) = match CODEC {
+        COMPRESSED_CODEC_ASTC => {
+            let ok = crate::astc::astc_ldr_info(fmt).is_some_and(|(ebw, ebh, is_srgb)| {
+                ebw as u32 == bw && ebh as u32 == bh && bw.saturating_mul(bh) <= 64 && is_srgb == SRGB
+            });
+            (16usize, ok)
+        }
+        COMPRESSED_CODEC_BC => (crate::bc::bc_block_bytes(fmt) as usize, bw == 4 && bh == 4),
+        _ => (
+            crate::etc2::etc2_eac_block_bytes(fmt) as usize,
+            bw == 4 && bh == 4,
+        ),
     };
     let blocks_x = (mw as u32).div_ceil(bw) as u64;
     let blocks_y = (mh as u32).div_ceil(bh) as u64;
@@ -1786,11 +1782,10 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
     } else {
         base_off
     };
-    if block_bytes < req_bytes || plane_end > img.size || img.ptr.is_null() {
+    if !dims_ok || block_bytes < req_bytes || plane_end > img.size || img.ptr.is_null() {
         return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
     }
     let base_ptr = img.ptr.add(base_off as usize);
-    let fmt = img.format;
     let pow2_w = (mw & (mw - 1)) == 0;
     let pow2_h = (mh & (mh - 1)) == 0;
     let addr_u = samp.address_u;
@@ -1806,19 +1801,15 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
     let mut fetch_px = |x: i32, y: i32| -> u32 {
         let xu = x as u32;
         let yu = y as u32;
-        let (bx, lx) = if CODEC == COMPRESSED_CODEC_ASTC && bw == 8 {
-            (xu >> 3, xu & 7)
-        } else if CODEC != COMPRESSED_CODEC_ASTC || bw == 4 {
+        let (bx, lx) = if CODEC == COMPRESSED_CODEC_ASTC {
+            astc_block_divmod(xu, bw)
+        } else {
             (xu >> 2, xu & 3)
-        } else {
-            (xu / bw, xu % bw)
         };
-        let (by, ly) = if CODEC == COMPRESSED_CODEC_ASTC && bh == 8 {
-            (yu >> 3, yu & 7)
-        } else if CODEC != COMPRESSED_CODEC_ASTC || bh == 4 {
-            (yu >> 2, yu & 3)
+        let (by, ly) = if CODEC == COMPRESSED_CODEC_ASTC {
+            astc_block_divmod(yu, bh)
         } else {
-            (yu / bh, yu % bh)
+            (yu >> 2, yu & 3)
         };
         if bx != cur_bx || by != cur_by {
             let bptr = base_ptr.add((by as usize) * stride + (bx as usize) * block_bytes);
@@ -1942,13 +1933,13 @@ unsafe fn sample_wave_compressed_impl(
     }
     let r = &mut *req;
     if r.img.is_null() || r.samp.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+        fill_wave_default(req);
         return;
     }
     let img = &*r.img;
     let samp = &*r.samp;
     if img.ptr.is_null() {
-        fill_wave_rgba(req, 0.0, 0.0, 0.0, 1.0);
+        fill_wave_default(req);
         return;
     }
     let flags = r.flags;
@@ -2073,11 +2064,13 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
     } else {
         base_off
     };
-    if block_bytes < 16 || plane_end > img.size || img.ptr.is_null() {
+    let fmt = img.format;
+    let astc_ok = crate::astc::astc_ldr_info(fmt)
+        .is_some_and(|(ebw, ebh, _)| ebw as u32 == bw && ebh as u32 == bh && bw.saturating_mul(bh) <= 144);
+    if !astc_ok || block_bytes < 16 || plane_end > img.size || img.ptr.is_null() {
         return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
     }
     let base_ptr = img.ptr.add(base_off as usize);
-    let fmt = img.format;
     let pow2_w = (mw & (mw - 1)) == 0;
     let pow2_h = (mh & (mh - 1)) == 0;
     let addr_u = samp.address_u;
@@ -2092,20 +2085,8 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
     let mut fetch_px = |x: i32, y: i32| -> [u16; 4] {
         let xu = x as u32;
         let yu = y as u32;
-        let (bx, lx) = if bw == 8 {
-            (xu >> 3, xu & 7)
-        } else if bw == 4 {
-            (xu >> 2, xu & 3)
-        } else {
-            (xu / bw, xu % bw)
-        };
-        let (by, ly) = if bh == 8 {
-            (yu >> 3, yu & 7)
-        } else if bh == 4 {
-            (yu >> 2, yu & 3)
-        } else {
-            (yu / bh, yu % bh)
-        };
+        let (bx, lx) = astc_block_divmod(xu, bw);
+        let (by, ly) = astc_block_divmod(yu, bh);
         if bx != cur_bx || by != cur_by {
             let bptr = base_ptr.add((by as usize) * stride + (bx as usize) * block_bytes);
             cur_blk = crate::astc::get_astc_gen16_block(fmt, bptr);
@@ -2184,3 +2165,69 @@ pub fn select_wave_compressed_bc_8bit(srgb: bool) -> crate::abi::WaveSampleFn {
     }
 }
 
+#[cfg(test)]
+mod astc_divmod_tests {
+    use super::astc_block_divmod;
+
+    #[test]
+    fn astc_block_divmod_matches_runtime_divmod() {
+        // Every ASTC LDR block extent, exhaustive over plausible texture
+        // coordinates plus boundaries near u32::MAX.
+        for d in [4u32, 5, 6, 8, 10, 12] {
+            for x in 0..=65_535u32 {
+                assert_eq!(astc_block_divmod(x, d), (x / d, x % d), "x={x} d={d}");
+            }
+            let mut state = 0x9E37_79B9u32 ^ d;
+            for _ in 0..100_000 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                assert_eq!(
+                    astc_block_divmod(state, d),
+                    (state / d, state % d),
+                    "x={state} d={d}"
+                );
+            }
+            for x in [u32::MAX - 12, u32::MAX - 1, u32::MAX] {
+                assert_eq!(astc_block_divmod(x, d), (x / d, x % d), "x={x} d={d}");
+            }
+        }
+    }
+
+    /// Manual bench: `cargo test --release -p vrooom-tex astc_divmod_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn astc_divmod_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        // 16 bilinear corners of a quad, mixed non-power-of-two extents.
+        let coords: Vec<u32> = (0..16_384u32).map(|i| (i * 2_654_435_761) >> 13).collect();
+        for d in [5u32, 6, 10, 12] {
+            let mut best = [f64::MAX; 2];
+            for _ in 0..7 {
+                let t = Instant::now();
+                let mut acc = 0u32;
+                for &x in &coords {
+                    let (q, r) = (black_box(x) / black_box(d), black_box(x) % black_box(d));
+                    acc = acc.wrapping_add(q ^ r);
+                }
+                black_box(acc);
+                best[0] = best[0].min(t.elapsed().as_nanos() as f64 / coords.len() as f64);
+                let t = Instant::now();
+                let mut acc = 0u32;
+                for &x in &coords {
+                    let (q, r) = astc_block_divmod(black_box(x), black_box(d));
+                    acc = acc.wrapping_add(q ^ r);
+                }
+                black_box(acc);
+                best[1] = best[1].min(t.elapsed().as_nanos() as f64 / coords.len() as f64);
+            }
+            println!(
+                "astc divmod d={d}: runtime {:.3} ns/op, const-dispatch {:.3} ns/op ({:.2}x)",
+                best[0],
+                best[1],
+                best[0] / best[1]
+            );
+        }
+    }
+}

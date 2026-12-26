@@ -1080,6 +1080,7 @@ pub unsafe fn resolve_color_to_external_ycbcr_planes(
     src_stride: usize,
     src_format: sys::VkFormat,
     dst_ptrs: [*mut u8; 3],
+    dst_sizes: [usize; 3],
     dst_row_strides: [usize; 3],
     dst_pixel_strides: [usize; 3],
     dst_is_p010: bool,
@@ -1118,23 +1119,26 @@ pub unsafe fn resolve_color_to_external_ycbcr_planes(
     let elem_b = if dst_is_p010 { 2usize } else { 1usize };
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
-    let stride_ok = |count: usize, ps: usize, rs: usize| -> bool {
-        if count == 0 {
+    let plane_ok = |pw: usize, ph: usize, ps: usize, rs: usize, sz: usize| -> bool {
+        if pw == 0 || ph == 0 {
             return true;
         }
-        (count - 1)
-            .checked_mul(ps)
-            .and_then(|o| o.checked_add(elem_b))
-            .is_some_and(|need| rs >= need)
+        let Some(row_span) = (pw - 1).checked_mul(ps).and_then(|o| o.checked_add(elem_b)) else {
+            return false;
+        };
+        if rs < row_span {
+            return false;
+        }
+        (ph - 1)
+            .checked_mul(rs)
+            .and_then(|o| o.checked_add(row_span))
+            .is_some_and(|need| sz >= need)
     };
     if w.checked_mul(4).is_none_or(|min_s| src_stride < min_s)
-        || !stride_ok(w, y_ps, y_rs)
-        || !stride_ok(cw, cb_ps, cb_rs)
-        || !stride_ok(cw, cr_ps, cr_rs)
+        || !plane_ok(w, h, y_ps, y_rs, dst_sizes[0])
+        || !plane_ok(cw, ch, cb_ps, cb_rs, dst_sizes[1])
+        || !plane_ok(cw, ch, cr_ps, cr_rs, dst_sizes[2])
         || (h - 1).checked_mul(src_stride).is_none()
-        || (h - 1).checked_mul(y_rs).is_none()
-        || (ch - 1).checked_mul(cb_rs).is_none()
-        || (ch - 1).checked_mul(cr_rs).is_none()
     {
         return;
     }
@@ -1341,19 +1345,24 @@ unsafe fn sync_native_image_dmabuf(dev: &VrooomDevice, image: sys::VkImage, end:
     if !img_h.matches_kind(HandleKind::Image) {
         return;
     }
-    let mem_h = {
+    let mems_to_sync = {
         let imgs = dev.pools.images.lock().unpoisoned();
         imgs.get(img_h.slot(), img_h.generation())
-            .and_then(|im| im.bound_mem.or(im.native_buffer_mem))
+            .map(|im| im.unique_bound_mems())
     };
-    let Some(mh) = mem_h else {
+    let Some(mem_handles) = mems_to_sync else {
         return;
     };
-    let fd = {
+    let mut fds = [None; 5];
+    {
         let mems = dev.pools.memories.lock().unpoisoned();
-        mems.get(mh.slot(), mh.generation()).and_then(|m| m.fd)
-    };
-    if let Some(fd) = fd {
+        for (slot, mh) in mem_handles.into_iter().enumerate() {
+            if let Some(mh) = mh {
+                fds[slot] = mems.get(mh.slot(), mh.generation()).and_then(|m| m.fd);
+            }
+        }
+    }
+    for fd in fds.into_iter().flatten() {
         dmabuf_sync_fd(fd, end);
     }
 }
@@ -1631,6 +1640,47 @@ pub unsafe fn import_ahb_memory(
     ahb: *mut AHardwareBuffer,
     alloc_size: usize,
 ) -> Option<DeviceMemoryState> {
+    import_ahb_memory_inner(ahb, alloc_size, false)
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn ahb_plane_byte_extent(
+    desc: &AHardwareBufferDesc,
+    plane_idx: usize,
+    row_stride: u32,
+    pixel_stride: u32,
+) -> Option<usize> {
+    let w = desc.width.max(1) as usize;
+    let h = desc.height.max(1) as usize;
+    let layers = desc.layers.max(1) as usize;
+    let elem_b = if desc.format == AHARDWAREBUFFER_FORMAT_YCBCR_P010 {
+        2usize
+    } else {
+        1usize
+    };
+    let (pw, ph) = if plane_idx == 0 {
+        (w, h)
+    } else {
+        (w.div_ceil(2), h.div_ceil(2))
+    };
+    let ps = (pixel_stride as usize).max(elem_b);
+    let rs = row_stride as usize;
+    let row_span = (pw - 1).checked_mul(ps)?.checked_add(elem_b)?;
+    if rs < row_span {
+        return None;
+    }
+    let layer_bytes = ph.checked_mul(rs)?;
+    let extra_layers = (layers - 1).checked_mul(layer_bytes)?;
+    let last_layer = (ph - 1).checked_mul(rs)?.checked_add(row_span)?;
+    extra_layers.checked_add(last_layer)
+}
+
+#[cfg(target_os = "android")]
+unsafe fn import_ahb_memory_inner(
+    ahb: *mut AHardwareBuffer,
+    alloc_size: usize,
+    prefer_dmabuf_first: bool,
+) -> Option<DeviceMemoryState> {
     if ahb.is_null() {
         return None;
     }
@@ -1648,7 +1698,8 @@ pub unsafe fn import_ahb_memory(
     };
     const AHARDWAREBUFFER_USAGE_CPU_READ_MASK: u64 = 0x0F;
     let has_cpu_read = (desc.usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK) != 0;
-    let (prefer_lock_first, lock_usage) = ahb_lock_strategy(&desc);
+    let (strategy_lock_first, lock_usage) = ahb_lock_strategy(&desc);
+    let prefer_lock_first = !prefer_dmabuf_first && strategy_lock_first;
 
     let try_lock = |usage: u64| -> Option<DeviceMemoryState> {
         let mut locked_planes = [crate::device::AhbLockedPlane::default(); 3];
@@ -1659,8 +1710,9 @@ pub unsafe fn import_ahb_memory(
             let mut planes = AHardwareBufferPlanes::default();
             let rc = AHardwareBuffer_lockPlanes(ahb, usage, -1, core::ptr::null(), &mut planes);
             if rc == 0 {
-                if planes.plane_count > 0 && !planes.planes[0].data.is_null() {
-                    let cnt = (planes.plane_count as usize).min(3);
+                let cnt = (planes.plane_count as usize).min(3);
+                let all_non_null = cnt > 0 && (0..cnt).all(|i| !planes.planes[i].data.is_null());
+                if all_non_null {
                     for i in 0..cnt {
                         locked_planes[i] = crate::device::AhbLockedPlane {
                             ptr: planes.planes[i].data as *mut u8,
@@ -1685,8 +1737,10 @@ pub unsafe fn import_ahb_memory(
                 let prc =
                     AHardwareBuffer_lockPlanes(ahb, usage, -1, core::ptr::null(), &mut planes);
                 if prc == 0 {
-                    if planes.plane_count > 0 && !planes.planes[0].data.is_null() {
-                        let cnt = (planes.plane_count as usize).min(3);
+                    let cnt = (planes.plane_count as usize).min(3);
+                    let all_non_null =
+                        cnt > 0 && (0..cnt).all(|i| !planes.planes[i].data.is_null());
+                    if all_non_null {
                         for i in 0..cnt {
                             locked_planes[i] = crate::device::AhbLockedPlane {
                                 ptr: planes.planes[i].data as *mut u8,
@@ -1705,10 +1759,47 @@ pub unsafe fn import_ahb_memory(
         if vaddr.is_null() {
             return None;
         }
+        // Expand lock_size to cover height-/page-aligned YUV chroma planes returned by
+        // AHardwareBuffer_lockPlanes while rejecting non-contiguous VA gaps.
+        let mut lock_size = size;
+        if locked_plane_count > 0 && !locked_planes[0].ptr.is_null() {
+            let base0 = locked_planes[0].ptr as usize;
+            let max_rel = est_size
+                .max(size)
+                .saturating_mul(4)
+                .saturating_add(16 * 1024 * 1024);
+            let mut contiguous = true;
+            for i in 0..locked_plane_count as usize {
+                let p_addr = locked_planes[i].ptr as usize;
+                let Some(span) = ahb_plane_byte_extent(
+                    &desc,
+                    i,
+                    locked_planes[i].row_stride,
+                    locked_planes[i].pixel_stride,
+                ) else {
+                    contiguous = false;
+                    break;
+                };
+                if p_addr < base0 || (p_addr - base0) > max_rel {
+                    contiguous = false;
+                    break;
+                }
+                if let Some(end) = (p_addr - base0).checked_add(span) {
+                    lock_size = lock_size.max(end);
+                } else {
+                    contiguous = false;
+                    break;
+                }
+            }
+            if !contiguous {
+                let _ = AHardwareBuffer_unlock(ahb, core::ptr::null_mut());
+                return None;
+            }
+        }
         AHardwareBuffer_acquire(ahb);
         Some(DeviceMemoryState::from_ahb_planes(
             vaddr as *mut u8,
-            size,
+            lock_size,
             ahb as *mut c_void,
             locked_planes,
             locked_plane_count,
@@ -1759,8 +1850,22 @@ pub unsafe fn import_ahb_memory(
                     let cnt = (planes.plane_count as usize).min(3);
                     let mut valid = true;
                     for i in 0..cnt {
+                        if planes.planes[i].data.is_null() {
+                            valid = false;
+                            break;
+                        }
                         let p_addr = planes.planes[i].data as usize;
-                        if p_addr < base0 || (p_addr - base0) >= mem.size {
+                        let span = ahb_plane_byte_extent(
+                            &desc,
+                            i,
+                            planes.planes[i].row_stride,
+                            planes.planes[i].pixel_stride,
+                        );
+                        if p_addr < base0
+                            || span.is_none_or(|sp| {
+                                (p_addr - base0).checked_add(sp).is_none_or(|e| e > mem.size)
+                            })
+                        {
                             valid = false;
                             break;
                         }
@@ -1783,8 +1888,8 @@ pub unsafe fn import_ahb_memory(
         return Some(mem);
     }
 
-    // Last-resort fallback for non-dma-buf read-only CPU AHBs.
-    if !prefer_lock_first && has_cpu_read {
+    // Last-resort fallback when direct dma-buf mmap is unavailable.
+    if !prefer_lock_first && (has_cpu_read || prefer_dmabuf_first) {
         return try_lock(lock_usage);
     }
     None
@@ -1834,8 +1939,10 @@ pub unsafe fn allocate_exportable_ahb_memory(
     if AHardwareBuffer_allocate(&desc, &mut ahb) != 0 || ahb.is_null() {
         return None;
     }
-    let mem = import_ahb_memory(ahb, alloc_size);
-    // `import_ahb_memory` acquired its own reference; drop the initial ref from allocate().
+    // Prefer rw dma-buf mmap + DMA_BUF_IOCTL_SYNC on exportable AHBs so exporting via
+    // vkGetMemoryAndroidHardwareBufferANDROID does not hand out a permanently CPU-locked buffer.
+    let mem = import_ahb_memory_inner(ahb, alloc_size, true);
+    // `import_ahb_memory_inner` acquired its own reference; drop the initial ref from allocate().
     AHardwareBuffer_release(ahb);
     mem
 }
@@ -2107,5 +2214,63 @@ mod tests {
         }
         assert!(dst_y.iter().all(|&y| y == 235));
         assert!(dst_uv.iter().all(|&c| c == 128));
+
+        // Undersized destination plane buffer must return without writing out of bounds.
+        let mut tiny_y = [0x5Au8; 4];
+        let mut tiny_cb = [0x5Au8; 2];
+        let mut tiny_cr = [0x5Au8; 2];
+        unsafe {
+            resolve_color_to_external_ycbcr_planes(
+                src.as_ptr(),
+                16,
+                sys::VK_FORMAT_R8G8B8A8_UNORM,
+                [tiny_y.as_mut_ptr(), tiny_cb.as_mut_ptr(), tiny_cr.as_mut_ptr()],
+                [tiny_y.len(), tiny_cb.len(), tiny_cr.len()],
+                [4, 2, 2],
+                [1, 1, 1],
+                false,
+                4,
+                4,
+                0,
+                0,
+                4,
+                4,
+            );
+        }
+        assert!(tiny_y.iter().all(|&b| b == 0x5A));
+        assert!(tiny_cb.iter().all(|&b| b == 0x5A));
+        assert!(tiny_cr.iter().all(|&b| b == 0x5A));
+
+        // Exact-page-multiple NV12 (1920x1088) and P010 (3840x2160) Cr plane extent must
+        // fit within the exact tightly packed dma-buf size without off-by-comp_bytes overflow.
+        let nv12_1088 = AHardwareBufferDesc {
+            width: 1920,
+            height: 1088,
+            layers: 1,
+            format: AHARDWAREBUFFER_FORMAT_Y8CB8CR8_420,
+            usage: 0,
+            stride: 1920,
+            rfu0: 0,
+            rfu1: 0,
+        };
+        let nv12_total = 1920 * 1088 + 1920 * 544; // 3_133_440 = 765 * 4096
+        let cr_off_nv12 = 1920 * 1088 + 1;
+        let cr_span_nv12 = ahb_plane_byte_extent(&nv12_1088, 2, 1920, 2).unwrap();
+        assert_eq!(cr_off_nv12 + cr_span_nv12, nv12_total);
+
+        let p010_4k = AHardwareBufferDesc {
+            width: 3840,
+            height: 2160,
+            layers: 1,
+            format: AHARDWAREBUFFER_FORMAT_YCBCR_P010,
+            usage: 0,
+            stride: 3840,
+            rfu0: 0,
+            rfu1: 0,
+        };
+        let p010_total = 7680 * 2160 + 7680 * 1080; // 24_883_200 = 6075 * 4096
+        let cr_off_p010 = 7680 * 2160 + 2;
+        let cr_span_p010 = ahb_plane_byte_extent(&p010_4k, 2, 7680, 4).unwrap();
+        assert_eq!(cr_off_p010 + cr_span_p010, p010_total);
     }
 }
