@@ -200,7 +200,7 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
             (0.0, 0.0)
         };
         let rho = p_max / eta.max(1.0);
-        let bl = if rho <= 1e-20 { 0.0 } else { fast_log2_f32(rho) };
+        let bl = footprint_log2(rho);
         (bl, au, av, n)
     } else {
         let dudx = ((u[1] - u[0]) + (u[3] - u[2])) * (0.5 * base_w);
@@ -208,11 +208,7 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
         let dudy = ((u[2] - u[0]) + (u[3] - u[1])) * (0.5 * base_w);
         let dvdy = ((v[2] - v[0]) + (v[3] - v[1])) * (0.5 * base_h);
         let rho_sq = (dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy);
-        let bl = if rho_sq <= 1e-20 {
-            0.0
-        } else {
-            0.5 * fast_log2_f32(rho_sq)
-        };
+        let bl = 0.5 * footprint_log2(rho_sq);
         (bl, 0.0, 0.0, 1u32)
     };
 
@@ -228,7 +224,8 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
     };
 
     if let Some(bias) = bias_opt {
-        let lambda_prime = (base_lambda + samp.mip_lod_bias + bias).clamp(samp_min_lod, samp_max_lod);
+        let lambda_prime = (base_lambda + clamp_lod_bias(samp.mip_lod_bias, bias))
+                    .clamp(samp_min_lod, samp_max_lod);
         let use_lin = if lambda_prime <= 0.0 { mag_lin } else { min_lin };
         let lod = lambda_prime.clamp(0.0, max_mip_f);
         let q_soa = if max_mip_idx == 0 || !mip_lin {
@@ -258,7 +255,8 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
     } else {
         let e = *(extra4 as *const [f32; 4]);
         for lane in 0..4 {
-            let lambda_prime = (base_lambda + samp.mip_lod_bias + e[lane]).clamp(samp_min_lod, samp_max_lod);
+            let lambda_prime = (base_lambda + clamp_lod_bias(samp.mip_lod_bias, e[lane]))
+                .clamp(samp_min_lod, samp_max_lod);
             let use_lin = if lambda_prime <= 0.0 { mag_lin } else { min_lin };
             let lod = lambda_prime.clamp(0.0, max_mip_f);
             let rgba = sample_lane_rgba8_aniso_fast::<BGRA, SRGB>(
@@ -1203,7 +1201,7 @@ pub(super) unsafe fn resolve_wave_lod_for_req(
 
     let base_w = mip_dim(img.width, img.base_mip) as f32;
     let base_h = mip_dim(img.height, img.base_mip) as f32;
-    let const_bias = samp.mip_lod_bias + if is_uniform_off { lod_offset } else { 0.0 };
+    let const_bias = clamp_lod_bias(samp.mip_lod_bias, if is_uniform_off { lod_offset } else { 0.0 });
     let var_bias = has_bias && !is_uniform_off;
 
     // Fast path for standard nearest-mipmap filtering (GL_LINEAR_MIPMAP_NEAREST /
@@ -1297,12 +1295,13 @@ pub(super) unsafe fn resolve_wave_lod_for_req(
         let dudy = (u2 - u0) * base_w;
         let dvdy = (v2 - v0) * base_h;
         let rho_sq = (dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy);
-        let base_lambda = if rho_sq <= 1e-20 {
-            0.0
+        let base_lambda = 0.5 * footprint_log2(rho_sq);
+        let total_bias = if var_bias {
+            clamp_lod_bias(samp.mip_lod_bias, extra_b)
         } else {
-            0.5 * fast_log2_f32(rho_sq)
+            const_bias
         };
-        let lod = (base_lambda + const_bias + extra_b).clamp(samp_min_lod, samp_max_lod);
+        let lod = (base_lambda + total_bias).clamp(samp_min_lod, samp_max_lod);
         let (m0, m1, frac, use_lin) = lod_to_quad(lod);
         if m0 != m1 {
             plan.any_blend = true;
@@ -1642,11 +1641,12 @@ pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const 
                 (0.0, 0.0)
             };
             let rho = p_max / eta.max(1.0);
-            let base_lambda = if rho <= 1e-20 { 0.0 } else { fast_log2_f32(rho) };
+            let base_lambda = footprint_log2(rho);
 
             if !has_bias || uniform_lod {
                 let bias = if has_bias { r.lod_offset } else { 0.0 };
-                let lambda_prime = (base_lambda + samp.mip_lod_bias + bias).clamp(samp_min_lod, samp_max_lod);
+                let lambda_prime = (base_lambda + clamp_lod_bias(samp.mip_lod_bias, bias))
+                    .clamp(samp_min_lod, samp_max_lod);
                 let use_linear = if lambda_prime <= 0.0 { mag_lin } else { min_lin };
                 let lod = lambda_prime.clamp(0.0, max_mip_f);
                 let q_soa = if max_mip_idx == 0 || !mip_lin {
@@ -1680,7 +1680,7 @@ pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const 
                 }
             } else {
                 for l in 0..4 {
-                    let lambda_prime = (base_lambda + samp.mip_lod_bias + r.data[3][base + l])
+                    let lambda_prime = (base_lambda + clamp_lod_bias(samp.mip_lod_bias, r.data[3][base + l]))
                         .clamp(samp_min_lod, samp_max_lod);
                     let use_linear = if lambda_prime <= 0.0 { mag_lin } else { min_lin };
                     let lod = lambda_prime.clamp(0.0, max_mip_f);
@@ -1981,17 +1981,14 @@ unsafe fn sample_wave_compressed_impl(
                 let dudy = (u[2] - u[0]) * base_w;
                 let dvdy = (v[2] - v[0]) * base_h;
                 let rho_sq = (dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy);
-                let base_lambda = if rho_sq <= 1e-20 {
-                    0.0
-                } else {
-                    0.5 * fast_log2_f32(rho_sq)
-                };
+                let base_lambda = 0.5 * footprint_log2(rho_sq);
                 let bias = if has_bias {
                     if uniform_lod { r.lod_offset } else { r.data[3][base] }
                 } else {
                     0.0
                 };
-                let lambda_prime = (base_lambda + samp.mip_lod_bias + bias).clamp(samp_min_lod, samp_max_lod);
+                let lambda_prime = (base_lambda + clamp_lod_bias(samp.mip_lod_bias, bias))
+                    .clamp(samp_min_lod, samp_max_lod);
                 (lambda_prime.clamp(0.0, max_mip_f), if lambda_prime <= 0.0 { mag_lin } else { min_lin })
             };
             let q_soa = if max_mip_idx == 0 || !mip_lin {
