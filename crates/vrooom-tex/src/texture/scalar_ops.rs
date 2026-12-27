@@ -144,7 +144,7 @@ pub(super) unsafe fn sample_level_2d_general(
         let su = fu - 0.5;
         let flu = su.floor();
         let x0 = flu as i32;
-        let fx = su - flu;
+        let fx = bilinear_frac(su, flu);
         return lerp4(fetch_one(x0, 0), fetch_one(x0.saturating_add(1), 0), fx);
     }
 
@@ -154,8 +154,8 @@ pub(super) unsafe fn sample_level_2d_general(
     let flv = sv.floor();
     let x0 = flu as i32;
     let y0 = flv as i32;
-    let fx = su - flu;
-    let fy = sv - flv;
+    let fx = bilinear_frac(su, flu);
+    let fy = bilinear_frac(sv, flv);
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
@@ -217,8 +217,8 @@ pub(super) unsafe fn sample_level_cube_seamless(
     let flv = sv.floor();
     let x0 = flu as i32;
     let y0 = flv as i32;
-    let fx = su - flu;
-    let fy = sv - flv;
+    let fx = bilinear_frac(su, flu);
+    let fy = bilinear_frac(sv, flv);
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
@@ -362,12 +362,12 @@ pub(super) unsafe fn sample_level_2d_f16c(
         let flu = _mm_cvtss_f32(_mm_floor_ps(_mm_set_ss(su)));
         let flv = _mm_cvtss_f32(_mm_floor_ps(_mm_set_ss(sv)));
         let (x0, y0) = (flu as i32, flv as i32);
-        let fx = _mm_set1_ps(su - x0 as f32);
-        let fy = _mm_set1_ps(sv - y0 as f32);
+        let fx = _mm_set1_ps(bilinear_frac(su, flu));
+        let fy = _mm_set1_ps(bilinear_frac(sv, flv));
         let xa = wrap_texel_coord(x0, mw, samp.address_u);
-        let xb = wrap_texel_coord(x0.wrapping_add(1), mw, samp.address_u);
+        let xb = wrap_texel_coord(x0.saturating_add(1), mw, samp.address_u);
         let ya = wrap_texel_coord(y0, mh, samp.address_v);
-        let yb = wrap_texel_coord(y0.wrapping_add(1), mh, samp.address_v);
+        let yb = wrap_texel_coord(y0.saturating_add(1), mh, samp.address_v);
         let (c00, c10) = (texel(xa, ya)?, texel(xb, ya)?);
         let (c01, c11) = (texel(xa, yb)?, texel(xb, yb)?);
         let top = _mm_fmadd_ps(fx, _mm_sub_ps(c10, c00), c00);
@@ -442,9 +442,9 @@ pub(super) unsafe fn sample_level_3d(
     let x0 = flu as i32;
     let y0 = flv as i32;
     let z0 = flw as i32;
-    let fx = su - flu;
-    let fy = sv - flv;
-    let fz = sw - flw;
+    let fx = bilinear_frac(su, flu);
+    let fy = bilinear_frac(sv, flv);
+    let fz = bilinear_frac(sw, flw);
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
@@ -1075,10 +1075,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 let m = nearest_mip_from_lod(lod, max_mip_idx);
                 sample_q(m)
             } else {
-                let m0 = (lod as u32).min(max_mip_idx);
-                let m1 = (m0 + 1).min(max_mip_idx);
-                let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-                if m0 == m1 || frac <= 1e-5 {
+                let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+                if m0 == m1 {
                     sample_q(m0)
                 } else {
                     let c0 = sample_q(m0);
@@ -1130,10 +1128,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                     let m = nearest_mip_from_lod(lod, max_mip_idx);
                     sample_one(m, layers[lane], u[lane], v[lane], use_linear)
                 } else {
-                    let m0 = (lod.max(0.0) as u32).min(max_mip_idx);
-                    let m1 = (m0 + 1).min(max_mip_idx);
-                    let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-                    if m0 == m1 || frac <= 1e-5 {
+                    let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+                    if m0 == m1 {
                         sample_one(m0, layers[lane], u[lane], v[lane], use_linear)
                     } else {
                         let c0 = sample_one(m0, layers[lane], u[lane], v[lane], use_linear);
@@ -1257,10 +1253,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let m = nearest_mip_from_lod(lod, max_mip_idx);
             sample_cq(m)
         } else {
-            let m0 = (lod as u32).min(max_mip_idx);
-            let m1 = (m0 + 1).min(max_mip_idx);
-            let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-            if m0 == m1 || frac <= 1e-5 {
+            let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+            if m0 == m1 {
                 sample_cq(m0)
             } else {
                 let c0 = sample_cq(m0);
@@ -1515,10 +1509,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 let m = nearest_mip_from_lod(lod, max_mip_idx);
                 sample_mip_uv(m, lu, lv)
             } else {
-                let m0 = (fast_floor_i32(lod).max(0) as u32).min(max_mip_idx);
-                let m1 = (m0 + 1).min(max_mip_idx);
-                let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-                if m0 == m1 || frac <= 1e-5 {
+                let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+                if m0 == m1 {
                     sample_mip_uv(m0, lu, lv)
                 } else {
                     lerp4(sample_mip_uv(m0, lu, lv), sample_mip_uv(m1, lu, lv), frac)

@@ -322,6 +322,10 @@ pub struct SwapchainState {
     pub format: sys::VkFormat,
     pub image_count: usize,
     pub image_handles: [GenHandle; MAX_SWAPCHAIN_IMAGES],
+    /// Backing `(base_va, byte_size)` spans for each swapchain image, retained directly on
+    /// `SwapchainState` so `vkDestroySwapchainKHR` always scrubs them even if a client
+    /// prematurely called `vkDestroyImage` on a swapchain image handle.
+    pub image_spans: [(u64, u64); MAX_SWAPCHAIN_IMAGES],
     pub using_dmabuf: bool,
     backend: Mutex<SwapchainBackend>,
     pub timing: Mutex<SwapchainTimingState>,
@@ -405,6 +409,7 @@ impl SwapchainState {
             format,
             image_count: count as usize,
             image_handles: [GenHandle::NULL; MAX_SWAPCHAIN_IMAGES],
+            image_spans: [(0, 0); MAX_SWAPCHAIN_IMAGES],
             using_dmabuf,
             backend: Mutex::new(SwapchainBackend::Wayland(raw)),
             timing: Mutex::new(SwapchainTimingState::default()),
@@ -462,6 +467,7 @@ impl SwapchainState {
             format,
             image_count: count as usize,
             image_handles: [GenHandle::NULL; MAX_SWAPCHAIN_IMAGES],
+            image_spans: [(0, 0); MAX_SWAPCHAIN_IMAGES],
             using_dmabuf: using_shm,
             backend: Mutex::new(SwapchainBackend::Xcb(raw)),
             timing: Mutex::new(SwapchainTimingState::default()),
@@ -540,6 +546,7 @@ impl SwapchainState {
             format,
             image_count: count,
             image_handles: [GenHandle::NULL; MAX_SWAPCHAIN_IMAGES],
+            image_spans: [(0, 0); MAX_SWAPCHAIN_IMAGES],
             using_dmabuf: false,
             backend: Mutex::new(SwapchainBackend::Android(aw)),
             timing: Mutex::new(SwapchainTimingState::default()),
@@ -599,6 +606,7 @@ impl SwapchainState {
             format,
             image_count: count,
             image_handles: [GenHandle::NULL; MAX_SWAPCHAIN_IMAGES],
+            image_spans: [(0, 0); MAX_SWAPCHAIN_IMAGES],
             using_dmabuf: false,
             backend: Mutex::new(SwapchainBackend::Headless(hl)),
             timing: Mutex::new(SwapchainTimingState::default()),
@@ -786,6 +794,12 @@ impl SwapchainState {
             }
         }
         t.last_present_time_ns = actual_present;
+    }
+
+    pub fn mark_destroyed(&self) {
+        let mut g = self.timing.lock().unpoisoned();
+        g.destroyed = true;
+        self.present_cv.notify_all();
     }
 
     pub fn wait_for_present(&self, present_id: u64, timeout_ns: u64) -> sys::VkResult {

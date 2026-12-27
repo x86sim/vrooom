@@ -174,6 +174,8 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u32 {
         sys::VK_DYNAMIC_STATE_VERTEX_INPUT_EXT => DYN_VERTEX_INPUT_EXT,
         sys::VK_DYNAMIC_STATE_LINE_STIPPLE => DYN_LINE_STIPPLE,
         sys::VK_DYNAMIC_STATE_LINE_STIPPLE_ENABLE_EXT => DYN_LINE_STIPPLE_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT => DYN_DEPTH_CLAMP_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_POLYGON_MODE_EXT => DYN_POLYGON_MODE_EXT,
         sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT,
         sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT,
         _ => 0,
@@ -1019,7 +1021,9 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         }
     }
     if let Some(rs) = rs {
-        fnv1a_update(&mut h, &(rs.polygonMode as u32).to_le_bytes());
+        if !dynamic(DYN_POLYGON_MODE_EXT) {
+            fnv1a_update(&mut h, &(rs.polygonMode as u32).to_le_bytes());
+        }
         if !dynamic(DYN_CULL_MODE) {
             fnv1a_update(&mut h, &rs.cullMode.to_le_bytes());
         }
@@ -1029,7 +1033,9 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         if !dynamic(DYN_RASTERIZER_DISCARD_ENABLE) {
             fnv1a_update(&mut h, &rs.rasterizerDiscardEnable.to_le_bytes());
         }
-        fnv1a_update(&mut h, &rs.depthClampEnable.to_le_bytes());
+        if !dynamic(DYN_DEPTH_CLAMP_ENABLE_EXT) {
+            fnv1a_update(&mut h, &rs.depthClampEnable.to_le_bytes());
+        }
         if !dynamic(DYN_DEPTH_BIAS_ENABLE) {
             fnv1a_update(&mut h, &rs.depthBiasEnable.to_le_bytes());
         }

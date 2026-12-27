@@ -223,6 +223,7 @@ run_local_suite() {
         compute_smoke
         triangle_smoke
         depth_bounds_smoke
+        eds3_smoke
         texture_ssbo_smoke
         tex_buf_gaps_smoke
         workgroup_subgroup_smoke
@@ -286,6 +287,8 @@ run_local_suite() {
                     cmd=("$bin_dir/triangle_smoke" "$spv_dir/tri.vert.spv" "$spv_dir/tri.frag.spv" "$WORKDIR/${d}_tri.ppm") ;;
                 depth_bounds_smoke)
                     cmd=("$bin_dir/depth_bounds_smoke" "$spv_dir/tri.vert.spv" "$spv_dir/tri.frag.spv") ;;
+                eds3_smoke)
+                    cmd=("$bin_dir/eds3_smoke" "$spv_dir/tri.vert.spv" "$spv_dir/tri.frag.spv") ;;
                 texture_ssbo_smoke)
                     cmd=("$bin_dir/texture_ssbo_smoke" "$spv_dir/tex_storage.comp.spv" "$spv_dir/tex_quad.vert.spv" "$spv_dir/tex_quad.frag.spv") ;;
                 tex_buf_gaps_smoke)

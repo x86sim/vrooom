@@ -1002,6 +1002,14 @@ const DYNAMIC_STATE_VALUES: &[(VkDynamicState, &str, Edit)] = &[
         "LINE_STIPPLE_ENABLE_EXT",
         |d| d.line.stippledLineEnable = VK_FALSE,
     ),
+    (
+        VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT,
+        "DEPTH_CLAMP_ENABLE_EXT",
+        |d| d.rs.depthClampEnable = VK_TRUE,
+    ),
+    (VK_DYNAMIC_STATE_POLYGON_MODE_EXT, "POLYGON_MODE_EXT", |d| {
+        d.rs.polygonMode = VK_POLYGON_MODE_LINE
+    }),
 ];
 
 #[test]

@@ -180,7 +180,45 @@ pub const MAX_SAMPLER_LOD_BIAS: f32 = 16.0;
 
 #[inline(always)]
 pub(super) fn clamp_lod_bias(sampler_bias: f32, shader_bias: f32) -> f32 {
-    (sampler_bias + shader_bias).clamp(-MAX_SAMPLER_LOD_BIAS, MAX_SAMPLER_LOD_BIAS)
+    let sum = sampler_bias + shader_bias;
+    if sum.is_nan() {
+        0.0
+    } else {
+        sum.clamp(-MAX_SAMPLER_LOD_BIAS, MAX_SAMPLER_LOD_BIAS)
+    }
+}
+
+/// Resolve trilinear mip pair `(m0, m1, frac)` from `lod` and `max_mip_idx`, mapping
+/// non-finite/NaN `lod` to `(0, 0, 0.0)` (or `(max_mip_idx, max_mip_idx, 0.0)` for `+Inf`)
+/// and collapsing near-integer weights (`!(frac > 1e-5)`) to a single mip fetch.
+#[inline(always)]
+pub(super) fn trilinear_mip_pair(lod: f32, max_mip_idx: u32) -> (u32, u32, f32) {
+    if !lod.is_finite() {
+        let m = if lod.is_infinite() && lod.is_sign_positive() {
+            max_mip_idx
+        } else {
+            0
+        };
+        return (m, m, 0.0);
+    }
+    let d = lod.clamp(0.0, max_mip_idx as f32);
+    let m0 = (formats::fast_floor_i32(d).max(0) as u32).min(max_mip_idx);
+    let m1 = (m0 + 1).min(max_mip_idx);
+    let frac = (d - m0 as f32).clamp(0.0, 1.0);
+    if m0 == m1 || !(frac > 1e-5) {
+        (m0, m0, 0.0)
+    } else {
+        (m0, m1, frac)
+    }
+}
+
+/// Compute bilinear fractional weight `s - floor(s)` in `[0.0, 1.0]`, sanitizing non-finite
+/// results (`±Inf - ±Inf` or `NaN - NaN`) to `0.0` so non-finite coordinates under clamped
+/// or border addressing never poison bilinear filtering with `NaN`.
+#[inline(always)]
+pub(crate) fn bilinear_frac(s: f32, fl: f32) -> f32 {
+    let f = s - fl;
+    if f.is_nan() { 0.0 } else { f }
 }
 
 // Sample flags bitfield shared with compiler.rs
@@ -243,22 +281,247 @@ mod non_finite_coord_tests {
         samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 
-        let bad_coords = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.0e38, -1.0e38];
+        let bad_coords = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7FA0_0001), // sNaN
+            1.0e9,
+            -1.0e9,
+            1.0e38,
+            -1.0e38,
+        ];
         for &u in &bad_coords {
             for &v in &bad_coords {
                 for &linear in &[false, true] {
                     unsafe {
-                        let _ = sample_rgba8_prepared::<false>(
+                        let c1 = sample_rgba8_prepared::<false>(
                             base_ptr, 4, 4, 16, true, true, 2, 2, u, v, linear,
                         );
-                        let _ = sample_rgba8_srgb_prepared::<false>(
+                        let c2 = sample_rgba8_srgb_prepared::<false>(
                             base_ptr, 4, 4, 16, true, true, 2, 2, u, v, linear,
                         );
-                        let _ = sample_level_2d(
+                        let c3 = sample_level_2d(
                             &img, &samp, 0, 0, u, v, i32::MAX, i32::MIN, linear, None, false,
                         );
+                        for ch in 0..4 {
+                            assert!(!c1[ch].is_nan(), "sample_rgba8_prepared NaN for ({u},{v})");
+                            assert!(!c2[ch].is_nan(), "sample_rgba8_srgb_prepared NaN for ({u},{v})");
+                            assert!(!c3[ch].is_nan(), "sample_level_2d NaN for ({u},{v})");
+                        }
                     }
                 }
+            }
+        }
+
+        // Verify SIMD quad & wave samplers (including CLAMP_TO_BORDER), trilinear NaN LOD/bias,
+        // and all 3 YCbCr bilinear branches never produce NaN or catastrophic cancellation.
+        let mut desc = Box::new(crate::abi::DescriptorTable::default());
+        desc.images[0][0] = img;
+        desc.samplers[0][0] = samp;
+        let u4 = [f32::from_bits(0x7FA0_0001), f32::INFINITY, f32::NEG_INFINITY, 1.0e9];
+        let v4 = [1.0, f32::NEG_INFINITY, f32::INFINITY, -1.0e9];
+        let zero4 = [0.0f32; 4];
+        let mut out_fast = [0.0f32; 16];
+        let mut out_scalar = [0.0f32; 16];
+        unsafe {
+            // Matching RGBA8_UNORM fast path vs true scalar `sample_level_2d` (via CONST_OFFSET=0).
+            vrooom_sample_2d_single_mip_fast::<false, false, true>(
+                &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+            );
+            vrooom_sample_2d_quad(
+                &*desc,
+                0,
+                0,
+                u4.as_ptr(),
+                v4.as_ptr(),
+                zero4.as_ptr(),
+                SAMPLE_FLAG_CONST_OFFSET,
+                out_scalar.as_mut_ptr(),
+            );
+        }
+        for i in 0..16 {
+            assert!(!out_fast[i].is_nan(), "fast quad sampler NaN at {i}");
+            assert!(!out_scalar[i].is_nan(), "scalar quad sampler NaN at {i}");
+            assert!(
+                (out_fast[i] - out_scalar[i]).abs() < 1e-4,
+                "fast vs scalar non-finite quad mismatch at {i}: {} vs {}",
+                out_fast[i],
+                out_scalar[i]
+            );
+        }
+
+        // Also test BGRA8_SRGB fast path vs true scalar `sample_level_2d`.
+        desc.images[0][0].format = VK_FORMAT_B8G8R8A8_SRGB;
+        unsafe {
+            vrooom_sample_2d_single_mip_fast::<true, true, true>(
+                &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+            );
+            vrooom_sample_2d_quad(
+                &*desc,
+                0,
+                0,
+                u4.as_ptr(),
+                v4.as_ptr(),
+                zero4.as_ptr(),
+                SAMPLE_FLAG_CONST_OFFSET,
+                out_scalar.as_mut_ptr(),
+            );
+        }
+        for i in 0..16 {
+            assert!(!out_fast[i].is_nan(), "BGRA8_SRGB fast quad sampler NaN at {i}");
+            assert!(!out_scalar[i].is_nan(), "BGRA8_SRGB scalar quad sampler NaN at {i}");
+            assert!((out_fast[i] - out_scalar[i]).abs() < 1e-3);
+        }
+
+        // Mipmapped trilinear sampling with explicit Lod = NaN and Bias = NaN must not yield NaN.
+        let mut mip_pixels = [0xFF80_4020u32; 20]; // mip0: 4x4 (16 px), mip1: 2x2 (4 px)
+        let mut mip_img = img;
+        mip_img.ptr = mip_pixels.as_mut_ptr() as *mut u8;
+        mip_img.size = (mip_pixels.len() * 4) as u64;
+        mip_img.mip_count = 2;
+        mip_img.mip_offsets[0] = 0;
+        mip_img.mip_offsets[1] = 16 * 4;
+        mip_img.mip_strides[0] = 4 * 4;
+        mip_img.mip_strides[1] = 2 * 4;
+        let mut mip_samp = samp;
+        mip_samp.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        desc.images[0][0] = mip_img;
+        desc.samplers[0][0] = mip_samp;
+        let uv_ok = [0.25f32, 0.75, 0.25, 0.75];
+        let nan4 = [f32::NAN; 4];
+        for flag in [SAMPLE_FLAG_EXPLICIT_LOD, SAMPLE_FLAG_BIAS] {
+            let mut out_mip_fast = [0.0f32; 16];
+            let mut out_mip_scalar = [0.0f32; 16];
+            unsafe {
+                vrooom_sample_2d_mip_rgba8_fast::<false, false>(
+                    &*desc,
+                    0,
+                    0,
+                    uv_ok.as_ptr(),
+                    uv_ok.as_ptr(),
+                    nan4.as_ptr(),
+                    flag,
+                    out_mip_fast.as_mut_ptr(),
+                );
+                vrooom_sample_2d_quad(
+                    &*desc,
+                    0,
+                    0,
+                    uv_ok.as_ptr(),
+                    uv_ok.as_ptr(),
+                    nan4.as_ptr(),
+                    flag | SAMPLE_FLAG_CONST_OFFSET,
+                    out_mip_scalar.as_mut_ptr(),
+                );
+            }
+            for i in 0..16 {
+                assert!(!out_mip_fast[i].is_nan(), "trilinear fast NaN for flag={flag} i={i}");
+                assert!(!out_mip_scalar[i].is_nan(), "trilinear scalar NaN for flag={flag} i={i}");
+                assert!(
+                    (out_mip_fast[i] - out_mip_scalar[i]).abs() < 1e-4,
+                    "trilinear NaN LOD/bias mismatch for flag={flag} i={i}: {} vs {}",
+                    out_mip_fast[i],
+                    out_mip_scalar[i]
+                );
+            }
+        }
+
+        let mut border_samp = samp;
+        border_samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        border_samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        let mut req = crate::abi::TexWaveRequest {
+            img: &img,
+            samp: &border_samp,
+            lane_count: 8,
+            flags: 0,
+            lod_offset: 0.0,
+            active_quad_mask: 0x3,
+            _pad0: 0,
+            _pad: [0; 8],
+            data: [[0.0; 64]; 4],
+        };
+        for l in 0..4 {
+            req.data[0][l] = u4[l];
+            req.data[1][l] = v4[l];
+            req.data[0][4 + l] = u4[l];
+            req.data[1][4 + l] = v4[l];
+        }
+        let wave_fn = select_wave_2d_single(false, false, true, wave_simd::ADDR_CLAMP_BORDER);
+        unsafe { wave_fn(&mut req) };
+        for ch in 0..4 {
+            for l in 0..8 {
+                assert!(!req.data[ch][l].is_nan(), "wave border sampler NaN ch={ch} l={l}");
+            }
+        }
+
+        // YCbCr bilinear across all 3 `sample_ycbcr_2d` branches (single-plane, explicit, implicit)
+        // with large finite / Inf / NaN in BOTH u and v must preserve exact constant value (128/255).
+        let expected_mid = 128.0f32 / 255.0;
+        let mut ycbcr_buf = [0x80u8; 64];
+        let mut y_img = DescriptorImageBinding::default();
+        y_img.ptr = ycbcr_buf.as_mut_ptr();
+        y_img.size = ycbcr_buf.len() as u64;
+        y_img.width = 4;
+        y_img.height = 4;
+        y_img.depth = 1;
+        y_img.mip_count = 1;
+        y_img.layer_count = 1;
+        y_img.format = 1000156000; // G8B8G8R8_422_UNORM
+        y_img.bpp = 4;
+        y_img.mip_strides[0] = 8;
+        y_img.layout_kind = crate::abi::IMG_LAYOUT_YCBCR_PACKED422;
+        y_img.chroma_flags = (1 << 2) | 1;
+        let mut y_samp = samp;
+        y_samp.ycbcr_enable = 1;
+        y_samp.ycbcr_model = 0; // RGB_IDENTITY
+        y_samp.ycbcr_range = 0; // ITU_FULL
+        y_samp.ycbcr_chroma_filter = VK_FILTER_LINEAR as u8;
+
+        for &force_explicit in &[0u8, 1u8] {
+            y_samp.ycbcr_force_explicit = force_explicit;
+            for &u in &bad_coords {
+                for &v in &[0.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.0e9, -1.0e9] {
+                    let c = unsafe {
+                        crate::ycbcr::sample_ycbcr_2d(
+                            &y_img, &y_samp, 0, 0, u, v, 0, 0, true, |_, _| [0.0; 4],
+                        )
+                    };
+                    for ch in 0..3 {
+                        assert!(
+                            (c[ch] - expected_mid).abs() < 1e-4,
+                            "YCbCr explicit={force_explicit} bad output {:?} for ({u},{v})",
+                            c
+                        );
+                    }
+                    assert!((c[3] - 1.0).abs() < 1e-4);
+                }
+            }
+        }
+        // Single-plane non-subsampled branch (`!is_ycbcr_layout`).
+        let mut single_img = y_img;
+        single_img.layout_kind = crate::abi::IMG_LAYOUT_LINEAR;
+        for &u in &bad_coords {
+            let c = unsafe {
+                crate::ycbcr::sample_ycbcr_2d(
+                    &single_img,
+                    &y_samp,
+                    0,
+                    0,
+                    u,
+                    u,
+                    0,
+                    0,
+                    true,
+                    |_, _| [expected_mid, expected_mid, expected_mid, 1.0],
+                )
+            };
+            for ch in 0..3 {
+                assert!(
+                    (c[ch] - expected_mid).abs() < 1e-4,
+                    "YCbCr single-plane bad output {:?} for u={u}",
+                    c
+                );
             }
         }
     }
