@@ -4557,6 +4557,12 @@ impl<'a> WaveLowerer<'a> {
 
             // Geometry Shader primitive emission
             Op::EmitVertex | Op::EmitStreamVertex => {
+                if self.stage != CompileStage::Geometry {
+                    return Err(CompileError::Unsupported(format!(
+                        "{:?} is only valid in Geometry shaders",
+                        inst.op
+                    )));
+                }
                 let stream_v = if inst.op == Op::EmitStreamVertex && !ops.is_empty() {
                     let sv = self.eval_val(ops[0])?.as_scalar()?;
                     self.fb.ins().extractlane(sv, 0)
@@ -4570,6 +4576,12 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
             Op::EndPrimitive | Op::EndStreamPrimitive => {
+                if self.stage != CompileStage::Geometry {
+                    return Err(CompileError::Unsupported(format!(
+                        "{:?} is only valid in Geometry shaders",
+                        inst.op
+                    )));
+                }
                 let stream_v = if inst.op == Op::EndStreamPrimitive && !ops.is_empty() {
                     let sv = self.eval_val(ops[0])?.as_scalar()?;
                     self.fb.ins().extractlane(sv, 0)

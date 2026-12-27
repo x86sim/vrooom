@@ -33,6 +33,100 @@ impl<'a> WaveLowerer<'a> {
         self.ctx_ptr = self.fb.block_params(entry_blk)[0];
         let flags = MemFlagsData::trusted();
 
+        // Initialize every stage-specific pointer, size, scalar, and vector field to genuine
+        // typed zero constants so an unused field can never alias `v0 == ctx_ptr`.
+        let zero_ptr = self.fb.ins().iconst(self.ptr_ty, 0);
+        let zero_i8 = self.fb.ins().iconst(types::I8, 0);
+        let zero_i32 = self.fb.ins().iconst(types::I32, 0);
+        let zero_i64 = self.fb.ins().iconst(types::I64, 0);
+        let zero_i32x4 = self.splat_i32(0);
+        let zero_f32x4 = self.zero_vec(types::F32X4);
+        self.desc_table_ptr = zero_ptr;
+        self.push_const_ptr = zero_ptr;
+        self.push_const_size = zero_i32;
+        self.strip_byte_off = zero_i64;
+        self.view_index_v = zero_i32x4;
+        self.wg_id = [zero_i32; 3];
+        self.num_wg = [zero_i32; 3];
+        self.local_sz = [zero_i32; 3];
+        self.local_id_v = [zero_i32x4; 3];
+        self.global_id_v = [zero_i32x4; 3];
+        self.local_idx_v = zero_i32x4;
+        self.subgroup_id_v = zero_i32x4;
+        self.subgroup_local_id_v = zero_i32x4;
+        self.sg_scratch_write_ptr = zero_ptr;
+        self.sg_scratch_read_ptr = zero_ptr;
+        self.workgroup_mem_ptr = zero_ptr;
+        self.workgroup_mem_size_u64 = zero_i64;
+        self.resume_phase = zero_i32;
+        self.spill_ptr = zero_ptr;
+        self.spill_stride_u64 = zero_i64;
+        self.vs_instance_v = zero_i32x4;
+        self.vs_base_vertex_v = zero_i32x4;
+        self.vs_base_instance_v = zero_i32x4;
+        self.vs_draw_index_v = zero_i32x4;
+        self.vs_vertex_idx_v = zero_i32x4;
+        self.vs_vertex_indices_ptr = zero_ptr;
+        self.vs_in_attrs_ptr = zero_ptr;
+        self.vs_out_pos_ptr = zero_ptr;
+        self.vs_out_attrs_ptr = zero_ptr;
+        self.vs_out_point_size_ptr = zero_ptr;
+        self.vs_out_clip_dist_ptr = zero_ptr;
+        self.vs_out_cull_dist_ptr = zero_ptr;
+        self.vs_out_viewport_index_ptr = zero_ptr;
+        self.vs_out_layer_ptr = zero_ptr;
+        self.gs_in_verts_ptr = zero_ptr;
+        self.gs_in_vert_count = zero_i32;
+        self.gs_in_prim_id_v = zero_i32x4;
+        self.gs_invocation_id_v = zero_i32x4;
+        self.fs_tri_ptr = zero_ptr;
+        self.fs_z_lut_ptr = zero_ptr;
+        self.fs_out_color_ptr = zero_ptr;
+        self.fs_out_depth_ptr = zero_ptr;
+        self.fs_quad_base = zero_i32;
+        self.fs_tile_px_x = zero_i32;
+        self.fs_tile_px_y = zero_i32;
+        self.fs_initial_live_mask_u64 = zero_i64;
+        self.fs_front_facing_v = zero_i32x4;
+        self.fs_prim_id_v = zero_i32x4;
+        self.fs_layer_v = zero_i32x4;
+        self.fs_viewport_index_v = zero_i32x4;
+        self.fs_is_point_mask_v = zero_i32x4;
+        self.fs_point_min_x_v = zero_f32x4;
+        self.fs_point_min_y_v = zero_f32x4;
+        self.fs_point_inv_size_v = zero_f32x4;
+        self.fs_sample_id_v = zero_i32x4;
+        self.fs_sample_pos_x_v = zero_f32x4;
+        self.fs_sample_pos_y_v = zero_f32x4;
+        self.fs_sample_mask_in_ptr = zero_ptr;
+        self.fs_sample_mask_out_ptr = zero_ptr;
+        self.fs_out_stencil_ref_ptr = zero_ptr;
+        self.fs_centroid_dx_ptr = zero_ptr;
+        self.fs_centroid_dy_ptr = zero_ptr;
+        self.fs_px_quad0_v = zero_f32x4;
+        self.fs_py_quad0_v = zero_f32x4;
+        self.fs_cx_quad0_v = zero_f32x4;
+        self.fs_cy_quad0_v = zero_f32x4;
+        self.fs_z_org_v = zero_f32x4;
+        self.fs_dz_dx_v = zero_f32x4;
+        self.fs_dz_dy_v = zero_f32x4;
+        self.fs_b1_quad0_v = zero_f32x4;
+        self.fs_b2_quad0_v = zero_f32x4;
+        self.fs_is_affine = zero_i8;
+        self.fs_skip_depth = zero_i8;
+        self.fs_ox_v = zero_f32x4;
+        self.fs_oy_v = zero_f32x4;
+        self.fs_px_v = zero_f32x4;
+        self.fs_py_v = zero_f32x4;
+        self.fs_b1_v = zero_f32x4;
+        self.fs_b2_v = zero_f32x4;
+        self.fs_q_v = zero_f32x4;
+        self.fs_persp_i_v = zero_f32x4;
+        self.fs_persp_j_v = zero_f32x4;
+        self.fs_bary_inited = false;
+        self.fs_persp_inited = false;
+        self.fs_frag_z_v = zero_f32x4;
+
         // Load stage-specific uniform wave prologue (amortized across W = 4 / 16 / 64 lanes!).
         let (wave_width, exec_mask_u64, local_linear_base) = match self.stage {
             CompileStage::Compute => {
@@ -1218,6 +1312,11 @@ impl<'a> WaveLowerer<'a> {
             }
             CompileStage::Geometry => {}
             CompileStage::Fragment => {
+                // Reset barycentric init flags at the start of the main strip loop so any
+                // SSA values defined inside an earlier wave-tex prepass loop can never leak
+                // across non-dominating loop bodies.
+                self.fs_bary_inited = false;
+                self.fs_persp_inited = false;
                 let ro_flags = MemFlagsData::trusted().with_readonly().with_can_move();
                 if self.wave_tex_skip_main_bary || self.fs_preeval_done {
                     // Wave-tex prepass level 0 (or native-SIMD wave pre-evaluator) already computed
@@ -1233,6 +1332,7 @@ impl<'a> WaveLowerer<'a> {
                         let pj_addr = self.fb.ins().iadd(pj_base, self.strip_byte_off);
                         self.fs_persp_i_v = self.fb.ins().load(types::F32X4, mf, pi_addr, 0);
                         self.fs_persp_j_v = self.fb.ins().load(types::F32X4, mf, pj_addr, 0);
+                        self.fs_persp_inited = true;
                     }
                     if !is_fast_nodepth {
                         let d_compute_blk = self.fb.create_block();
@@ -1323,10 +1423,12 @@ impl<'a> WaveLowerer<'a> {
                     let b2 = self.fb.ins().fma(oy_v, db2_dy_v, b2_t);
                     self.fs_b1_v = b1;
                     self.fs_b2_v = b2;
+                    self.fs_bary_inited = true;
 
                     if is_fast_fs {
                         self.fs_persp_i_v = b1;
                         self.fs_persp_j_v = b2;
+                        self.fs_persp_inited = true;
                     } else {
                         // Perspective-correct barycentrics (I, J): skip vdivps completely for affine tris!
                         if self.fs_static.uses_smooth_varyings || self.fs_static.uses_frag_coord {
@@ -1409,6 +1511,7 @@ impl<'a> WaveLowerer<'a> {
                             let params = self.fb.block_params(bary_join);
                             self.fs_persp_i_v = params[0];
                             self.fs_persp_j_v = params[1];
+                            self.fs_persp_inited = true;
                             if self.fs_static.uses_frag_coord {
                                 self.fs_q_v = params[2];
                             }
@@ -2108,9 +2211,11 @@ impl<'a> WaveLowerer<'a> {
             let b2 = self.fb.ins().fma(oy_v, db2_dy_v, b2_t);
             self.fs_b1_v = b1;
             self.fs_b2_v = b2;
+            self.fs_bary_inited = true;
             if is_fast_fs {
                 self.fs_persp_i_v = b1;
                 self.fs_persp_j_v = b2;
+                self.fs_persp_inited = true;
             } else {
                 if self.fs_static.uses_smooth_varyings || self.fs_static.uses_frag_coord {
                     let affine_blk = self.fb.create_block();
@@ -2163,6 +2268,7 @@ impl<'a> WaveLowerer<'a> {
                     let params = self.fb.block_params(bary_join);
                     self.fs_persp_i_v = params[0];
                     self.fs_persp_j_v = params[1];
+                    self.fs_persp_inited = true;
                     if self.fs_static.uses_frag_coord {
                         self.fs_q_v = params[2];
                     }
@@ -2936,6 +3042,8 @@ impl<'a> WaveLowerer<'a> {
                 s
             };
 
+            self.fs_bary_inited = false;
+            self.fs_persp_inited = false;
             if self.fs_preeval_done {
                 if let (Some(pi_slot), Some(pj_slot)) =
                     (self.wave_tex_saved_pi_slot, self.wave_tex_saved_pj_slot)
@@ -2947,6 +3055,7 @@ impl<'a> WaveLowerer<'a> {
                     let pj_addr = self.fb.ins().iadd(pj_base, self.strip_byte_off);
                     self.fs_persp_i_v = self.fb.ins().load(types::F32X4, mf, pi_addr, 0);
                     self.fs_persp_j_v = self.fb.ins().load(types::F32X4, mf, pj_addr, 0);
+                    self.fs_persp_inited = true;
                 }
             } else {
                 self.emit_fs_prepass_quad_coords(strip, is_fast_fs);
@@ -3072,6 +3181,8 @@ impl<'a> WaveLowerer<'a> {
                 self.maybe_seal(done_blk);
             }
         }
+        self.fs_bary_inited = false;
+        self.fs_persp_inited = false;
         Ok(())
     }
 }

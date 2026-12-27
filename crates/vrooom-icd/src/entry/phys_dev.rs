@@ -40,6 +40,40 @@ pub(crate) unsafe fn zero_out_struct<'a, T>(node: *mut sys::VkBaseOutStructure) 
     &mut *(node as *mut T)
 }
 
+/// Parse `VROOOM_DEVICE_TYPE` testing override into a `VkPhysicalDeviceType`.
+/// Defaults to `VK_PHYSICAL_DEVICE_TYPE_CPU` for unset or unrecognized values.
+pub(crate) fn parse_physical_device_type(raw: &str) -> sys::VkPhysicalDeviceType {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" | "cpu" => sys::VK_PHYSICAL_DEVICE_TYPE_CPU,
+        "integrated" | "integrated_gpu" | "igpu" | "gpu" => {
+            sys::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+        }
+        "discrete" | "discrete_gpu" | "dgpu" => sys::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        "virtual" | "virtual_gpu" | "vgpu" => sys::VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU,
+        "other" => sys::VK_PHYSICAL_DEVICE_TYPE_OTHER,
+        _ => {
+            static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+            WARN_ONCE.call_once(|| {
+                eprintln!(
+                    "[vrooom] unrecognized VROOOM_DEVICE_TYPE={raw:?}; defaulting to CPU \
+                     (valid: cpu, integrated, discrete, virtual, other)"
+                );
+            });
+            sys::VK_PHYSICAL_DEVICE_TYPE_CPU
+        }
+    }
+}
+
+/// Resolve the reported `VkPhysicalDeviceType`, respecting the optional `VROOOM_DEVICE_TYPE`
+/// environment override for testing applications/runtimes that filter out CPU devices.
+pub(crate) fn configured_physical_device_type() -> sys::VkPhysicalDeviceType {
+    match std::env::var("VROOOM_DEVICE_TYPE") {
+        Ok(val) => parse_physical_device_type(&val),
+        Err(_) => sys::VK_PHYSICAL_DEVICE_TYPE_CPU,
+    }
+}
+
 pub(crate) fn fill_physical_device_properties(
     pd: &VrooomPhysicalDevice,
     props: &mut sys::VkPhysicalDeviceProperties,
@@ -49,7 +83,7 @@ pub(crate) fn fill_physical_device_properties(
     props.driverVersion = VROOOM_DRIVER_VERSION;
     props.vendorID = VROOOM_VENDOR_ID;
     props.deviceID = VROOOM_DEVICE_ID;
-    props.deviceType = sys::VK_PHYSICAL_DEVICE_TYPE_CPU;
+    props.deviceType = pd.device_type;
     write_vk_string(
         &mut props.deviceName,
         &format!(
@@ -579,6 +613,16 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             feat_end!(
                 sys::VkPhysicalDeviceExtendedDynamicState2FeaturesEXT,
                 extendedDynamicState2PatchControlPoints
+            )
+        }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT>(node);
+            // Only the wired subset is advertised; every other EDS3 bit stays FALSE.
+            f.extendedDynamicState3DepthClampEnable = sys::VK_TRUE;
+            f.extendedDynamicState3PolygonMode = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
+                extendedDynamicState3ShadingRateImageEnable
             )
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT => {
@@ -1676,6 +1720,7 @@ impl VrooomDriver {
             header: DispatchableHeader::new(),
             instance: core::ptr::null_mut(),
             wave_width: WaveWidth::from_env(),
+            device_type: configured_physical_device_type(),
         });
         let mut inst = Box::new(VrooomInstance {
             header: DispatchableHeader::new(),
@@ -1867,6 +1912,12 @@ impl VrooomDriver {
                 let mp = zero_out_struct::<sys::VkPhysicalDeviceMultiviewProperties>(node);
                 mp.maxMultiviewViewCount = 6;
                 mp.maxMultiviewInstanceIndex = (1u32 << 27) - 1;
+            }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT => {
+                let p = zero_out_struct::<
+                    sys::VkPhysicalDeviceExtendedDynamicState3PropertiesEXT,
+                >(node);
+                p.dynamicPrimitiveTopologyUnrestricted = sys::VK_FALSE;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES => {
                 let _ = zero_out_struct::<sys::VkPhysicalDeviceProtectedMemoryProperties>(node);
@@ -3095,5 +3146,50 @@ impl VrooomDriver {
             *p_property_count = 0;
         }
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_device_type_override_parsing() {
+        assert_eq!(
+            parse_physical_device_type("cpu"),
+            sys::VK_PHYSICAL_DEVICE_TYPE_CPU
+        );
+        assert_eq!(
+            parse_physical_device_type(""),
+            sys::VK_PHYSICAL_DEVICE_TYPE_CPU
+        );
+        assert_eq!(
+            parse_physical_device_type("unknown_value"),
+            sys::VK_PHYSICAL_DEVICE_TYPE_CPU
+        );
+        for s in ["integrated", "INTEGRATED_GPU", " igpu ", "GPU"] {
+            assert_eq!(
+                parse_physical_device_type(s),
+                sys::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+                "failed for {s:?}"
+            );
+        }
+        for s in ["discrete", "discrete_gpu", "DGPU"] {
+            assert_eq!(
+                parse_physical_device_type(s),
+                sys::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+                "failed for {s:?}"
+            );
+        }
+        for s in ["virtual", "virtual_gpu", "vgpu"] {
+            assert_eq!(
+                parse_physical_device_type(s),
+                sys::VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU,
+                "failed for {s:?}"
+            );
+        }
+        assert_eq!(
+            parse_physical_device_type("other"),
+            sys::VK_PHYSICAL_DEVICE_TYPE_OTHER
+        );
+    }
 }

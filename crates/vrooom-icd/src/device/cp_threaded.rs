@@ -392,6 +392,28 @@ pub(super) unsafe fn cp_cmd_set_rasterizer_discard_enable(
     cp_tail_next(sink, next_pc, budget)
 }
 
+pub(super) unsafe fn cp_cmd_set_depth_clamp_enable_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.state.dynamic_depth_clamp_enable = Some(raw != 0);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_polygon_mode_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.exec_set_polygon_mode_ext(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
 pub(super) unsafe fn cp_cmd_set_depth_bias_enable(
     sink: &mut CpTokenSink<'_>,
     pc: *const u8,
@@ -679,6 +701,10 @@ pub(super) const fn build_cp_dispatch_table() -> [CmdFnPtr; CmdOpcode::COUNT] {
     t[CmdOpcode::SetRasterizerDiscardEnable as usize] =
         CmdFnPtr(cp_cmd_set_rasterizer_discard_enable as *const ());
     t[CmdOpcode::SetDepthBiasEnable as usize] = CmdFnPtr(cp_cmd_set_depth_bias_enable as *const ());
+    t[CmdOpcode::SetDepthClampEnableEXT as usize] =
+        CmdFnPtr(cp_cmd_set_depth_clamp_enable_ext as *const ());
+    t[CmdOpcode::SetPolygonModeEXT as usize] =
+        CmdFnPtr(cp_cmd_set_polygon_mode_ext as *const ());
     t[CmdOpcode::SetPrimitiveRestartEnable as usize] =
         CmdFnPtr(cp_cmd_set_primitive_restart_enable as *const ());
     t[CmdOpcode::SetLogicOpEXT as usize] = CmdFnPtr(cp_cmd_set_logic_op as *const ());

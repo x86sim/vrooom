@@ -17,6 +17,7 @@
 #include <vulkan/vk_layer.h>
 
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_external_semaphore",
     "VK_KHR_external_semaphore_fd",
     "VK_EXT_provoking_vertex",
+    "VK_EXT_extended_dynamic_state3",
     "VK_EXT_sample_locations",
     "VK_KHR_image_format_list",
     "VK_KHR_create_renderpass2",
@@ -313,6 +315,26 @@ static void clamp_features_pnext(void* pNext) {
                 f->extendedDynamicState2PatchControlPoints = VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT: {
+                VkPhysicalDeviceExtendedDynamicState3FeaturesEXT* f =
+                    (VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*)s;
+                /* VROOOM wires only depthClampEnable + polygonMode. */
+                VkBool32 keep_clamp = f->extendedDynamicState3DepthClampEnable;
+                VkBool32 keep_poly = f->extendedDynamicState3PolygonMode;
+                VkBool32* bits = (VkBool32*)((char*)f + offsetof(
+                    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
+                    extendedDynamicState3TessellationDomainOrigin));
+                size_t nbits = (offsetof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
+                                         extendedDynamicState3ShadingRateImageEnable) +
+                                sizeof(VkBool32) -
+                                offsetof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
+                                         extendedDynamicState3TessellationDomainOrigin)) /
+                               sizeof(VkBool32);
+                for (size_t i = 0; i < nbits; i++) bits[i] = VK_FALSE;
+                f->extendedDynamicState3DepthClampEnable = keep_clamp;
+                f->extendedDynamicState3PolygonMode = keep_poly;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT: {
                 VkPhysicalDeviceFaultFeaturesEXT* f =
                     (VkPhysicalDeviceFaultFeaturesEXT*)s;
@@ -513,6 +535,11 @@ static void clamp_properties_pnext(void* pNext) {
             }
             if (sc->maxComputeWorkgroupSubgroups > 256) sc->maxComputeWorkgroupSubgroups = 256;
             sc->requiredSubgroupSizeStages &= VK_SHADER_STAGE_COMPUTE_BIT;
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT) {
+            VkPhysicalDeviceExtendedDynamicState3PropertiesEXT* p =
+                (VkPhysicalDeviceExtendedDynamicState3PropertiesEXT*)s;
+            p->dynamicPrimitiveTopologyUnrestricted = VK_FALSE;
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES) {
             VkPhysicalDeviceTexelBufferAlignmentProperties* tb =
                 (VkPhysicalDeviceTexelBufferAlignmentProperties*)s;

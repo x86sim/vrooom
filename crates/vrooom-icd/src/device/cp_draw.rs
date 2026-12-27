@@ -25,6 +25,146 @@
 
 use super::*;
 
+/// Primitives assembled from one restart-free segment of `len` vertices.
+/// Incomplete trailing primitives are not counted.
+fn prims_for_segment(topology: u32, len: u64) -> u64 {
+    match topology {
+        sys::VK_PRIMITIVE_TOPOLOGY_POINT_LIST => len,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST => len / 2,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP => len.saturating_sub(1),
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST => len / 3,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP | sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN => {
+            len.saturating_sub(2)
+        }
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY => len / 4,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY => len.saturating_sub(3),
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY => len / 6,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY => {
+            if len >= 6 {
+                (len - 4) / 2
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Primitive-restart index value for an index type (0xFF / 0xFFFF /
+/// 0xFFFFFFFF for uint8 / uint16 / uint32).
+fn restart_index_value(index_type: u32) -> u32 {
+    match index_type {
+        sys::VK_INDEX_TYPE_UINT8 => 0xFF,
+        sys::VK_INDEX_TYPE_UINT16 => 0xFFFF,
+        _ => 0xFFFF_FFFF,
+    }
+}
+
+/// Reads index-buffer element `e`, zero-extended to 32 bits.
+///
+/// Returns 0 when `ib_ptr` is null (`VK_KHR_robustness2` `nullDescriptor` +
+/// `VK_KHR_maintenance6`) or when the element does not lie entirely within
+/// `ib_size` bytes.
+///
+/// # Safety
+/// `ib_ptr` must be null or valid for reads of `ib_size` bytes.
+#[inline(always)]
+pub(super) unsafe fn read_index_val(
+    ib_ptr: *const u8,
+    ib_size: u64,
+    e: u64,
+    ib_is_u16: bool,
+    ib_is_u8: bool,
+) -> u32 {
+    if ib_ptr.is_null() {
+        return 0;
+    }
+    if ib_is_u16 {
+        let byte_off = e.saturating_mul(2);
+        if byte_off.checked_add(2).is_some_and(|end| end <= ib_size) {
+            core::ptr::read_unaligned(ib_ptr.add(byte_off as usize) as *const u16) as u32
+        } else {
+            0
+        }
+    } else if ib_is_u8 {
+        let byte_off = e;
+        if byte_off < ib_size {
+            *ib_ptr.add(byte_off as usize) as u32
+        } else {
+            0
+        }
+    } else {
+        let byte_off = e.saturating_mul(4);
+        if byte_off.checked_add(4).is_some_and(|end| end <= ib_size) {
+            core::ptr::read_unaligned(ib_ptr.add(byte_off as usize) as *const u32)
+        } else {
+            0
+        }
+    }
+}
+
+/// Per-instance pipeline-statistics counts for an indexed draw with primitive
+/// restart enabled: (input-assembly vertices, input-assembly primitives).
+///
+/// A primitive-restart index is not a vertex: it invokes no vertex shader
+/// and creates no primitive, and restarting the topology has no effect on
+/// the primitive count (Vulkan Queries). Vertices exclude restart indices and
+/// primitives are summed over the restart-separated segments, so incomplete
+/// primitives discarded by a restart are not counted.
+///
+/// Streams over the index buffer with O(1) state. Elements past `ib_size`, and
+/// every element of a null index buffer, read as 0, which is never a restart
+/// value, so that tail extends the last segment without being visited. Runtime
+/// is bounded by the in-bounds elements, not by `count`.
+///
+/// # Safety
+/// `ib_ptr` must be null or valid for reads of `ib_size` bytes.
+unsafe fn pipe_stats_restart_counts(
+    topology: u32,
+    ib_ptr: *const u8,
+    ib_size: u64,
+    index_type: u32,
+    first_elem: u32,
+    count: u32,
+) -> (u64, u64) {
+    let ib_is_u16 = index_type == sys::VK_INDEX_TYPE_UINT16;
+    let ib_is_u8 = index_type == sys::VK_INDEX_TYPE_UINT8;
+    let restart_val = restart_index_value(index_type);
+    let elem_bytes: u64 = if ib_is_u16 {
+        2
+    } else if ib_is_u8 {
+        1
+    } else {
+        4
+    };
+    let in_bounds_elems = if ib_ptr.is_null() {
+        0
+    } else {
+        ib_size / elem_bytes
+    };
+    // Two u32 values cannot overflow a u64 sum.
+    let first_e = first_elem as u64;
+    let end_e = first_e + count as u64;
+
+    let mut verts = 0u64;
+    let mut prims = 0u64;
+    let mut segment = 0u64;
+    for e in first_e..end_e.min(in_bounds_elems) {
+        if read_index_val(ib_ptr, ib_size, e, ib_is_u16, ib_is_u8) == restart_val {
+            prims += prims_for_segment(topology, segment);
+            segment = 0;
+        } else {
+            verts += 1;
+            segment += 1;
+        }
+    }
+    let tail = end_e.saturating_sub(in_bounds_elems.max(first_e));
+    verts += tail;
+    segment += tail;
+    prims += prims_for_segment(topology, segment);
+    (verts, prims)
+}
+
 impl CpTokenSink<'_> {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
@@ -583,6 +723,18 @@ impl CpTokenSink<'_> {
         } else {
             pipe.rasterizer_discard_enable
         };
+        let eff_depth_clamp_enable = if (dm & DYN_DEPTH_CLAMP_ENABLE_EXT) != 0 {
+            self.state
+                .dynamic_depth_clamp_enable
+                .unwrap_or(pipe.depth_clamp_enable)
+        } else {
+            pipe.depth_clamp_enable
+        };
+        let eff_polygon_mode = if (dm & DYN_POLYGON_MODE_EXT) != 0 {
+            self.state.dynamic_polygon_mode.unwrap_or(pipe.polygon_mode)
+        } else {
+            pipe.polygon_mode
+        };
         let eff_line_width = if (dm & DYN_LINE_WIDTH) != 0 {
             self.state.dynamic_line_width.unwrap_or(pipe.line_width)
         } else {
@@ -807,7 +959,7 @@ impl CpTokenSink<'_> {
                 } else {
                     pipe.logic_op
                 };
-                let is_line_draw = pipe.polygon_mode == sys::VK_POLYGON_MODE_LINE
+                let is_line_draw = eff_polygon_mode == sys::VK_POLYGON_MODE_LINE
                     || matches!(
                         eff_topology,
                         sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST
@@ -1101,9 +1253,13 @@ impl CpTokenSink<'_> {
                         versions.pick(push, |at, len| self.state.device_memory.holds(at, len))
                     });
                     if let Some(ref gs) = pipe.gs {
-                        // Keep independent VS & GS descriptor copies in `vs_scratch` so multi-layer
-                        // state-ring wraps can never invalidate VS/GS descriptor pointers mid-draw.
+                        // Keep independent VS & GS descriptor copies and retained Arcs in
+                        // `vs_scratch` so multi-layer state-ring wraps can never invalidate
+                        // VS/GS descriptor pointers or backing ext/inline slabs mid-draw.
                         *self.state.vs_scratch.vs_descriptors = dst_state.descriptors;
+                        self.state.vs_scratch.vs_ext_desc_refs = dst_state.ext_desc_refs.clone();
+                        self.state.vs_scratch.vs_inline_ubo_refs =
+                            dst_state.inline_ubo_refs.clone();
                         if !pipe.vs.sample_sites.is_empty() {
                             pipe.vs.resolve_sampler_sites(
                                 &mut self.state.vs_scratch.vs_descriptors,
@@ -1132,9 +1288,13 @@ impl CpTokenSink<'_> {
                             );
                         }
                         if pipe.vs.writes_layer || !pipe.vs.sample_sites.is_empty() {
-                            // Keep an independent VS descriptor copy so layered state-ring
-                            // wraps cannot invalidate the VS descriptor pointer mid-draw.
+                            // Keep an independent VS descriptor copy and retained Arcs so layered
+                            // state-ring wraps cannot invalidate VS descriptors or ext/inline slabs.
                             *self.state.vs_scratch.vs_descriptors = dst_state.descriptors;
+                            self.state.vs_scratch.vs_ext_desc_refs =
+                                dst_state.ext_desc_refs.clone();
+                            self.state.vs_scratch.vs_inline_ubo_refs =
+                                dst_state.inline_ubo_refs.clone();
                             if !pipe.vs.sample_sites.is_empty() {
                                 pipe.vs.resolve_sampler_sites(
                                     &mut self.state.vs_scratch.vs_descriptors,
@@ -1231,28 +1391,27 @@ impl CpTokenSink<'_> {
         // Primitives-generated and transform-feedback stream queries are counted exactly
         // during primitive assembly (handling primitive restart and multi-stream GS).
         if self.state.active_pipe_stats_query.is_some() {
-            let ia_verts = (count as u64).saturating_mul(instance_count as u64);
-            let prims_per_inst: u64 = match eff_topology {
-                sys::VK_PRIMITIVE_TOPOLOGY_POINT_LIST => count as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST => (count / 2) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP => count.saturating_sub(1) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST => (count / 3) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
-                | sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN => count.saturating_sub(2) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY => (count / 4) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY => {
-                    count.saturating_sub(3) as u64
+            // Restart indices are not vertices and create no primitives, so
+            // indexed restart draws are counted per restart-separated segment.
+            // The index scan runs only while a pipeline-statistics query is
+            // active, keeping the inactive path at zero cost.
+            let (verts_per_inst, prims_per_inst) = if indexed && eff_prim_restart {
+                // SAFETY: `ib_ptr` is null (with `ib_size == 0`) or valid for
+                // `ib_size` bytes, as resolved from the bound index buffer.
+                unsafe {
+                    pipe_stats_restart_counts(
+                        eff_topology,
+                        ib_ptr,
+                        ib_size,
+                        self.state.bound_ib_type,
+                        first_elem,
+                        count,
+                    )
                 }
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY => (count / 6) as u64,
-                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY => {
-                    if count >= 6 {
-                        ((count - 4) / 2) as u64
-                    } else {
-                        0
-                    }
-                }
-                _ => 0,
+            } else {
+                (count as u64, prims_for_segment(eff_topology, count as u64))
             };
+            let ia_verts = verts_per_inst.saturating_mul(instance_count as u64);
             let ia_prims = prims_per_inst.saturating_mul(instance_count as u64);
             let view_ord = self.state.current_view_ord;
             if let Some((ref qp, qidx)) = self.state.active_pipe_stats_query {
@@ -1307,6 +1466,8 @@ impl CpTokenSink<'_> {
                 eff_topology,
                 eff_prim_restart,
                 eff_rasterizer_discard,
+                eff_polygon_mode,
+                eff_depth_clamp_enable,
                 eff_line_width,
                 eff_depth_bias_enable,
                 eff_bias_const,
@@ -1367,7 +1528,7 @@ impl CpTokenSink<'_> {
             && !pipe.vs.writes_layer
             && clip_dist_count == 0
             && cull_dist_count == 0
-            && pipe.polygon_mode == sys::VK_POLYGON_MODE_FILL
+            && eff_polygon_mode == sys::VK_POLYGON_MODE_FILL
             && par_total_tris >= par_min_tris
             && tris_per_inst > 0
             && (is_tri_list || is_tri_strip)
@@ -1444,7 +1605,7 @@ impl CpTokenSink<'_> {
                         cull_mode,
                         front_face,
                         active_varyings,
-                        depth_clamp: pipe.depth_clamp_enable,
+                        depth_clamp: eff_depth_clamp_enable,
                         depth_bias_enable: eff_depth_bias_enable,
                         depth_bias_constant: eff_bias_const,
                         depth_bias_slope: eff_bias_slope,
@@ -1654,41 +1815,6 @@ impl CpTokenSink<'_> {
         let ib_is_u16 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT16 as u32;
         let ib_is_u8 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT8 as u32;
 
-        #[inline(always)]
-        unsafe fn read_index_val(
-            ib_ptr: *const u8,
-            ib_size: u64,
-            e: u64,
-            ib_is_u16: bool,
-            ib_is_u8: bool,
-        ) -> u32 {
-            if ib_ptr.is_null() {
-                return 0;
-            }
-            if ib_is_u16 {
-                let byte_off = e.saturating_mul(2);
-                if byte_off.checked_add(2).is_some_and(|end| end <= ib_size) {
-                    core::ptr::read_unaligned(ib_ptr.add(byte_off as usize) as *const u16) as u32
-                } else {
-                    0
-                }
-            } else if ib_is_u8 {
-                let byte_off = e;
-                if byte_off < ib_size {
-                    *ib_ptr.add(byte_off as usize) as u32
-                } else {
-                    0
-                }
-            } else {
-                let byte_off = e.saturating_mul(4);
-                if byte_off.checked_add(4).is_some_and(|end| end <= ib_size) {
-                    core::ptr::read_unaligned(ib_ptr.add(byte_off as usize) as *const u32)
-                } else {
-                    0
-                }
-            }
-        }
-
         // Fast path: small-to-medium instanced draws (`count <= wave_width`).
         // Packs `wave_width / count` whole instances (`>= 2` when `count <= ww/2 && !uses_instance_index`,
         // `1` when `ww/2 < count <= ww`) into ONE 64-lane AVX2 VS wave and gathers per-vertex
@@ -1701,7 +1827,7 @@ impl CpTokenSink<'_> {
             && !pipe.vs.writes_layer
             && clip_dist_count == 0
             && cull_dist_count == 0
-            && pipe.polygon_mode == sys::VK_POLYGON_MODE_FILL
+            && eff_polygon_mode == sys::VK_POLYGON_MODE_FILL
             && (is_tri_list || is_tri_strip)
             && count >= 3
             && (count as usize) <= ww_serial
@@ -1796,7 +1922,7 @@ impl CpTokenSink<'_> {
                     &self.state.vs_scratch.out_pos.0,
                     lanes,
                     &viewport,
-                    pipe.depth_clamp_enable,
+                    eff_depth_clamp_enable,
                     neg1_to_1,
                     &mut self.state.vs_scratch.pre_wave,
                 );
@@ -1823,7 +1949,7 @@ impl CpTokenSink<'_> {
                             }
                         };
                         let rast_opts = RasterOptions {
-                            depth_clamp: pipe.depth_clamp_enable,
+                            depth_clamp: eff_depth_clamp_enable,
                             depth_bias_enable: eff_depth_bias_enable,
                             depth_bias_constant: eff_bias_const,
                             depth_bias_slope: eff_bias_slope,
@@ -1838,7 +1964,7 @@ impl CpTokenSink<'_> {
                             l1,
                             l2,
                             active_varyings,
-                            pipe.depth_clamp_enable,
+                            eff_depth_clamp_enable,
                             neg1_to_1,
                             flat_mask,
                             nopersp_mask,
@@ -1898,7 +2024,7 @@ impl CpTokenSink<'_> {
         // Uses 2048-entry post-transform vertex cache + 7-bit outcode reject + zero-copy SOA setup!
         let use_indexed_tri_fast = indexed
             && eff_topology == sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
-            && pipe.polygon_mode == sys::VK_POLYGON_MODE_FILL
+            && eff_polygon_mode == sys::VK_POLYGON_MODE_FILL
             && !skip_rast
             && !xfb_or_query_active
             && !pipe.vs.writes_viewport_index
@@ -2015,7 +2141,7 @@ impl CpTokenSink<'_> {
                                 (0, 1, 2)
                             };
                             let rast_opts = RasterOptions {
-                                depth_clamp: pipe.depth_clamp_enable,
+                                depth_clamp: eff_depth_clamp_enable,
                                 depth_bias_enable: eff_depth_bias_enable,
                                 depth_bias_constant: eff_bias_const,
                                 depth_bias_slope: eff_bias_slope,
@@ -2032,7 +2158,7 @@ impl CpTokenSink<'_> {
                                 &cvs[b],
                                 &cvs[c_idx],
                                 active_varyings,
-                                pipe.depth_clamp_enable,
+                                eff_depth_clamp_enable,
                                 neg1_to_1,
                                 flat_mask,
                                 nopersp_mask,
@@ -2135,7 +2261,7 @@ impl CpTokenSink<'_> {
                             &self.state.vs_scratch.out_pos.0,
                             miss_count,
                             &viewport,
-                            pipe.depth_clamp_enable,
+                            eff_depth_clamp_enable,
                             neg1_to_1,
                             &mut self.state.vs_scratch.pre_wave,
                         );
@@ -2212,7 +2338,7 @@ impl CpTokenSink<'_> {
                         }
 
                         let rast_opts = RasterOptions {
-                            depth_clamp: pipe.depth_clamp_enable,
+                            depth_clamp: eff_depth_clamp_enable,
                             depth_bias_enable: eff_depth_bias_enable,
                             depth_bias_constant: eff_bias_const,
                             depth_bias_slope: eff_bias_slope,
@@ -2298,7 +2424,7 @@ impl CpTokenSink<'_> {
                             &ring_v[1],
                             &ring_v[2],
                             active_varyings,
-                            pipe.depth_clamp_enable,
+                            eff_depth_clamp_enable,
                             neg1_to_1,
                             flat_mask,
                             nopersp_mask,
@@ -2362,7 +2488,7 @@ impl CpTokenSink<'_> {
             && !pipe.vs.writes_layer
             && clip_dist_count == 0
             && cull_dist_count == 0
-            && pipe.polygon_mode == sys::VK_POLYGON_MODE_FILL
+            && eff_polygon_mode == sys::VK_POLYGON_MODE_FILL
             && tris_per_inst > 0;
 
         if use_serial_strip_list_fast {
@@ -2444,7 +2570,7 @@ impl CpTokenSink<'_> {
                             &self.state.vs_scratch.out_pos.0,
                             lanes,
                             &viewport,
-                            pipe.depth_clamp_enable,
+                            eff_depth_clamp_enable,
                             neg1_to_1,
                             &mut self.state.vs_scratch.pre_wave,
                         );
@@ -2470,7 +2596,7 @@ impl CpTokenSink<'_> {
                                 }
                             };
                             let rast_opts = RasterOptions {
-                                depth_clamp: pipe.depth_clamp_enable,
+                                depth_clamp: eff_depth_clamp_enable,
                                 depth_bias_enable: eff_depth_bias_enable,
                                 depth_bias_constant: eff_bias_const,
                                 depth_bias_slope: eff_bias_slope,
@@ -2485,7 +2611,7 @@ impl CpTokenSink<'_> {
                                 l1,
                                 l2,
                                 active_varyings,
-                                pipe.depth_clamp_enable,
+                                eff_depth_clamp_enable,
                                 neg1_to_1,
                                 flat_mask,
                                 nopersp_mask,
@@ -2563,7 +2689,7 @@ impl CpTokenSink<'_> {
             layer_slots[base_layer] = state_slot;
         }
         let mut extra_layer_slots: HashMap<u32, usize> = HashMap::new();
-        let is_line_draw = pipe.polygon_mode == sys::VK_POLYGON_MODE_LINE
+        let is_line_draw = eff_polygon_mode == sys::VK_POLYGON_MODE_LINE
             || matches!(
                 eff_topology,
                 sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST
@@ -2770,7 +2896,7 @@ impl CpTokenSink<'_> {
                                         is_line_draw,
                                     ) {
                                         let rast_opts = RasterOptions {
-                                            depth_clamp: pipe.depth_clamp_enable,
+                                            depth_clamp: eff_depth_clamp_enable,
                                             depth_bias_enable: false,
                                             depth_bias_constant: 0.0,
                                             depth_bias_slope: 0.0,
@@ -2783,7 +2909,7 @@ impl CpTokenSink<'_> {
                                         if let Some(q) = expand_point_vulkan(
                                             cv_tmp,
                                             p_vp,
-                                            pipe.depth_clamp_enable,
+                                            eff_depth_clamp_enable,
                                             clip_dist_count,
                                             cull_dist_count,
                                         ) {
@@ -2933,7 +3059,7 @@ impl CpTokenSink<'_> {
                                             is_line_draw,
                                         ) {
                                         let rast_opts = RasterOptions {
-                                            depth_clamp: pipe.depth_clamp_enable,
+                                            depth_clamp: eff_depth_clamp_enable,
                                             depth_bias_enable: false,
                                             depth_bias_constant: 0.0,
                                             depth_bias_slope: 0.0,
@@ -2974,7 +3100,7 @@ impl CpTokenSink<'_> {
                                                 active_varyings,
                                                 l_vp,
                                                 eff_line_width,
-                                                pipe.depth_clamp_enable,
+                                                eff_depth_clamp_enable,
                                                 clip_dist_count,
                                                 cull_dist_count,
                                                 pipe.line_rasterization_mode,
@@ -3227,7 +3353,7 @@ impl CpTokenSink<'_> {
                                     continue;
                                 };
                                 let rast_opts = RasterOptions {
-                                    depth_clamp: pipe.depth_clamp_enable,
+                                    depth_clamp: eff_depth_clamp_enable,
                                     depth_bias_enable: eff_depth_bias_enable,
                                     depth_bias_constant: eff_bias_const,
                                     depth_bias_slope: eff_bias_slope,
@@ -3254,6 +3380,8 @@ impl CpTokenSink<'_> {
                                     target_slot,
                                     clip_poly,
                                     stats_on,
+                                    eff_polygon_mode,
+                                    eff_depth_clamp_enable,
                                 );
 
                             }
@@ -3288,4 +3416,272 @@ impl CpTokenSink<'_> {
         }
     }
 
+}
+
+#[cfg(test)]
+mod pipe_stats_tests {
+    use super::{
+        pipe_stats_restart_counts, prims_for_segment, read_index_val, restart_index_value, sys,
+    };
+
+    const R32: u32 = 0xFFFF_FFFF;
+    const U8: u32 = sys::VK_INDEX_TYPE_UINT8;
+    const U16: u32 = sys::VK_INDEX_TYPE_UINT16;
+    const U32: u32 = sys::VK_INDEX_TYPE_UINT32;
+
+    const TOPOLOGIES: [u32; 10] = [
+        sys::VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY,
+        sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY,
+    ];
+
+    /// Encodes `indices` (truncated to the index type) as index-buffer bytes.
+    fn encode(index_type: u32, indices: &[u32]) -> Vec<u8> {
+        indices
+            .iter()
+            .flat_map(|&i| match index_type {
+                U8 => vec![i as u8],
+                U16 => (i as u16).to_ne_bytes().to_vec(),
+                _ => i.to_ne_bytes().to_vec(),
+            })
+            .collect()
+    }
+
+    fn counts(topology: u32, ib: &[u8], index_type: u32, first: u32, count: u32) -> (u64, u64) {
+        // SAFETY: the pointer and size describe the live slice.
+        unsafe {
+            pipe_stats_restart_counts(
+                topology,
+                ib.as_ptr(),
+                ib.len() as u64,
+                index_type,
+                first,
+                count,
+            )
+        }
+    }
+
+    /// Counts for a whole uint32 index buffer.
+    fn counts_u32(topology: u32, indices: &[u32]) -> (u64, u64) {
+        counts(
+            topology,
+            &encode(U32, indices),
+            U32,
+            0,
+            indices.len() as u32,
+        )
+    }
+
+    #[test]
+    fn restart_strip_excludes_restart_index() {
+        // [0,1,2,R,3,4,5]: two triangles, six vertices. Raw count gives 7/5.
+        let strip = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        assert_eq!(counts_u32(strip, &[0, 1, 2, R32, 3, 4, 5]), (6, 2));
+    }
+
+    #[test]
+    fn restart_discards_incomplete_primitive() {
+        // Triangle list [0,1,R,2,3,4]: first segment is incomplete.
+        let list = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        assert_eq!(counts_u32(list, &[0, 1, R32, 2, 3, 4]), (5, 1));
+    }
+
+    #[test]
+    fn restart_fan_and_line_strip_segments() {
+        let fan = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+        assert_eq!(counts_u32(fan, &[0, 1, 2, R32, 3, 4, 5, 6]), (7, 3));
+        let lines = sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+        assert_eq!(counts_u32(lines, &[0, 1, 2, R32, 3, 4]), (5, 3));
+    }
+
+    #[test]
+    fn restart_edges_and_consecutive() {
+        // Leading, trailing and consecutive restarts create empty segments.
+        let strip = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        let indices = [R32, 0, 1, 2, R32, R32, 3, 4, 5, R32];
+        assert_eq!(counts_u32(strip, &indices), (6, 2));
+        assert_eq!(counts_u32(strip, &[R32, R32]), (0, 0));
+    }
+
+    #[test]
+    fn restart_value_depends_on_index_type() {
+        let strip = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        for (index_type, restart) in [(U8, 0xFF), (U16, 0xFFFF), (U32, R32)] {
+            let ib = encode(index_type, &[0, 1, 2, restart, 3, 4, 5]);
+            assert_eq!(
+                counts(strip, &ib, index_type, 0, 7),
+                (6, 2),
+                "type {index_type}"
+            );
+        }
+        // A narrower type's restart value is an ordinary index in a wider type.
+        let ib = encode(U16, &[0, 1, 2, 0xFF, 3, 4, 5]);
+        assert_eq!(counts(strip, &ib, U16, 0, 7), (7, 5));
+        assert_eq!(counts_u32(strip, &[0, 1, 2, 0xFFFF, 3, 4, 5]), (7, 5));
+    }
+
+    #[test]
+    fn restart_index_value_by_type() {
+        assert_eq!(restart_index_value(U8), 0xFF);
+        assert_eq!(restart_index_value(U16), 0xFFFF);
+        assert_eq!(restart_index_value(U32), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn first_elem_skips_leading_indices() {
+        // From element 2: [2,R,3,4,5] is 4 vertices and one triangle.
+        let strip = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        for (index_type, restart) in [(U8, 0xFF), (U16, 0xFFFF), (U32, R32)] {
+            let ib = encode(index_type, &[0, 1, 2, restart, 3, 4, 5]);
+            assert_eq!(
+                counts(strip, &ib, index_type, 2, 5),
+                (4, 1),
+                "type {index_type}"
+            );
+            // `count` ends before the buffer does.
+            assert_eq!(
+                counts(strip, &ib, index_type, 4, 2),
+                (2, 0),
+                "type {index_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn oob_tail_extends_open_segment() {
+        let strip = sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        // Two in-bounds indices plus one zero read complete a triangle.
+        assert_eq!(counts(strip, &encode(U32, &[7, 8]), U32, 0, 3), (3, 1));
+        // A restart as the last in-bounds element starts the tail's segment.
+        assert_eq!(
+            counts(strip, &encode(U32, &[7, 8, 9, R32]), U32, 0, 8),
+            (7, 3)
+        );
+        // `first_elem` beyond the buffer: every element is a zero read.
+        assert_eq!(counts(strip, &encode(U32, &[R32, R32]), U32, 9, 4), (4, 2));
+        // A trailing partial element is out of bounds.
+        assert_eq!(counts(strip, &[0xFF; 5], U16, 0, 3), (1, 0));
+        assert_eq!(counts(strip, &[0xFF; 7], U32, 0, 4), (3, 1));
+    }
+
+    #[test]
+    fn huge_count_is_bounded_by_index_buffer_size() {
+        // Work must not scale with `count`: per-element iteration here would
+        // visit 2^32 elements for each combination.
+        let max = u32::MAX as u64;
+        for topology in TOPOLOGIES {
+            for (index_type, restart) in [(U8, 0xFF), (U16, 0xFFFF), (U32, R32)] {
+                let ib = encode(index_type, &[0, 1, 2, restart, 3]);
+                let want = prims_for_segment(topology, 3) + prims_for_segment(topology, max - 4);
+                assert_eq!(
+                    counts(topology, &ib, index_type, 0, u32::MAX),
+                    (max - 1, want)
+                );
+                // `first_elem + count` exceeds u32.
+                let want = prims_for_segment(topology, max);
+                assert_eq!(
+                    counts(topology, &ib, index_type, u32::MAX, u32::MAX),
+                    (max, want)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn null_or_empty_index_buffer_reads_zero() {
+        for topology in TOPOLOGIES {
+            for index_type in [U8, U16, U32] {
+                for (first, count) in [(0, 0), (0, 13), (5, 13), (0, u32::MAX)] {
+                    let want = (count as u64, prims_for_segment(topology, count as u64));
+                    // SAFETY: a null index buffer is never dereferenced.
+                    let null = unsafe {
+                        let ib_ptr = core::ptr::null();
+                        pipe_stats_restart_counts(topology, ib_ptr, 0, index_type, first, count)
+                    };
+                    assert_eq!(null, want, "null, topology {topology}");
+                    assert_eq!(counts(topology, &[], index_type, first, count), want);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_matches_per_element_decode() {
+        // Restart-heavy bytes at a 1-byte misaligned address; sizes include
+        // partial trailing elements.
+        let mut bytes = vec![0u8];
+        for i in 0..40u8 {
+            bytes.extend(if i % 3 == 0 { [0xFF; 4] } else { [1, 0, i, 0] });
+        }
+        for topology in TOPOLOGIES {
+            for index_type in [U8, U16, U32] {
+                for size in 0..=48usize {
+                    let ib = &bytes[1..1 + size];
+                    for first in [0u32, 1, 3, 11, 60] {
+                        for count in [0u32, 1, 2, 7, 30, 64] {
+                            let (mut verts, mut prims, mut segment) = (0u64, 0u64, 0u64);
+                            for e in first as u64..first as u64 + count as u64 {
+                                // SAFETY: the pointer and size describe `ib`.
+                                let index = unsafe {
+                                    let (is_u16, is_u8) = (index_type == U16, index_type == U8);
+                                    read_index_val(ib.as_ptr(), size as u64, e, is_u16, is_u8)
+                                };
+                                if index == restart_index_value(index_type) {
+                                    prims += prims_for_segment(topology, segment);
+                                    segment = 0;
+                                } else {
+                                    verts += 1;
+                                    segment += 1;
+                                }
+                            }
+                            prims += prims_for_segment(topology, segment);
+                            assert_eq!(
+                                counts(topology, ib, index_type, first, count),
+                                (verts, prims),
+                                "topology {topology} type {index_type} size {size} \
+                                 first {first} count {count}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_restart_formula_unchanged() {
+        for (topology, count, prims) in [
+            (sys::VK_PRIMITIVE_TOPOLOGY_POINT_LIST, 5, 5),
+            (sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST, 5, 2),
+            (sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, 5, 4),
+            (sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 7, 2),
+            (sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 7, 5),
+            (sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, 7, 5),
+            (sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY, 9, 2),
+            (sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY, 9, 6),
+            (
+                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
+                13,
+                2,
+            ),
+            (
+                sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY,
+                10,
+                3,
+            ),
+        ] {
+            assert_eq!(
+                prims_for_segment(topology, count),
+                prims,
+                "topology {topology}"
+            );
+        }
+    }
 }

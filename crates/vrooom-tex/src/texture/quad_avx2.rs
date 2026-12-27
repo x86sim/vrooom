@@ -454,7 +454,11 @@ unsafe fn level_wrapped<F: Format>(
     let xb = wrap(_mm_add_epi32(x0, one), l.w, address_u);
     let yb = wrap(_mm_add_epi32(y0, one), l.h, address_v);
     let corners = [corner(xa, ya), corner(xb, ya), corner(xa, yb), corner(xb, yb)];
-    blend::<F>(corners, _mm_sub_ps(su, flu), _mm_sub_ps(sv, flv))
+    let bilinear_frac = |s: __m128, fl: __m128| {
+        let f = _mm_sub_ps(s, fl);
+        _mm_and_ps(f, _mm_cmpeq_ps(f, f))
+    };
+    blend::<F>(corners, bilinear_frac(su, flu), bilinear_frac(sv, flv))
 }
 
 /// `texture::fast_log2_f32` on four lanes, in its order of operations so that LODs agree.

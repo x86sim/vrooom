@@ -7503,3 +7503,563 @@ fn robustness2_null_descriptor_access() {
             );
         }
     }
+
+#[test]
+fn jit_workgroup_17x961_fits_64k_lds() {
+    // 17 x shared uint[961] = 17 * 3844 = 65348 bytes <= 65536 (maxComputeSharedMemorySize).
+    // With blanket 16B per-variable alignment each array gets padded to 3856 bytes, pushing the
+    // 17th array's last element to byte offset 65536..65540 (outside the 64 KiB LDS backing).
+    let mut glsl = String::from(
+        "#version 450\n\
+         layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(std430, set = 0, binding = 0) buffer Out { uint sum; uint last; } dst;\n",
+    );
+    for i in 0..17u32 {
+        glsl.push_str(&format!("shared uint a{i}[961];\n"));
+    }
+    glsl.push_str("void main() {\n");
+    for i in 0..17u32 {
+        glsl.push_str(&format!("    a{i}[960] = {}u;\n", 100 + i));
+    }
+    glsl.push_str("    barrier();\n    uint s = 0u;\n");
+    for i in 0..17u32 {
+        glsl.push_str(&format!("    s += a{i}[960];\n"));
+    }
+    glsl.push_str("    dst.sum = s;\n    dst.last = a16[960];\n}\n");
+
+    let spv = compile_glsl("comp", &glsl);
+    let cs = compile_compute_shader(&spv, "main").expect("17x961 workgroup CS JIT failed");
+
+    let mut out = [0u32; 2];
+    let mut lds = vec![0u8; 65536];
+    let mut spill = vec![0u8; cs.spill_frame_bytes.max(64)];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out) as u64,
+    };
+
+    let mut phase = 0u32;
+    loop {
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 1,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [1, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: phase,
+            workgroup_mem: lds.as_mut_ptr(),
+            workgroup_mem_size: lds.len() as u32,
+            spill_stride: cs.spill_frame_bytes as u32,
+            spill_ptr: spill.as_mut_ptr(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
+        if yielded == 0 {
+            break;
+        }
+        phase = yielded;
+    }
+
+    let expected_sum: u32 = (0..17).map(|i| 100 + i).sum(); // 1836
+    assert!(
+        cs.workgroup_mem_bytes <= 65536,
+        "17x uint[961] (65348B) must fit in 65536B LDS, got workgroup_mem_bytes={} (sum={}, last={})",
+        cs.workgroup_mem_bytes,
+        out[0],
+        out[1]
+    );
+    assert_eq!(
+        cs.workgroup_mem_bytes, 65360,
+        "expected tight 16B-rounded allocation for 65348B"
+    );
+    assert_eq!(
+        out[0], expected_sum,
+        "all 17 arrays' last elements must survive 64 KiB LDS bounds check (workgroup_mem_bytes={})",
+        cs.workgroup_mem_bytes
+    );
+    assert_eq!(out[1], 116, "a16[960] must not be dropped past 64 KiB LDS");
+}
+
+#[test]
+fn jit_workgroup_many_small_vars_and_vec_alignment() {
+    // 64 x shared uint[3] (64 * 12 = 768B) + 2 scalars (8B) + vec4 (16B) + vec3 (12B) = 804B raw.
+    // Natural alignment padding is at most 2 * 12 = 24B -> <= 828B -> rounded up to 16 <= 832B.
+    // Blanket 16B alignment bloats this to 68 * 16 = 1088B.
+    let mut glsl = String::from(
+        "#version 450\n\
+         layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;\n\
+         layout(std430, set = 0, binding = 0) buffer Out {\n\
+             uint arr_sum;\n\
+             uint u_sum;\n\
+             uvec4 v4_out;\n\
+             uvec4 v3_out;\n\
+         } dst;\n",
+    );
+    for i in 0..64u32 {
+        glsl.push_str(&format!("shared uint s{i}[3];\n"));
+    }
+    glsl.push_str(
+        "shared uint u0;\n\
+         shared uvec4 v4;\n\
+         shared uint u1;\n\
+         shared uvec3 v3;\n\
+         void main() {\n",
+    );
+    for i in 0..64u32 {
+        let base = i * 3 + 1;
+        glsl.push_str(&format!(
+            "    s{i}[0] = {}u; s{i}[1] = {}u; s{i}[2] = {}u;\n",
+            base,
+            base + 1,
+            base + 2
+        ));
+    }
+    glsl.push_str(
+        "    u0 = 1001u;\n\
+             v4 = uvec4(10u, 20u, 30u, 40u);\n\
+             u1 = 2002u;\n\
+             v3 = uvec3(50u, 60u, 70u);\n\
+             barrier();\n\
+             uint total = 0u;\n",
+    );
+    for i in 0..64u32 {
+        glsl.push_str(&format!("    total += s{i}[0] + s{i}[1] + s{i}[2];\n"));
+    }
+    glsl.push_str(
+        "    dst.arr_sum = total;\n\
+             dst.u_sum = u0 + u1;\n\
+             dst.v4_out = v4;\n\
+             dst.v3_out = uvec4(v3, 0u);\n\
+         }\n",
+    );
+
+    let spv = compile_glsl("comp", &glsl);
+    let cs = compile_compute_shader(&spv, "main").expect("many-small-vars workgroup CS JIT failed");
+    // Exact natural layout: 768 (arrays) + 4 (u0) + 12 pad + 16 (v4) + 4 (u1)
+    // + 12 pad + 12 (v3) = 828, rounded up to 832. An always-4 alignment
+    // mutant would report 816 and leave v4/v3 misaligned.
+    assert_eq!(
+        cs.workgroup_mem_bytes, 832,
+        "many-small-vars natural layout must be exactly 832B"
+    );
+
+    let mut out = [0u32; 12];
+    let mut lds = vec![0u8; 65536];
+    let mut spill = vec![0u8; cs.spill_frame_bytes.max(64)];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out) as u64,
+    };
+
+    let mut phase = 0u32;
+    loop {
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 1,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [1, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: phase,
+            workgroup_mem: lds.as_mut_ptr(),
+            workgroup_mem_size: lds.len() as u32,
+            spill_stride: cs.spill_frame_bytes as u32,
+            spill_ptr: spill.as_mut_ptr(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
+        if yielded == 0 {
+            break;
+        }
+        phase = yielded;
+    }
+
+    let expected_arr_sum: u32 = (1..=192).sum(); // 18528
+    assert_eq!(out[0], expected_arr_sum);
+    assert_eq!(out[1], 3003);
+    // std430: arr_sum @ 0, u_sum @ 4, pad @ 8..16, v4_out @ 16 (out[4..8]), v3_out @ 32 (out[8..12])
+    assert_eq!(&out[4..8], &[10, 20, 30, 40]);
+    assert_eq!(&out[8..11], &[50, 60, 70]);
+}
+
+    #[test]
+    fn cross_stage_workgroup_and_builtin_isolation_and_null_composite_insert() {
+        use vrooom_spirv::{BuiltIn, Decoration, ExecutionModel, StorageClass};
+
+        // 1. Vertex shader declaring StorageClass::Workgroup and storing to it must be rejected.
+        let mut vs_wg = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 64, 0];
+        vs_wg.extend(spv_inst(Op::Capability, &[1])); // Shader
+        vs_wg.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        vs_wg.extend(spv_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::Vertex as u32, 30, 0x6e69_616d, 0],
+        ));
+        vs_wg.extend(spv_inst(Op::TypeVoid, &[1]));
+        vs_wg.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        vs_wg.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        vs_wg.extend(spv_inst(Op::Constant, &[3, 4, 42]));
+        vs_wg.extend(spv_inst(
+            Op::TypePointer,
+            &[5, StorageClass::Workgroup as u32, 3],
+        ));
+        vs_wg.extend(spv_inst(
+            Op::Variable,
+            &[5, 6, StorageClass::Workgroup as u32],
+        ));
+        vs_wg.extend(spv_inst(Op::Function, &[1, 30, 0, 2]));
+        vs_wg.extend(spv_inst(Op::Label, &[31]));
+        vs_wg.extend(spv_inst(Op::Store, &[6, 4]));
+        vs_wg.extend(spv_inst(Op::Return, &[]));
+        vs_wg.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_vertex_shader(&vs_wg, "main").is_err(),
+            "Vertex shader using Workgroup storage class must be rejected"
+        );
+
+        // 2. Fragment shader declaring StorageClass::Workgroup and loading it must be rejected.
+        let mut fs_wg = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 64, 0];
+        fs_wg.extend(spv_inst(Op::Capability, &[1]));
+        fs_wg.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        fs_wg.extend(spv_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::Fragment as u32, 30, 0x6e69_616d, 0],
+        ));
+        fs_wg.extend(spv_inst(Op::TypeVoid, &[1]));
+        fs_wg.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        fs_wg.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        fs_wg.extend(spv_inst(
+            Op::TypePointer,
+            &[5, StorageClass::Workgroup as u32, 3],
+        ));
+        fs_wg.extend(spv_inst(
+            Op::Variable,
+            &[5, 6, StorageClass::Workgroup as u32],
+        ));
+        fs_wg.extend(spv_inst(Op::Function, &[1, 30, 0, 2]));
+        fs_wg.extend(spv_inst(Op::Label, &[31]));
+        fs_wg.extend(spv_inst(Op::Load, &[3, 32, 6]));
+        fs_wg.extend(spv_inst(Op::Return, &[]));
+        fs_wg.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_fragment_shader(&fs_wg, "main").is_err(),
+            "Fragment shader using Workgroup storage class must be rejected"
+        );
+
+        // 3. Compute shader accessing graphics BuiltIns (Position, FragDepth, ClipDistance) must fail.
+        for &(bi, is_vec4, is_arr) in &[
+            (BuiltIn::Position, true, false),
+            (BuiltIn::FragDepth, false, false),
+            (BuiltIn::ClipDistance, false, true),
+        ] {
+            let mut cs_bi = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 64, 0];
+            cs_bi.extend(spv_inst(Op::Capability, &[1]));
+            cs_bi.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+            cs_bi.extend(spv_inst(
+                Op::EntryPoint,
+                &[ExecutionModel::GLCompute as u32, 30, 0x6e69_616d, 0, 10],
+            ));
+            cs_bi.extend(spv_inst(Op::ExecutionMode, &[30, 17, 4, 1, 1]));
+            cs_bi.extend(spv_inst(
+                Op::Decorate,
+                &[10, Decoration::BuiltIn as u32, bi as u32],
+            ));
+            cs_bi.extend(spv_inst(Op::TypeVoid, &[1]));
+            cs_bi.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+            cs_bi.extend(spv_inst(Op::TypeFloat, &[3, 32]));
+            cs_bi.extend(spv_inst(Op::TypeInt, &[4, 32, 0]));
+            cs_bi.extend(spv_inst(Op::Constant, &[4, 5, 1]));
+            cs_bi.extend(spv_inst(Op::Constant, &[3, 6, 1.0f32.to_bits()]));
+            let val_ty = if is_vec4 {
+                cs_bi.extend(spv_inst(Op::TypeVector, &[7, 3, 4]));
+                cs_bi.extend(spv_inst(Op::ConstantComposite, &[7, 8, 6, 6, 6, 6]));
+                7
+            } else if is_arr {
+                cs_bi.extend(spv_inst(Op::TypeArray, &[7, 3, 5]));
+                cs_bi.extend(spv_inst(Op::ConstantComposite, &[7, 8, 6]));
+                7
+            } else {
+                cs_bi.extend(spv_inst(Op::Constant, &[3, 8, 0.5f32.to_bits()]));
+                3
+            };
+            cs_bi.extend(spv_inst(
+                Op::TypePointer,
+                &[9, StorageClass::Output as u32, val_ty],
+            ));
+            cs_bi.extend(spv_inst(
+                Op::Variable,
+                &[9, 10, StorageClass::Output as u32],
+            ));
+            cs_bi.extend(spv_inst(Op::Function, &[1, 30, 0, 2]));
+            cs_bi.extend(spv_inst(Op::Label, &[31]));
+            cs_bi.extend(spv_inst(Op::Store, &[10, 8]));
+            cs_bi.extend(spv_inst(Op::Return, &[]));
+            cs_bi.extend(spv_inst(Op::FunctionEnd, &[]));
+            assert!(
+                compile_compute_shader(&cs_bi, "main").is_err(),
+                "Compute shader writing BuiltIn::{bi:?} must be rejected"
+            );
+        }
+
+        // 4. OpSpecConstantOp CompositeInsert into OpConstantNull compiles & executes cleanly.
+        let mut cs_null = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 64, 0];
+        cs_null.extend(spv_inst(Op::Capability, &[1]));
+        cs_null.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        cs_null.extend(spv_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::GLCompute as u32, 30, 0x6e69_616d, 0],
+        ));
+        cs_null.extend(spv_inst(Op::ExecutionMode, &[30, 17, 4, 1, 1]));
+        cs_null.extend(spv_inst(Op::Decorate, &[20, Decoration::Block as u32]));
+        cs_null.extend(spv_inst(
+            Op::MemberDecorate,
+            &[20, 0, Decoration::Offset as u32, 0],
+        ));
+        cs_null.extend(spv_inst(
+            Op::Decorate,
+            &[22, Decoration::DescriptorSet as u32, 0],
+        ));
+        cs_null.extend(spv_inst(
+            Op::Decorate,
+            &[22, Decoration::Binding as u32, 0],
+        ));
+        cs_null.extend(spv_inst(Op::TypeVoid, &[1]));
+        cs_null.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        cs_null.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        cs_null.extend(spv_inst(Op::TypeVector, &[4, 3, 4]));
+        cs_null.extend(spv_inst(Op::Constant, &[3, 5, 0]));
+        cs_null.extend(spv_inst(Op::Constant, &[3, 6, 77]));
+        cs_null.extend(spv_inst(Op::ConstantNull, &[4, 7]));
+        cs_null.extend(spv_inst(
+            Op::SpecConstantOp,
+            &[4, 8, Op::CompositeInsert as u32, 6, 7, 2],
+        ));
+        cs_null.extend(spv_inst(Op::TypeStruct, &[20, 4]));
+        cs_null.extend(spv_inst(
+            Op::TypePointer,
+            &[21, StorageClass::StorageBuffer as u32, 20],
+        ));
+        cs_null.extend(spv_inst(
+            Op::Variable,
+            &[21, 22, StorageClass::StorageBuffer as u32],
+        ));
+        cs_null.extend(spv_inst(
+            Op::TypePointer,
+            &[23, StorageClass::StorageBuffer as u32, 4],
+        ));
+        cs_null.extend(spv_inst(Op::Function, &[1, 30, 0, 2]));
+        cs_null.extend(spv_inst(Op::Label, &[31]));
+        cs_null.extend(spv_inst(Op::AccessChain, &[23, 32, 22, 5]));
+        cs_null.extend(spv_inst(Op::Store, &[32, 8]));
+        cs_null.extend(spv_inst(Op::Return, &[]));
+        cs_null.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&cs_null, "main")
+            .expect("OpSpecConstantOp CompositeInsert into ConstantNull must compile");
+        let mut out = [99u32; 4];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0b1,
+            num_workgroups: [1, 1, 1],
+            local_size: [4, 1, 1],
+            descriptors: &*desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(out, [0, 0, 77, 0]);
+
+        // 5. OpEmitVertex / OpEndPrimitive outside Geometry stage must be rejected (prevents
+        //    ctx_ptr type confusion with GeometryWaveContext).
+        for &emit_op in &[Op::EmitVertex, Op::EndPrimitive] {
+            let mut cs_emit = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 32, 0];
+            cs_emit.extend(spv_inst(Op::Capability, &[1]));
+            cs_emit.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+            cs_emit.extend(spv_inst(
+                Op::EntryPoint,
+                &[ExecutionModel::GLCompute as u32, 10, 0x6e69_616d, 0],
+            ));
+            cs_emit.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+            cs_emit.extend(spv_inst(Op::TypeVoid, &[1]));
+            cs_emit.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+            cs_emit.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+            cs_emit.extend(spv_inst(Op::Label, &[11]));
+            cs_emit.extend(spv_inst(emit_op, &[]));
+            cs_emit.extend(spv_inst(Op::Return, &[]));
+            cs_emit.extend(spv_inst(Op::FunctionEnd, &[]));
+            assert!(
+                compile_compute_shader(&cs_emit, "main").is_err(),
+                "{emit_op:?} must be rejected in Compute stage"
+            );
+        }
+
+        // 6. Non-array Input BuiltIn::Position in Geometry stage must be rejected (cannot fall
+        //    through to VS vs_out_pos_ptr null dereference).
+        let mut gs_bad_pos = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 32, 0];
+        gs_bad_pos.extend(spv_inst(Op::Capability, &[1]));
+        gs_bad_pos.extend(spv_inst(Op::Capability, &[2])); // Geometry
+        gs_bad_pos.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        gs_bad_pos.extend(spv_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::Geometry as u32, 10, 0x6e69_616d, 0, 6],
+        ));
+        gs_bad_pos.extend(spv_inst(Op::ExecutionMode, &[10, 20, 1])); // OutputVertices = 1
+        gs_bad_pos.extend(spv_inst(
+            Op::Decorate,
+            &[6, Decoration::BuiltIn as u32, BuiltIn::Position as u32],
+        ));
+        gs_bad_pos.extend(spv_inst(Op::TypeVoid, &[1]));
+        gs_bad_pos.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        gs_bad_pos.extend(spv_inst(Op::TypeFloat, &[3, 32]));
+        gs_bad_pos.extend(spv_inst(Op::TypeVector, &[4, 3, 4]));
+        gs_bad_pos.extend(spv_inst(
+            Op::TypePointer,
+            &[5, StorageClass::Input as u32, 4],
+        ));
+        gs_bad_pos.extend(spv_inst(Op::Variable, &[5, 6, StorageClass::Input as u32]));
+        gs_bad_pos.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        gs_bad_pos.extend(spv_inst(Op::Label, &[11]));
+        gs_bad_pos.extend(spv_inst(Op::Load, &[4, 12, 6]));
+        gs_bad_pos.extend(spv_inst(Op::Return, &[]));
+        gs_bad_pos.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_geometry_shader(&gs_bad_pos, "main").is_err(),
+            "non-array Input BuiltIn::Position in Geometry shader must be rejected"
+        );
+
+        // 7. OpEmitStreamVertex / OpEndStreamPrimitive outside Geometry shader must be rejected.
+        for stream_op in [Op::EmitStreamVertex, Op::EndStreamPrimitive] {
+            let mut cs_stream = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 32, 0];
+            cs_stream.extend(spv_inst(Op::Capability, &[1]));
+            cs_stream.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+            cs_stream.extend(spv_inst(
+                Op::EntryPoint,
+                &[ExecutionModel::GLCompute as u32, 10, 0x6e69_616d, 0],
+            ));
+            cs_stream.extend(spv_inst(Op::TypeVoid, &[1]));
+            cs_stream.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+            cs_stream.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+            cs_stream.extend(spv_inst(Op::Constant, &[3, 4, 0]));
+            cs_stream.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+            cs_stream.extend(spv_inst(Op::Label, &[11]));
+            cs_stream.extend(spv_inst(stream_op, &[4]));
+            cs_stream.extend(spv_inst(Op::Return, &[]));
+            cs_stream.extend(spv_inst(Op::FunctionEnd, &[]));
+            assert!(
+                compile_compute_shader(&cs_stream, "main").is_err(),
+                "{stream_op:?} in Compute shader must be rejected"
+            );
+        }
+
+        // 8. Workgroup atomic outside Compute (Fragment shader) must be rejected.
+        let mut fs_wg_atom = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 32, 0];
+        fs_wg_atom.extend(spv_inst(Op::Capability, &[1]));
+        fs_wg_atom.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        fs_wg_atom.extend(spv_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::Fragment as u32, 10, 0x6e69_616d, 0],
+        ));
+        fs_wg_atom.extend(spv_inst(Op::TypeVoid, &[1]));
+        fs_wg_atom.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        fs_wg_atom.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        fs_wg_atom.extend(spv_inst(Op::TypePointer, &[4, StorageClass::Workgroup as u32, 3]));
+        fs_wg_atom.extend(spv_inst(Op::Variable, &[4, 5, StorageClass::Workgroup as u32]));
+        fs_wg_atom.extend(spv_inst(Op::Constant, &[3, 6, 1]));
+        fs_wg_atom.extend(spv_inst(Op::Constant, &[3, 7, 0]));
+        fs_wg_atom.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        fs_wg_atom.extend(spv_inst(Op::Label, &[11]));
+        fs_wg_atom.extend(spv_inst(Op::AtomicIAdd, &[3, 12, 5, 6, 7, 6]));
+        fs_wg_atom.extend(spv_inst(Op::Return, &[]));
+        fs_wg_atom.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_fragment_shader(&fs_wg_atom, "main").is_err(),
+            "Workgroup atomic in Fragment shader must be rejected"
+        );
+
+        // 9. Store to Input StageBlock (non-Output) and disallowed StageBlock member BuiltIn must be rejected.
+        let mut vs_in_blk = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 40, 0];
+        vs_in_blk.extend(spv_inst(Op::Capability, &[1]));
+        vs_in_blk.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        vs_in_blk.extend(spv_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::Vertex as u32, 10, 0x6e69_616d, 0, 7],
+        ));
+        vs_in_blk.extend(spv_inst(Op::Decorate, &[5, Decoration::Block as u32]));
+        vs_in_blk.extend(spv_inst(
+            Op::MemberDecorate,
+            &[5, 0, Decoration::BuiltIn as u32, BuiltIn::Position as u32],
+        ));
+        vs_in_blk.extend(spv_inst(Op::TypeVoid, &[1]));
+        vs_in_blk.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        vs_in_blk.extend(spv_inst(Op::TypeFloat, &[3, 32]));
+        vs_in_blk.extend(spv_inst(Op::TypeVector, &[4, 3, 4]));
+        vs_in_blk.extend(spv_inst(Op::TypeStruct, &[5, 4]));
+        vs_in_blk.extend(spv_inst(Op::TypePointer, &[6, StorageClass::Input as u32, 5]));
+        vs_in_blk.extend(spv_inst(Op::Variable, &[6, 7, StorageClass::Input as u32]));
+        vs_in_blk.extend(spv_inst(Op::TypePointer, &[8, StorageClass::Input as u32, 4]));
+        vs_in_blk.extend(spv_inst(Op::TypeInt, &[9, 32, 0]));
+        vs_in_blk.extend(spv_inst(Op::Constant, &[9, 12, 0]));
+        vs_in_blk.extend(spv_inst(Op::ConstantNull, &[4, 13]));
+        vs_in_blk.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        vs_in_blk.extend(spv_inst(Op::Label, &[11]));
+        vs_in_blk.extend(spv_inst(Op::AccessChain, &[8, 14, 7, 12]));
+        vs_in_blk.extend(spv_inst(Op::Store, &[14, 13]));
+        vs_in_blk.extend(spv_inst(Op::Return, &[]));
+        vs_in_blk.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_vertex_shader(&vs_in_blk, "main").is_err(),
+            "Store to Input StageBlock BuiltIn::Position in Vertex shader must be rejected"
+        );
+
+        // 10. Direct OpStore to a plain non-BuiltIn Input StageBlock must be rejected by emit_store.
+        let mut fs_in_blk = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 40, 0];
+        fs_in_blk.extend(spv_inst(Op::Capability, &[1]));
+        fs_in_blk.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        fs_in_blk.extend(spv_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::Fragment as u32, 10, 0x6e69_616d, 0, 7],
+        ));
+        fs_in_blk.extend(spv_inst(
+            Op::ExecutionMode,
+            &[10, vrooom_spirv::ExecutionMode::OriginUpperLeft as u32],
+        ));
+        fs_in_blk.extend(spv_inst(Op::Decorate, &[5, Decoration::Block as u32]));
+        fs_in_blk.extend(spv_inst(Op::Decorate, &[7, Decoration::Location as u32, 0]));
+        fs_in_blk.extend(spv_inst(Op::TypeVoid, &[1]));
+        fs_in_blk.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        fs_in_blk.extend(spv_inst(Op::TypeFloat, &[3, 32]));
+        fs_in_blk.extend(spv_inst(Op::TypeVector, &[4, 3, 4]));
+        fs_in_blk.extend(spv_inst(Op::TypeStruct, &[5, 4]));
+        fs_in_blk.extend(spv_inst(Op::TypePointer, &[6, StorageClass::Input as u32, 5]));
+        fs_in_blk.extend(spv_inst(Op::Variable, &[6, 7, StorageClass::Input as u32]));
+        fs_in_blk.extend(spv_inst(Op::ConstantNull, &[5, 13]));
+        fs_in_blk.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        fs_in_blk.extend(spv_inst(Op::Label, &[11]));
+        fs_in_blk.extend(spv_inst(Op::Store, &[7, 13]));
+        fs_in_blk.extend(spv_inst(Op::Return, &[]));
+        fs_in_blk.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_fragment_shader(&fs_in_blk, "main").is_err(),
+            "Direct OpStore to non-Output StageBlock in Fragment shader must be rejected"
+        );
+    }

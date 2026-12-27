@@ -925,6 +925,8 @@ pub const DYN_LINE_STIPPLE: u32 = 1 << 26;
 pub const DYN_LINE_STIPPLE_ENABLE_EXT: u32 = 1 << 27;
 pub const DYN_VIEWPORT_WITH_COUNT: u32 = 1 << 28;
 pub const DYN_SCISSOR_WITH_COUNT: u32 = 1 << 29;
+pub const DYN_DEPTH_CLAMP_ENABLE_EXT: u32 = 1 << 30;
+pub const DYN_POLYGON_MODE_EXT: u32 = 1 << 31;
 
 #[derive(Clone)]
 pub struct RawStageDesc {

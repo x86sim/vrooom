@@ -288,6 +288,11 @@ pub(super) struct VsScratch {
     pub(super) vs_descriptors: Box<DescriptorTable>,
     /// Dedicated heap-allocated descriptor table for Geometry Shader invocations.
     pub(super) gs_descriptors: Box<DescriptorTable>,
+    /// Retained extended descriptor storages referenced by `vs_descriptors`/`gs_descriptors`
+    /// so multi-layer state-ring wraps cannot free them mid-draw.
+    pub(super) vs_ext_desc_refs: [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
+    /// Retained inline UBO slabs referenced by `vs_descriptors`/`gs_descriptors`.
+    pub(super) vs_inline_ubo_refs: [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
     /// Reusable vertex buffer accumulating one contiguous VS output run before GS assembly.
     pub(super) gs_run_verts: Vec<GsInVertex>,
     /// Reusable output buffer populated by `OpEmitVertex` / `OpEndPrimitive` per GS invocation.
@@ -313,11 +318,19 @@ impl VsScratch {
             out_layer: AlignedU32([0; 64]),
             vs_descriptors: Box::new(DescriptorTable::default()),
             gs_descriptors: Box::new(DescriptorTable::default()),
+            vs_ext_desc_refs: Default::default(),
+            vs_inline_ubo_refs: Default::default(),
             gs_run_verts: Vec::new(),
             gs_out_verts: Vec::new(),
             vert_cache: PostTransformCache::new(),
             pre_wave: Box::new(PretransformedWave::default()),
         }
+    }
+
+    #[inline]
+    pub(super) fn clear_desc_refs(&mut self) {
+        self.vs_ext_desc_refs = Default::default();
+        self.vs_inline_ubo_refs = Default::default();
     }
 }
 
@@ -422,6 +435,8 @@ pub(super) struct CpState {
     pub(super) dynamic_stencil_op_front: Option<(sys::VkStencilOp, sys::VkStencilOp, sys::VkStencilOp, sys::VkCompareOp)>,
     pub(super) dynamic_stencil_op_back: Option<(sys::VkStencilOp, sys::VkStencilOp, sys::VkStencilOp, sys::VkCompareOp)>,
     pub(super) dynamic_rasterizer_discard_enable: Option<bool>,
+    pub(super) dynamic_depth_clamp_enable: Option<bool>,
+    pub(super) dynamic_polygon_mode: Option<sys::VkPolygonMode>,
     pub(super) dynamic_depth_bias_enable: Option<bool>,
     pub(super) dynamic_primitive_restart_enable: Option<bool>,
     pub(super) dynamic_logic_op: Option<sys::VkLogicOp>,
@@ -499,6 +514,12 @@ impl CpState {
                 *ds = DescriptorSetState::default();
             }
         }
+        // EDS3 dynamic state is command-buffer scoped: a fresh primary CB
+        // that never sets it falls back to the static pipeline state.
+        self.dynamic_depth_clamp_enable = None;
+        if self.dynamic_polygon_mode.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
         self.xfb_active = false;
         self.xfb_ptrs = [core::ptr::null_mut(); 4];
         self.xfb_sizes = [0; 4];
@@ -533,6 +554,7 @@ impl CpState {
         self.active_fb = None;
         self.gfx_state_dirty = true;
         self.last_gfx_state_slot = None;
+        self.vs_scratch.clear_desc_refs();
     }
 }
 
@@ -986,6 +1008,15 @@ impl CpTokenSink<'_> {
         let nv = Some(raw as sys::VkPrimitiveTopology);
         if self.state.dynamic_topology != nv {
             self.state.dynamic_topology = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_polygon_mode_ext(&mut self, raw: u32) {
+        let nv = Some(raw as sys::VkPolygonMode);
+        if self.state.dynamic_polygon_mode != nv {
+            self.state.dynamic_polygon_mode = nv;
             self.state.gfx_state_dirty = true;
         }
     }
@@ -1907,6 +1938,16 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::SetDepthBiasEnable => {
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
                     self.state.dynamic_depth_bias_enable = Some(raw != 0);
+                }
+            }
+            CmdOpcode::SetDepthClampEnableEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.state.dynamic_depth_clamp_enable = Some(raw != 0);
+                }
+            }
+            CmdOpcode::SetPolygonModeEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_polygon_mode_ext(raw);
                 }
             }
             CmdOpcode::SetPrimitiveRestartEnable => {

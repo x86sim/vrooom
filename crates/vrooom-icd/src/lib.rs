@@ -43,6 +43,22 @@ mod stats;
 pub mod sync_file;
 mod wsi;
 
+/// Entrypoints for out-of-workspace fuzzing harnesses (`fuzz/`).
+#[doc(hidden)]
+pub mod fuzz_probes {
+    /// Exercise `VK_KHR_pipeline_binary` compute and graphics deserializers on arbitrary bytes.
+    pub fn probe_pipeline_binary(data: &[u8]) {
+        let _ = crate::pipeline_bin::deserialize_compute_binary(data);
+        let _ = crate::pipeline_bin::deserialize_graphics_binary(data);
+    }
+
+    /// Exercise Perfetto protobuf and IPC config parsers on arbitrary bytes.
+    #[cfg(all(feature = "perfetto", unix))]
+    pub fn probe_perfetto_ipc(data: &[u8]) {
+        crate::perfetto::fuzz_probe_ipc_bytes(data);
+    }
+}
+
 use core::ffi::{c_char, c_void, CStr};
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::HashMap;
@@ -70,9 +86,10 @@ use graphics::{
     GraphicsPipelineLibraryPart, GraphicsPipelineState, ImageState, ImageViewState, RawStageDesc,
     RenderPassState, SubpassState,
     VertexAttrDesc, VertexBindingDesc, DYN_BLEND_CONSTANTS, DYN_CULL_MODE, DYN_DEPTH_BIAS, DYN_DEPTH_BIAS_ENABLE,
-    DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE, DYN_DEPTH_WRITE_ENABLE, DYN_DEPTH_BOUNDS,
+    DYN_DEPTH_CLAMP_ENABLE_EXT, DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE,
+    DYN_DEPTH_WRITE_ENABLE, DYN_DEPTH_BOUNDS,
     DYN_DEPTH_BOUNDS_TEST_ENABLE, DYN_FRONT_FACE, DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT,
-    DYN_LINE_WIDTH, DYN_LOGIC_OP_EXT,
+    DYN_LINE_WIDTH, DYN_LOGIC_OP_EXT, DYN_POLYGON_MODE_EXT,
     DYN_PATCH_CONTROL_POINTS_EXT, DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY,
     DYN_RASTERIZER_DISCARD_ENABLE, DYN_SAMPLE_LOCATIONS_EXT, DYN_SCISSOR,
     DYN_SCISSOR_WITH_COUNT, DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_OP, DYN_STENCIL_REFERENCE,
@@ -223,6 +240,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_border_color_swizzle",
     "VK_EXT_extended_dynamic_state",
     "VK_EXT_extended_dynamic_state2",
+    "VK_EXT_extended_dynamic_state3",
     "VK_EXT_vertex_input_dynamic_state",
     "VK_KHR_calibrated_timestamps",
     "VK_EXT_calibrated_timestamps",
@@ -369,6 +387,7 @@ pub struct VrooomPhysicalDevice {
     header: DispatchableHeader,
     instance: *mut VrooomInstance,
     wave_width: WaveWidth,
+    device_type: sys::VkPhysicalDeviceType,
 }
 
 struct DebugUtilsMessengerEntry {
@@ -812,6 +831,8 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     cmd_set_stencil_test_enable,
     cmd_set_stencil_op,
     cmd_set_rasterizer_discard_enable,
+    cmd_set_depth_clamp_enable_ext,
+    cmd_set_polygon_mode_ext,
     cmd_set_depth_bias_enable,
     cmd_set_primitive_restart_enable,
     cmd_set_depth_bounds,
@@ -992,6 +1013,7 @@ mod tests {
             header: DispatchableHeader::new(),
             instance: core::ptr::null_mut(),
             wave_width: WaveWidth::from_env(),
+            device_type: sys::VK_PHYSICAL_DEVICE_TYPE_CPU,
         };
         let mut props: sys::VkPhysicalDeviceProperties2 = unsafe { core::mem::zeroed() };
         let mut pipeline: sys::VkPhysicalDevicePipelineRobustnessProperties =
@@ -2082,6 +2104,440 @@ mod tests {
             );
         }
         unsafe {
+            VrooomDriver::destroy_instance(inst, core::ptr::null());
+        }
+    }
+
+    #[test]
+    fn concurrent_desc_update_and_swapchain_destroy_safe() {
+        let mut inst: sys::VkInstance = core::ptr::null_mut();
+        let ici = sys::VkInstanceCreateInfo::default();
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&ici, core::ptr::null(), &mut inst) },
+            sys::VK_SUCCESS
+        );
+        let mut pd_count = 1u32;
+        let mut pd: sys::VkPhysicalDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut pd_count, &mut pd) },
+            sys::VK_SUCCESS
+        );
+        let q_prio = 1.0f32;
+        let qci = sys::VkDeviceQueueCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            queueCount: 1,
+            pQueuePriorities: &q_prio,
+            ..Default::default()
+        };
+        let dci = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            ..Default::default()
+        };
+        let mut dev: sys::VkDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pd, &dci, core::ptr::null(), &mut dev) },
+            sys::VK_SUCCESS
+        );
+
+        // Create a descriptor set layout (binding 0 = UBO, binding 1 = sampled image) and pool.
+        let bindings = [
+            sys::VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptorType: sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                descriptorCount: 1,
+                stageFlags: sys::VK_SHADER_STAGE_ALL,
+                pImmutableSamplers: core::ptr::null(),
+            },
+            sys::VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptorType: sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptorCount: 1,
+                stageFlags: sys::VK_SHADER_STAGE_ALL,
+                pImmutableSamplers: core::ptr::null(),
+            },
+        ];
+        let dsl_ci = sys::VkDescriptorSetLayoutCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            bindingCount: bindings.len() as u32,
+            pBindings: bindings.as_ptr(),
+            ..Default::default()
+        };
+        let mut dsl: sys::VkDescriptorSetLayout = core::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_descriptor_set_layout(dev, &dsl_ci, core::ptr::null(), &mut dsl)
+            },
+            sys::VK_SUCCESS
+        );
+        let pool_sizes = [
+            sys::VkDescriptorPoolSize {
+                type_: sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                descriptorCount: 16,
+            },
+            sys::VkDescriptorPoolSize {
+                type_: sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                descriptorCount: 16,
+            },
+        ];
+        let dp_ci = sys::VkDescriptorPoolCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            flags: sys::VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            maxSets: 16,
+            poolSizeCount: pool_sizes.len() as u32,
+            pPoolSizes: pool_sizes.as_ptr(),
+            ..Default::default()
+        };
+        let mut dp: sys::VkDescriptorPool = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_descriptor_pool(dev, &dp_ci, core::ptr::null(), &mut dp) },
+            sys::VK_SUCCESS
+        );
+        let ds_ai = sys::VkDescriptorSetAllocateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            descriptorPool: dp,
+            descriptorSetCount: 1,
+            pSetLayouts: &dsl,
+            ..Default::default()
+        };
+        let mut ds: sys::VkDescriptorSet = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_descriptor_sets(dev, &ds_ai, &mut ds) },
+            sys::VK_SUCCESS
+        );
+
+        // 1. Headless swapchain lifecycle: bind a swapchain image view into `ds`, then destroy
+        //    swapchain; under hardened mode `ds` and `iv` cached pointers are scrubbed safely.
+        let mut surf: sys::VkSurfaceKHR = core::ptr::null_mut();
+        let hci = sys::VkHeadlessSurfaceCreateInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_headless_surface_ext(inst, &hci, core::ptr::null(), &mut surf)
+            },
+            sys::VK_SUCCESS
+        );
+        let scci = sys::VkSwapchainCreateInfoKHR {
+            sType: sys::VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+            surface: surf,
+            minImageCount: 2,
+            imageFormat: sys::VK_FORMAT_B8G8R8A8_UNORM,
+            imageColorSpace: sys::VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+            imageExtent: sys::VkExtent2D {
+                width: 32,
+                height: 32,
+            },
+            imageArrayLayers: 1,
+            imageUsage: sys::VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | sys::VK_IMAGE_USAGE_SAMPLED_BIT,
+            imageSharingMode: sys::VK_SHARING_MODE_EXCLUSIVE,
+            preTransform: sys::VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+            compositeAlpha: sys::VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            presentMode: sys::VK_PRESENT_MODE_FIFO_KHR,
+            clipped: sys::VK_TRUE,
+            ..Default::default()
+        };
+        let mut sc: sys::VkSwapchainKHR = core::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_swapchain_khr(dev, &scci, core::ptr::null(), &mut sc)
+            },
+            sys::VK_SUCCESS
+        );
+        let mut sc_cnt = 2u32;
+        let mut sc_imgs = [core::ptr::null_mut(); 2];
+        assert_eq!(
+            unsafe {
+                VrooomDriver::get_swapchain_images_khr(dev, sc, &mut sc_cnt, sc_imgs.as_mut_ptr())
+            },
+            sys::VK_SUCCESS
+        );
+        let ivci = sys::VkImageViewCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            image: sc_imgs[0],
+            viewType: sys::VK_IMAGE_VIEW_TYPE_2D,
+            format: sys::VK_FORMAT_B8G8R8A8_UNORM,
+            subresourceRange: sys::VkImageSubresourceRange {
+                aspectMask: sys::VK_IMAGE_ASPECT_COLOR_BIT,
+                baseMipLevel: 0,
+                levelCount: 1,
+                baseArrayLayer: 0,
+                layerCount: 1,
+            },
+            ..Default::default()
+        };
+        let mut iv: sys::VkImageView = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_image_view(dev, &ivci, core::ptr::null(), &mut iv) },
+            sys::VK_SUCCESS
+        );
+        let dii = sys::VkDescriptorImageInfo {
+            sampler: core::ptr::null_mut(),
+            imageView: iv,
+            imageLayout: sys::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let w_img = sys::VkWriteDescriptorSet {
+            sType: sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            dstSet: ds,
+            dstBinding: 1,
+            descriptorCount: 1,
+            descriptorType: sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            pImageInfo: &dii,
+            ..Default::default()
+        };
+        unsafe { VrooomDriver::update_descriptor_sets(dev, 1, &w_img, 0, core::ptr::null()) };
+        // Even if a hostile client prematurely calls vkDestroyImage on a swapchain image handle
+        // before vkDestroySwapchainKHR, SwapchainState::image_spans must still scrub bound ptrs.
+        unsafe { VrooomDriver::destroy_image(dev, sc_imgs[0], core::ptr::null()) };
+        unsafe { VrooomDriver::destroy_swapchain_khr(dev, sc, core::ptr::null()) };
+        #[cfg(feature = "hardened")]
+        {
+            let dev_ref = unsafe { &*(dev as *const VrooomDevice) };
+            let ds_h = GenHandle::from_raw_handle(ds);
+            let slot = dev_ref.pools.desc_sets.lock().unpoisoned();
+            let ds_state = slot
+                .get(ds_h.slot(), ds_h.generation())
+                .unwrap()
+                .inner
+                .read()
+                .unpoisoned();
+            assert!(
+                ds_state.images[1].ptr.is_null(),
+                "destroying swapchain under hardened must scrub bound descriptor image ptrs"
+            );
+        }
+
+        // 2. Under hardened mode, race host vkUpdateDescriptorSets against concurrent buffer
+        //    create/bind/destroy/free_memory (non-hardened relies on Vulkan external sync).
+        #[cfg(feature = "hardened")]
+        {
+            use std::sync::atomic::{AtomicBool, AtomicU64};
+            let dev_addr = dev as usize;
+            let ds_addr = ds as usize;
+            let cur_buf = Arc::new(AtomicU64::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let cur_buf_r = Arc::clone(&cur_buf);
+            let stop_r = Arc::clone(&stop);
+            let reader = std::thread::spawn(move || {
+                let dev_p = dev_addr as sys::VkDevice;
+                let ds_p = ds_addr as sys::VkDescriptorSet;
+                while !stop_r.load(Ordering::Relaxed) {
+                    let raw_b = cur_buf_r.load(Ordering::Acquire);
+                    if raw_b != 0 {
+                        let dbi = sys::VkDescriptorBufferInfo {
+                            buffer: raw_b as sys::VkBuffer,
+                            offset: 0,
+                            range: u64::MAX,
+                        };
+                        let w = sys::VkWriteDescriptorSet {
+                            sType: sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                            dstSet: ds_p,
+                            dstBinding: 0,
+                            descriptorCount: 1,
+                            descriptorType: sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                            pBufferInfo: &dbi,
+                            ..Default::default()
+                        };
+                        unsafe {
+                            VrooomDriver::update_descriptor_sets(
+                                dev_p,
+                                1,
+                                &w,
+                                0,
+                                core::ptr::null(),
+                            );
+                        }
+                    }
+                }
+            });
+            struct JoinGuard {
+                stop: Arc<AtomicBool>,
+                handle: Option<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for JoinGuard {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Relaxed);
+                    if let Some(h) = self.handle.take() {
+                        let _ = h.join();
+                    }
+                }
+            }
+            let _reader_guard = JoinGuard {
+                stop: Arc::clone(&stop),
+                handle: Some(reader),
+            };
+            for _ in 0..64 {
+                let mut mem: sys::VkDeviceMemory = core::ptr::null_mut();
+                let mai = sys::VkMemoryAllocateInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    allocationSize: 256,
+                    memoryTypeIndex: 0,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    unsafe {
+                        VrooomDriver::allocate_memory(dev, &mai, core::ptr::null(), &mut mem)
+                    },
+                    sys::VK_SUCCESS
+                );
+                let mut buf: sys::VkBuffer = core::ptr::null_mut();
+                let bci = sys::VkBufferCreateInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                    size: 256,
+                    usage: sys::VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    unsafe { VrooomDriver::create_buffer(dev, &bci, core::ptr::null(), &mut buf) },
+                    sys::VK_SUCCESS
+                );
+                // Publish `cur_buf` BEFORE `bind_buffer_memory` so `reader` races bind & free.
+                cur_buf.store(buf as u64, Ordering::Release);
+                assert_eq!(
+                    unsafe { VrooomDriver::bind_buffer_memory(dev, buf, mem, 0) },
+                    sys::VK_SUCCESS
+                );
+                std::thread::yield_now();
+                unsafe {
+                    VrooomDriver::destroy_buffer(dev, buf, core::ptr::null());
+                    VrooomDriver::free_memory(dev, mem, core::ptr::null());
+                }
+                cur_buf.store(0, Ordering::Release);
+            }
+        }
+
+        // Race `create_image_view` and `bind_buffer_memory` against `free_memory` and verify
+        // no surviving view/buffer retains a non-null pointer to freed memory under `--features hardened`.
+        {
+            let dev_raw = dev as usize;
+            for _ in 0..32 {
+                let mut mem: sys::VkDeviceMemory = core::ptr::null_mut();
+                let mai = sys::VkMemoryAllocateInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    allocationSize: 4096,
+                    memoryTypeIndex: 0,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    unsafe {
+                        VrooomDriver::allocate_memory(dev, &mai, core::ptr::null(), &mut mem)
+                    },
+                    sys::VK_SUCCESS
+                );
+                let mut buf: sys::VkBuffer = core::ptr::null_mut();
+                let bci = sys::VkBufferCreateInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                    size: 256,
+                    usage: sys::VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    unsafe { VrooomDriver::create_buffer(dev, &bci, core::ptr::null(), &mut buf) },
+                    sys::VK_SUCCESS
+                );
+                let mut img: sys::VkImage = core::ptr::null_mut();
+                let ici = sys::VkImageCreateInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                    imageType: sys::VK_IMAGE_TYPE_2D,
+                    format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+                    extent: sys::VkExtent3D { width: 4, height: 4, depth: 1 },
+                    mipLevels: 1,
+                    arrayLayers: 1,
+                    samples: sys::VK_SAMPLE_COUNT_1_BIT,
+                    tiling: sys::VK_IMAGE_TILING_LINEAR,
+                    usage: sys::VK_IMAGE_USAGE_SAMPLED_BIT,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    unsafe { VrooomDriver::create_image(dev, &ici, core::ptr::null(), &mut img) },
+                    sys::VK_SUCCESS
+                );
+                assert_eq!(
+                    unsafe { VrooomDriver::bind_image_memory(dev, img, mem, 0) },
+                    sys::VK_SUCCESS
+                );
+
+                let mem_raw = mem as usize;
+                let buf_raw = buf as usize;
+                let img_raw = img as usize;
+                let freer = std::thread::spawn(move || unsafe {
+                    VrooomDriver::free_memory(
+                        dev_raw as sys::VkDevice,
+                        mem_raw as sys::VkDeviceMemory,
+                        core::ptr::null(),
+                    );
+                });
+                let _ = unsafe {
+                    VrooomDriver::bind_buffer_memory(
+                        dev,
+                        buf_raw as sys::VkBuffer,
+                        mem_raw as sys::VkDeviceMemory,
+                        0,
+                    )
+                };
+                let mut raced_iv: sys::VkImageView = core::ptr::null_mut();
+                let ivci = sys::VkImageViewCreateInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                    image: img_raw as sys::VkImage,
+                    viewType: sys::VK_IMAGE_VIEW_TYPE_2D,
+                    format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+                    subresourceRange: sys::VkImageSubresourceRange {
+                        aspectMask: sys::VK_IMAGE_ASPECT_COLOR_BIT,
+                        baseMipLevel: 0,
+                        levelCount: 1,
+                        baseArrayLayer: 0,
+                        layerCount: 1,
+                    },
+                    ..Default::default()
+                };
+                let iv_res = unsafe {
+                    VrooomDriver::create_image_view(dev, &ivci, core::ptr::null(), &mut raced_iv)
+                };
+                freer.join().unwrap();
+
+                #[cfg(feature = "hardened")]
+                {
+                    let dev_ref = unsafe { &*(dev as *const VrooomDevice) };
+                    let bh = GenHandle::from_raw_handle(buf);
+                    let bufs = dev_ref.pools.buffers.lock().unpoisoned();
+                    if let Some(b) = bufs.get(bh.slot(), bh.generation()) {
+                        assert!(
+                            b.bound_ptr.is_null(),
+                            "surviving buffer must not retain dangling pointer to freed memory"
+                        );
+                    }
+                    drop(bufs);
+                    if iv_res == sys::VK_SUCCESS && !raced_iv.is_null() {
+                        let ivh = GenHandle::from_raw_handle(raced_iv);
+                        let ivs = dev_ref.pools.image_views.lock().unpoisoned();
+                        if let Some(v) = ivs.get(ivh.slot(), ivh.generation()) {
+                            if let Some(ref bnd) = v.cached_desc_binding {
+                                assert!(
+                                    bnd.ptr.is_null(),
+                                    "surviving image view must not retain dangling pointer to freed memory"
+                                );
+                            }
+                        }
+                    }
+                }
+                if iv_res == sys::VK_SUCCESS && !raced_iv.is_null() {
+                    unsafe { VrooomDriver::destroy_image_view(dev, raced_iv, core::ptr::null()) };
+                }
+                unsafe {
+                    VrooomDriver::destroy_image(dev, img, core::ptr::null());
+                    VrooomDriver::destroy_buffer(dev, buf, core::ptr::null());
+                }
+            }
+        }
+
+        unsafe {
+            VrooomDriver::destroy_image_view(dev, iv, core::ptr::null());
+            VrooomDriver::destroy_surface_khr(inst, surf, core::ptr::null());
+            VrooomDriver::destroy_descriptor_pool(dev, dp, core::ptr::null());
+            VrooomDriver::destroy_descriptor_set_layout(dev, dsl, core::ptr::null());
+            VrooomDriver::destroy_device(dev, core::ptr::null());
             VrooomDriver::destroy_instance(inst, core::ptr::null());
         }
     }

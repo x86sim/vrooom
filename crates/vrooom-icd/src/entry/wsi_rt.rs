@@ -681,19 +681,43 @@ impl VrooomDriver {
                     return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
                 };
                 sc.image_handles[i] = GenHandle::pack(HandleKind::Image, slot, gen);
+                sc.image_spans[i] = (m.ptr as u64, m.size as u64);
             }
         }
 
         let img_handles = sc.image_handles;
         let img_cnt = sc.image_count;
         let mut scs = dev.pools.swapchains.lock().unpoisoned();
-        let Some((slot, gen)) = scs.insert(Arc::new(sc)) else {
-            drop(scs);
-            let mut imgs = dev.pools.images.lock().unpoisoned();
-            for &h in &img_handles[..img_cnt] {
-                imgs.remove(h.slot(), h.generation());
+        let (slot, gen) = match scs.try_insert(Arc::new(sc)) {
+            Ok(sg) => sg,
+            Err(sc_arc) => {
+                drop(scs);
+                {
+                    let mut imgs = dev.pools.images.lock().unpoisoned();
+                    for &h in &img_handles[..img_cnt] {
+                        imgs.remove(h.slot(), h.generation());
+                    }
+                }
+                #[cfg(feature = "hardened")]
+                {
+                    for &(ptr, size) in &sc_arc.image_spans[..img_cnt] {
+                        if ptr != 0 && size > 0 {
+                            vrooom_jit::unregister_device_memory_range(ptr, size);
+                            crate::entry::resources::scrub_freed_memory_range(dev, ptr, size, None);
+                        }
+                    }
+                    dev.cp_shared.wait_cp_idle();
+                    dev.pools.drain_hardened_host_readers();
+                }
+                #[cfg(not(feature = "hardened"))]
+                for &(ptr, size) in &sc_arc.image_spans[..img_cnt] {
+                    if ptr != 0 && size > 0 {
+                        vrooom_jit::unregister_device_memory_range(ptr, size);
+                    }
+                }
+                drop(sc_arc);
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
             }
-            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
         *p_swapchain = GenHandle::pack(HandleKind::SwapchainKHR, slot, gen).into_raw_handle();
         sys::VK_SUCCESS
@@ -718,7 +742,6 @@ impl VrooomDriver {
         if device.is_null() || swapchain.is_null() {
             return;
         }
-        let _ = Self::device_wait_idle(device);
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(swapchain);
         dev.pools
@@ -726,6 +749,9 @@ impl VrooomDriver {
         if !h.matches_kind(HandleKind::SwapchainKHR) {
             return;
         }
+        // Unpublish swapchain and its image handles FIRST, scrub any cached views/descriptors
+        // pointing at their mapped backing memory, drain CP + host readers, invalidate caches,
+        // and only THEN drop `SwapchainState` (which unmaps SHM/DMA-BUF backing storage).
         let removed = dev
             .pools
             .swapchains
@@ -733,13 +759,32 @@ impl VrooomDriver {
             .unpoisoned()
             .remove(h.slot(), h.generation());
         if let Some(sc) = removed {
-            let mut imgs = dev.pools.images.lock().unpoisoned();
-            for i in 0..sc.image_count {
-                let ih = sc.image_handles[i];
-                dev.pools
-                    .remove_object_name(sys::VK_OBJECT_TYPE_IMAGE, ih.0);
-                imgs.remove(ih.slot(), ih.generation());
+            sc.mark_destroyed();
+            {
+                let mut imgs = dev.pools.images.lock().unpoisoned();
+                for i in 0..sc.image_count {
+                    let ih = sc.image_handles[i];
+                    dev.pools
+                        .remove_object_name(sys::VK_OBJECT_TYPE_IMAGE, ih.0);
+                    imgs.remove(ih.slot(), ih.generation());
+                }
             }
+            for &(ptr, size) in &sc.image_spans[..sc.image_count] {
+                if ptr != 0 && size > 0 {
+                    vrooom_jit::unregister_device_memory_range(ptr, size);
+                    #[cfg(feature = "hardened")]
+                    crate::entry::resources::scrub_freed_memory_range(dev, ptr, size, None);
+                }
+            }
+            dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
+            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
+            dev.cp_shared.wait_cp_idle();
+            #[cfg(feature = "hardened")]
+            dev.pools.drain_hardened_host_readers();
+            vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+            dev.cp_shared.graphics_arena.bump_track_epoch();
+            drop(sc);
         }
     }
 
@@ -1474,6 +1519,8 @@ impl VrooomDriver {
         // Note: Vulkan permits calling `vkCreateAccelerationStructureKHR` on a `VkBuffer` whose
         // memory will be bound later via `vkBindBufferMemory` (`m_creationBufferUnbounded` in CTS).
         // When unbound, store `ptr = null` and resolve dynamically via `resolve_as_ptr_size`.
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let (ptr, as_size) = {
             let bufs = dev.pools.buffers.lock().unpoisoned();
             let Some(buf) = bufs.get(buf_h.slot(), buf_h.generation()) else {
@@ -1519,6 +1566,8 @@ impl VrooomDriver {
         let ci = &*p_create_info;
         let ptr = ci.addressRange.address as *mut u8;
         let as_size = ci.addressRange.size;
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         if !vrooom_jit::validate_device_addr_range(ptr as u64, as_size) {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
@@ -1917,7 +1966,7 @@ impl VrooomDriver {
                 match query_type {
                     sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
                     | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => {
-                        vrooom_jit::rt::query_compacted_size(a_ptr).min(a_size)
+                        vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size)
                     }
                     sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => {
                         vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
@@ -1925,7 +1974,7 @@ impl VrooomDriver {
                     sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => {
                         vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
                     }
-                    _ => vrooom_jit::rt::query_compacted_size(a_ptr).min(a_size),
+                    _ => vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size),
                 }
             } else {
                 0

@@ -131,9 +131,11 @@ use crate::graphics::{
     GraphicsPipelineState, ImageState, ImageViewState, MsaaPackedTable, RenderPassState,
     ResolvedVertexBuffer, ScreenCacheFlushOpts, TrackedCleanColor, TransferTask, VertexAttrDesc,
     VertexBindingDesc, DYN_BLEND_CONSTANTS, DYN_CULL_MODE, DYN_DEPTH_BIAS, DYN_DEPTH_BIAS_ENABLE,
-    DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE, DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE,
+    DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE, DYN_DEPTH_CLAMP_ENABLE_EXT,
+    DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE,
     DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE,
     DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT, DYN_LINE_WIDTH, DYN_LOGIC_OP_EXT,
+    DYN_POLYGON_MODE_EXT,
     DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY, DYN_RASTERIZER_DISCARD_ENABLE,
     DYN_SAMPLE_LOCATIONS_EXT, DYN_SCISSOR, DYN_SCISSOR_WITH_COUNT, DYN_STENCIL_COMPARE_MASK,
     DYN_STENCIL_OP, DYN_STENCIL_REFERENCE, DYN_STENCIL_TEST_ENABLE, DYN_STENCIL_WRITE_MASK,
@@ -447,6 +449,8 @@ impl VrooomDevice {
                     dynamic_stencil_op_front: None,
                     dynamic_stencil_op_back: None,
                     dynamic_rasterizer_discard_enable: None,
+                    dynamic_depth_clamp_enable: None,
+                    dynamic_polygon_mode: None,
                     dynamic_depth_bias_enable: None,
                     dynamic_primitive_restart_enable: None,
                     dynamic_logic_op: None,
@@ -709,6 +713,7 @@ impl VrooomDevice {
                         cp_state.next_gfx_state_slot = 0;
                         cp_state.gfx_state_dirty = true;
                         cp_state.last_gfx_state_slot = None;
+                        cp_state.vs_scratch.clear_desc_refs();
 
                         cp_clone
                             .tokens_executed
