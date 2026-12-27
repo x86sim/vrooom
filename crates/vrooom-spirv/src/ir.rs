@@ -1685,6 +1685,78 @@ impl SpirvModule {
         }
     }
 
+    fn add_synthetic_const(
+        &mut self,
+        c: SpirvConst,
+        next_syn_id: &mut u32,
+        syn_id_budget: &mut usize,
+    ) -> Option<u32> {
+        let id = *next_syn_id;
+        *syn_id_budget = syn_id_budget.checked_sub(1)?;
+        *next_syn_id = id.checked_add(1)?;
+        self.header.bound = self.header.bound.max(*next_syn_id);
+        self.consts.insert(id, c);
+        Some(id)
+    }
+
+    /// Folds a component-wise op with a vector result by evaluating each lane as a scalar,
+    /// so the vector and scalar forms share one set of opcode semantics.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_spec_vector_op(
+        &mut self,
+        res_ty: u32,
+        raw_op: u32,
+        args: &[u32],
+        bool_ty: Option<u32>,
+        constituent_budget: &mut usize,
+        next_syn_id: &mut u32,
+        syn_id_budget: &mut usize,
+    ) -> Option<SpirvConst> {
+        let &SpirvType::Vector { elem_ty, count } = self.types.get(&res_ty)? else {
+            return None;
+        };
+        // Types are not validated yet: a vector whose element is itself must not recurse.
+        if !(2..=4).contains(&count)
+            || matches!(self.types.get(&elem_ty), Some(SpirvType::Vector { .. }))
+        {
+            return None;
+        }
+        *constituent_budget = constituent_budget.checked_sub(count as usize)?;
+        let mut constituents = Vec::with_capacity(count as usize);
+        for i in 0..count as usize {
+            let mut lane_args = [0u32; 2];
+            let lane_args = lane_args.get_mut(..args.len())?;
+            for (lane_arg, &id) in lane_args.iter_mut().zip(args) {
+                let lane_id = match self.consts.get(&id)? {
+                    SpirvConst::Composite { constituents, .. } => *constituents.get(i)?,
+                    SpirvConst::Null { .. } | SpirvConst::Undef { .. } => 0,
+                    _ => return None,
+                };
+                // A zero constituent represents a null lane in a folded composite.
+                *lane_arg = if lane_id == 0 {
+                    let null = SpirvConst::Null { ty_id: elem_ty };
+                    self.add_synthetic_const(null, next_syn_id, syn_id_budget)?
+                } else {
+                    lane_id
+                };
+            }
+            let lane = self.eval_spec_constant_op(
+                elem_ty,
+                raw_op,
+                lane_args,
+                bool_ty,
+                constituent_budget,
+                next_syn_id,
+                syn_id_budget,
+            )?;
+            constituents.push(self.add_synthetic_const(lane, next_syn_id, syn_id_budget)?);
+        }
+        Some(SpirvConst::Composite {
+            ty_id: res_ty,
+            constituents,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn insert_spec_composite(
         &mut self,
@@ -1775,6 +1847,25 @@ impl SpirvModule {
         })
     }
 
+    fn compare_spec_lanes(&self, op: Op, a: u32, b: u32) -> Option<bool> {
+        // A zero constituent represents a null lane in a folded composite.
+        let unsigned = |id| if id == 0 { Some(0) } else { self.const_as_u64(id) };
+        let signed = |id| if id == 0 { Some(0) } else { self.const_as_i64(id) };
+        Some(match op {
+            Op::LogicalEqual | Op::IEqual => unsigned(a)? == unsigned(b)?,
+            Op::LogicalNotEqual | Op::INotEqual => unsigned(a)? != unsigned(b)?,
+            Op::ULessThan => unsigned(a)? < unsigned(b)?,
+            Op::ULessThanEqual => unsigned(a)? <= unsigned(b)?,
+            Op::UGreaterThan => unsigned(a)? > unsigned(b)?,
+            Op::UGreaterThanEqual => unsigned(a)? >= unsigned(b)?,
+            Op::SLessThan => signed(a)? < signed(b)?,
+            Op::SLessThanEqual => signed(a)? <= signed(b)?,
+            Op::SGreaterThan => signed(a)? > signed(b)?,
+            Op::SGreaterThanEqual => signed(a)? >= signed(b)?,
+            _ => return None,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_spec_constant_op(
         &mut self,
@@ -1787,6 +1878,44 @@ impl SpirvModule {
         syn_id_budget: &mut usize,
     ) -> Option<SpirvConst> {
         let op = Op::from_u16(raw_op as u16)?;
+        if matches!(self.types.get(&res_ty), Some(SpirvType::Vector { .. }))
+            && matches!(
+                op,
+                Op::SConvert
+                    | Op::UConvert
+                    | Op::FConvert
+                    | Op::QuantizeToF16
+                    | Op::SNegate
+                    | Op::Not
+                    | Op::LogicalNot
+                    | Op::IAdd
+                    | Op::ISub
+                    | Op::IMul
+                    | Op::UDiv
+                    | Op::SDiv
+                    | Op::UMod
+                    | Op::SRem
+                    | Op::SMod
+                    | Op::ShiftLeftLogical
+                    | Op::ShiftRightLogical
+                    | Op::ShiftRightArithmetic
+                    | Op::BitwiseOr
+                    | Op::BitwiseXor
+                    | Op::BitwiseAnd
+                    | Op::LogicalOr
+                    | Op::LogicalAnd
+            )
+        {
+            return self.eval_spec_vector_op(
+                res_ty,
+                raw_op,
+                args,
+                bool_ty,
+                constituent_budget,
+                next_syn_id,
+                syn_id_budget,
+            );
+        }
         let res_is_bool = matches!(self.types.get(&res_ty), Some(SpirvType::Bool));
         let res_mask = match self.types.get(&res_ty) {
             Some(SpirvType::Int { width: 8, .. }) => 0xFFu64,
@@ -2043,35 +2172,43 @@ impl SpirvModule {
             Op::LogicalAnd if args.len() >= 2 => Some(SpirvConst::Bool(
                 (self.const_as_u64(args[0])? != 0) && (self.const_as_u64(args[1])? != 0),
             )),
-            Op::LogicalEqual | Op::IEqual if args.len() >= 2 => {
-                Some(SpirvConst::Bool(self.const_as_u64(args[0])? == self.const_as_u64(args[1])?))
-            }
-            Op::LogicalNotEqual | Op::INotEqual if args.len() >= 2 => {
-                Some(SpirvConst::Bool(self.const_as_u64(args[0])? != self.const_as_u64(args[1])?))
-            }
-            Op::ULessThan if args.len() >= 2 => {
-                Some(SpirvConst::Bool(self.const_as_u64(args[0])? < self.const_as_u64(args[1])?))
-            }
-            Op::ULessThanEqual if args.len() >= 2 => {
-                Some(SpirvConst::Bool(self.const_as_u64(args[0])? <= self.const_as_u64(args[1])?))
-            }
-            Op::UGreaterThan if args.len() >= 2 => {
-                Some(SpirvConst::Bool(self.const_as_u64(args[0])? > self.const_as_u64(args[1])?))
-            }
-            Op::UGreaterThanEqual if args.len() >= 2 => {
-                Some(SpirvConst::Bool(self.const_as_u64(args[0])? >= self.const_as_u64(args[1])?))
-            }
-            Op::SLessThan if args.len() >= 2 => {
-                Some(SpirvConst::Bool(self.const_as_i64(args[0])? < self.const_as_i64(args[1])?))
-            }
-            Op::SLessThanEqual if args.len() >= 2 => {
-                Some(SpirvConst::Bool(self.const_as_i64(args[0])? <= self.const_as_i64(args[1])?))
-            }
-            Op::SGreaterThan if args.len() >= 2 => {
-                Some(SpirvConst::Bool(self.const_as_i64(args[0])? > self.const_as_i64(args[1])?))
-            }
-            Op::SGreaterThanEqual if args.len() >= 2 => {
-                Some(SpirvConst::Bool(self.const_as_i64(args[0])? >= self.const_as_i64(args[1])?))
+            Op::LogicalEqual | Op::LogicalNotEqual | Op::IEqual | Op::INotEqual
+            | Op::ULessThan | Op::ULessThanEqual | Op::UGreaterThan | Op::UGreaterThanEqual
+            | Op::SLessThan | Op::SLessThanEqual | Op::SGreaterThan | Op::SGreaterThanEqual
+                if args.len() >= 2 =>
+            {
+                if res_is_bool {
+                    return Some(SpirvConst::Bool(self.compare_spec_lanes(op, args[0], args[1])?));
+                }
+                let &SpirvType::Vector { elem_ty, count } = self.types.get(&res_ty)? else {
+                    return None;
+                };
+                if !matches!(self.types.get(&elem_ty), Some(SpirvType::Bool))
+                    || !(2..=4).contains(&count)
+                    || count as usize > *constituent_budget
+                    || count as usize > *syn_id_budget
+                {
+                    return None;
+                }
+                let end = next_syn_id.checked_add(count)?;
+                let lane = |id, i| match self.consts.get(&id)? {
+                    SpirvConst::Composite { constituents, .. } => constituents.get(i).copied(),
+                    SpirvConst::Null { .. } | SpirvConst::Undef { .. } => Some(0),
+                    _ => None,
+                };
+                let mut values = [false; 4];
+                for (i, value) in values[..count as usize].iter_mut().enumerate() {
+                    *value = self.compare_spec_lanes(op, lane(args[0], i)?, lane(args[1], i)?)?;
+                }
+                let constituents: Vec<_> = (*next_syn_id..end).collect();
+                for (&id, value) in constituents.iter().zip(values) {
+                    self.consts.insert(id, SpirvConst::Bool(value));
+                }
+                *next_syn_id = end;
+                self.header.bound = self.header.bound.max(end);
+                *syn_id_budget -= count as usize;
+                *constituent_budget -= count as usize;
+                Some(SpirvConst::Composite { ty_id: res_ty, constituents })
             }
             Op::Select if args.len() >= 3 => {
                 if let Some(SpirvConst::Composite { constituents: mask, .. }) = self.consts.get(&args[0]) {
@@ -3632,6 +3769,64 @@ mod tests {
     }
 
     #[test]
+    fn specialization_comparison_drives_workgroup_size() {
+        let mut w = base_header(16);
+        w.extend(mk_inst(Op::EntryPoint, &[5, 1, 0x6e69616d, 0]));
+        w.extend(mk_inst(Op::ExecutionModeId, &[1, ExecutionMode::LocalSizeId as u32, 14, 15, 6]));
+        w.extend(mk_inst(Op::Decorate, &[8, Decoration::SpecId as u32, 0]));
+        w.extend(mk_inst(Op::TypeBool, &[2]));
+        w.extend(mk_inst(Op::TypeInt, &[3, 32, 0]));
+        w.extend(mk_inst(Op::TypeVector, &[4, 2, 2]));
+        w.extend(mk_inst(Op::TypeVector, &[5, 3, 2]));
+        w.extend(mk_inst(Op::Constant, &[3, 6, 1]));
+        w.extend(mk_inst(Op::Constant, &[3, 7, 64]));
+        w.extend(mk_inst(Op::SpecConstant, &[3, 8, 64]));
+        w.extend(mk_inst(Op::SpecConstantComposite, &[5, 9, 8, 6]));
+        w.extend(mk_inst(Op::ConstantComposite, &[5, 10, 6, 6]));
+        w.extend(mk_inst(Op::ConstantComposite, &[5, 11, 7, 7]));
+        w.extend(mk_inst(Op::SpecConstantOp, &[4, 12, Op::UGreaterThan as u32, 9, 10]));
+        w.extend(mk_inst(Op::SpecConstantOp, &[5, 13, Op::Select as u32, 12, 11, 10]));
+        w.extend(mk_inst(Op::SpecConstantOp, &[3, 14, Op::CompositeExtract as u32, 13, 0]));
+        w.extend(mk_inst(Op::SpecConstantOp, &[3, 15, Op::CompositeExtract as u32, 13, 1]));
+
+        let default = SpirvModule::from_words(&w).unwrap();
+        assert_eq!(default.entry_points[0].local_size, [64, 1, 1]);
+        let changed = SpirvModule::from_words_with_spec(&w, &HashMap::from([(0, 1)])).unwrap();
+        assert_eq!(changed.entry_points[0].local_size, [1, 1, 1]);
+    }
+
+    #[test]
+    fn signed_and_unsigned_vector_comparisons_against_zero() {
+        let mut w = base_header(14);
+        w.extend(mk_inst(Op::TypeBool, &[1]));
+        w.extend(mk_inst(Op::TypeInt, &[2, 16, 1]));
+        w.extend(mk_inst(Op::TypeVector, &[3, 1, 3]));
+        w.extend(mk_inst(Op::TypeVector, &[4, 2, 3]));
+        w.extend(mk_inst(Op::Constant, &[2, 5, u32::MAX]));
+        w.extend(mk_inst(Op::Constant, &[2, 6, 0]));
+        w.extend(mk_inst(Op::Constant, &[2, 7, 1]));
+        w.extend(mk_inst(Op::ConstantComposite, &[4, 8, 5, 6, 7]));
+        w.extend(mk_inst(Op::ConstantNull, &[4, 9]));
+        w.extend(mk_inst(Op::SpecConstantOp, &[3, 10, Op::SLessThan as u32, 8, 9]));
+        w.extend(mk_inst(Op::SpecConstantOp, &[3, 11, Op::UGreaterThan as u32, 8, 9]));
+        w.extend(mk_inst(Op::SpecConstantOp, &[3, 12, Op::IEqual as u32, 8, 9]));
+        w.extend(mk_inst(Op::SpecConstantOp, &[3, 13, Op::LogicalNotEqual as u32, 10, 11]));
+        let m = SpirvModule::from_words(&w).unwrap();
+        for (id, expected) in [
+            (10, [1, 0, 0]),
+            (11, [1, 0, 1]),
+            (12, [0, 1, 0]),
+            (13, [0, 0, 1]),
+        ] {
+            let SpirvConst::Composite { constituents, .. } = &m.consts[&id] else {
+                panic!("expected a comparison vector");
+            };
+            let lanes: Vec<_> = constituents.iter().map(|&id| m.const_as_u32(id).unwrap()).collect();
+            assert_eq!(lanes, expected);
+        }
+    }
+
+    #[test]
     fn vector_select_specializes_each_workgroup_dimension() {
         let mut w = base_header(18);
         w.extend(mk_inst(Op::EntryPoint, &[5, 1, 0x6e69616d, 0]));
@@ -3656,6 +3851,189 @@ mod tests {
         assert_eq!(default.entry_points[0].local_size, [4, 4, 1]);
         let changed = SpirvModule::from_words_with_spec(&w, &HashMap::from([(0, 0)])).unwrap();
         assert_eq!(changed.entry_points[0].local_size, [1, 4, 1]);
+    }
+
+    #[test]
+    fn vector_arithmetic_specializes_each_workgroup_dimension() {
+        // glslang emits `gl_WorkGroupSize / 2u` as this `OpSpecConstantOp %v3uint UDiv`.
+        let mut w = base_header(16);
+        w.extend(mk_inst(Op::EntryPoint, &[5, 1, 0x6e69616d, 0]));
+        w.extend(mk_inst(
+            Op::ExecutionModeId,
+            &[1, ExecutionMode::LocalSizeId as u32, 11, 12, 13],
+        ));
+        w.extend(mk_inst(Op::Decorate, &[4, Decoration::SpecId as u32, 0]));
+        w.extend(mk_inst(Op::TypeInt, &[2, 32, 0]));
+        w.extend(mk_inst(Op::TypeVector, &[3, 2, 3]));
+        w.extend(mk_inst(Op::SpecConstant, &[2, 4, 16]));
+        w.extend(mk_inst(Op::Constant, &[2, 5, 8]));
+        w.extend(mk_inst(Op::Constant, &[2, 6, 2]));
+        w.extend(mk_inst(Op::SpecConstantComposite, &[3, 7, 4, 5, 6]));
+        w.extend(mk_inst(Op::ConstantComposite, &[3, 8, 6, 6, 6]));
+        w.extend(mk_inst(Op::SpecConstantOp, &[3, 9, Op::UDiv as u32, 7, 8]));
+        for (id, lane) in [(11, 0), (12, 1), (13, 2)] {
+            w.extend(mk_inst(
+                Op::SpecConstantOp,
+                &[2, id, Op::CompositeExtract as u32, 9, lane],
+            ));
+        }
+
+        let default = SpirvModule::from_words(&w).unwrap();
+        assert_eq!(default.entry_points[0].local_size, [8, 4, 1]);
+        let changed = SpirvModule::from_words_with_spec(&w, &HashMap::from([(0, 64)])).unwrap();
+        assert_eq!(changed.entry_points[0].local_size, [32, 4, 1]);
+    }
+
+    #[test]
+    fn specialization_vector_ops_fold_each_lane() {
+        const I32: u32 = 2;
+        const F32: u32 = 3;
+        const BOOL_V: u32 = 5;
+        const I32_V: u32 = 6;
+        const I16_V: u32 = 7;
+        const F32_V: u32 = 8;
+        const F16_V: u32 = 9;
+        const A: u32 = 20; // (-7, 9, 0), with a null last lane
+        const B: u32 = 21; // (3, -4, 5)
+        const NULL: u32 = 22;
+        const F: u32 = 23; // (1.0, 0.1, -2.0)
+        const P: u32 = 24; // (true, true, false)
+        const Q: u32 = 25; // (true, false, false)
+        const UNDEF: u32 = 28;
+        let cases: &[(Op, u32, &[u32], [i32; 3])] = &[
+            (Op::IAdd, I32_V, &[A, B], [-4, 5, 5]),
+            (Op::IAdd, I32_V, &[B, NULL], [3, -4, 5]),
+            (Op::IAdd, I32_V, &[UNDEF, B], [3, -4, 5]),
+            (Op::ISub, I32_V, &[A, B], [-10, 13, -5]),
+            (Op::IMul, I32_V, &[A, B], [-21, -36, 0]),
+            (Op::UDiv, I32_V, &[A, B], [0x5555_5553, 0, 0]),
+            (Op::SDiv, I32_V, &[A, B], [-2, -2, 0]),
+            (Op::UMod, I32_V, &[A, B], [0, 9, 0]),
+            (Op::SRem, I32_V, &[A, B], [-1, 1, 0]),
+            (Op::SMod, I32_V, &[A, B], [2, -3, 0]),
+            (Op::SNegate, I32_V, &[A], [7, -9, 0]),
+            (Op::Not, I32_V, &[A], [6, !9, !0]),
+            (Op::BitwiseAnd, I32_V, &[A, B], [1, 8, 0]),
+            (Op::BitwiseOr, I32_V, &[A, B], [-5, -3, 5]),
+            (Op::BitwiseXor, I32_V, &[A, B], [-6, -11, 5]),
+            (Op::ShiftLeftLogical, I32_V, &[A, 26], [-14, 36, 0]),
+            (Op::ShiftRightLogical, I32_V, &[A, 26], [0x7FFF_FFFC, 2, 0]),
+            (Op::ShiftRightArithmetic, I32_V, &[A, 26], [-4, 2, 0]),
+            (Op::SConvert, I16_V, &[A], [0xFFF9, 9, 0]),
+            (Op::UConvert, I16_V, &[A], [0xFFF9, 9, 0]),
+            (Op::FConvert, F16_V, &[F], [0x3C00, 0x2E66, 0xC000]),
+            (
+                Op::QuantizeToF16,
+                F32_V,
+                &[F],
+                [0x3F80_0000, 0x3DCC_C000, 0xC000_0000u32 as i32],
+            ),
+            (Op::LogicalAnd, BOOL_V, &[P, Q], [1, 0, 0]),
+            (Op::LogicalOr, BOOL_V, &[P, Q], [1, 1, 0]),
+            (Op::LogicalNot, BOOL_V, &[P], [0, 0, 1]),
+        ];
+        let mut w = base_header(100);
+        w.extend(mk_inst(Op::TypeBool, &[1]));
+        w.extend(mk_inst(Op::TypeInt, &[I32, 32, 1]));
+        w.extend(mk_inst(Op::TypeFloat, &[F32, 32]));
+        w.extend(mk_inst(Op::TypeInt, &[4, 16, 1]));
+        w.extend(mk_inst(Op::TypeFloat, &[10, 16]));
+        for (vec_ty, elem_ty) in [
+            (BOOL_V, 1),
+            (I32_V, I32),
+            (I16_V, 4),
+            (F32_V, F32),
+            (F16_V, 10),
+        ] {
+            w.extend(mk_inst(Op::TypeVector, &[vec_ty, elem_ty, 3]));
+        }
+        for (id, v) in [
+            (11, -7i32),
+            (12, 9),
+            (13, 3),
+            (14, -4),
+            (15, 5),
+            (16, 1),
+            (17, 2),
+        ] {
+            w.extend(mk_inst(Op::Constant, &[I32, id, v as u32]));
+        }
+        for (id, v) in [(30, 1.0f32), (31, 0.1), (32, -2.0)] {
+            w.extend(mk_inst(Op::Constant, &[F32, id, v.to_bits()]));
+        }
+        w.extend(mk_inst(Op::ConstantTrue, &[1, 18]));
+        w.extend(mk_inst(Op::ConstantFalse, &[1, 19]));
+        w.extend(mk_inst(Op::ConstantNull, &[I32_V, NULL]));
+        w.extend(mk_inst(Op::Undef, &[I32_V, UNDEF]));
+        w.extend(mk_inst(Op::ConstantComposite, &[I32_V, 27, 11, 12, 15]));
+        w.extend(mk_inst(
+            Op::SpecConstantOp,
+            &[I32_V, A, Op::VectorShuffle as u32, 27, NULL, 0, 1, 3],
+        ));
+        w.extend(mk_inst(Op::ConstantComposite, &[I32_V, B, 13, 14, 15]));
+        w.extend(mk_inst(Op::ConstantComposite, &[I32_V, 26, 16, 17, 16]));
+        w.extend(mk_inst(Op::ConstantComposite, &[F32_V, F, 30, 31, 32]));
+        w.extend(mk_inst(Op::ConstantComposite, &[BOOL_V, P, 18, 18, 19]));
+        w.extend(mk_inst(Op::ConstantComposite, &[BOOL_V, Q, 18, 19, 19]));
+        for (i, (op, res_ty, args, _)) in cases.iter().enumerate() {
+            let mut ops = vec![*res_ty, 40 + i as u32, *op as u32];
+            ops.extend_from_slice(args);
+            w.extend(mk_inst(Op::SpecConstantOp, &ops));
+        }
+
+        let m = SpirvModule::from_words(&w).unwrap();
+        assert!(m.validate_for_jit().is_ok());
+        assert!(m.consts.keys().all(|&id| id < m.header.bound));
+        for (i, (op, res_ty, _, expected)) in cases.iter().enumerate() {
+            let Some(SpirvConst::Composite {
+                ty_id,
+                constituents,
+            }) = m.consts.get(&(40 + i as u32))
+            else {
+                panic!("{op:?}: expected a vector");
+            };
+            let lanes: Vec<_> = constituents
+                .iter()
+                .map(|&id| m.const_as_u32(id).unwrap() as i32)
+                .collect();
+            assert_eq!(
+                (ty_id, lanes.as_slice()),
+                (res_ty, expected.as_slice()),
+                "{op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn specialization_vector_ops_reject_invalid_vector_types() {
+        let mut w = base_header(8);
+        w.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w.extend(mk_inst(Op::TypeVector, &[2, 2, 2])); // its own element type
+        w.extend(mk_inst(Op::TypeVector, &[3, 1, 5]));
+        for ty in [2, 3] {
+            w.extend(mk_inst(Op::ConstantNull, &[ty, ty + 2]));
+            w.extend(mk_inst(
+                Op::SpecConstantOp,
+                &[ty, ty + 4, Op::Not as u32, ty + 2],
+            ));
+        }
+        let m = SpirvModule::from_words(&w).expect("parse");
+        assert!(matches!(m.consts[&6], SpirvConst::Null { ty_id: 2 }));
+        assert!(matches!(m.consts[&7], SpirvConst::Null { ty_id: 3 }));
+    }
+
+    #[test]
+    fn specialization_vector_ops_stop_at_synthetic_id_budget() {
+        let mut w = base_header(10_004);
+        w.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w.extend(mk_inst(Op::TypeVector, &[2, 1, 4]));
+        w.extend(mk_inst(Op::ConstantNull, &[2, 3]));
+        for id in 4..10_004 {
+            w.extend(mk_inst(Op::SpecConstantOp, &[2, id, Op::Not as u32, 3]));
+        }
+        let m = SpirvModule::from_words(&w).expect("parse");
+        assert!(matches!(m.consts[&4], SpirvConst::Composite { .. }));
+        assert!(matches!(m.consts[&10_003], SpirvConst::Null { ty_id: 2 }));
     }
 
     #[test]
