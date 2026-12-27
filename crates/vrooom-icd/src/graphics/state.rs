@@ -895,38 +895,38 @@ pub struct VertexAttrDesc {
     pub offset: u32,
 }
 
-pub const DYN_VIEWPORT: u32 = 1 << 0;
-pub const DYN_SCISSOR: u32 = 1 << 1;
-pub const DYN_LINE_WIDTH: u32 = 1 << 2;
-pub const DYN_DEPTH_BIAS: u32 = 1 << 3;
-pub const DYN_BLEND_CONSTANTS: u32 = 1 << 4;
-pub const DYN_STENCIL_COMPARE_MASK: u32 = 1 << 5;
-pub const DYN_STENCIL_WRITE_MASK: u32 = 1 << 6;
-pub const DYN_STENCIL_REFERENCE: u32 = 1 << 7;
-pub const DYN_CULL_MODE: u32 = 1 << 8;
-pub const DYN_FRONT_FACE: u32 = 1 << 9;
-pub const DYN_PRIMITIVE_TOPOLOGY: u32 = 1 << 10;
-pub const DYN_DEPTH_TEST_ENABLE: u32 = 1 << 11;
-pub const DYN_DEPTH_WRITE_ENABLE: u32 = 1 << 12;
-pub const DYN_DEPTH_COMPARE_OP: u32 = 1 << 13;
-pub const DYN_STENCIL_TEST_ENABLE: u32 = 1 << 14;
-pub const DYN_STENCIL_OP: u32 = 1 << 15;
-pub const DYN_RASTERIZER_DISCARD_ENABLE: u32 = 1 << 16;
-pub const DYN_DEPTH_BIAS_ENABLE: u32 = 1 << 17;
-pub const DYN_PRIMITIVE_RESTART_ENABLE: u32 = 1 << 18;
-pub const DYN_SAMPLE_LOCATIONS_EXT: u32 = 1 << 19;
-pub const DYN_VERTEX_INPUT_BINDING_STRIDE: u32 = 1 << 20;
-pub const DYN_DEPTH_BOUNDS_TEST_ENABLE: u32 = 1 << 21;
-pub const DYN_DEPTH_BOUNDS: u32 = 1 << 22;
-pub const DYN_LOGIC_OP_EXT: u32 = 1 << 23;
-pub const DYN_PATCH_CONTROL_POINTS_EXT: u32 = 1 << 24;
-pub const DYN_VERTEX_INPUT_EXT: u32 = 1 << 25;
-pub const DYN_LINE_STIPPLE: u32 = 1 << 26;
-pub const DYN_LINE_STIPPLE_ENABLE_EXT: u32 = 1 << 27;
-pub const DYN_VIEWPORT_WITH_COUNT: u32 = 1 << 28;
-pub const DYN_SCISSOR_WITH_COUNT: u32 = 1 << 29;
-pub const DYN_DEPTH_CLAMP_ENABLE_EXT: u32 = 1 << 30;
-pub const DYN_POLYGON_MODE_EXT: u32 = 1 << 31;
+pub const DYN_VIEWPORT: u64 = 1 << 0;
+pub const DYN_SCISSOR: u64 = 1 << 1;
+pub const DYN_LINE_WIDTH: u64 = 1 << 2;
+pub const DYN_DEPTH_BIAS: u64 = 1 << 3;
+pub const DYN_BLEND_CONSTANTS: u64 = 1 << 4;
+pub const DYN_STENCIL_COMPARE_MASK: u64 = 1 << 5;
+pub const DYN_STENCIL_WRITE_MASK: u64 = 1 << 6;
+pub const DYN_STENCIL_REFERENCE: u64 = 1 << 7;
+pub const DYN_CULL_MODE: u64 = 1 << 8;
+pub const DYN_FRONT_FACE: u64 = 1 << 9;
+pub const DYN_PRIMITIVE_TOPOLOGY: u64 = 1 << 10;
+pub const DYN_DEPTH_TEST_ENABLE: u64 = 1 << 11;
+pub const DYN_DEPTH_WRITE_ENABLE: u64 = 1 << 12;
+pub const DYN_DEPTH_COMPARE_OP: u64 = 1 << 13;
+pub const DYN_STENCIL_TEST_ENABLE: u64 = 1 << 14;
+pub const DYN_STENCIL_OP: u64 = 1 << 15;
+pub const DYN_RASTERIZER_DISCARD_ENABLE: u64 = 1 << 16;
+pub const DYN_DEPTH_BIAS_ENABLE: u64 = 1 << 17;
+pub const DYN_PRIMITIVE_RESTART_ENABLE: u64 = 1 << 18;
+pub const DYN_SAMPLE_LOCATIONS_EXT: u64 = 1 << 19;
+pub const DYN_VERTEX_INPUT_BINDING_STRIDE: u64 = 1 << 20;
+pub const DYN_DEPTH_BOUNDS_TEST_ENABLE: u64 = 1 << 21;
+pub const DYN_DEPTH_BOUNDS: u64 = 1 << 22;
+pub const DYN_LOGIC_OP_EXT: u64 = 1 << 23;
+pub const DYN_PATCH_CONTROL_POINTS_EXT: u64 = 1 << 24;
+pub const DYN_VERTEX_INPUT_EXT: u64 = 1 << 25;
+pub const DYN_LINE_STIPPLE: u64 = 1 << 26;
+pub const DYN_LINE_STIPPLE_ENABLE_EXT: u64 = 1 << 27;
+pub const DYN_VIEWPORT_WITH_COUNT: u64 = 1 << 28;
+pub const DYN_SCISSOR_WITH_COUNT: u64 = 1 << 29;
+pub const DYN_DEPTH_CLAMP_ENABLE_EXT: u64 = 1 << 30;
+pub const DYN_POLYGON_MODE_EXT: u64 = 1 << 31;
 
 #[derive(Clone)]
 pub struct RawStageDesc {
@@ -1013,7 +1013,7 @@ pub struct GraphicsPipelineLibraryPart {
     pub sample_locations_enable: bool,
     pub static_sample_locations: Option<SampleLocations>,
     // Accumulated dynamic state mask across included subsets
-    pub dynamic_state_mask: u32,
+    pub dynamic_state_mask: u64,
 }
 
 impl Default for GraphicsPipelineLibraryPart {
@@ -1223,7 +1223,7 @@ pub struct GraphicsPipelineState {
     pub rasterization_stream: u32,
     pub pre_raster_view_index_from_device_index: bool,
     pub frag_view_index_from_device_index: bool,
-    pub dynamic_state_mask: u32,
+    pub dynamic_state_mask: u64,
     pub static_viewports: [Option<Viewport>; MAX_VIEWPORTS],
     pub static_viewport_count: u8,
     pub static_scissors: [Option<PixelRect>; MAX_VIEWPORTS],

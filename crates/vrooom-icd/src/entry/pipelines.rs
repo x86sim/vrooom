@@ -144,7 +144,7 @@ pub(crate) unsafe fn extract_pipeline_create_flags2(
 }
 
 /// `DYN_*` bits for one dynamic state, or 0 if the driver does not track it.
-fn dynamic_state_bits(state: sys::VkDynamicState) -> u32 {
+fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
     match state {
         sys::VK_DYNAMIC_STATE_VIEWPORT => DYN_VIEWPORT,
         sys::VK_DYNAMIC_STATE_SCISSOR => DYN_SCISSOR,
@@ -183,7 +183,7 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u32 {
 }
 
 /// `DYN_*` mask of the dynamic states a create info lists itself, whatever their order.
-unsafe fn own_dynamic_state_mask(ci: &sys::VkGraphicsPipelineCreateInfo) -> u32 {
+unsafe fn own_dynamic_state_mask(ci: &sys::VkGraphicsPipelineCreateInfo) -> u64 {
     ci.pDynamicState
         .as_ref()
         .and_then(|d| checked_raw_slice(d.pDynamicStates, d.dynamicStateCount as usize))
@@ -866,10 +866,10 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
     };
     let effective_dyn = own_dynamic | library_dynamic;
     fnv1a_update(&mut h, &effective_dyn.to_le_bytes());
-    let dynamic = |bit: u32| (effective_dyn & bit) != 0;
+    let dynamic = |bit: u64| (effective_dyn & bit) != 0;
     // Values behind an enable count if it is on or may be set at draw time. A library cannot
     // know what the pipeline linking it makes dynamic, so it keys them all.
-    let may_enable = |enable: sys::VkBool32, bit: u32| enable != 0 || is_library || dynamic(bit);
+    let may_enable = |enable: sys::VkBool32, bit: u64| enable != 0 || is_library || dynamic(bit);
 
     // Without shader state `pStages` is ignored and may dangle. Stages of other subsets are not
     // part of this pipeline.

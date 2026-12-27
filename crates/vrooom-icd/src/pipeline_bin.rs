@@ -27,12 +27,12 @@ use crate::graphics::{
 /// Global key encoding target architecture and serialization format version so cached
 /// binaries never silently mismatch across ISA/ABI/format upgrades.
 pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
-    *b"VROOOM-PIPEBIN-AARCH64-CL136-V04"
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V05"
 } else {
-    *b"VROOOM-PIPEBIN-X86_64--CL136-V04"
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V05"
 };
 const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC3";
-const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG3";
+const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG4";
 
 pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
     vrooom_jit::sha256_tagged(tag, payload)
@@ -440,7 +440,7 @@ pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> 
     w.bool(part.alpha_to_one_enable);
     w.bool(part.sample_locations_enable);
     w.sample_locs(&part.static_sample_locations);
-    w.u32(part.dynamic_state_mask);
+    w.u64(part.dynamic_state_mask);
     w.0
 }
 
@@ -599,7 +599,7 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.alpha_to_one_enable = r.bool()?;
     part.sample_locations_enable = r.bool()?;
     part.static_sample_locations = r.sample_locs()?;
-    part.dynamic_state_mask = r.u32()?;
+    part.dynamic_state_mask = r.u64()?;
     r.finish()?;
     Some(part)
 }
@@ -639,5 +639,35 @@ mod tests {
             deserialize_graphics_binary(&with_trailing).is_none(),
             "trailing garbage bytes must be rejected"
         );
+    }
+
+    #[test]
+    fn dynamic_state_mask_bit_meanings_and_high_bits_round_trip() {
+        use crate::graphics::*;
+        // Snapshot: widening the mask must not renumber any existing state.
+        let bits: [u64; 32] = [
+            DYN_VIEWPORT, DYN_SCISSOR, DYN_LINE_WIDTH, DYN_DEPTH_BIAS,
+            DYN_BLEND_CONSTANTS, DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_WRITE_MASK,
+            DYN_STENCIL_REFERENCE, DYN_CULL_MODE, DYN_FRONT_FACE,
+            DYN_PRIMITIVE_TOPOLOGY, DYN_DEPTH_TEST_ENABLE, DYN_DEPTH_WRITE_ENABLE,
+            DYN_DEPTH_COMPARE_OP, DYN_STENCIL_TEST_ENABLE, DYN_STENCIL_OP,
+            DYN_RASTERIZER_DISCARD_ENABLE, DYN_DEPTH_BIAS_ENABLE,
+            DYN_PRIMITIVE_RESTART_ENABLE, DYN_SAMPLE_LOCATIONS_EXT,
+            DYN_VERTEX_INPUT_BINDING_STRIDE, DYN_DEPTH_BOUNDS_TEST_ENABLE,
+            DYN_DEPTH_BOUNDS, DYN_LOGIC_OP_EXT, DYN_PATCH_CONTROL_POINTS_EXT,
+            DYN_VERTEX_INPUT_EXT, DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT,
+            DYN_VIEWPORT_WITH_COUNT, DYN_SCISSOR_WITH_COUNT,
+            DYN_DEPTH_CLAMP_ENABLE_EXT, DYN_POLYGON_MODE_EXT,
+        ];
+        for (i, bit) in bits.iter().enumerate() {
+            assert_eq!(*bit, 1u64 << i, "bit {i} renumbered");
+        }
+        // Bits above 31 (reserved for the next dynamic states) survive the
+        // pipeline-binary round trip instead of truncating to u32.
+        let mut part = GraphicsPipelineLibraryPart::default();
+        part.dynamic_state_mask = DYN_POLYGON_MODE_EXT | (1u64 << 32) | (1u64 << 63);
+        let encoded = serialize_graphics_binary(&part);
+        let decoded = deserialize_graphics_binary(&encoded).expect("valid graphics binary");
+        assert_eq!(decoded.dynamic_state_mask, part.dynamic_state_mask);
     }
 }
