@@ -42,10 +42,8 @@ impl CpTokenSink<'_> {
         let mut has_inline = false;
         for i in 0..n_entries {
             let e = unsafe {
-                core::ptr::read_unaligned(
-                    packet.payload.as_ptr().add(hdr_sz + i * entry_sz)
-                        as *const PushDescriptorWriteEntry,
-                )
+                core::ptr::read_unaligned(packet.payload.as_ptr().add(hdr_sz + i * entry_sz)
+                    as *const PushDescriptorWriteEntry)
             };
             if e.kind == 3 {
                 has_inline = true;
@@ -71,9 +69,15 @@ impl CpTokenSink<'_> {
         let is_gfx = hdr.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32;
         let layout_changed = {
             let (push_layouts, push_mask) = if is_gfx {
-                (&self.state.push_desc_layout_gfx, self.state.push_desc_mask_gfx)
+                (
+                    &self.state.push_desc_layout_gfx,
+                    self.state.push_desc_mask_gfx,
+                )
             } else {
-                (&self.state.push_desc_layout_comp, self.state.push_desc_mask_comp)
+                (
+                    &self.state.push_desc_layout_comp,
+                    self.state.push_desc_mask_comp,
+                )
             };
             let set_bit = 1u8 << set_idx;
             (push_mask & set_bit) == 0 || push_layouts[set_idx] != hdr.layout
@@ -157,10 +161,8 @@ impl CpTokenSink<'_> {
 
         for i in 0..n_entries {
             let e = unsafe {
-                core::ptr::read_unaligned(
-                    packet.payload.as_ptr().add(hdr_sz + i * entry_sz)
-                        as *const PushDescriptorWriteEntry,
-                )
+                core::ptr::read_unaligned(packet.payload.as_ptr().add(hdr_sz + i * entry_sz)
+                    as *const PushDescriptorWriteEntry)
             };
             match e.kind {
                 0 => {
@@ -286,10 +288,7 @@ impl CpTokenSink<'_> {
                             }
                         }
                         if !wrote_samp {
-                            ds.write_sampler_ref(
-                                binding_idx,
-                                &DescriptorSamplerBinding::default(),
-                            );
+                            ds.write_sampler_ref(binding_idx, &DescriptorSamplerBinding::default());
                         }
                     }
                 }
@@ -434,6 +433,7 @@ impl CpTokenSink<'_> {
         pop_img: &mut [u16; MAX_DESCRIPTOR_SETS],
         pop_samp: &mut [u16; MAX_DESCRIPTOR_SETS],
         ext_refs: &mut [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
+        ext_dyn_buffers: &mut [Vec<DescriptorBufferBinding>; MAX_DESCRIPTOR_SETS],
         inline_refs: &mut [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
     ) {
         for set_idx in 0..MAX_DESCRIPTOR_SETS {
@@ -462,6 +462,7 @@ impl CpTokenSink<'_> {
             } else {
                 ds_guard.as_deref()
             };
+            ext_dyn_buffers[set_idx].clear();
             if let Some(ds) = ds_opt {
                 let bm = ds.buffers_mask;
                 let mut m = bm;
@@ -514,28 +515,34 @@ impl CpTokenSink<'_> {
                     (ds.dynamic_count as usize).min(MAX_DYNAMIC_BUFFERS_PER_SET)
                 };
                 if let Some(ref ext_arc) = ds.ext {
-                    let mut any_nz_dyn = false;
-                    for k in 0..dyn_cnt {
-                        if dyn_offsets[set_idx][k] != 0 {
-                            any_nz_dyn = true;
-                            break;
+                    let mut any_ext_dyn = false;
+                    if !ext_arc.buffers.is_empty() {
+                        for k in 0..dyn_cnt {
+                            if dyn_offsets[set_idx][k] != 0
+                                && (ds.dynamic_bindings[k] as usize) < ext_arc.buffers.len()
+                            {
+                                any_ext_dyn = true;
+                                break;
+                            }
                         }
                     }
-                    let snap_arc = if any_nz_dyn && ext_arc.buffers.len() != 0 {
-                        let own = ext_arc.with_own_buffers();
+                    let buffers_ptr = if any_ext_dyn {
+                        let buf_scratch = &mut ext_dyn_buffers[set_idx];
+                        buf_scratch.extend_from_slice(ext_arc.buffers.as_slice());
                         for k in 0..dyn_cnt {
                             let dyn_off = dyn_offsets[set_idx][k] as u64;
                             if dyn_off == 0 {
                                 continue;
                             }
                             let b = ds.dynamic_bindings[k] as usize;
-                            if let Some(mut binding) = own.buffers.get(b) {
+                            if b < buf_scratch.len() {
+                                let binding = &mut buf_scratch[b];
                                 if !binding.ptr.is_null() {
-                                    let avail = own.buffer_avail_sizes.get(b).unwrap_or(0);
+                                    let avail = ext_arc.buffer_avail_sizes.get(b).unwrap_or(0);
                                     if dyn_off < avail {
                                         binding.ptr = unsafe { binding.ptr.add(dyn_off as usize) };
                                         let rem = avail - dyn_off;
-                                        binding.size = if own.buffer_whole_size.get(b) == Some(true) {
+                                        binding.size = if ext_arc.buffer_whole_size.get(b) == Some(true) {
                                             rem
                                         } else {
                                             binding.size.min(rem)
@@ -545,26 +552,59 @@ impl CpTokenSink<'_> {
                                         binding.size = 0;
                                     }
                                 }
-                                own.buffers.set(b, binding);
                                 if b < MAX_BINDINGS_PER_SET {
-                                    out.buffers[set_idx][b] = binding;
+                                    out.buffers[set_idx][b] = *binding;
                                 }
                             }
                         }
-                        Arc::new(own)
+                        buf_scratch.as_ptr()
                     } else {
-                        Arc::clone(ext_arc)
+                        // Still apply dynamic offsets to inline table slots `0..MAX_BINDINGS_PER_SET`
+                        // if `ext_arc.buffers` is empty (e.g. bindless images + inline dynamic UBO).
+                        if dyn_cnt > 0 && ext_arc.buffers.is_empty() {
+                            for k in 0..dyn_cnt {
+                                let dyn_off = dyn_offsets[set_idx][k] as u64;
+                                if dyn_off == 0 {
+                                    continue;
+                                }
+                                let b = ds.dynamic_bindings[k] as usize;
+                                if b < MAX_BINDINGS_PER_SET {
+                                    let binding = &mut out.buffers[set_idx][b];
+                                    if !binding.ptr.is_null() {
+                                        let avail = ds.buffer_avail_sizes[b];
+                                        if dyn_off < avail {
+                                            binding.ptr =
+                                                unsafe { binding.ptr.add(dyn_off as usize) };
+                                            let rem = avail - dyn_off;
+                                            binding.size = if ds.buffer_whole_size[b] {
+                                                rem
+                                            } else {
+                                                binding.size.min(rem)
+                                            };
+                                        } else {
+                                            binding.ptr = core::ptr::null_mut();
+                                            binding.size = 0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if ext_arc.buffers.is_empty() {
+                            core::ptr::null()
+                        } else {
+                            ext_arc.buffers.as_ptr()
+                        }
                     };
                     out.set_ext[set_idx] = DescriptorSetExt {
-                        buffers_ptr: snap_arc.buffers.as_ptr(),
-                        images_ptr: snap_arc.images.as_ptr(),
-                        samplers_ptr: snap_arc.samplers.as_ptr(),
-                        buffers_len: snap_arc.buffers.len() as u32,
-                        images_len: snap_arc.images.len() as u32,
-                        samplers_len: snap_arc.samplers.len() as u32,
+                        buffers_ptr,
+                        images_ptr: ext_arc.images.as_ptr(),
+                        samplers_ptr: ext_arc.samplers.as_ptr(),
+                        buffers_len: ext_arc.buffers.len() as u32,
+                        images_len: ext_arc.images.len() as u32,
+                        samplers_len: ext_arc.samplers.len() as u32,
                         _pad: 0,
                     };
-                    ext_refs[set_idx] = Some(snap_arc);
+                    ext_refs[set_idx] = Some(Arc::clone(ext_arc));
                 } else {
                     if dyn_cnt > 0 {
                         for k in 0..dyn_cnt {
@@ -688,6 +728,11 @@ impl CpTokenSink<'_> {
             && !self.shared.graphics_arena.fast_clear.color.is_active()
             && !self.shared.graphics_arena.fast_clear.depth.is_active()
         {
+            if self.state.async_mem_write_dirty || self.state.sync_tex_write_dirty {
+                vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+                self.state.async_mem_write_dirty = false;
+                self.state.sync_tex_write_dirty = false;
+            }
             return;
         }
         self.flush_pending_rast();
@@ -717,8 +762,12 @@ impl CpTokenSink<'_> {
         unsafe {
             self.shared.graphics_arena.fast_clear.resolve_all();
         }
+        if self.state.async_mem_write_dirty || self.state.sync_tex_write_dirty {
+            vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+            self.state.async_mem_write_dirty = false;
+            self.state.sync_tex_write_dirty = false;
+        }
         self.state.gpu_work_dirty = false;
-        self.state.async_mem_write_dirty = false;
     }
 
     pub(super) fn end_render_pass_or_rendering(&mut self) {
@@ -729,8 +778,8 @@ impl CpTokenSink<'_> {
             0,
         );
         self.invalidate_gfx_state_slot();
-        let has_color0_resolve = self.state.active_color_count > 0
-            && !self.state.active_color_resolves[0].ptr.is_null();
+        let has_color0_resolve =
+            self.state.active_color_count > 0 && !self.state.active_color_resolves[0].ptr.is_null();
         let has_resolves = (0..self.state.active_color_count)
             .any(|i| !self.state.active_color_resolves[i].ptr.is_null())
             || !self.state.active_depth_resolve.ptr.is_null()
@@ -770,7 +819,9 @@ impl CpTokenSink<'_> {
                     crate::stats::PROF.rp_msaa4.fetch_add(1, Ordering::Relaxed);
                 }
                 if has_resolves {
-                    crate::stats::PROF.rp_resolve.fetch_add(1, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .rp_resolve
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 Some(Instant::now())
             } else {
@@ -781,7 +832,9 @@ impl CpTokenSink<'_> {
                 && !self.shared.graphics_arena.screen_cache.had_overflow()
                 && self.shared.graphics_arena.fast_clear.color.is_active();
             if direct_resolve_c0 && prof_post_t0.is_some() {
-                crate::stats::PROF.rp_direct_resolve.fetch_add(1, Ordering::Relaxed);
+                crate::stats::PROF
+                    .rp_direct_resolve
+                    .fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(feature = "workload-hist")]
             if direct_resolve_c0 && self.state.active_color_count > 0 {
@@ -828,7 +881,11 @@ impl CpTokenSink<'_> {
                 resolve_area: self.state.render_area,
             };
             self.flush_screen_tile_caches(flush_opts);
-            let prof_fc_t0 = if prof_post_t0.is_some() { Some(Instant::now()) } else { None };
+            let prof_fc_t0 = if prof_post_t0.is_some() {
+                Some(Instant::now())
+            } else {
+                None
+            };
             if direct_resolve_c0 {
                 unsafe {
                     self.shared
@@ -841,7 +898,11 @@ impl CpTokenSink<'_> {
                         );
                 }
             }
-            let prof_res_t0 = if prof_post_t0.is_some() { Some(Instant::now()) } else { None };
+            let prof_res_t0 = if prof_post_t0.is_some() {
+                Some(Instant::now())
+            } else {
+                None
+            };
             if has_resolves {
                 let res_t0 = if crate::perfetto::gpu_stages_enabled() {
                     crate::perfetto::now_ns()
@@ -870,7 +931,11 @@ impl CpTokenSink<'_> {
                     .cp_resolve_subpass_ns
                     .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
-            let prof_fc2_t0 = if prof_post_t0.is_some() { Some(Instant::now()) } else { None };
+            let prof_fc2_t0 = if prof_post_t0.is_some() {
+                Some(Instant::now())
+            } else {
+                None
+            };
             unsafe {
                 if self.state.active_color0_discard_on_end {
                     self.shared.graphics_arena.fast_clear.color.discard();
@@ -879,7 +944,13 @@ impl CpTokenSink<'_> {
                     self.shared.graphics_arena.fast_clear.depth.discard();
                     self.shared.graphics_arena.stencil_dirty.invalidate_all();
                 }
-                if let Some((area, bytes)) = self.shared.graphics_arena.fast_clear.color.pending_resolve_work() {
+                if let Some((area, bytes)) = self
+                    .shared
+                    .graphics_arena
+                    .fast_clear
+                    .color
+                    .pending_resolve_work()
+                {
                     if bytes >= 256 * 1024 && self.shared.scheduler.config.worker_threads > 1 {
                         self.dispatch_parallel_transfer(
                             TransferTask::ResolveFastClear {
@@ -893,7 +964,13 @@ impl CpTokenSink<'_> {
                         self.shared.graphics_arena.fast_clear.color.resolve();
                     }
                 }
-                if let Some((area, bytes)) = self.shared.graphics_arena.fast_clear.depth.pending_resolve_work() {
+                if let Some((area, bytes)) = self
+                    .shared
+                    .graphics_arena
+                    .fast_clear
+                    .depth
+                    .pending_resolve_work()
+                {
                     if bytes >= 256 * 1024 && self.shared.scheduler.config.worker_threads > 1 {
                         self.dispatch_parallel_transfer(
                             TransferTask::ResolveFastClear {
@@ -923,12 +1000,16 @@ impl CpTokenSink<'_> {
                     .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
             self.state.gpu_work_dirty = false;
-            self.state.async_mem_write_dirty = false;
         }
         self.sync_active_attachment_dmabufs(true);
-        if self.state.active_has_uncached_rt {
+        if self.state.active_has_uncached_rt
+            || self.state.async_mem_write_dirty
+            || self.state.sync_tex_write_dirty
+        {
             vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+            self.state.sync_tex_write_dirty = false;
         }
+        self.state.async_mem_write_dirty = false;
         self.state.active_colors = [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
         self.state.active_color_views = [GenHandle::NULL; MAX_COLOR_ATTACHMENTS];
         self.state.active_color_resolves = [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
@@ -978,7 +1059,10 @@ impl CpTokenSink<'_> {
     }
 
     #[inline]
-    pub(super) fn resolve_draw_sample_locations(&self, pipe: &GraphicsPipelineState) -> (SampleLocations, bool) {
+    pub(super) fn resolve_draw_sample_locations(
+        &self,
+        pipe: &GraphicsPipelineState,
+    ) -> (SampleLocations, bool) {
         let default_locs = if pipe.rasterization_samples > 1 {
             SampleLocations::STANDARD_4X
         } else {
@@ -1031,9 +1115,7 @@ impl CpTokenSink<'_> {
             stalls = stalls.wrapping_add(1);
             if stalls < 64 {
                 core::hint::spin_loop();
-            } else if stalls < 512 {
-                thread::yield_now();
-            } else if !self.shared.graphics_arena.run_one_supertile(CP_WORKER_ID) {
+            } else if stalls < 512 || !self.shared.graphics_arena.run_one_supertile(CP_WORKER_ID) {
                 thread::yield_now();
             }
         }
@@ -1071,9 +1153,7 @@ impl CpTokenSink<'_> {
             stalls = stalls.wrapping_add(1);
             if stalls < 64 {
                 core::hint::spin_loop();
-            } else if stalls < 512 {
-                thread::yield_now();
-            } else if !self.shared.graphics_arena.run_one_supertile(CP_WORKER_ID) {
+            } else if stalls < 512 || !self.shared.graphics_arena.run_one_supertile(CP_WORKER_ID) {
                 thread::yield_now();
             }
         }
@@ -1130,7 +1210,11 @@ impl CpTokenSink<'_> {
     }
 
     #[inline]
-    pub(super) fn submit_tri_slot_sized<const ST_PX: i32>(&mut self, tri_idx: u32, state_slot: usize) {
+    pub(super) fn submit_tri_slot_sized<const ST_PX: i32>(
+        &mut self,
+        tri_idx: u32,
+        state_slot: usize,
+    ) {
         if crate::stats::kill_stage() == crate::stats::KillStage::AfterSetup {
             self.shared
                 .graphics_arena
@@ -1314,7 +1398,6 @@ impl CpTokenSink<'_> {
             }
         }
     }
-
 }
 
 #[cfg(test)]
@@ -1582,9 +1665,15 @@ mod dynamic_offsets {
                             );
                         }
                         if u + s > 16 {
-                            let ext = state.ext_desc_refs[set].as_ref().unwrap();
+                            assert!(state.ext_desc_refs[set].is_some());
+                            let set_ext = &state.descriptors.set_ext[set];
+                            assert!(
+                                (k as u32) < set_ext.buffers_len && !set_ext.buffers_ptr.is_null(),
+                                "dispatch {dispatch}, set {set}, extended {k}"
+                            );
+                            let actual = (*set_ext.buffers_ptr.add(k as usize)).ptr;
                             assert_eq!(
-                                ext.buffers.get(k as usize).unwrap_or_default().ptr, expected,
+                                actual, expected,
                                 "dispatch {dispatch}, set {set}, extended {k}"
                             );
                         }

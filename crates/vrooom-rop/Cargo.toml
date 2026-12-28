@@ -14,12 +14,20 @@
 
 [package]
 name = "vrooom-rop"
+description = "Portable SIMD blending, depth/stencil, MSAA resolve, and pixel format conversion for VROOOM"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish = false
 
 [dependencies]
 fearless_simd = "1.4"
 vrooom-rast = { path = "../vrooom-rast" }
 vrooom-sched = { path = "../vrooom-sched" }
 vrooom-vk = { path = "../vrooom-vk" }
+
+[lints]
+workspace = true

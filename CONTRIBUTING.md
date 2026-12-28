@@ -34,11 +34,16 @@ information on using pull requests.
 
 ### Building and testing
 
-Before opening a pull request, please verify that the workspace builds without
-warnings and passes unit and local E2E tests:
+VROOOM requires Rust **1.96.0+** (MSRV, pinned in `Cargo.toml`).
+
+Before opening a pull request, please verify that the workspace formats cleanly, passes Clippy and warnings-as-errors checks, and passes unit and local E2E tests:
 
 ```bash
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+RUSTFLAGS="-D warnings" cargo check --locked --workspace --all-targets
+RUSTFLAGS="-D warnings" cargo check --locked -p vrooom-icd --no-default-features
 cargo build --workspace --release
-cargo test --workspace --release
+VROOOM_VERIFY_IR=1 cargo test --workspace --release
 ./scripts/run_vk_tests.sh --driver vrooom --suite local
 ```

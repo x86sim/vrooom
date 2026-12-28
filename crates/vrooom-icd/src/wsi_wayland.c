@@ -171,12 +171,23 @@ static uint64_t mono_now_ns(void) {
 // Wait for an event on our private queue until `deadline_ns` (UINT64_MAX = infinite, 0 = non-blocking).
 // Returns 1 if events were dispatched, 0 on timeout, -1 on display error.
 static int wait_queue_event_until(VrooomWlSwapchain *sc, uint64_t deadline_ns) {
-    if (wl_display_dispatch_queue_pending(sc->dpy, sc->queue) > 0) {
+    if (wl_display_get_error(sc->dpy) != 0) {
+        return -1;
+    }
+    int init_disp = wl_display_dispatch_queue_pending(sc->dpy, sc->queue);
+    if (init_disp < 0) {
+        return -1;
+    }
+    if (init_disp > 0) {
         return 1;
     }
     for (;;) {
         while (wl_display_prepare_read_queue(sc->dpy, sc->queue) != 0) {
-            if (wl_display_dispatch_queue_pending(sc->dpy, sc->queue) > 0) {
+            int disp = wl_display_dispatch_queue_pending(sc->dpy, sc->queue);
+            if (disp < 0 || wl_display_get_error(sc->dpy) != 0) {
+                return -1;
+            }
+            if (disp > 0) {
                 return 1;
             }
         }
@@ -207,10 +218,21 @@ static int wait_queue_event_until(VrooomWlSwapchain *sc, uint64_t deadline_ns) {
         pfd.revents = 0;
         int pr = poll(&pfd, 1, timeout_ms);
         if (pr > 0) {
+            if ((pfd.revents & (POLLERR | POLLNVAL)) ||
+                ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN))) {
+                wl_display_cancel_read(sc->dpy);
+                return -1;
+            }
             if (wl_display_read_events(sc->dpy) < 0) {
                 return -1;
             }
-            wl_display_dispatch_queue_pending(sc->dpy, sc->queue);
+            int disp = wl_display_dispatch_queue_pending(sc->dpy, sc->queue);
+            if (disp < 0 || wl_display_get_error(sc->dpy) != 0) {
+                return -1;
+            }
+            if ((pfd.revents & POLLHUP) && disp == 0) {
+                return -1;
+            }
             return 1;
         }
         wl_display_cancel_read(sc->dpy);
@@ -536,7 +558,9 @@ int vrooom_wl_swapchain_acquire(
         deadline_ns = (UINT64_MAX - now > timeout_ns) ? (now + timeout_ns) : (UINT64_MAX - 1ULL);
     }
 
-    wl_display_dispatch_queue_pending(sc->dpy, sc->queue);
+    if (wl_display_dispatch_queue_pending(sc->dpy, sc->queue) < 0) {
+        return -1;
+    }
 
     for (;;) {
         for (uint32_t k = 0; k < sc->image_count; k++) {
@@ -587,7 +611,9 @@ int vrooom_wl_swapchain_present(VrooomWlSwapchain *sc, uint32_t index) {
 
     // In FIFO mode, wait for the previous wl_surface.frame callback before committing next frame.
     if (sc->use_vsync) {
-        wl_display_dispatch_queue_pending(sc->dpy, sc->queue);
+        if (wl_display_dispatch_queue_pending(sc->dpy, sc->queue) < 0) {
+            return -1;
+        }
         if (sc->frame_pending && !sc->frame_timed_out) {
             uint64_t frame_deadline = mono_now_ns() + 16ULL * 1000000ULL;
             while (sc->frame_pending) {
@@ -627,6 +653,161 @@ int vrooom_wl_swapchain_present(VrooomWlSwapchain *sc, uint32_t index) {
     if (wl_display_flush(sc->dpy) < 0 && errno != EAGAIN) {
         return -1;
     }
-    wl_display_dispatch_queue_pending(sc->dpy, sc->queue);
+    if (wl_display_dispatch_queue_pending(sc->dpy, sc->queue) < 0) {
+        return -1;
+    }
     return 0;
+}
+
+// ============================================================================
+// Compositor Surface Format Probing (wl_shm + optional zwp_linux_dmabuf_v1)
+// Bit 0: BGRA8, Bit 1: RGBA8, Bit 2: A2B10G10R10, Bit 3: R16G16B16A16_SFLOAT
+// ============================================================================
+
+typedef struct {
+    struct wl_shm *shm;
+    struct zwp_linux_dmabuf_v1 *dmabuf;
+    uint32_t dmabuf_version;
+    uint32_t mask;
+    int check_dmabuf;
+} WlFormatQueryCtx;
+
+static void record_wl_format_bit(WlFormatQueryCtx *ctx, uint32_t fmt) {
+    if (fmt == WL_SHM_FORMAT_ARGB8888 || fmt == WL_SHM_FORMAT_XRGB8888 ||
+        fmt == DRM_FORMAT_ARGB8888 || fmt == DRM_FORMAT_XRGB8888) {
+        ctx->mask |= 1u << 0;
+    } else if (fmt == WL_SHM_FORMAT_ABGR8888 || fmt == WL_SHM_FORMAT_XBGR8888 ||
+               fmt == DRM_FORMAT_ABGR8888 || fmt == DRM_FORMAT_XBGR8888) {
+        ctx->mask |= 1u << 1;
+    } else if (fmt == WL_SHM_FORMAT_ABGR2101010 || fmt == WL_SHM_FORMAT_XBGR2101010 ||
+               fmt == DRM_FORMAT_ABGR2101010 || fmt == DRM_FORMAT_XBGR2101010) {
+        ctx->mask |= 1u << 2;
+    }
+#ifdef WL_SHM_FORMAT_ABGR16161616F
+    else if (fmt == WL_SHM_FORMAT_ABGR16161616F || fmt == WL_SHM_FORMAT_XBGR16161616F) {
+        ctx->mask |= 1u << 3;
+    }
+#endif
+#ifdef DRM_FORMAT_ABGR16161616F
+    else if (fmt == DRM_FORMAT_ABGR16161616F || fmt == DRM_FORMAT_XBGR16161616F) {
+        ctx->mask |= 1u << 3;
+    }
+#endif
+    else if (fmt == 0x48344241u || fmt == 0x48344258u) { // 'AB4H' / 'XB4H'
+        ctx->mask |= 1u << 3;
+    }
+}
+
+static void query_shm_format(void *data, struct wl_shm *shm, uint32_t format) {
+    (void)shm;
+    record_wl_format_bit((WlFormatQueryCtx *)data, format);
+}
+
+static const struct wl_shm_listener kQueryShmListener = {
+    .format = query_shm_format,
+};
+
+static void query_dmabuf_format(
+    void *data, struct zwp_linux_dmabuf_v1 *dmabuf, uint32_t format) {
+    (void)dmabuf;
+    WlFormatQueryCtx *ctx = (WlFormatQueryCtx *)data;
+    // v3+ compositors emit both deprecated `.format` (ignoring modifiers) and `.modifier`;
+    // only accept linear-modifier formats via `query_dmabuf_modifier` when bound at v3+.
+    if (ctx->dmabuf_version >= 3) {
+        return;
+    }
+    record_wl_format_bit(ctx, format);
+}
+
+static void query_dmabuf_modifier(
+    void *data,
+    struct zwp_linux_dmabuf_v1 *dmabuf,
+    uint32_t format,
+    uint32_t modifier_hi,
+    uint32_t modifier_lo) {
+    (void)dmabuf;
+    // Linear modifier (0) only — udmabuf exports linear buffers.
+    if (modifier_hi == 0 && modifier_lo == 0) {
+        record_wl_format_bit((WlFormatQueryCtx *)data, format);
+    }
+}
+
+static const struct zwp_linux_dmabuf_v1_listener kQueryDmabufListener = {
+    .format = query_dmabuf_format,
+    .modifier = query_dmabuf_modifier,
+};
+
+static void query_reg_global(
+    void *data,
+    struct wl_registry *reg,
+    uint32_t id,
+    const char *iface,
+    uint32_t version) {
+    WlFormatQueryCtx *ctx = (WlFormatQueryCtx *)data;
+    if (strcmp(iface, wl_shm_interface.name) == 0 && !ctx->shm) {
+        ctx->shm = (struct wl_shm *)wl_registry_bind(reg, id, &wl_shm_interface, 1);
+        if (ctx->shm) {
+            wl_shm_add_listener(ctx->shm, &kQueryShmListener, ctx);
+        }
+    } else if (ctx->check_dmabuf &&
+               strcmp(iface, zwp_linux_dmabuf_v1_interface.name) == 0 && !ctx->dmabuf) {
+        uint32_t bind_ver = version < 3 ? version : 3;
+        ctx->dmabuf_version = bind_ver;
+        ctx->dmabuf = (struct zwp_linux_dmabuf_v1 *)wl_registry_bind(
+            reg, id, &zwp_linux_dmabuf_v1_interface, bind_ver);
+        if (ctx->dmabuf) {
+            zwp_linux_dmabuf_v1_add_listener(ctx->dmabuf, &kQueryDmabufListener, ctx);
+        }
+    }
+}
+
+static void query_reg_global_remove(void *data, struct wl_registry *reg, uint32_t id) {
+    (void)data;
+    (void)reg;
+    (void)id;
+}
+
+static const struct wl_registry_listener kQueryRegListener = {
+    .global = query_reg_global,
+    .global_remove = query_reg_global_remove,
+};
+
+uint32_t vrooom_wl_query_surface_formats(struct wl_display *dpy, int force_shm) {
+    // Always guarantee bit 0 (BGRA8 / ARGB8888) as Wayland wl_shm spec baseline.
+    if (!dpy || wl_display_get_error(dpy) != 0) {
+        return 1u;
+    }
+    struct wl_event_queue *q = wl_display_create_queue(dpy);
+    if (!q) {
+        return 1u;
+    }
+    struct wl_display *dpy_w = (struct wl_display *)wl_proxy_create_wrapper(dpy);
+    if (!dpy_w) {
+        wl_event_queue_destroy(q);
+        return 1u;
+    }
+    wl_proxy_set_queue((struct wl_proxy *)dpy_w, q);
+
+    WlFormatQueryCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.mask = 1u;
+    ctx.check_dmabuf = (!force_shm && access("/dev/udmabuf", R_OK | W_OK) == 0) ? 1 : 0;
+
+    struct wl_registry *reg = wl_display_get_registry(dpy_w);
+    if (reg) {
+        wl_registry_add_listener(reg, &kQueryRegListener, &ctx);
+        if (wl_display_roundtrip_queue(dpy, q) >= 0 && (ctx.shm || ctx.dmabuf)) {
+            (void)wl_display_roundtrip_queue(dpy, q);
+        }
+        if (ctx.dmabuf) {
+            zwp_linux_dmabuf_v1_destroy(ctx.dmabuf);
+        }
+        if (ctx.shm) {
+            wl_shm_destroy(ctx.shm);
+        }
+        wl_registry_destroy(reg);
+    }
+    wl_proxy_wrapper_destroy(dpy_w);
+    wl_event_queue_destroy(q);
+    return ctx.mask;
 }

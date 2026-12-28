@@ -113,7 +113,12 @@ fn unpack_rgb565(c: u16) -> [u32; 3] {
 // ============================================================================
 
 #[inline]
-fn decode_bc1_color_palette(c0_raw: u16, c1_raw: u16, force_4color: bool, has_alpha: bool) -> [u32; 4] {
+fn decode_bc1_color_palette(
+    c0_raw: u16,
+    c1_raw: u16,
+    force_4color: bool,
+    has_alpha: bool,
+) -> [u32; 4] {
     let c0 = unpack_rgb565(c0_raw);
     let c1 = unpack_rgb565(c1_raw);
     let p0 = pack_rgba8(c0[0] as u8, c0[1] as u8, c0[2] as u8, 255);
@@ -416,7 +421,11 @@ fn bc6h_unquantize(val: i32, bits: u32, signed: bool) -> i32 {
         } else {
             ((a << 15) + 0x4000) >> (bits - 1)
         };
-        if neg { -u } else { u }
+        if neg {
+            -u
+        } else {
+            u
+        }
     } else {
         if bits >= 15 {
             return val;
@@ -436,7 +445,11 @@ fn bc6h_finish_unquantize(comp: i32, signed: bool) -> f32 {
     let h_bits: u16 = if signed {
         if comp < 0 {
             let s = (((-comp).min(0x7FFF) * 31) >> 5) as u16;
-            if s == 0 { 0 } else { s | 0x8000 }
+            if s == 0 {
+                0
+            } else {
+                s | 0x8000
+            }
         } else {
             ((comp.min(0x7FFF) * 31) >> 5) as u16
         }
@@ -739,10 +752,12 @@ fn decode_bc6h_block_f32(lo: u64, hi: u64, signed: bool, out: &mut [[f32; 4]; 16
                 delta_bits = [8, 8, 8];
                 ep[0][0][0] =
                     (get_bits(bits, 5, 10) | (reverse_bits(get_bits(bits, 43, 2), 2) << 10)) as i32;
-                ep[0][0][1] =
-                    (get_bits(bits, 15, 10) | (reverse_bits(get_bits(bits, 53, 2), 2) << 10)) as i32;
-                ep[0][0][2] =
-                    (get_bits(bits, 25, 10) | (reverse_bits(get_bits(bits, 63, 2), 2) << 10)) as i32;
+                ep[0][0][1] = (get_bits(bits, 15, 10)
+                    | (reverse_bits(get_bits(bits, 53, 2), 2) << 10))
+                    as i32;
+                ep[0][0][2] = (get_bits(bits, 25, 10)
+                    | (reverse_bits(get_bits(bits, 63, 2), 2) << 10))
+                    as i32;
                 ep[0][1][0] = get_bits(bits, 35, 8) as i32;
                 ep[0][1][1] = get_bits(bits, 45, 8) as i32;
                 ep[0][1][2] = get_bits(bits, 55, 8) as i32;
@@ -755,10 +770,12 @@ fn decode_bc6h_block_f32(lo: u64, hi: u64, signed: bool, out: &mut [[f32; 4]; 16
                 delta_bits = [4, 4, 4];
                 ep[0][0][0] =
                     (get_bits(bits, 5, 10) | (reverse_bits(get_bits(bits, 39, 6), 6) << 10)) as i32;
-                ep[0][0][1] =
-                    (get_bits(bits, 15, 10) | (reverse_bits(get_bits(bits, 49, 6), 6) << 10)) as i32;
-                ep[0][0][2] =
-                    (get_bits(bits, 25, 10) | (reverse_bits(get_bits(bits, 59, 6), 6) << 10)) as i32;
+                ep[0][0][1] = (get_bits(bits, 15, 10)
+                    | (reverse_bits(get_bits(bits, 49, 6), 6) << 10))
+                    as i32;
+                ep[0][0][2] = (get_bits(bits, 25, 10)
+                    | (reverse_bits(get_bits(bits, 59, 6), 6) << 10))
+                    as i32;
                 ep[0][1][0] = get_bits(bits, 35, 4) as i32;
                 ep[0][1][1] = get_bits(bits, 45, 4) as i32;
                 ep[0][1][2] = get_bits(bits, 55, 4) as i32;
@@ -868,14 +885,102 @@ struct Bc7ModeInfo {
 }
 
 const BC7_MODES: [Bc7ModeInfo; 8] = [
-    Bc7ModeInfo { ns: 3, pb: 4, rb: 0, isb: 0, cb: 4, ab: 0, epb: true,  spb: false, ib: 3, ib2: 0 },
-    Bc7ModeInfo { ns: 2, pb: 6, rb: 0, isb: 0, cb: 6, ab: 0, epb: false, spb: true,  ib: 3, ib2: 0 },
-    Bc7ModeInfo { ns: 3, pb: 6, rb: 0, isb: 0, cb: 5, ab: 0, epb: false, spb: false, ib: 2, ib2: 0 },
-    Bc7ModeInfo { ns: 2, pb: 6, rb: 0, isb: 0, cb: 7, ab: 0, epb: true,  spb: false, ib: 2, ib2: 0 },
-    Bc7ModeInfo { ns: 1, pb: 0, rb: 2, isb: 1, cb: 5, ab: 6, epb: false, spb: false, ib: 2, ib2: 3 },
-    Bc7ModeInfo { ns: 1, pb: 0, rb: 2, isb: 0, cb: 7, ab: 8, epb: false, spb: false, ib: 2, ib2: 2 },
-    Bc7ModeInfo { ns: 1, pb: 0, rb: 0, isb: 0, cb: 7, ab: 7, epb: true,  spb: false, ib: 4, ib2: 0 },
-    Bc7ModeInfo { ns: 2, pb: 6, rb: 0, isb: 0, cb: 5, ab: 5, epb: true,  spb: false, ib: 2, ib2: 0 },
+    Bc7ModeInfo {
+        ns: 3,
+        pb: 4,
+        rb: 0,
+        isb: 0,
+        cb: 4,
+        ab: 0,
+        epb: true,
+        spb: false,
+        ib: 3,
+        ib2: 0,
+    },
+    Bc7ModeInfo {
+        ns: 2,
+        pb: 6,
+        rb: 0,
+        isb: 0,
+        cb: 6,
+        ab: 0,
+        epb: false,
+        spb: true,
+        ib: 3,
+        ib2: 0,
+    },
+    Bc7ModeInfo {
+        ns: 3,
+        pb: 6,
+        rb: 0,
+        isb: 0,
+        cb: 5,
+        ab: 0,
+        epb: false,
+        spb: false,
+        ib: 2,
+        ib2: 0,
+    },
+    Bc7ModeInfo {
+        ns: 2,
+        pb: 6,
+        rb: 0,
+        isb: 0,
+        cb: 7,
+        ab: 0,
+        epb: true,
+        spb: false,
+        ib: 2,
+        ib2: 0,
+    },
+    Bc7ModeInfo {
+        ns: 1,
+        pb: 0,
+        rb: 2,
+        isb: 1,
+        cb: 5,
+        ab: 6,
+        epb: false,
+        spb: false,
+        ib: 2,
+        ib2: 3,
+    },
+    Bc7ModeInfo {
+        ns: 1,
+        pb: 0,
+        rb: 2,
+        isb: 0,
+        cb: 7,
+        ab: 8,
+        epb: false,
+        spb: false,
+        ib: 2,
+        ib2: 2,
+    },
+    Bc7ModeInfo {
+        ns: 1,
+        pb: 0,
+        rb: 0,
+        isb: 0,
+        cb: 7,
+        ab: 7,
+        epb: true,
+        spb: false,
+        ib: 4,
+        ib2: 0,
+    },
+    Bc7ModeInfo {
+        ns: 2,
+        pb: 6,
+        rb: 0,
+        isb: 0,
+        cb: 5,
+        ab: 5,
+        epb: true,
+        spb: false,
+        ib: 2,
+        ib2: 0,
+    },
 ];
 
 #[inline(always)]
@@ -1033,15 +1138,9 @@ fn decode_bc7_block_u32(lo: u64, hi: u64, out: &mut [u32; 16]) {
             let w = bc7_weight(info.ib, idx1[i]);
             (w, w)
         } else if !isb {
-            (
-                bc7_weight(info.ib, idx1[i]),
-                bc7_weight(info.ib2, idx2[i]),
-            )
+            (bc7_weight(info.ib, idx1[i]), bc7_weight(info.ib2, idx2[i]))
         } else {
-            (
-                bc7_weight(info.ib2, idx2[i]),
-                bc7_weight(info.ib, idx1[i]),
-            )
+            (bc7_weight(info.ib2, idx2[i]), bc7_weight(info.ib, idx1[i]))
         };
         let iwc = 64 - wc;
         let iwa = 64 - wa;
@@ -1148,7 +1247,11 @@ thread_local! {
 pub unsafe fn get_bc_8bit_block(fmt: u32, block_ptr: *const u8) -> *const u32 {
     let is_16b = bc_block_bytes(fmt) == 16;
     let lo = read_le_u64(block_ptr);
-    let hi = if is_16b { read_le_u64(block_ptr.add(8)) } else { 0 };
+    let hi = if is_16b {
+        read_le_u64(block_ptr.add(8))
+    } else {
+        0
+    };
     // Normalize UNORM/SRGB cache keys because the decoded 8-bit values are identical.
     let key_fmt = match fmt {
         VK_FORMAT_BC1_RGB_SRGB_BLOCK => VK_FORMAT_BC1_RGB_UNORM_BLOCK,
@@ -1220,7 +1323,11 @@ pub unsafe fn decode_bc_texel(fmt: u32, block_ptr: *const u8, lx: u32, ly: u32) 
 
     let is_16b = bc_block_bytes(fmt) == 16;
     let lo = read_le_u64(block_ptr);
-    let hi = if is_16b { read_le_u64(block_ptr.add(8)) } else { 0 };
+    let hi = if is_16b {
+        read_le_u64(block_ptr.add(8))
+    } else {
+        0
+    };
     let set = hash_bc_key(lo, hi, fmt) & (BC_F32_SETS - 1);
     BC_F32_CACHE.with(|cell| {
         let opt = &mut *cell.get();
@@ -1288,7 +1395,8 @@ mod tests {
         let w_pt = 0x001Fu64 | (0xF800u64 << 16) | (3u64 << 32);
         let blk_pt = w_pt.to_le_bytes();
         let rgb3 = unsafe { decode_bc_texel(VK_FORMAT_BC1_RGB_UNORM_BLOCK, blk_pt.as_ptr(), 0, 0) };
-        let rgba3 = unsafe { decode_bc_texel(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, blk_pt.as_ptr(), 0, 0) };
+        let rgba3 =
+            unsafe { decode_bc_texel(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, blk_pt.as_ptr(), 0, 0) };
         assert_eq!(rgb3, [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(rgba3, [0.0, 0.0, 0.0, 0.0]);
     }
@@ -1490,8 +1598,14 @@ mod tests {
             out_rgba.as_mut_ptr(),
         );
         assert_eq!(out_rgba[0], 1.0);
-        assert_eq!(out_rgba[4], 0.0, "BC4 border G must be 0.0 (1-channel format)");
-        assert_eq!(out_rgba[8], 0.0, "BC4 border B must be 0.0 (1-channel format)");
+        assert_eq!(
+            out_rgba[4], 0.0,
+            "BC4 border G must be 0.0 (1-channel format)"
+        );
+        assert_eq!(
+            out_rgba[8], 0.0,
+            "BC4 border B must be 0.0 (1-channel format)"
+        );
         assert_eq!(out_rgba[12], 1.0);
 
         // Defense-in-depth: mismatched ASTC_12x12 backing (block_w=12, block_h=12) viewed as

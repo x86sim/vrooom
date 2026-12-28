@@ -36,7 +36,10 @@ mod tests;
 
 pub use vrooom_vk::{linear_to_srgb_u8, srgb_u8_to_linear};
 
-pub use formats::{apply_logic_op, blend_uses_src1, read_color_pixel_fast, write_color_pixel_fast};
+pub use formats::{
+    apply_logic_op, blend_uses_src1, combine_resolve_min_max, format_integer_kind,
+    read_color_pixel_fast, write_color_pixel_fast,
+};
 pub use msaa_resolve::{
     clear_color_attachment_fast, is_byte_unorm_resolve_format, is_integer_color_format,
     resolve_color_attachment_msaa4, resolve_image_region_msaa4, resolve_tile_msaa4_to_dst,
@@ -49,9 +52,9 @@ pub use tile::{
     flush_tile_1x, flush_tile_32, flush_tile_msaa4, flush_tile_msaa4_d32s8, flush_tile_msaa4_u8,
     is_cached_color_32_format, is_opaque_full_blend, TileMsaa4, TileMsaa4S8, TileU32,
 };
+#[cfg(test)]
+pub use wave::write_rt_tile_u32;
 pub use wave::{
     classify_rop_mode, is_noop_alpha_over_wave, resolve_rt_tile_fn, resolve_rt_wave_fn, RtTileFn,
     RtWaveFn,
 };
-#[cfg(test)]
-pub use wave::write_rt_tile_u32;

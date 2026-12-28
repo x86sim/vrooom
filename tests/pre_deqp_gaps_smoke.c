@@ -30,6 +30,7 @@
 //  7. Secondary command buffers (vkCmdExecuteCommands), Query Pools (OCCLUSION exact
 //     pixel counts, TIMESTAMP / WriteTimestamp2, vkCmdCopyQueryPoolResults, host
 //     vkResetQueryPool), and Events (device Set/Wait/Reset + host SetEvent wake)
+// 10. inheritedQueries: occlusion / pipeline statistics across secondary CBs
 //
 // Linked against the real Khronos Vulkan Loader (libvulkan.so.1).
 #define _DEFAULT_SOURCE
@@ -915,6 +916,131 @@ static int test_points_lines_polymode_and_restart(const Ctx* c) {
     CHECK_EQ(px[(8 * W + 56) * 4 + 2], 255, "POLYGON_MODE_POINT corner1 drawn");
     CHECK_EQ(px[(56 * W + 32) * 4 + 2], 255, "POLYGON_MODE_POINT corner2 drawn");
     CHECK_EQ(px[(8 * W + 32) * 4 + 2], 0, "POLYGON_MODE_POINT edge midpoint empty");
+
+    // (-24,32) -> (24,8) -> (24,56) crosses x=0 at y=20 and y=44.
+    // Moving the triangle right by 32 and cutting it with ClipDistance
+    // produces the same boundary at x=32, now entirely inside the frustum.
+    for (int user = 0; user <= 1; ++user) {
+        int x = user ? 32 : 0;
+        float dx = user ? 1.0f : 0.0f;
+        v[0] = (ClipCullVert){{dx - 1.75f, 0, 0.5f, 1}, {0, 0, 1, 1}, {user ? -1 : 1, 1}};
+        v[1] = (ClipCullVert){{dx - 0.25f, -0.75f, 0.5f, 1}, {0, 0, 1, 1}, {1, -1}};
+        v[2] = (ClipCullVert){{dx - 0.25f,  0.75f, 0.5f, 1}, {0, 0, 1, 1}, {1, -1}};
+        // Only the last draw has all three CullDistance values negative.
+        for (int pass = 0; pass < 3; ++pass) {
+            if (pass == 2) v[0].clip_cull[1] = -1;
+            VK_CHECK(vkBeginCommandBuffer(cb, &bi));
+            vkCmdBeginRendering(cb, &ri);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pass == 0 ? pipe_poly_line : pipe_poly_point);
+            vkCmdBindVertexBuffers(cb, 0, 1, &vbo.buf, &zero);
+            vkCmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+            vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+            vkCmdSetLineWidth(cb, 2.0f);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            vkCmdEndRendering(cb);
+            VK_CHECK(vkEndCommandBuffer(cb));
+            submit_and_wait(c, cb);
+            readback_rgba8(c, &rt, px);
+            if (pass == 0) {
+                CHECK_EQ(px[(32 * W + x) * 4 + 2], 255, user ? "LINE ClipDistance boundary" : "LINE left clip boundary");
+                CHECK_EQ(px[(32 * W + x + 12) * 4 + 2], 0, "LINE clipped interior empty");
+                CHECK_EQ(px[(32 * W + x + 24) * 4 + 2], 255, "LINE mixed CullDistance keeps far edge");
+            } else if (pass == 1) {
+                CHECK_EQ(px[(20 * W + x) * 4 + 2], 255, user ? "POINT ClipDistance top" : "POINT left clip top");
+                CHECK_EQ(px[(44 * W + x) * 4 + 2], 255, user ? "POINT ClipDistance bottom" : "POINT left clip bottom");
+                CHECK_EQ(px[(8 * W + x + 24) * 4 + 2], 255, "POINT inside vertex 1 kept");
+                CHECK_EQ(px[(56 * W + x + 24) * 4 + 2], 255, "POINT inside vertex 2 kept");
+                CHECK_EQ(px[(32 * W + x) * 4 + 2], 0, "POINT no clamped outside vertex");
+                if (user) CHECK_EQ(px[(32 * W + 8) * 4 + 2], 0, "POINT outside ClipDistance absent");
+            } else {
+                CHECK_EQ(px[(20 * W + x) * 4 + 2], 0, "POINT all-negative CullDistance rejects boundary");
+                CHECK_EQ(px[(8 * W + x + 24) * 4 + 2], 0, "POINT all-negative CullDistance rejects original");
+            }
+        }
+    }
+
+    // A NaN ClipDistance puts NaN vertices into the clipped polygon. Edges ending on one are
+    // dropped, as for LINE_LIST, so only (48,48) -> (48,16) between the finite vertices remains.
+    // The clear is opaque red: anything rasterized from a NaN vertex shades NaN, stored as 0.
+    v[0] = (ClipCullVert){{0.5f, 0.5f, 0.5f, 1}, {0, 0, 1, 1}, {1, 1}};
+    v[1] = (ClipCullVert){{0.5f, -0.5f, 0.5f, 1}, {0, 0, 1, 1}, {1, 1}};
+    v[2] = (ClipCullVert){{-0.5f, 0, 0.5f, 1}, {0, 0, 1, 1}, {NAN, 1}};
+    att.clearValue.color = (VkClearColorValue){{1.0f, 0.0f, 0.0f, 1.0f}};
+    VK_CHECK(vkBeginCommandBuffer(cb, &bi));
+    vkCmdBeginRendering(cb, &ri);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_poly_line);
+    vkCmdBindVertexBuffers(cb, 0, 1, &vbo.buf, &zero);
+    vkCmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+    vkCmdSetLineWidth(cb, 2.0f);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRendering(cb);
+    VK_CHECK(vkEndCommandBuffer(cb));
+    submit_and_wait(c, cb);
+    readback_rgba8(c, &rt, px);
+    CHECK_EQ(px[(32 * W + 48) * 4 + 2], 255, "LINE NaN ClipDistance keeps the finite edge");
+    int stray = 0;
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < 46; ++x) {
+            const uint8_t* p = &px[(y * W + x) * 4];
+            stray += p[0] != 255 || p[1] != 0 || p[2] != 0 || p[3] != 255;
+        }
+    CHECK_EQ(stray, 0, "LINE NaN ClipDistance draws nothing else");
+    att.clearValue.color = (VkClearColorValue){{0.0f, 0.0f, 0.0f, 0.0f}};
+
+    // A triangle with only an edge or a corner on the ClipDistance plane (x=32) and the rest
+    // outside clips to a segment or a point, which has no area. Culling still follows the
+    // winding of the unclipped triangle.
+    static const VkCullModeFlags culls[3] = {VK_CULL_MODE_NONE, VK_CULL_MODE_BACK_BIT, VK_CULL_MODE_FRONT_BIT};
+    static const int probe_y[3] = {8, 32, 56};
+    int wrong = 0;
+    for (int cull = 0; cull < 3; ++cull) {
+        for (int point = 0; point <= 1; ++point) {
+            VkPipeline pipe = VK_NULL_HANDLE;
+            rs.polygonMode = point ? VK_POLYGON_MODE_POINT : VK_POLYGON_MODE_LINE;
+            rs.cullMode = culls[cull];
+            VK_CHECK(vkCreateGraphicsPipelines(c->dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe));
+            // `kept` corners lie on the plane: 2 leave a segment, 1 a point, 0 nothing.
+            for (int kept = 0; kept <= 2; ++kept) {
+                for (int front = 0; front <= 1; ++front) {
+                    ClipCullVert a = {{0, -0.75f, 0.5f, 1}, {0, 0, 1, 1}, {kept >= 1 ? 0.0f : -1.0f, 1}};
+                    ClipCullVert b = {{0, 0.75f, 0.5f, 1}, {0, 0, 1, 1}, {kept >= 2 ? 0.0f : -1.0f, 1}};
+                    // a, b, third is counter-clockwise on screen, which is the front face here.
+                    v[0] = front ? a : b;
+                    v[1] = front ? b : a;
+                    v[2] = (ClipCullVert){{0.75f, 0, 0.5f, 1}, {0, 0, 1, 1}, {-1, 1}};
+                    VK_CHECK(vkBeginCommandBuffer(cb, &bi));
+                    vkCmdBeginRendering(cb, &ri);
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+                    vkCmdBindVertexBuffers(cb, 0, 1, &vbo.buf, &zero);
+                    vkCmdSetPrimitiveTopology(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+                    vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+                    vkCmdSetLineWidth(cb, 2.0f);
+                    vkCmdDraw(cb, 3, 1, 0, 0);
+                    vkCmdEndRendering(cb);
+                    VK_CHECK(vkEndCommandBuffer(cb));
+                    submit_and_wait(c, cb);
+                    readback_rgba8(c, &rt, px);
+                    int culled = culls[cull] == (front ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT);
+                    for (int k = 0; k < 3; ++k) {
+                        // Line endpoints depend on the coverage rules, so only the middle counts.
+                        if (!point && kept == 2 && k != 1) continue;
+                        int want = !culled && (point ? (k == 0 && kept >= 1) || (k == 2 && kept == 2)
+                                                     : k == 1 && kept == 2);
+                        int got = px[(probe_y[k] * W + 32) * 4 + 2];
+                        if (got != (want ? 255 : 0)) {
+                            fprintf(stderr, "  %s cull=%u kept=%d %s y=%d: got %d\n",
+                                    point ? "POINT" : "LINE", (unsigned)culls[cull], kept,
+                                    front ? "front" : "back", probe_y[k], got);
+                            ++wrong;
+                        }
+                    }
+                }
+            }
+            vkDestroyPipeline(c->dev, pipe, NULL);
+        }
+    }
+    CHECK_EQ(wrong, 0, "facing of polygons clipped to a segment or point");
 
     // --- 3d: Indexed TRIANGLE_STRIP with primitiveRestartEnable (0xFFFF) ---
     // Left quad [4..20] (ndc x -0.875..-0.375), Right quad [44..60] (ndc x 0.375..0.875), y [-0.5..0.5]
@@ -2507,6 +2633,305 @@ static int test_chrome_interop_apis(const Ctx* c) {
     return 0;
 }
 
+// ============================================================================
+// TEST 10: inheritedQueries - secondaries executed while the primary has an
+//          occlusion / pipeline-statistics query active are counted by it
+// ============================================================================
+#define IQ_SIZE 80
+#define IQ_NSTATS 9
+static const VkQueryPipelineStatisticFlags kIqStats =
+    VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+    VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+
+// gs == NULL: ClipCullVert triangle list. Otherwise one vertex-less point for the GS.
+static VkPipeline iq_pipeline(const Ctx* c, VkPipelineLayout pl, VkRenderPass rp,
+                              VkSampleCountFlagBits samples, VkShaderModule vs,
+                              VkShaderModule gs, VkShaderModule fs) {
+    VkPipelineShaderStageCreateInfo stages[3] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_GEOMETRY_BIT, .module = gs, .pName = "main"},
+    };
+    VkVertexInputBindingDescription vbind = {0, sizeof(ClipCullVert), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription vattrs[3] = {
+        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(ClipCullVert, pos)},
+        {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(ClipCullVert, col)},
+        {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(ClipCullVert, clip_cull)},
+    };
+    VkPipelineVertexInputStateCreateInfo vi = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount = gs ? 0 : 1, .pVertexBindingDescriptions = &vbind,
+        .vertexAttributeDescriptionCount = gs ? 0 : 3, .pVertexAttributeDescriptions = vattrs,
+    };
+    VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = gs ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkViewport vp = {0, 0, IQ_SIZE, IQ_SIZE, 0.0f, 1.0f};
+    VkRect2D sc = {{0, 0}, {IQ_SIZE, IQ_SIZE}};
+    VkPipelineViewportStateCreateInfo vps = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .lineWidth = 1.0f};
+    VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = samples};
+    VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xF};
+    VkPipelineColorBlendStateCreateInfo cbs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = samples == VK_SAMPLE_COUNT_1_BIT ? 0 : 1, .pAttachments = &cba};
+    VkGraphicsPipelineCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .stageCount = gs ? 3 : 2, .pStages = stages, .pVertexInputState = &vi,
+        .pInputAssemblyState = &ia, .pViewportState = &vps, .pRasterizationState = &rs,
+        .pMultisampleState = &ms, .pColorBlendState = &cbs, .layout = pl, .renderPass = rp,
+    };
+    VkPipeline pipe = VK_NULL_HANDLE;
+    assert(vkCreateGraphicsPipelines(c->dev, VK_NULL_HANDLE, 1, &ci, NULL, &pipe) == VK_SUCCESS);
+    return pipe;
+}
+
+static VkCommandBuffer iq_secondary(const Ctx* c, VkRenderPass rp, VkQueryPipelineStatisticFlags stats) {
+    VkCommandBuffer cb = alloc_cb(c, VK_COMMAND_BUFFER_LEVEL_SECONDARY);
+    VkCommandBufferInheritanceInfo inh = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO, .renderPass = rp,
+        .occlusionQueryEnable = VK_TRUE, .queryFlags = VK_QUERY_CONTROL_PRECISE_BIT,
+        .pipelineStatistics = stats,
+    };
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT |
+                 (rp ? VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT : 0),
+        .pInheritanceInfo = &inh,
+    };
+    assert(vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS);
+    return cb;
+}
+
+static void iq_draw(VkCommandBuffer cb, VkPipeline pipe, const HostBuf* vbo) {
+    VkDeviceSize zero = 0;
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindVertexBuffers(cb, 0, 1, &vbo->buf, &zero);
+    vkCmdDraw(cb, 6, 1, 0, 0);
+}
+
+static void iq_pass(VkCommandBuffer cb, VkRenderPass rp, VkFramebuffer fb, VkPipeline pipe,
+                    const HostBuf* vbo, uint32_t n, const VkCommandBuffer* secs) {
+    VkRenderPassBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        .renderPass = rp, .framebuffer = fb, .renderArea = {{0, 0}, {IQ_SIZE, IQ_SIZE}},
+    };
+    vkCmdBeginRenderPass(cb, &bi, n ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS : VK_SUBPASS_CONTENTS_INLINE);
+    if (n) vkCmdExecuteCommands(cb, n, secs);
+    else iq_draw(cb, pipe, vbo);
+    vkCmdEndRenderPass(cb);
+}
+
+static int test_inherited_queries(const Ctx* c) {
+    VkPhysicalDeviceFeatures feats;
+    vkGetPhysicalDeviceFeatures(c->phys, &feats);
+    CHECK_EQ(feats.inheritedQueries, VK_TRUE, "inheritedQueries=TRUE");
+
+    // [0]: 1x, attachment-less, 2 layers (the GS writes gl_Layer 0 and 1). [1]: 4x MSAA.
+    VkImageCreateInfo ici = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {IQ_SIZE, IQ_SIZE, 1}, .mipLevels = 1,
+        .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_4_BIT, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+    };
+    ImgObj msaa = {0};
+    VK_CHECK(vkCreateImage(c->dev, &ici, NULL, &msaa.img));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(c->dev, msaa.img, &req);
+    VkMemoryAllocateInfo mai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size};
+    VK_CHECK(vkAllocateMemory(c->dev, &mai, NULL, &msaa.mem));
+    VK_CHECK(vkBindImageMemory(c->dev, msaa.img, msaa.mem, 0));
+    VkImageViewCreateInfo vci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = msaa.img,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ici.format,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+    };
+    VK_CHECK(vkCreateImageView(c->dev, &vci, NULL, &msaa.view));
+
+    VkAttachmentDescription att = {
+        .format = ici.format, .samples = VK_SAMPLE_COUNT_4_BIT,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkRenderPass rp[2];
+    VkFramebuffer fb[2];
+    for (int i = 0; i < 2; ++i) {
+        VkSubpassDescription sp = {.colorAttachmentCount = i, .pColorAttachments = &ref};
+        VkRenderPassCreateInfo rpci = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = i, .pAttachments = &att, .subpassCount = 1, .pSubpasses = &sp};
+        VK_CHECK(vkCreateRenderPass(c->dev, &rpci, NULL, &rp[i]));
+        VkFramebufferCreateInfo fbci = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp[i], .attachmentCount = i, .pAttachments = &msaa.view, .width = IQ_SIZE, .height = IQ_SIZE, .layers = i ? 1 : 2};
+        VK_CHECK(vkCreateFramebuffer(c->dev, &fbci, NULL, &fb[i]));
+    }
+
+    // The GS shaders are not prefixed pre_deqp_: take them from the full SPIR-V directory.
+    Ctx all = *c;
+    if (getenv("VROOOM_SPV_DIR")) all.spv_dir = getenv("VROOOM_SPV_DIR");
+    VkShaderModule sm[5] = {
+        load_shader(c, "pre_deqp_clip_cull.vert"), load_shader(c, "pre_deqp_color.frag"),
+        load_shader(&all, "geom_layered.vert"), load_shader(&all, "geom_layered.geom"),
+        load_shader(c, "pre_deqp_event.comp"),
+    };
+
+    // Compute pipeline: every dispatched group is one invocation storing a constant.
+    HostBuf ssbo = create_buf(c, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    VkDescriptorSetLayoutBinding b0 = {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+    VkDescriptorSetLayoutCreateInfo dslci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &b0};
+    VkDescriptorSetLayout dsl;
+    VK_CHECK(vkCreateDescriptorSetLayout(c->dev, &dslci, NULL, &dsl));
+    VkDescriptorPoolSize dps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo dpci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &dps};
+    VkDescriptorPool dp;
+    VK_CHECK(vkCreateDescriptorPool(c->dev, &dpci, NULL, &dp));
+    VkDescriptorSetAllocateInfo dsai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl};
+    VkDescriptorSet ds;
+    VK_CHECK(vkAllocateDescriptorSets(c->dev, &dsai, &ds));
+    VkDescriptorBufferInfo dbi = {ssbo.buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet wds = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &dbi};
+    vkUpdateDescriptorSets(c->dev, 1, &wds, 0, NULL);
+    VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4};
+    VkPipelineLayoutCreateInfo plci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+    VkPipelineLayout pl;
+    VK_CHECK(vkCreatePipelineLayout(c->dev, &plci, NULL, &pl));
+    VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm[4], .pName = "main"},
+        .layout = pl,
+    };
+    VkPipeline comp, quad, layered, quad4x;
+    VK_CHECK(vkCreateComputePipelines(c->dev, VK_NULL_HANDLE, 1, &cpci, NULL, &comp));
+    quad = iq_pipeline(c, pl, rp[0], VK_SAMPLE_COUNT_1_BIT, sm[0], VK_NULL_HANDLE, sm[1]);
+    layered = iq_pipeline(c, pl, rp[0], VK_SAMPLE_COUNT_1_BIT, sm[2], sm[3], sm[1]);
+    quad4x = iq_pipeline(c, pl, rp[1], VK_SAMPLE_COUNT_4_BIT, sm[0], VK_NULL_HANDLE, sm[1]);
+
+    // 20x20 pixel quad at [20..40) = 400 pixels.
+    HostBuf vbo = create_buf(c, 6 * sizeof(ClipCullVert), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    const float xy[6][2] = {{-0.5f, -0.5f}, {-0.5f, 0}, {0, 0}, {-0.5f, -0.5f}, {0, 0}, {0, -0.5f}};
+    for (int i = 0; i < 6; ++i)
+        ((ClipCullVert*)vbo.mapped)[i] = (ClipCullVert){{xy[i][0], xy[i][1], 0.5f, 1}, {1, 0, 0, 1}, {1, 1}};
+
+    VkQueryPool occ, stats, pgq;
+    VkQueryPoolCreateInfo qpci = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 2};
+    VK_CHECK(vkCreateQueryPool(c->dev, &qpci, NULL, &occ));
+    qpci.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+    qpci.pipelineStatistics = kIqStats;
+    VK_CHECK(vkCreateQueryPool(c->dev, &qpci, NULL, &stats));
+    qpci.queryType = VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT;
+    qpci.pipelineStatistics = 0;
+    VK_CHECK(vkCreateQueryPool(c->dev, &qpci, NULL, &pgq));
+
+    VkCommandBuffer cs[2];
+    for (int i = 0; i < 2; ++i) {
+        uint32_t mode = 2;
+        cs[i] = iq_secondary(c, VK_NULL_HANDLE, kIqStats);
+        vkCmdBindPipeline(cs[i], VK_PIPELINE_BIND_POINT_COMPUTE, comp);
+        vkCmdBindDescriptorSets(cs[i], VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+        vkCmdPushConstants(cs[i], pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &mode);
+        vkCmdDispatch(cs[i], i ? 5 : 3, 1, 1);
+        VK_CHECK(vkEndCommandBuffer(cs[i]));
+    }
+    // Same pipeline and state as the inline draw.
+    VkCommandBuffer draw = iq_secondary(c, rp[0], kIqStats);
+    iq_draw(draw, quad, &vbo);
+    VK_CHECK(vkEndCommandBuffer(draw));
+    VkCommandBuffer geom = iq_secondary(c, rp[0], kIqStats);
+    vkCmdBindPipeline(geom, VK_PIPELINE_BIND_POINT_GRAPHICS, layered);
+    vkCmdDraw(geom, 1, 1, 0, 0);
+    VK_CHECK(vkEndCommandBuffer(geom));
+    VkCommandBuffer own_pgq = iq_secondary(c, rp[0], kIqStats);
+    vkCmdBeginQuery(own_pgq, pgq, 0, 0);
+    iq_draw(own_pgq, quad, &vbo);
+    vkCmdEndQuery(own_pgq, pgq, 0);
+    VK_CHECK(vkEndCommandBuffer(own_pgq));
+    VkCommandBuffer draw4x = iq_secondary(c, rp[1], 0);
+    iq_draw(draw4x, quad4x, &vbo);
+    VK_CHECK(vkEndCommandBuffer(draw4x));
+    VkCommandBuffer own_stats = iq_secondary(c, rp[1], 0);
+    vkCmdBeginQuery(own_stats, stats, 1, 0);
+    iq_draw(own_stats, quad4x, &vbo);
+    vkCmdEndQuery(own_stats, stats, 1);
+    VK_CHECK(vkEndCommandBuffer(own_stats));
+
+    VkCommandBuffer pri = alloc_cb(c, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    VkCommandBufferBeginInfo pbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VK_CHECK(vkBeginCommandBuffer(pri, &pbi));
+    vkCmdResetQueryPool(pri, occ, 0, 2);
+    vkCmdResetQueryPool(pri, stats, 0, 2);
+    vkCmdResetQueryPool(pri, pgq, 0, 1);
+    iq_pass(pri, rp[0], fb[0], quad, &vbo, 0, NULL); // before the query: not counted
+
+    // Query 0: inline dispatch + 2 compute secondaries, inline draw + 4 graphics secondaries.
+    uint32_t mode = 2;
+    vkCmdBeginQuery(pri, occ, 0, VK_QUERY_CONTROL_PRECISE_BIT);
+    vkCmdBeginQuery(pri, stats, 0, 0);
+    vkCmdBindPipeline(pri, VK_PIPELINE_BIND_POINT_COMPUTE, comp);
+    vkCmdBindDescriptorSets(pri, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+    vkCmdPushConstants(pri, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &mode);
+    vkCmdDispatch(pri, 2, 1, 1);
+    vkCmdExecuteCommands(pri, 2, cs);
+    iq_pass(pri, rp[0], fb[0], quad, &vbo, 0, NULL);
+    const VkCommandBuffer gfx[4] = {draw, draw, geom, own_pgq}; // `draw` runs twice
+    iq_pass(pri, rp[0], fb[0], quad, &vbo, 4, gfx);
+    vkCmdEndQuery(pri, stats, 0);
+    vkCmdEndQuery(pri, occ, 0);
+    iq_pass(pri, rp[0], fb[0], quad, &vbo, 0, NULL); // after the query: not counted
+    vkCmdBindPipeline(pri, VK_PIPELINE_BIND_POINT_COMPUTE, comp);
+    vkCmdBindDescriptorSets(pri, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+    vkCmdPushConstants(pri, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &mode);
+    vkCmdDispatch(pri, 7, 1, 1); // not counted
+
+    // Query 1: 4x MSAA occlusion; one secondary also runs its own statistics query.
+    const VkCommandBuffer gfx4x[2] = {draw4x, own_stats};
+    vkCmdBeginQuery(pri, occ, 1, VK_QUERY_CONTROL_PRECISE_BIT);
+    iq_pass(pri, rp[1], fb[1], quad4x, &vbo, 0, NULL);
+    iq_pass(pri, rp[1], fb[1], quad4x, &vbo, 2, gfx4x);
+    vkCmdEndQuery(pri, occ, 1);
+    iq_pass(pri, rp[1], fb[1], quad4x, &vbo, 0, NULL); // not counted
+    VK_CHECK(vkEndCommandBuffer(pri));
+    submit_and_wait(c, pri);
+
+    const VkQueryResultFlags wait64 = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+    uint64_t occ_res[2], st[2][IQ_NSTATS], pgq_res;
+    VK_CHECK(vkGetQueryPoolResults(c->dev, occ, 0, 2, sizeof(occ_res), occ_res, 8, wait64));
+    VK_CHECK(vkGetQueryPoolResults(c->dev, stats, 0, 2, sizeof(st), st, sizeof(st[0]), wait64));
+    VK_CHECK(vkGetQueryPoolResults(c->dev, pgq, 0, 1, sizeof(pgq_res), &pgq_res, 8, wait64));
+    static const char* const names[IQ_NSTATS] = {"IA vertices", "IA primitives", "VS", "GS", "GS primitives",
+                                                 "clipping invocations", "clipping primitives", "FS", "CS"};
+    // Query 0: 4 quads (400 px) + 1 GS point (2 layers x 1024 px); dispatches 2+3+5.
+    // Query 1's statistics: the single 4x MSAA quad in `own_stats`. Its FS count is 420:
+    // both triangles partially cover each of the 20 pixels on the shared diagonal.
+    const uint64_t want[2][IQ_NSTATS] = {{25, 9, 25, 2, 4, 12, 12, 3648, 10}, {6, 2, 6, 0, 0, 2, 2, 420, 0}};
+    for (int q = 0; q < 2; ++q)
+        for (int i = 0; i < IQ_NSTATS; ++i) CHECK_EQ(st[q][i], want[q][i], names[i]);
+    CHECK_EQ(occ_res[0], 3648u, "inherited occlusion, exact samples");
+    CHECK_EQ(occ_res[1], 3u * 400u * 4u, "inherited 4x MSAA occlusion, exact samples");
+    CHECK_EQ(pgq_res, 2u, "secondary-local primitives-generated query");
+
+    VkCommandBuffer cbs[8] = {pri, cs[0], cs[1], draw, geom, own_pgq, draw4x, own_stats};
+    vkFreeCommandBuffers(c->dev, c->pool, 8, cbs);
+    vkDestroyQueryPool(c->dev, occ, NULL);
+    vkDestroyQueryPool(c->dev, stats, NULL);
+    vkDestroyQueryPool(c->dev, pgq, NULL);
+    destroy_buf(c, &vbo);
+    destroy_buf(c, &ssbo);
+    VkPipeline pipes[4] = {comp, quad, layered, quad4x};
+    for (int i = 0; i < 4; ++i) vkDestroyPipeline(c->dev, pipes[i], NULL);
+    for (int i = 0; i < 5; ++i) vkDestroyShaderModule(c->dev, sm[i], NULL);
+    vkDestroyPipelineLayout(c->dev, pl, NULL);
+    vkDestroyDescriptorPool(c->dev, dp, NULL);
+    vkDestroyDescriptorSetLayout(c->dev, dsl, NULL);
+    for (int i = 0; i < 2; ++i) {
+        vkDestroyFramebuffer(c->dev, fb[i], NULL);
+        vkDestroyRenderPass(c->dev, rp[i], NULL);
+    }
+    destroy_img(c, &msaa);
+    printf("  [PASS] Test 10: inheritedQueries (occlusion & pipeline statistics across secondary CBs)\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const char* spv_dir = (argc > 1) ? argv[1] : "/tmp/pre_deqp_spv";
     VkApplicationInfo app = {
@@ -2528,8 +2953,13 @@ int main(int argc, char** argv) {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &prio,
     };
+    VkPhysicalDevicePrimitivesGeneratedQueryFeaturesEXT enable_pgq = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVES_GENERATED_QUERY_FEATURES_EXT,
+        .primitivesGeneratedQuery = VK_TRUE,
+    };
     VkPhysicalDeviceVulkan13Features enable13 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .pNext = &enable_pgq,
         .synchronization2 = VK_TRUE,
         .dynamicRendering = VK_TRUE,
     };
@@ -2552,7 +2982,11 @@ int main(int argc, char** argv) {
         "VK_KHR_external_memory_fd",
         "VK_KHR_external_semaphore_fd",
         "VK_EXT_provoking_vertex",
+        "VK_EXT_transform_feedback",
+        "VK_EXT_primitives_generated_query",
     };
+    VkPhysicalDeviceFeatures supported;
+    vkGetPhysicalDeviceFeatures(phys, &supported);
     VkPhysicalDeviceFeatures enable10 = {
         .depthClamp = VK_TRUE,
         .depthBiasClamp = VK_TRUE,
@@ -2565,6 +2999,9 @@ int main(int argc, char** argv) {
         .shaderCullDistance = VK_TRUE,
         .shaderInt64 = VK_TRUE,
         .shaderInt16 = VK_TRUE,
+        .geometryShader = VK_TRUE,
+        .pipelineStatisticsQuery = VK_TRUE,
+        .inheritedQueries = supported.inheritedQueries,
     };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -2602,10 +3039,11 @@ int main(int argc, char** argv) {
     if (test_secondary_cbs_queries_and_events(&ctx)) return 1;
     if (test_deqp_conformance_regressions(&ctx)) return 1;
     if (test_chrome_interop_apis(&ctx)) return 1;
+    if (test_inherited_queries(&ctx)) return 1;
 
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(inst, NULL);
-    printf("ALL 9 PRE-DEQP GAP, DEQP REGRESSION & CHROME INTEROP TESTS PASSED!\n");
+    printf("ALL 10 PRE-DEQP GAP, DEQP REGRESSION & CHROME INTEROP TESTS PASSED!\n");
     return 0;
 }

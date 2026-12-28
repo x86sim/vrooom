@@ -21,9 +21,7 @@ use vrooom_vk::sys;
 use crate::rop::{TileMsaa4, TileU32};
 use crate::types::ActiveAttachment;
 
-use super::scalar::{
-    d24_to_f32, format_has_depth, read_depth_stencil_sample, D16_INV,
-};
+use super::scalar::{d24_to_f32, format_has_depth, read_depth_stencil_sample, D16_INV};
 
 /// Pipeline / dynamic depth-bounds state consumed by the ROP.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -60,15 +58,11 @@ impl Default for DepthBounds {
 #[inline(always)]
 unsafe fn read_depth_tile_1x(tile_ptr: *const u8, format: sys::VkFormat, tlane: usize) -> f32 {
     match format {
-        sys::VK_FORMAT_D32_SFLOAT => {
-            f32::from_bits((*(tile_ptr as *const TileU32)).0[tlane])
-        }
+        sys::VK_FORMAT_D32_SFLOAT => f32::from_bits((*(tile_ptr as *const TileU32)).0[tlane]),
         sys::VK_FORMAT_D24_UNORM_S8_UINT | sys::VK_FORMAT_X8_D24_UNORM_PACK32 => {
             d24_to_f32((*(tile_ptr as *const TileU32)).0[tlane])
         }
-        sys::VK_FORMAT_D16_UNORM => {
-            (*(tile_ptr.add(tlane * 2) as *const u16) as f32) * D16_INV
-        }
+        sys::VK_FORMAT_D16_UNORM => (*(tile_ptr.add(tlane * 2) as *const u16) as f32) * D16_INV,
         sys::VK_FORMAT_D32_SFLOAT_S8_UINT => *(tile_ptr.add(tlane * 8) as *const f32),
         sys::VK_FORMAT_D16_UNORM_S8_UINT => {
             ((*(tile_ptr.add(tlane * 4) as *const u32) & 0xFFFF) as f32) * D16_INV
@@ -157,14 +151,9 @@ pub unsafe fn apply_depth_bounds_attachment_1x(
         if tlane >= 64 {
             continue;
         }
-        let Some((px, py)) = pixel_in_bounds(
-            false,
-            tile_px_x,
-            tile_px_y,
-            att.width,
-            att.height,
-            tlane,
-        ) else {
+        let Some((px, py)) =
+            pixel_in_bounds(false, tile_px_x, tile_px_y, att.width, att.height, tlane)
+        else {
             continue;
         };
         let (za, _) = read_depth_stencil_sample(att, px as u32, py as u32, 0);
@@ -267,6 +256,7 @@ pub unsafe fn apply_depth_bounds_attachment_msaa4(
     if !bounds.enable || !format_has_depth(att.format) || live_mask == 0 || att.ptr.is_null() {
         return live_mask;
     }
+    let valid_sample_mask = (1u8 << att.samples.clamp(1, 4)) - 1;
     let base_lane = (quad_base as usize) * 4;
     let mut surviving = 0u64;
     let mut m = live_mask;
@@ -277,18 +267,13 @@ pub unsafe fn apply_depth_bounds_attachment_msaa4(
         if tlane >= 64 {
             continue;
         }
-        let Some((px, py)) = pixel_in_bounds(
-            false,
-            tile_px_x,
-            tile_px_y,
-            att.width,
-            att.height,
-            tlane,
-        ) else {
+        let Some((px, py)) =
+            pixel_in_bounds(false, tile_px_x, tile_px_y, att.width, att.height, tlane)
+        else {
             sample_cov[tlane] = 0;
             continue;
         };
-        let cov = sample_cov[tlane] & 0xF;
+        let cov = sample_cov[tlane] & valid_sample_mask;
         if cov == 0 {
             continue;
         }

@@ -607,16 +607,14 @@ unsafe fn sample_quad_of<F: Format>(
         let rho_sq = if explicit {
             _mm_set1_ps(1.0)
         } else {
-            let w = _mm_set1_ps(mip_dim(img.width, img.base_mip) as f32);
-            let h = _mm_set1_ps(mip_dim(img.height, img.base_mip) as f32);
-            // Lanes 0 1 are the upper row, 2 3 the lower.
-            let ddx = |c: __m128| _mm_sub_ps(_mm_movehdup_ps(c), _mm_moveldup_ps(c));
-            let ddy = |c: __m128| _mm_sub_ps(_mm_movehl_ps(c, c), _mm_movelh_ps(c, c));
-            let len_sq = |du: __m128, dv: __m128| {
-                let (du, dv) = (_mm_mul_ps(du, w), _mm_mul_ps(dv, h));
-                _mm_fmadd_ps(du, du, _mm_mul_ps(dv, dv))
-            };
-            _mm_max_ps(len_sq(ddx(u), ddx(v)), len_sq(ddy(u), ddy(v)))
+            let w = mip_dim(img.width, img.base_mip) as f32;
+            let h = mip_dim(img.height, img.base_mip) as f32;
+            // Coarse P0 derivatives across the quad, matching `sample_2d_quad_resolved`.
+            let dudx = (*u4.add(1) - *u4) * w;
+            let dvdx = (*v4.add(1) - *v4) * h;
+            let dudy = (*u4.add(2) - *u4) * w;
+            let dvdy = (*v4.add(2) - *v4) * h;
+            _mm_set1_ps((dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy))
         };
         let magnified = _mm_and_ps(
             _mm_cmple_ps(rho_sq, _mm_set1_ps(1.0)),

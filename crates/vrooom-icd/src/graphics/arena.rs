@@ -77,6 +77,7 @@ impl InBandClearPool {
         self.indices.alloc_local(worker_id)
     }
 
+    #[allow(clippy::mut_from_ref)]
     #[inline]
     pub unsafe fn get_mut(&self, idx: u32) -> &mut InBandClearCmd {
         &mut *self.slots[idx as usize].get()
@@ -89,7 +90,11 @@ impl InBandClearPool {
 
     #[inline]
     pub fn release_ref_local(&self, worker_id: usize, idx: u32) {
-        let prev = unsafe { (*self.slots[idx as usize].get()).refcount.fetch_sub(1, Ordering::AcqRel) };
+        let prev = unsafe {
+            (*self.slots[idx as usize].get())
+                .refcount
+                .fetch_sub(1, Ordering::AcqRel)
+        };
         if prev == 1 {
             self.indices.free_local(worker_id, idx);
             if self.indices.approx_free() < (IN_BAND_CLEAR_POOL_CAP / 2) {
@@ -131,16 +136,16 @@ unsafe impl Send for GraphicsArena {}
 unsafe impl Sync for GraphicsArena {}
 
 impl GraphicsArena {
-    pub fn new() -> Arc<Self> {
+    pub fn try_new() -> Option<Arc<Self>> {
         let st_size = SuperTileSize::from_env();
         let spin_iters = std::env::var("VROOOM_SPIN_ITERS")
             .ok()
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(vrooom_sched::DEFAULT_SPIN_ITERS);
 
-        Arc::new(Self {
+        Some(Arc::new(Self {
             st_size,
-            st_sched: SuperTileScheduler::new_boxed(8),
+            st_sched: SuperTileScheduler::try_new_boxed(8)?,
             tri_pool: TriangleSetupPool::new_boxed(),
             clear_pool: InBandClearPool::new_boxed(),
             hiz: HiZTable::new_boxed_with_size(st_size),
@@ -159,7 +164,7 @@ impl GraphicsArena {
             spin_iters,
             tile_drain_lock: Mutex::new(()),
             tile_drain_cv: Condvar::new(),
-        })
+        }))
     }
 
     /// Bump invalidation epoch from any thread (e.g. `vkDestroyImage`/`vkFreeMemory`).
@@ -458,6 +463,7 @@ impl GraphicsArena {
         }
     }
 
+    #[allow(clippy::mut_from_ref)]
     pub unsafe fn state_mut(&self, slot: usize) -> &mut GraphicsDrawState {
         self.states.prepare(slot)
     }
@@ -470,8 +476,7 @@ impl GraphicsArena {
     /// Increment in-flight work counter before publishing `count` super-tile `BinBlock`s.
     #[inline]
     pub fn add_in_flight_work(&self, count: u64) {
-        self.in_flight_tile_waves
-            .fetch_add(count, Ordering::AcqRel);
+        self.in_flight_tile_waves.fetch_add(count, Ordering::AcqRel);
     }
 
     /// Cheap relaxed load of currently in-flight super-tile `BinBlock` count.
@@ -609,7 +614,8 @@ impl GraphicsArena {
                             st_ty0,
                             entry.state_slot,
                         );
-                        self.clear_pool.release_ref_local(worker_id, entry.state_slot);
+                        self.clear_pool
+                            .release_ref_local(worker_id, entry.state_slot);
                         continue;
                     }
                     let state = unsafe { self.state_ref(entry.state_slot as usize) };
@@ -669,58 +675,60 @@ impl GraphicsArena {
                                 &mut stat_fs_ran,
                                 &mut stat_ds_surv,
                             ),
-                            (false, SuperTileSize::S32) => self.render_tri_in_supertile::<false, 32>(
-                                cache,
-                                worker_id,
-                                st_idx,
-                                stx,
-                                sty,
-                                st_px_x,
-                                st_px_y,
-                                st_tx0,
-                                st_ty0,
-                                st_tx1,
-                                st_ty1,
-                                state,
-                                pipe,
-                                tri,
-                                out_color_ptr,
-                                out_depth_ptr,
-                                stats_on,
-                                kill,
-                                &mut stat_tiles,
-                                &mut stat_waves_enq,
-                                &mut stat_hiz_rej,
-                                &mut stat_ez_rej,
-                                &mut stat_fs_ran,
-                                &mut stat_ds_surv,
-                            ),
-                            (false, SuperTileSize::S64) => self.render_tri_in_supertile::<false, 64>(
-                                cache,
-                                worker_id,
-                                st_idx,
-                                stx,
-                                sty,
-                                st_px_x,
-                                st_px_y,
-                                st_tx0,
-                                st_ty0,
-                                st_tx1,
-                                st_ty1,
-                                state,
-                                pipe,
-                                tri,
-                                out_color_ptr,
-                                out_depth_ptr,
-                                stats_on,
-                                kill,
-                                &mut stat_tiles,
-                                &mut stat_waves_enq,
-                                &mut stat_hiz_rej,
-                                &mut stat_ez_rej,
-                                &mut stat_fs_ran,
-                                &mut stat_ds_surv,
-                            ),
+                            (false, SuperTileSize::S32) => self
+                                .render_tri_in_supertile::<false, 32>(
+                                    cache,
+                                    worker_id,
+                                    st_idx,
+                                    stx,
+                                    sty,
+                                    st_px_x,
+                                    st_px_y,
+                                    st_tx0,
+                                    st_ty0,
+                                    st_tx1,
+                                    st_ty1,
+                                    state,
+                                    pipe,
+                                    tri,
+                                    out_color_ptr,
+                                    out_depth_ptr,
+                                    stats_on,
+                                    kill,
+                                    &mut stat_tiles,
+                                    &mut stat_waves_enq,
+                                    &mut stat_hiz_rej,
+                                    &mut stat_ez_rej,
+                                    &mut stat_fs_ran,
+                                    &mut stat_ds_surv,
+                                ),
+                            (false, SuperTileSize::S64) => self
+                                .render_tri_in_supertile::<false, 64>(
+                                    cache,
+                                    worker_id,
+                                    st_idx,
+                                    stx,
+                                    sty,
+                                    st_px_x,
+                                    st_px_y,
+                                    st_tx0,
+                                    st_ty0,
+                                    st_tx1,
+                                    st_ty1,
+                                    state,
+                                    pipe,
+                                    tri,
+                                    out_color_ptr,
+                                    out_depth_ptr,
+                                    stats_on,
+                                    kill,
+                                    &mut stat_tiles,
+                                    &mut stat_waves_enq,
+                                    &mut stat_hiz_rej,
+                                    &mut stat_ez_rej,
+                                    &mut stat_fs_ran,
+                                    &mut stat_ds_surv,
+                                ),
                         }
                     }
 
@@ -764,8 +772,8 @@ impl GraphicsArena {
         } else {
             WORKER_SUPERTILE_CACHE.with(|cell| {
                 let cache_slot = unsafe { &mut *cell.get() };
-                let cache = cache_slot
-                    .get_or_insert_with(|| SuperTileCache::new_boxed_with_size(st_size));
+                let cache =
+                    cache_slot.get_or_insert_with(|| SuperTileCache::new_boxed_with_size(st_size));
                 cache.st_size = st_size;
                 let ran = run_blocks(cache);
                 // Flush all dirty 8×8 quad-linear tiles strictly BEFORE releasing `TILE_OWNED`!
@@ -1010,8 +1018,8 @@ impl GraphicsArena {
             return;
         }
 
-        let do_d = (cmd.aspect_mask & sys::VK_IMAGE_ASPECT_DEPTH_BIT) != 0
-            && format_has_depth(att.format);
+        let do_d =
+            (cmd.aspect_mask & sys::VK_IMAGE_ASPECT_DEPTH_BIT) != 0 && format_has_depth(att.format);
         let do_s = (cmd.aspect_mask & sys::VK_IMAGE_ASPECT_STENCIL_BIT) != 0
             && format_has_stencil(att.format);
         if !do_d && !do_s {
@@ -1020,35 +1028,35 @@ impl GraphicsArena {
         let d_clamped = cmd.clear_depth.clamp(0.0, 1.0);
         let s8 = cmd.clear_stencil;
 
-        let bound = if let Some((dq_units, dbpp)) = cached_depth_tile_layout(att.format, att.samples)
-        {
-            let fc_opt = if is_cached_depth_32_format(att.format)
-                || att.format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT
-                || att.format == sys::VK_FORMAT_S8_UINT
-            {
-                Some(&self.fast_clear.depth)
+        let bound =
+            if let Some((dq_units, dbpp)) = cached_depth_tile_layout(att.format, att.samples) {
+                let fc_opt = if is_cached_depth_32_format(att.format)
+                    || att.format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT
+                    || att.format == sys::VK_FORMAT_S8_UINT
+                {
+                    Some(&self.fast_clear.depth)
+                } else {
+                    None
+                };
+                unsafe {
+                    cache.bind_depth(
+                        dq_units,
+                        dbpp,
+                        worker_id,
+                        st_idx,
+                        stx,
+                        sty,
+                        st_px_x,
+                        st_px_y,
+                        att,
+                        fc_opt,
+                        false,
+                        core::ptr::null(),
+                    )
+                }
             } else {
-                None
+                false
             };
-            unsafe {
-                cache.bind_depth(
-                    dq_units,
-                    dbpp,
-                    worker_id,
-                    st_idx,
-                    stx,
-                    sty,
-                    st_px_x,
-                    st_px_y,
-                    att,
-                    fc_opt,
-                    false,
-                    core::ptr::null(),
-                )
-            }
-        } else {
-            false
-        };
 
         if !bound {
             cache.unbind_depth_if_loaded();
@@ -1078,17 +1086,18 @@ impl GraphicsArena {
                     let y_full = st_rect.min_y <= tile_px_y && st_rect.max_y >= tile_px_y + 8;
                     for sx in sub_x0..sub_x1 {
                         let tile_px_x = st_px_x + sx * 8;
-                        let full_tile = y_full
-                            && st_rect.min_x <= tile_px_x
-                            && st_rect.max_x >= tile_px_x + 8;
+                        let full_tile =
+                            y_full && st_rect.min_x <= tile_px_x && st_rect.max_x >= tile_px_x + 8;
                         let tile_idx = morton_tile_idx((st_tx0 + sx) as u32, (st_ty0 + sy) as u32);
                         unsafe {
-                            self.hiz.update_tile(tile_idx, d_clamped, d_clamped, full_tile);
+                            self.hiz
+                                .update_tile(tile_idx, d_clamped, d_clamped, full_tile);
                         }
                     }
                 }
                 unsafe {
-                    self.hiz.update_supertile(st_idx, d_clamped, d_clamped, full_st);
+                    self.hiz
+                        .update_supertile(st_idx, d_clamped, d_clamped, full_st);
                 }
             }
             return;
@@ -1223,14 +1232,16 @@ impl GraphicsArena {
                     }
                     if do_d {
                         let tile_idx = morton_tile_idx((st_tx0 + sx) as u32, (st_ty0 + sy) as u32);
-                        self.hiz.update_tile(tile_idx, d_clamped, d_clamped, full_tile);
+                        self.hiz
+                            .update_tile(tile_idx, d_clamped, d_clamped, full_tile);
                     }
                 }
             }
         }
         if do_d {
             unsafe {
-                self.hiz.update_supertile(st_idx, d_clamped, d_clamped, full_st);
+                self.hiz
+                    .update_supertile(st_idx, d_clamped, d_clamped, full_st);
             }
         }
     }
@@ -1347,7 +1358,11 @@ impl GraphicsArena {
                         st_px_y,
                         att,
                         fc_opt,
-                        if rt == 0 && is_c32 { state.color0_replicate_packed } else { true },
+                        if rt == 0 && is_c32 {
+                            state.color0_replicate_packed
+                        } else {
+                            true
+                        },
                         pt,
                     )
                 };
@@ -1362,13 +1377,11 @@ impl GraphicsArena {
                     }
                     if !pt.is_null() {
                         let tps = self.st_size.tiles_per_side() as i32;
-                        for ly in 0..tps {
-                            for lx in 0..tps {
-                                let tidx = morton_tile_idx((st_tx0 + lx) as u32, (st_ty0 + ly) as u32);
-                                unsafe {
-                                    (*pt).set(tidx, 0);
-                                }
-                            }
+                        let needs_rep = rt == 0 && is_c32 && !state.color0_replicate_packed;
+                        unsafe {
+                            (*pt).replicate_and_clear_supertile(
+                                &att, st_tx0, st_ty0, tps, needs_rep,
+                            );
                         }
                     }
                     if self.screen_cache.is_enabled() {
@@ -1382,6 +1395,19 @@ impl GraphicsArena {
                         self.fast_clear
                             .color
                             .resolve_supertile(st_idx, st_px_x, st_px_y, &att);
+                    }
+                    if MSAA && !state.disable_packed_table && is_cached_color_32_format(att.format)
+                    {
+                        let tps = self.st_size.tiles_per_side() as i32;
+                        unsafe {
+                            self.color_packed.replicate_and_clear_supertile(
+                                &att,
+                                st_tx0,
+                                st_ty0,
+                                tps,
+                                !state.color0_replicate_packed,
+                            );
+                        }
                     }
                     if self.screen_cache.is_enabled() {
                         self.screen_cache.mark_overflow();
@@ -1433,13 +1459,14 @@ impl GraphicsArena {
                     }
                     if !pt.is_null() {
                         let tps = self.st_size.tiles_per_side() as i32;
-                        for ly in 0..tps {
-                            for lx in 0..tps {
-                                let tidx = morton_tile_idx((st_tx0 + lx) as u32, (st_ty0 + ly) as u32);
-                                unsafe {
-                                    (*pt).set(tidx, 0);
-                                }
-                            }
+                        unsafe {
+                            (*pt).replicate_and_clear_supertile(
+                                &depth_att,
+                                st_tx0,
+                                st_ty0,
+                                tps,
+                                !state.depth_replicate_packed,
+                            );
                         }
                     }
                     if self.screen_cache.is_enabled() {
@@ -1454,6 +1481,18 @@ impl GraphicsArena {
                         .depth
                         .resolve_supertile(st_idx, st_px_x, st_px_y, &depth_att);
                 }
+                if MSAA && !state.disable_packed_table && depth_att.samples > 1 {
+                    let tps = self.st_size.tiles_per_side() as i32;
+                    unsafe {
+                        self.depth_packed.replicate_and_clear_supertile(
+                            &depth_att,
+                            st_tx0,
+                            st_ty0,
+                            tps,
+                            !state.depth_replicate_packed,
+                        );
+                    }
+                }
                 false
             }
         } else {
@@ -1463,6 +1502,18 @@ impl GraphicsArena {
                     self.fast_clear
                         .depth
                         .resolve_supertile(st_idx, st_px_x, st_px_y, &depth_att);
+                }
+                if MSAA && !state.disable_packed_table && depth_att.samples > 1 {
+                    let tps = self.st_size.tiles_per_side() as i32;
+                    unsafe {
+                        self.depth_packed.replicate_and_clear_supertile(
+                            &depth_att,
+                            st_tx0,
+                            st_ty0,
+                            tps,
+                            !state.depth_replicate_packed,
+                        );
+                    }
                 }
             }
             false
@@ -1642,8 +1693,7 @@ impl GraphicsArena {
                         z_lo = z_lo.clamp(hiz_clamp_min, hiz_clamp_max);
                         z_hi = z_hi.clamp(hiz_clamp_min, hiz_clamp_max);
                     }
-                    let post_margin =
-                        hiz_base_margin + z_lo.abs().max(z_hi.abs()) * 1e-6;
+                    let post_margin = hiz_base_margin + z_lo.abs().max(z_hi.abs()) * 1e-6;
                     if hiz_is_unorm {
                         (
                             (z_lo.clamp(0.0, 1.0) - post_margin).max(0.0) as f32,
@@ -1826,7 +1876,8 @@ impl GraphicsArena {
                         let sub_idx =
                             ((ty - st_ty0) as usize) * (st_tps as usize) + ((tx - st_tx0) as usize);
                         let ds_res = if MSAA {
-                            let w_int = (tile_msaa.interior_quad_mask >> quad_base) & wave_quad_mask;
+                            let w_int =
+                                (tile_msaa.interior_quad_mask >> quad_base) & wave_quad_mask;
                             self.execute_fragment_wave_msaa4_inline(
                                 cache,
                                 st_idx,
@@ -1977,5 +2028,4 @@ impl GraphicsArena {
             }
         }
     }
-
 }

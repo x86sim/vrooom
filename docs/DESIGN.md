@@ -2,8 +2,8 @@
 
 > **VROOOM**: **V**ulkan **R**ust **O**ut-**o**f-**O**rder **M**achine *(Subtitle: "No OOM in VROOOM")*
 - **Repository:** `https://github.com/google/vrooom`
-> **Status:** Active Design v0.5 (Hardened Vulkan 1.4 Implementation, Portable `fearless_simd`)
-> **Target:** Pure-Rust (+ minimal C Wayland/XCB/Xlib WSI) 64-bit Software Vulkan 1.4 Installable Client Driver (ICD) with Cranelift Wide-Wave SIMD Shader & Sampler JIT and Portable `fearless_simd` Runtime Kernels
+> **Status:** `v0.1.0` Release Architecture (Hardened Vulkan 1.4 Implementation, Portable `fearless_simd`)
+> **Target:** Pure-Rust (+ optional C Wayland/XCB/Xlib WSI, or pure-Rust `--no-default-features` headless Linux) 64-bit Software Vulkan 1.4 Installable Client Driver (ICD) with Cranelift Wide-Wave SIMD Shader & Sampler JIT and Portable `fearless_simd` Runtime Kernels
 
 ---
 
@@ -160,7 +160,25 @@ All hot runtime SIMD kernels across `vrooom-rop`, `vrooom-tex`, `vrooom-rast`, a
 
 ## 8. Milestones & Current Status
 
-- **M0–M3 (Complete)**: Spec-driven Vulkan 1.4 / SPIR-V codegen, fixed pools & scheduler, Wayland (`dma-buf` + `wl_shm`) + XCB/Xlib (`MIT-SHM`) + Headless WSI, full graphics/compute pipelines, 8-MRT + 4× MSAA + `VK_EXT_sample_locations`, Geometry Shaders + Transform Feedback, ASTC/ETC2/YCbCr, `VK_KHR_ray_query` / `VK_KHR_acceleration_structure`, `VK_KHR_pipeline_binary`, Android 18 SP-HAL (`vulkan.vrooom.so`).
-- **M4 (Complete)**: Direct-threaded command buffer dispatch, persistent `ScreenTileQuarterPool` & `SharedCachePool`, shared multi-buffered `JitArenaPool` with SHA-256 shader/sampler caching and epoch reclamation, 9-crate modular architecture (`vrooom-rop`, `vrooom-tex`, submodule splits), full portable **`fearless_simd 1.4`** sweep (**0 SIMD `core::arch` workspace-wide**, AVX-512/AVX2/SSE4.2/SSE2/NEON), `--features hardened` security mode, `--features perfetto` tracing & `traced` IPC (with `VK_EXT_debug_utils` label/name integration), full **`textureCompressionBC` (BC1–BC7)**, **`multiViewport` (16 viewports + `shaderOutputViewportIndex`)**, **`shaderOutputLayer`**, **`depthBounds`**, lazy `StateRing` / demand-zero `TriangleSetupPool`, **variable compute subgroup sizes (`4/8/16/32/64`) via `VK_EXT_subgroup_size_control`**, SIMD integer dot/ML compute optimizations, and **`VK_EXT_memory_budget`** with 64 GiB heap / 16 GiB allocation limits.
-- **Robustness**: `VK_EXT_robustness2` and `VK_KHR_robustness2` expose `robustBufferAccess2`, `robustImageAccess2` and `nullDescriptor`. Null descriptors read as zero and discard writes and atomics. Null vertex bindings retain format-specific missing components.
-- **Next**: `VK_EXT_extended_dynamic_state3`, persistent shader code cache, ecosystem benchmarks, and full Khronos CTS certification.
+- **M0–M4 (`v0.1.0`, Complete)**: Spec-driven Vulkan 1.4 / SPIR-V codegen, fixed pools & 8K super-tile scheduler, Wayland (`dma-buf` + `wl_shm`) + XCB/Xlib (`MIT-SHM`) + Headless (`--no-default-features`) + Android 18 SP-HAL (`vulkan.vrooom.so`) WSI, full graphics/compute pipelines, 8-MRT + 4× MSAA + `VK_EXT_sample_locations`, Geometry Shaders + Transform Feedback, `VK_EXT_extended_dynamic_state3` (`depthClampEnable`, `polygonMode`), `VK_EXT_border_color_swizzle`, `VK_KHR_dynamic_rendering_local_read`, `VK_KHR_shader_untyped_pointers` (lowered in `vrooom-spirv` `ir/untyped.rs` to typed pointer instructions with `OpBitcast` where an access changes type so layout, validation, and JIT see typed pointers only, plus `OpCopyMemorySized`), ASTC LDR / ETC2 / BC1–BC7 / YCbCr, `VK_KHR_ray_query` / `VK_KHR_acceleration_structure`, `VK_KHR_pipeline_binary`, direct-threaded command replay, persistent `ScreenTileQuarterPool` & `SharedCachePool`, shared multi-buffered `JitArenaPool` with SHA-256 caching and epoch reclamation, 9-crate modular architecture, full portable **`fearless_simd 1.4`** sweep (**0 SIMD `core::arch` workspace-wide**), `--features hardened` security mode, `--features perfetto` tracing & `traced` IPC, `multiViewport` (16), `shaderOutputLayer`, `depthBounds`, lazy `StateRing` / demand-zero `TriangleSetupPool`, variable compute subgroup sizes (`4/8/16/32/64`), SIMD integer dot/ML compute optimizations, `VK_EXT_memory_budget`, `VK_EXT/KHR_robustness2` (`robustBufferAccess2`, `robustImageAccess2`, `nullDescriptor`), and a 5-target `cargo-fuzz` suite.
+
+### `v0.2.0` Roadmap — Complex Shader Workloads, DXVK & High-Throughput Execution
+
+Planned clean-room architectural improvements for `v0.2.0` (maintaining 0 SIMD `core::arch` portability across x86-64 and ARM64 NEON and full `VROOOM_VERIFY_IR=1` soundness):
+
+1. **Scalable Large-Shader Cranelift Compilation (DXVK / 100K+ Instruction Shaders)**:
+   - Keep SPIR-V SSA values local to their defining Cranelift block instead of allocating per-component `Variable` slots across the whole function, cutting compile-time RSS (currently >4 GiB on 170K-instruction shaders) and register-allocation latency by an order of magnitude.
+   - Replace per-lane guarded-load branches with branchless guarded loads (e.g., dedicated zero-page / masked fallback) where sound under both default and `--features hardened` modes.
+   - Emit real scalar jumps for uniform branches and `OpSwitch` when all active lanes agree, and hoist lane-uniform buffer/descriptor loads out of per-strip loops.
+   - Accelerate portable FP16 loads/stores (e.g., compact LUT / ~10-op branchless rounding) and single-instruction exact `NMin`/`NMax` lowering where IEEE/Vulkan semantics match across x86-64 and AArch64.
+2. **Bindless & High-Frequency Descriptor / Texture Throughput**:
+   - Portable `fearless_simd` multi-texel bindless texture sampling with wave-hoisted sampler/image setup cached on the shader stack.
+   - Sparse descriptor-set storage for large descriptor arrays (storing only populated slots and updating in place without O(capacity) copies or scans).
+3. **Raster, ROP & Scheduler Fast Paths**:
+   - Solid-fill tile fast path (shade once and copy first finished tile) and masked whole-tile SIMD blending for partially covered tiles.
+   - Adaptive idle worker spin-count tuning (reducing idle CPU burn and wakeup latency without regressing peak throughput) and long-run `JitArenaPool` / `SamplerHelperCache` LRU hygiene.
+4. **Driver, Caching, Profiling & Ecosystem**:
+   - Persistent compiled shader code in `VkPipelineCache` keyed by driver build identity, ABI version, and host CPU feature mask.
+   - `VK_EXT_external_memory_host` for zero-copy host-pointer import (DXVK / Wine / multimedia interop).
+   - `VROOOM_PERF_MAP=1` (`/tmp/perf-<pid>.map` JIT symbol export for Linux `perf`) and a standalone `spvbench` shader microbenchmark/verification harness.
+   - Broader DXVK / vkd3d-proton / Clvk workload enablement and continued progress toward Khronos Vulkan 1.4 CTS certification.

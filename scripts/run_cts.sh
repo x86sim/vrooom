@@ -277,8 +277,12 @@ elif driver == "lavapipe":
     env_base["LP_NUM_THREADS"] = str(threads)
 
 RE_CASE = re.compile(r"^Test case '([^']+)'\.\.")
+PASS_RESULTS = ("Pass", "QualityWarning", "CompatibilityWarning", "CapabilityWarning")
+SKIP_RESULTS = ("NotSupported", "Waiver")
+FAIL_RESULTS = ("Fail", "InternalError", "ResourceError", "DeviceLost")
 RE_RES = re.compile(
-    r"^\s+(Pass|Fail|NotSupported|QualityWarning|CompatibilityWarning|InternalError|ResourceError|Crash)\s*(\(.*\))?"
+    r"^\s+(" + "|".join(PASS_RESULTS + SKIP_RESULTS + FAIL_RESULTS + ("Crash", "Timeout"))
+    + r")(?=\s|$)\s*(\(.*\))?"
 )
 
 def run_batch(args):
@@ -321,28 +325,35 @@ def run_batch(args):
         counts = collections.Counter()
         fails = []
         cur_case = None
-        seen_cases = 0
+        remaining = collections.Counter(cases)
         for line in out.splitlines():
             m = RE_CASE.match(line)
             if m:
                 cur_case = m.group(1)
-                seen_cases += 1
                 continue
-            if cur_case:
+            if cur_case in remaining:
                 m2 = RE_RES.match(line)
                 if m2:
                     st = m2.group(1)
                     reason = (m2.group(2) or "").strip()
+                    remaining[cur_case] -= 1
+                    if remaining[cur_case] == 0:
+                        del remaining[cur_case]
                     counts[st] += 1
-                    if st not in ("Pass", "NotSupported", "QualityWarning", "CompatibilityWarning"):
+                    if st not in PASS_RESULTS + SKIP_RESULTS:
                         fails.append((cur_case, st, reason))
                     cur_case = None
+        unfinished = cur_case if cur_case in remaining else next(iter(remaining), cases[-1])
         if timed_out:
             counts["Timeout"] += 1
-            fails.append((cur_case or cases[min(seen_cases, len(cases) - 1)], "Timeout", f"batch>{batch_timeout}s"))
-        elif rc != 0 and seen_cases < len(cases):
+            fails.append((unfinished, "Timeout", f"batch>{batch_timeout}s"))
+        elif rc != 0 and remaining:
             counts["Crash"] += 1
-            fails.append((cur_case or cases[min(seen_cases, len(cases) - 1)], "Crash", f"rc={rc}"))
+            fails.append((unfinished, "Crash", f"rc={rc}"))
+        else:
+            for tc in remaining.elements():
+                counts["Incomplete"] += 1
+                fails.append((tc, "Incomplete", "no result reported"))
         return cat, counts, fails
 
 t0 = time.monotonic()
@@ -369,8 +380,8 @@ print("-" * 80)
 gp = gf = gc = gt = gn = 0
 for cat in sorted(cat_totals):
     c = cat_totals[cat]
-    ps = c["Pass"] + c["QualityWarning"] + c["CompatibilityWarning"]
-    fl = c["Fail"] + c["InternalError"] + c["ResourceError"]
+    ps = sum(c[status] for status in PASS_RESULTS)
+    fl = sum(c[status] for status in FAIL_RESULTS) + c["Incomplete"]
     cr = c["Crash"]
     to = c["Timeout"]
     ns = c["NotSupported"]

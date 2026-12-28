@@ -242,7 +242,10 @@ fn tile_a2b10g10r10_opaque_and_alpha_over_match_scalar() {
                 [soa.0[i], soa.0[64 + i], soa.0[128 + i], soa.0[192 + i]],
             );
         }
-        assert_eq!(opaque_tile.0[i], expected, "opaque A2B10G10R10 mismatch at lane {i}");
+        assert_eq!(
+            opaque_tile.0[i], expected,
+            "opaque A2B10G10R10 mismatch at lane {i}"
+        );
     }
 
     // 2. Alpha-over blend
@@ -510,7 +513,10 @@ fn unified_tile_1x_fetch_rop_flush_all_widths() {
                 );
             }
         }
-        assert_eq!(fb_tile, fb_direct, "tile vs direct mismatch for fmt={fmt:?}");
+        assert_eq!(
+            fb_tile, fb_direct,
+            "tile vs direct mismatch for fmt={fmt:?}"
+        );
     }
 }
 
@@ -539,15 +545,16 @@ fn resolve_r8_unorm_avx2_and_msaa4_u8_tile_exact() {
             );
         }
         for i in 0..len {
-            let f = 0.25
-                * (s0[i] as f32 + s1[i] as f32 + s2[i] as f32 + s3[i] as f32)
-                / 255.0;
+            let f = 0.25 * (s0[i] as f32 + s1[i] as f32 + s2[i] as f32 + s3[i] as f32) / 255.0;
             let expected = f32_to_u8_unorm(f);
             assert_eq!(dst[i], expected, "len={len} idx={i}");
         }
     }
 
-    assert_eq!(cached_color_tile_layout(sys::VK_FORMAT_R8_UNORM, 4), Some((1, 1)));
+    assert_eq!(
+        cached_color_tile_layout(sys::VK_FORMAT_R8_UNORM, 4),
+        Some((1, 1))
+    );
     let stride = 8usize;
     let sample_stride = 64usize;
     let mut fb_tile = vec![10u8; sample_stride * 4];
@@ -642,7 +649,10 @@ fn a8_unorm_logic_op_and_integer_blend_noop_guards() {
             0x8,
         );
     }
-    assert_eq!(px[0], 0xF0, "A8_UNORM XOR with alpha=1.0 must invert 0x0F -> 0xF0");
+    assert_eq!(
+        px[0], 0xF0,
+        "A8_UNORM XOR with alpha=1.0 must invert 0x0F -> 0xF0"
+    );
 
     // 2. Integer color format with blend.enable = true MUST classify as OPAQUE, never float blend!
     let alpha_over = ColorBlendState {
@@ -778,15 +788,30 @@ fn simd_rop_blend_and_resolve_match_scalar() {
                 )
             };
             assert_eq!(t_ao.0[i], e_ao, "alpha_over mismatch bgra={is_bgra} i={i}");
-            assert_eq!(t_aos.0[i], e_aos, "alpha_over_same mismatch bgra={is_bgra} i={i}");
+            assert_eq!(
+                t_aos.0[i], e_aos,
+                "alpha_over_same mismatch bgra={is_bgra} i={i}"
+            );
             assert_eq!(t_pm.0[i], e_pm, "premul_over mismatch bgra={is_bgra} i={i}");
             assert_eq!(t_add.0[i], e_add, "additive mismatch bgra={is_bgra} i={i}");
             if ((part_mask >> i) & 1) != 0 {
-                assert_eq!(t_part_op.0[i], t_op.0[i], "partial opaque active mismatch bgra={is_bgra} i={i}");
-                assert_eq!(t_part_ao.0[i], e_ao, "partial alpha_over active mismatch bgra={is_bgra} i={i}");
+                assert_eq!(
+                    t_part_op.0[i], t_op.0[i],
+                    "partial opaque active mismatch bgra={is_bgra} i={i}"
+                );
+                assert_eq!(
+                    t_part_ao.0[i], e_ao,
+                    "partial alpha_over active mismatch bgra={is_bgra} i={i}"
+                );
             } else {
-                assert_eq!(t_part_op.0[i], init.0[i], "partial opaque inactive clobbered bgra={is_bgra} i={i}");
-                assert_eq!(t_part_ao.0[i], init.0[i], "partial alpha_over inactive clobbered bgra={is_bgra} i={i}");
+                assert_eq!(
+                    t_part_op.0[i], init.0[i],
+                    "partial opaque inactive clobbered bgra={is_bgra} i={i}"
+                );
+                assert_eq!(
+                    t_part_ao.0[i], init.0[i],
+                    "partial alpha_over inactive clobbered bgra={is_bgra} i={i}"
+                );
             }
         }
     }
@@ -807,10 +832,20 @@ fn simd_rop_blend_and_resolve_match_scalar() {
     let row_packed = 0b1010_0101u8;
     unsafe {
         resolve_row8_unorm8_masked_dispatch(
-            s0.as_ptr(), s1.as_ptr(), s2.as_ptr(), s3.as_ptr(), out_u8.as_mut_ptr(), row_packed,
+            s0.as_ptr(),
+            s1.as_ptr(),
+            s2.as_ptr(),
+            s3.as_ptr(),
+            out_u8.as_mut_ptr(),
+            row_packed,
         );
         resolve_row8_a2b10_masked_dispatch(
-            s0.as_ptr(), s1.as_ptr(), s2.as_ptr(), s3.as_ptr(), out_10.as_mut_ptr(), row_packed,
+            s0.as_ptr(),
+            s1.as_ptr(),
+            s2.as_ptr(),
+            s3.as_ptr(),
+            out_10.as_mut_ptr(),
+            row_packed,
         );
     }
     for i in 0..8 {
@@ -822,7 +857,13 @@ fn simd_rop_blend_and_resolve_match_scalar() {
         let exp_10 = if (row_packed & (1 << i)) != 0 {
             s0[i]
         } else {
-            resolve_word_32(sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32, s0[i], s1[i], s2[i], s3[i])
+            resolve_word_32(
+                sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                s0[i],
+                s1[i],
+                s2[i],
+                s3[i],
+            )
         };
         assert_eq!(out_u8[i], exp_u8, "resolve_row8_unorm8 mismatch i={i}");
         assert_eq!(out_10[i], exp_10, "resolve_row8_a2b10 mismatch i={i}");
@@ -922,7 +963,16 @@ fn tile_opaque_masked_all_write_masks_match_byte_select() {
     #[repr(align(32))]
     struct AlignedSoa([f32; 256]);
     let mut soa = AlignedSoa([0.0; 256]);
-    let specials = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.5, 1.5, -0.25, 1.0];
+    let specials = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.0,
+        0.5,
+        1.5,
+        -0.25,
+        1.0,
+    ];
     for i in 0..64usize {
         for c in 0..4usize {
             soa.0[c * 64 + i] = if i < specials.len() {
@@ -942,7 +992,10 @@ fn tile_opaque_masked_all_write_masks_match_byte_select() {
                 orig.0[i] = 0x1122_3344u32.wrapping_add((i as u32) * 0x0101_0101);
             }
             let mut full = orig;
-            let full_blend = ColorBlendState { write_mask: 0xF, ..Default::default() };
+            let full_blend = ColorBlendState {
+                write_mask: 0xF,
+                ..Default::default()
+            };
             unsafe {
                 write_rt_tile_u32(
                     &mut full,
@@ -963,7 +1016,10 @@ fn tile_opaque_masked_all_write_masks_match_byte_select() {
             }
             for write_mask in 0..16u32 {
                 let mut tile = orig;
-                let blend = ColorBlendState { write_mask, ..Default::default() };
+                let blend = ColorBlendState {
+                    write_mask,
+                    ..Default::default()
+                };
                 unsafe {
                     write_rt_tile_u32(
                         &mut tile,
@@ -1051,7 +1107,10 @@ fn bench_opaque_masked_vs_full() {
         ("masked-0x7-half-tile", 0x7, 0xAAAA_AAAA_AAAA_AAAAu64),
         ("masked-0x7-sparse-4", 0x7, 0x0000_0000_0000_000Fu64),
     ] {
-        let blend = ColorBlendState { write_mask, ..Default::default() };
+        let blend = ColorBlendState {
+            write_mask,
+            ..Default::default()
+        };
         let mut tile = TileU32::zeroed();
         for i in 0..64usize {
             tile.0[i] = 0x1122_3344u32.wrapping_add(i as u32);
@@ -1144,26 +1203,20 @@ fn nan_blend_clamp_and_a2b10g10r10_scalar_simd_parity() {
     assert_eq!(clamp_unit_scalar(core::hint::black_box(1.5)), 1.0);
     assert_eq!(clamp_unit_scalar(core::hint::black_box(f32::INFINITY)), 1.0);
 
-    let c_unorm = clamp_blend_rgba::<{ sys::VK_FORMAT_R8G8B8A8_UNORM }>([
-        pos_snan,
-        -0.5,
-        1.5,
-        neg_snan,
-    ]);
+    let c_unorm =
+        clamp_blend_rgba::<{ sys::VK_FORMAT_R8G8B8A8_UNORM }>([pos_snan, -0.5, 1.5, neg_snan]);
     assert_eq!(c_unorm, [0.0, 0.0, 1.0, 0.0]);
 
-    let c_snorm = clamp_blend_rgba::<{ sys::VK_FORMAT_R8G8B8A8_SNORM }>([
-        pos_snan,
-        -2.0,
-        2.0,
-        0.5,
-    ]);
+    let c_snorm = clamp_blend_rgba::<{ sys::VK_FORMAT_R8G8B8A8_SNORM }>([pos_snan, -2.0, 2.0, 0.5]);
     assert_eq!(c_snorm, [0.0, -1.0, 1.0, 0.5]);
 
     // Scalar fixed-point blenders must preserve dst when src alpha/channels are sNaN.
     let dst_u32 = 0xFF80_4020u32;
     assert_eq!(
-        blend_alpha_over_u32_fx16::<false, false>([pos_snan, neg_snan, pos_snan, pos_snan], dst_u32),
+        blend_alpha_over_u32_fx16::<false, false>(
+            [pos_snan, neg_snan, pos_snan, pos_snan],
+            dst_u32
+        ),
         dst_u32
     );
     assert_eq!(
@@ -1358,10 +1411,12 @@ fn msaa2_resolve_image_and_attachment_no_oob() {
             let off = (y * tw + x) * 4;
             if (4..6).contains(&x) && (0..2).contains(&y) {
                 tile_src[off..off + 4].copy_from_slice(&[20, 40, 60, 255]);
-                tile_src[tile_plane + off..tile_plane + off + 4].copy_from_slice(&[255, 255, 255, 255]);
+                tile_src[tile_plane + off..tile_plane + off + 4]
+                    .copy_from_slice(&[255, 255, 255, 255]);
             } else {
                 tile_src[off..off + 4].copy_from_slice(&[40, 80, 120, 255]);
-                tile_src[tile_plane + off..tile_plane + off + 4].copy_from_slice(&[160, 200, 240, 255]);
+                tile_src[tile_plane + off..tile_plane + off + 4]
+                    .copy_from_slice(&[160, 200, 240, 255]);
             }
         }
     }
@@ -1396,15 +1451,23 @@ fn msaa2_resolve_image_and_attachment_no_oob() {
         resolve_color_attachment_msaa4(
             &tile_src_att,
             &tile_dst_att,
-            PixelRect { min_x: 0, min_y: 0, max_x: tw as i32, max_y: th as i32 },
+            PixelRect {
+                min_x: 0,
+                min_y: 0,
+                max_x: tw as i32,
+                max_y: th as i32,
+            },
             None,
             Some(&pt),
         );
     }
     // Quad 4 at (4, 0) was packed -> must equal plane 0 [20, 40, 60, 255] (never averaged with 255).
-    assert_eq!(&tile_dst[(0 * tw + 4) * 4..(0 * tw + 4) * 4 + 4], &[20, 40, 60, 255]);
+    assert_eq!(&tile_dst[4 * 4..4 * 4 + 4], &[20, 40, 60, 255]);
     // Quad 2 at (0, 2) was unpacked -> must equal average [100, 140, 180, 255].
-    assert_eq!(&tile_dst[(2 * tw + 0) * 4..(2 * tw + 0) * 4 + 4], &[100, 140, 180, 255]);
+    assert_eq!(
+        &tile_dst[(2 * tw + 0) * 4..(2 * tw + 0) * 4 + 4],
+        &[100, 140, 180, 255]
+    );
 
     // 5. Mismatched src.bpp (16B RGBA32_UINT) vs dst.bpp (1B R8_UINT) integer resolve must
     //    not overrun the 1-byte-per-pixel dst buffer.
@@ -1439,7 +1502,12 @@ fn msaa2_resolve_image_and_attachment_no_oob() {
         resolve_color_attachment_msaa4(
             &int_src,
             &int_dst,
-            PixelRect { min_x: 0, min_y: 0, max_x: 4, max_y: 1 },
+            PixelRect {
+                min_x: 0,
+                min_y: 0,
+                max_x: 4,
+                max_y: 1,
+            },
             None,
             None,
         );
@@ -1569,29 +1637,64 @@ fn noop_alpha_over_lane63_and_lane255_tail_chunks() {
     let mut soa_a63 = [0.0f32; 256];
     soa_a63[255] = 0.001;
     assert!(!is_noop_alpha_over_wave(
-        sys::VK_FORMAT_R8G8B8A8_UNORM, &alpha_over, false, u64::MAX, &soa_a63, false
+        sys::VK_FORMAT_R8G8B8A8_UNORM,
+        &alpha_over,
+        false,
+        u64::MAX,
+        &soa_a63,
+        false
     ));
     assert!(!is_noop_alpha_over_wave(
-        sys::VK_FORMAT_R32G32B32A32_SFLOAT, &alpha_over, false, u64::MAX, &soa_a63, false
+        sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+        &alpha_over,
+        false,
+        u64::MAX,
+        &soa_a63,
+        false
     ));
     assert!(!is_noop_alpha_over_wave(
-        sys::VK_FORMAT_R32G32B32A32_SFLOAT, &premul, false, u64::MAX, &soa_a63, false
+        sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+        &premul,
+        false,
+        u64::MAX,
+        &soa_a63,
+        false
     ));
     assert!(!is_noop_alpha_over_wave(
-        sys::VK_FORMAT_R8G8B8A8_UNORM, &premul, false, u64::MAX, &soa_a63, false
+        sys::VK_FORMAT_R8G8B8A8_UNORM,
+        &premul,
+        false,
+        u64::MAX,
+        &soa_a63,
+        false
     ));
 
     // NaN only in lane 63 alpha (soa[255]) or last RGB lane (soa[63], soa[127], soa[191]).
     let mut soa_nan_a63 = [0.0f32; 256];
     soa_nan_a63[255] = f32::NAN;
     assert!(!is_noop_alpha_over_wave(
-        sys::VK_FORMAT_R8G8B8A8_UNORM, &alpha_over, false, u64::MAX, &soa_nan_a63, false
+        sys::VK_FORMAT_R8G8B8A8_UNORM,
+        &alpha_over,
+        false,
+        u64::MAX,
+        &soa_nan_a63,
+        false
     ));
     assert!(!is_noop_alpha_over_wave(
-        sys::VK_FORMAT_R32G32B32A32_SFLOAT, &alpha_over, false, u64::MAX, &soa_nan_a63, false
+        sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+        &alpha_over,
+        false,
+        u64::MAX,
+        &soa_nan_a63,
+        false
     ));
     assert!(!is_noop_alpha_over_wave(
-        sys::VK_FORMAT_R32G32B32A32_SFLOAT, &premul, false, u64::MAX, &soa_nan_a63, false
+        sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+        &premul,
+        false,
+        u64::MAX,
+        &soa_nan_a63,
+        false
     ));
 
     for idx in [63usize, 127, 191] {
@@ -1599,13 +1702,23 @@ fn noop_alpha_over_lane63_and_lane255_tail_chunks() {
         soa_nan_rgb[idx] = f32::NAN;
         assert!(
             !is_noop_alpha_over_wave(
-                sys::VK_FORMAT_R32G32B32A32_SFLOAT, &alpha_over, false, u64::MAX, &soa_nan_rgb, false
+                sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+                &alpha_over,
+                false,
+                u64::MAX,
+                &soa_nan_rgb,
+                false
             ),
             "unclamped ALPHA_OVER must not skip NaN RGB at index {idx}"
         );
         assert!(
             !is_noop_alpha_over_wave(
-                sys::VK_FORMAT_R32G32B32A32_SFLOAT, &premul, false, u64::MAX, &soa_nan_rgb, false
+                sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+                &premul,
+                false,
+                u64::MAX,
+                &soa_nan_rgb,
+                false
             ),
             "unclamped PREMUL_OVER must not skip NaN RGB at index {idx}"
         );
@@ -1623,13 +1736,23 @@ fn noop_alpha_over_nan_alpha_clamped_not_noop() {
             soa[192 + lane] = nan;
             assert!(
                 !is_noop_alpha_over_wave(
-                    sys::VK_FORMAT_R8G8B8A8_UNORM, &alpha_over, false, u64::MAX, &soa, false
+                    sys::VK_FORMAT_R8G8B8A8_UNORM,
+                    &alpha_over,
+                    false,
+                    u64::MAX,
+                    &soa,
+                    false
                 ),
                 "clamped ALPHA_OVER must not skip NaN alpha at lane {lane}"
             );
             assert!(
                 !is_noop_alpha_over_wave(
-                    sys::VK_FORMAT_R8G8B8A8_UNORM, &premul, false, u64::MAX, &soa, false
+                    sys::VK_FORMAT_R8G8B8A8_UNORM,
+                    &premul,
+                    false,
+                    u64::MAX,
+                    &soa,
+                    false
                 ),
                 "clamped PREMUL_OVER must not skip NaN alpha at lane {lane}"
             );
@@ -1648,16 +1771,36 @@ fn noop_alpha_over_neg_zero_is_noop() {
     }
     for soa in [&soa_all_neg_zero, &soa_mixed_zero] {
         assert!(is_noop_alpha_over_wave(
-            sys::VK_FORMAT_R8G8B8A8_UNORM, &alpha_over, false, u64::MAX, soa, false
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            &alpha_over,
+            false,
+            u64::MAX,
+            soa,
+            false
         ));
         assert!(is_noop_alpha_over_wave(
-            sys::VK_FORMAT_R32G32B32A32_SFLOAT, &alpha_over, false, u64::MAX, soa, false
+            sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+            &alpha_over,
+            false,
+            u64::MAX,
+            soa,
+            false
         ));
         assert!(is_noop_alpha_over_wave(
-            sys::VK_FORMAT_R8G8B8A8_UNORM, &premul, false, u64::MAX, soa, false
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            &premul,
+            false,
+            u64::MAX,
+            soa,
+            false
         ));
         assert!(is_noop_alpha_over_wave(
-            sys::VK_FORMAT_R32G32B32A32_SFLOAT, &premul, false, u64::MAX, soa, false
+            sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+            &premul,
+            false,
+            u64::MAX,
+            soa,
+            false
         ));
     }
 }
@@ -1675,7 +1818,12 @@ fn noop_alpha_over_unclamped_finite_rgb_and_subnormals() {
         soa_subnormal[192 + lane] = if lane & 1 == 0 { 0.0 } else { -0.0 };
     }
     assert!(is_noop_alpha_over_wave(
-        sys::VK_FORMAT_R32G32B32A32_SFLOAT, &alpha_over, false, u64::MAX, &soa_subnormal, false
+        sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+        &alpha_over,
+        false,
+        u64::MAX,
+        &soa_subnormal,
+        false
     ));
 
     // Large finite RGB (>= 1.0, negative, f32::MAX, f32::MIN) + alpha 0.0 is exact no-op.
@@ -1687,7 +1835,12 @@ fn noop_alpha_over_unclamped_finite_rgb_and_subnormals() {
         soa_large_finite[192 + lane] = 0.0;
     }
     assert!(is_noop_alpha_over_wave(
-        sys::VK_FORMAT_R32G32B32A32_SFLOAT, &alpha_over, false, u64::MAX, &soa_large_finite, false
+        sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+        &alpha_over,
+        false,
+        u64::MAX,
+        &soa_large_finite,
+        false
     ));
 
     // -Inf, +Inf, and NaN in any RGB plane/lane with alpha 0.0 must NOT be skipped.
@@ -1697,7 +1850,12 @@ fn noop_alpha_over_unclamped_finite_rgb_and_subnormals() {
             soa_bad[idx] = bad;
             assert!(
                 !is_noop_alpha_over_wave(
-                    sys::VK_FORMAT_R32G32B32A32_SFLOAT, &alpha_over, false, u64::MAX, &soa_bad, false
+                    sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+                    &alpha_over,
+                    false,
+                    u64::MAX,
+                    &soa_bad,
+                    false
                 ),
                 "unclamped ALPHA_OVER must not skip non-finite RGB {bad} at index {idx}"
             );
@@ -1712,7 +1870,12 @@ fn noop_premul_unclamped_checks_rgb_planes() {
     // All-zero (with -0.0) premul unclamped is noop.
     let soa_zero = [0.0f32; 256];
     assert!(is_noop_alpha_over_wave(
-        sys::VK_FORMAT_R32G32B32A32_SFLOAT, &premul, false, u64::MAX, &soa_zero, false
+        sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+        &premul,
+        false,
+        u64::MAX,
+        &soa_zero,
+        false
     ));
 
     // Any nonzero RGB (positive, negative, subnormal, +Inf, -Inf, NaN) with zero alpha is NOT noop.
@@ -1730,7 +1893,12 @@ fn noop_premul_unclamped_checks_rgb_planes() {
             soa[idx] = val;
             assert!(
                 !is_noop_alpha_over_wave(
-                    sys::VK_FORMAT_R32G32B32A32_SFLOAT, &premul, false, u64::MAX, &soa, false
+                    sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+                    &premul,
+                    false,
+                    u64::MAX,
+                    &soa,
+                    false
                 ),
                 "unclamped PREMUL_OVER must not skip RGB={val} at index {idx}"
             );
@@ -1790,10 +1958,16 @@ fn noop_alpha_over_simd_matches_scalar_oracle_all_256_lanes() {
                     soa[idx] = val;
                     let got = is_noop_alpha_over_wave(fmt, blend, false, u64::MAX, &soa, false);
                     let exp = is_noop_alpha_over_wave_scalar_oracle(
-                        fmt, blend, false, u64::MAX, &soa, false,
+                        fmt,
+                        blend,
+                        false,
+                        u64::MAX,
+                        &soa,
+                        false,
                     );
                     assert_eq!(
-                        got, exp,
+                        got,
+                        exp,
                         "mismatch fmt={fmt} idx={idx} val={val:?} bits={:#010x}",
                         val.to_bits()
                     );
@@ -1810,11 +1984,15 @@ fn noop_alpha_over_simd_matches_scalar_oracle_all_256_lanes() {
                     for alpha_to_one in [false, true] {
                         let mut soa = [0.0f32; 256];
                         soa[255] = 0.5;
-                        let got = is_noop_alpha_over_wave(
-                            fmt, blend, logic_op, mask, &soa, alpha_to_one,
-                        );
+                        let got =
+                            is_noop_alpha_over_wave(fmt, blend, logic_op, mask, &soa, alpha_to_one);
                         let exp = is_noop_alpha_over_wave_scalar_oracle(
-                            fmt, blend, logic_op, mask, &soa, alpha_to_one,
+                            fmt,
+                            blend,
+                            logic_op,
+                            mask,
+                            &soa,
+                            alpha_to_one,
                         );
                         assert_eq!(
                             got, exp,
@@ -1859,9 +2037,21 @@ fn bench_is_noop_alpha_over_wave() {
     soa_lane63_only.0[255] = 1.0;
 
     let cases: [(&str, sys::VkFormat, &ColorBlendState); 4] = [
-        ("case1_alpha_clamped", sys::VK_FORMAT_R8G8B8A8_UNORM, &alpha_over),
-        ("case2_alpha_unclamped", sys::VK_FORMAT_R32G32B32A32_SFLOAT, &alpha_over),
-        ("case3_premul_unclamped", sys::VK_FORMAT_R32G32B32A32_SFLOAT, &premul),
+        (
+            "case1_alpha_clamped",
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            &alpha_over,
+        ),
+        (
+            "case2_alpha_unclamped",
+            sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+            &alpha_over,
+        ),
+        (
+            "case3_premul_unclamped",
+            sys::VK_FORMAT_R32G32B32A32_SFLOAT,
+            &premul,
+        ),
         ("ref_premul_clamped", sys::VK_FORMAT_R8G8B8A8_UNORM, &premul),
     ];
     let workloads: [(&str, &AlignedSoa, bool); 4] = [
@@ -1904,6 +2094,243 @@ fn bench_is_noop_alpha_over_wave() {
             let ns_per_call = elapsed_ns / iters as f64;
             assert_eq!(acc, if expected { iters } else { 0 });
             println!("BENCH {case_name} {wl_name} {ns_per_call:.3} ns/call");
+        }
+    }
+}
+
+#[test]
+fn depth_bounds_msaa2_never_reads_sample_planes_2_or_3() {
+    // Allocate EXACTLY 2 sample planes for an 8×8 D32_SFLOAT attachment so reading
+    // sample 2 or 3 would be heap OOB under ASan / Miri.
+    let plane_bytes = 8 * 8 * 4;
+    let mut mem = vec![0u8; plane_bytes * 2];
+    for p in 0..64 {
+        let s0 = 0.25f32.to_ne_bytes(); // inside [0.2, 0.4]
+        let s1 = 0.75f32.to_ne_bytes(); // outside [0.2, 0.4]
+        mem[p * 4..p * 4 + 4].copy_from_slice(&s0);
+        mem[plane_bytes + p * 4..plane_bytes + p * 4 + 4].copy_from_slice(&s1);
+    }
+    let att = ActiveAttachment {
+        ptr: mem.as_mut_ptr(),
+        width: 8,
+        height: 8,
+        row_stride: 8 * 4,
+        bpp: 4,
+        format: sys::VK_FORMAT_D32_SFLOAT,
+        layer_stride: (plane_bytes * 2) as u64,
+        layer_count: 1,
+        samples: 2,
+        sample_stride: plane_bytes as u64,
+    };
+    // Deliberately set bits 2..3 in sample_cov (as TileEvalMsaa4::FULL does).
+    let mut sample_cov = [0xFu8; 64];
+    let surv = unsafe {
+        crate::depth_stencil::apply_depth_bounds_attachment_msaa4(
+            &att,
+            0,
+            0,
+            0,
+            u64::MAX,
+            &mut sample_cov,
+            crate::depth_stencil::DepthBounds {
+                enable: true,
+                min: 0.2,
+                max: 0.4,
+            },
+        )
+    };
+    assert_eq!(surv, u64::MAX);
+    // Only sample 0 passes; bits 2..3 must be masked off (never read or set).
+    assert!(sample_cov.iter().all(|&c| c == 0b0001));
+}
+
+#[test]
+fn combine_resolve_min_max_handles_sint_uint_and_float() {
+    // SINT: -10 vs 5 (raw bits 0xFFFF_FFF6 is NaN if compared as f32!)
+    let a_sint = [
+        f32::from_bits((-10i32) as u32),
+        f32::from_bits((-100i32) as u32),
+        0.0,
+        0.0,
+    ];
+    let b_sint = [
+        f32::from_bits(5u32),
+        f32::from_bits((-20i32) as u32),
+        0.0,
+        0.0,
+    ];
+    let mn_s = combine_resolve_min_max(
+        sys::VK_FORMAT_R32G32B32A32_SINT,
+        sys::VK_RESOLVE_MODE_MIN_BIT,
+        a_sint,
+        b_sint,
+    );
+    let mx_s = combine_resolve_min_max(
+        sys::VK_FORMAT_R32G32B32A32_SINT,
+        sys::VK_RESOLVE_MODE_MAX_BIT,
+        a_sint,
+        b_sint,
+    );
+    assert_eq!(mn_s[0].to_bits() as i32, -10);
+    assert_eq!(mn_s[1].to_bits() as i32, -100);
+    assert_eq!(mx_s[0].to_bits() as i32, 5);
+    assert_eq!(mx_s[1].to_bits() as i32, -20);
+
+    // UINT: 0xFFFF_FFFE vs 1
+    let a_uint = [f32::from_bits(0xFFFF_FFFE), f32::from_bits(7), 0.0, 0.0];
+    let b_uint = [f32::from_bits(1), f32::from_bits(0x8000_0000), 0.0, 0.0];
+    let mn_u = combine_resolve_min_max(
+        sys::VK_FORMAT_R32G32B32A32_UINT,
+        sys::VK_RESOLVE_MODE_MIN_BIT,
+        a_uint,
+        b_uint,
+    );
+    let mx_u = combine_resolve_min_max(
+        sys::VK_FORMAT_R32G32B32A32_UINT,
+        sys::VK_RESOLVE_MODE_MAX_BIT,
+        a_uint,
+        b_uint,
+    );
+    assert_eq!(mn_u[0].to_bits(), 1);
+    assert_eq!(mn_u[1].to_bits(), 7);
+    assert_eq!(mx_u[0].to_bits(), 0xFFFF_FFFE);
+    assert_eq!(mx_u[1].to_bits(), 0x8000_0000);
+}
+
+#[test]
+fn fast_clear_d32s8_resolve_to_attachment_and_noop_depth_reject() {
+    let fc = crate::FastClearTable::new_boxed();
+    let mut src_mem = vec![0u8; 8 * 8 * 8];
+    let mut dst_mem = vec![0u8; 8 * 8 * 8];
+    let area = PixelRect {
+        min_x: 0,
+        min_y: 0,
+        max_x: 8,
+        max_y: 8,
+    };
+    let src_att = ActiveAttachment {
+        ptr: src_mem.as_mut_ptr(),
+        width: 8,
+        height: 8,
+        row_stride: 8 * 8,
+        bpp: 8,
+        format: sys::VK_FORMAT_D32_SFLOAT_S8_UINT,
+        layer_stride: (8 * 8 * 8) as u64,
+        layer_count: 1,
+        samples: 1,
+        sample_stride: 0,
+    };
+    let dst_att = ActiveAttachment {
+        ptr: dst_mem.as_mut_ptr(),
+        ..src_att
+    };
+    // No-op aspect clear must return false (never pretend armed!).
+    unsafe {
+        assert!(!fc.try_arm_depth(&src_att, area, false, 0.5, false, 0));
+        let d32_only = ActiveAttachment {
+            format: sys::VK_FORMAT_D32_SFLOAT,
+            bpp: 4,
+            row_stride: 8 * 4,
+            ..src_att
+        };
+        assert!(!fc.try_arm_depth(&d32_only, area, false, 0.5, true, 7));
+        assert!(fc.try_arm_depth(&src_att, area, true, 0.75, true, 0xAB));
+        fc.depth.resolve_to_attachment(&dst_att, area);
+    }
+    for p in 0..64 {
+        let d = f32::from_le_bytes(dst_mem[p * 8..p * 8 + 4].try_into().unwrap());
+        let s = dst_mem[p * 8 + 4];
+        assert_eq!(d, 0.75);
+        assert_eq!(s, 0xAB);
+    }
+
+    // Hi-Z NaN reset must yield Indeterminate (never TrivialReject) and never erase NaN.
+    let hiz = crate::depth_stencil::HiZTable::new_boxed();
+    hiz.reset_area(area, f32::NAN, f32::NAN);
+    unsafe {
+        assert_eq!(
+            hiz.test_tile(0, sys::VK_COMPARE_OP_LESS, 0.5, 0.5),
+            crate::depth_stencil::HiZResult::Indeterminate
+        );
+        hiz.update_tile(0, 0.25, 0.25, false);
+        assert_eq!(
+            hiz.test_tile(0, sys::VK_COMPARE_OP_LESS, 0.5, 0.5),
+            crate::depth_stencil::HiZResult::Indeterminate
+        );
+    }
+}
+
+#[test]
+fn msaa_packed_reset_area_partial_tiles_and_replicate_clear() {
+    let pt = MsaaPackedTable::new_boxed();
+    // Attachment is 20x16; renderArea is [4..18, 0..16].
+    // Tile (0,0) covers [0..8] -> partially covered (min_x=4 > 0) -> must stay 0!
+    // Tile (1,0) covers [8..16] -> fully covered -> u64::MAX!
+    // Tile (2,0) covers [16..20] -> partially covered (max_x=18 < 20) -> must stay 0!
+    let area = PixelRect {
+        min_x: 4,
+        min_y: 0,
+        max_x: 18,
+        max_y: 16,
+    };
+    pt.reset_area(area, 20, 16, u64::MAX);
+    unsafe {
+        assert_eq!(pt.get(morton_tile_idx(0, 0)), 0);
+        assert_eq!(pt.get(morton_tile_idx(1, 0)), u64::MAX);
+        assert_eq!(pt.get(morton_tile_idx(2, 0)), 0);
+    }
+    // Full-attachment renderArea [0..20, 0..16] on non-8-aligned width 20: tile (2,0) covers
+    // [16..20] completely inside area -> u64::MAX!
+    let full_area = PixelRect {
+        min_x: 0,
+        min_y: 0,
+        max_x: 20,
+        max_y: 16,
+    };
+    pt.reset_area(full_area, 20, 16, u64::MAX);
+    unsafe {
+        assert_eq!(pt.get(morton_tile_idx(0, 0)), u64::MAX);
+        assert_eq!(pt.get(morton_tile_idx(1, 0)), u64::MAX);
+        assert_eq!(pt.get(morton_tile_idx(2, 0)), u64::MAX);
+    }
+
+    // replicate_and_clear_supertile must replicate s0 -> s1..s3 for packed pixels before clearing!
+    let plane_bytes = 8 * 8 * 4;
+    let mut mem = vec![0xEEu8; plane_bytes * 4];
+    for p in 0..64 {
+        mem[p * 4..p * 4 + 4].copy_from_slice(&[11, 22, 33, 44]);
+    }
+    let att = ActiveAttachment {
+        ptr: mem.as_mut_ptr(),
+        width: 8,
+        height: 8,
+        row_stride: 8 * 4,
+        bpp: 4,
+        format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+        layer_stride: (plane_bytes * 4) as u64,
+        layer_count: 1,
+        samples: 4,
+        sample_stride: plane_bytes as u64,
+    };
+    pt.reset_area(
+        PixelRect {
+            min_x: 0,
+            min_y: 0,
+            max_x: 8,
+            max_y: 8,
+        },
+        8,
+        8,
+        u64::MAX,
+    );
+    unsafe {
+        pt.replicate_and_clear_supertile(&att, 0, 0, 1, true);
+        assert_eq!(pt.get(morton_tile_idx(0, 0)), 0);
+    }
+    for s in 0..4usize {
+        for p in 0..64usize {
+            let off = s * plane_bytes + p * 4;
+            assert_eq!(&mem[off..off + 4], &[11, 22, 33, 44]);
         }
     }
 }

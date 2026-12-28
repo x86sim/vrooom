@@ -16,12 +16,55 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn env_for_target(base: &str, target: &str) -> Option<String> {
+    let target_us = target.replace('-', "_");
+    env::var(format!("{base}_{target_us}"))
+        .ok()
+        .or_else(|| env::var(format!("{base}_{}", target_us.to_ascii_uppercase())).ok())
+        .or_else(|| env::var(base).ok())
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn find_wayland_protocols_dir() -> Option<PathBuf> {
+    if let Ok(dir) = env::var("WAYLAND_PROTOCOLS_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(out) = Command::new("pkg-config")
+        .args(["--variable=pkgdatadir", "wayland-protocols"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                let p = PathBuf::from(s);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let fallback = PathBuf::from("/usr/share/wayland-protocols");
+    fallback.is_dir().then_some(fallback)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/wsi_wayland.c");
     println!("cargo:rerun-if-changed=src/wsi_xcb.c");
     println!("cargo:rerun-if-changed=src/wsi_none.c");
-    println!("cargo:rerun-if-env-changed=VROOOM_WSI");
+    for var in [
+        "VROOOM_WSI",
+        "CC",
+        "AR",
+        "CFLAGS",
+        "PKG_CONFIG_PATH",
+        "WAYLAND_PROTOCOLS_DIR",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         println!("cargo:rustc-link-lib=nativewindow");
@@ -29,39 +72,73 @@ fn main() {
         return;
     }
 
+    // Offscreen / headless Linux build (`--no-default-features`): skip Wayland/XCB C shims
+    // and system windowing libraries; `VK_EXT_headless_surface` remains built-in.
+    if env::var_os("CARGO_FEATURE_WSI").is_none() {
+        return;
+    }
+
+    let target = env::var("TARGET").unwrap_or_default();
+    let target_under = target.replace('-', "_");
+    let target_under_upper = target_under.to_ascii_uppercase();
+    for var in ["CC", "AR", "CFLAGS"] {
+        if !target.is_empty() {
+            println!("cargo:rerun-if-env-changed={var}_{target_under}");
+            println!("cargo:rerun-if-env-changed={var}_{target_under_upper}");
+        }
+    }
+    let cc = env_for_target("CC", &target).unwrap_or_else(|| "clang".to_string());
+    let ar = env_for_target("AR", &target).unwrap_or_else(|| "ar".to_string());
+    let extra_cflags: Vec<String> = env_for_target("CFLAGS", &target)
+        .map(|s| s.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default();
+
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     if env::var("VROOOM_WSI").as_deref() == Ok("none") {
         let none_o = out_dir.join("wsi_none.o");
-        let st = Command::new("clang")
-            .args(["-O2", "-fPIC", "-Wall", "-Wextra", "-c", "src/wsi_none.c", "-o"])
+        let st = Command::new(&cc)
+            .args(["-O2", "-fPIC", "-Wall", "-Wextra"])
+            .args(&extra_cflags)
+            .args(["-c", "src/wsi_none.c", "-o"])
             .arg(&none_o)
             .status()
             .expect("failed to compile src/wsi_none.c");
-        assert!(st.success(), "clang failed on src/wsi_none.c");
-        archive(&out_dir, &[none_o]);
+        assert!(st.success(), "{cc} failed on src/wsi_none.c");
+        archive(&ar, &out_dir, &[none_o]);
         return;
     }
+    let proto_root = find_wayland_protocols_dir().expect(
+        "wayland-protocols directory not found via pkg-config or /usr/share/wayland-protocols \
+         (build with --no-default-features for headless/offscreen Linux without WSI)",
+    );
     let dmabuf_xml_candidates = [
-        "/usr/share/wayland-protocols/stable/linux-dmabuf/linux-dmabuf-v1.xml",
-        "/usr/share/wayland-protocols/unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml",
+        proto_root.join("stable/linux-dmabuf/linux-dmabuf-v1.xml"),
+        proto_root.join("unstable/linux-dmabuf/linux-dmabuf-unstable-v1.xml"),
     ];
     let dmabuf_xml = dmabuf_xml_candidates
         .iter()
         .find(|p| Path::new(p).exists())
-        .expect("linux-dmabuf wayland protocol XML not found in /usr/share/wayland-protocols");
+        .unwrap_or_else(|| {
+            panic!(
+                "linux-dmabuf wayland protocol XML not found under {}",
+                proto_root.display()
+            )
+        });
 
     let proto_h = out_dir.join("linux-dmabuf-client-protocol.h");
     let proto_c = out_dir.join("linux-dmabuf-client-protocol.c");
 
     let st = Command::new("wayland-scanner")
-        .args(["client-header", dmabuf_xml])
+        .arg("client-header")
+        .arg(dmabuf_xml)
         .arg(&proto_h)
         .status()
         .expect("failed to execute wayland-scanner client-header");
     assert!(st.success(), "wayland-scanner client-header failed");
 
     let st = Command::new("wayland-scanner")
-        .args(["private-code", dmabuf_xml])
+        .arg("private-code")
+        .arg(dmabuf_xml)
         .arg(&proto_c)
         .status()
         .expect("failed to execute wayland-scanner private-code");
@@ -71,46 +148,57 @@ fn main() {
     let shim_o = out_dir.join("wsi_wayland.o");
     let xcb_o = out_dir.join("wsi_xcb.o");
 
-    let st = Command::new("clang")
-        .args(["-O2", "-fPIC", "-Wall", "-Wextra", "-c"])
+    let base_flags = ["-O2", "-fPIC", "-fvisibility=hidden", "-Wall", "-Wextra"];
+
+    let st = Command::new(&cc)
+        .args(base_flags)
+        .args(&extra_cflags)
+        .arg("-c")
         .arg(&proto_c)
         .arg("-o")
         .arg(&proto_o)
         .status()
         .expect("failed to compile linux-dmabuf-client-protocol.c");
-    assert!(st.success(), "clang failed on linux-dmabuf-client-protocol.c");
+    assert!(
+        st.success(),
+        "{cc} failed on linux-dmabuf-client-protocol.c"
+    );
 
-    let st = Command::new("clang")
-        .args(["-O2", "-fPIC", "-Wall", "-Wextra", "-I"])
+    let st = Command::new(&cc)
+        .args(base_flags)
+        .args(&extra_cflags)
+        .arg("-I")
         .arg(&out_dir)
         .args(["-c", "src/wsi_wayland.c", "-o"])
         .arg(&shim_o)
         .status()
         .expect("failed to compile src/wsi_wayland.c");
-    assert!(st.success(), "clang failed on src/wsi_wayland.c");
+    assert!(st.success(), "{cc} failed on src/wsi_wayland.c");
 
-    let st = Command::new("clang")
-        .args(["-O2", "-fPIC", "-Wall", "-Wextra", "-c", "src/wsi_xcb.c", "-o"])
+    let st = Command::new(&cc)
+        .args(base_flags)
+        .args(&extra_cflags)
+        .args(["-c", "src/wsi_xcb.c", "-o"])
         .arg(&xcb_o)
         .status()
         .expect("failed to compile src/wsi_xcb.c");
-    assert!(st.success(), "clang failed on src/wsi_xcb.c");
+    assert!(st.success(), "{cc} failed on src/wsi_xcb.c");
 
-    archive(&out_dir, &[proto_o, shim_o, xcb_o]);
+    archive(&ar, &out_dir, &[proto_o, shim_o, xcb_o]);
     println!("cargo:rustc-link-lib=wayland-client");
     println!("cargo:rustc-link-lib=xcb");
     println!("cargo:rustc-link-lib=xcb-shm");
 }
 
 /// Link the C objects into the driver.
-fn archive(out_dir: &Path, objects: &[PathBuf]) {
-    let st = Command::new("ar")
+fn archive(ar: &str, out_dir: &Path, objects: &[PathBuf]) {
+    let st = Command::new(ar)
         .arg("rcs")
         .arg(out_dir.join("libvrooom_wsi_wl.a"))
         .args(objects)
         .status()
         .expect("failed to run ar");
-    assert!(st.success(), "ar failed");
+    assert!(st.success(), "{ar} failed");
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=vrooom_wsi_wl");
 }

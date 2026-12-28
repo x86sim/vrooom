@@ -14,8 +14,16 @@
 
 [package]
 name = "vrooom-vk"
+description = "Vulkan 1.4 ABI types, dispatch table, format metadata, and color math for VROOOM"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish = false
 
 [dependencies]
+
+[lints]
+workspace = true

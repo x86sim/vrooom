@@ -658,7 +658,8 @@ mod imp {
             g.push_back(msg);
             // Send the non-blocking wake byte while holding `q.queue` so `atexit_shutdown`
             // / spawn-failure cleanup cannot close and reuse `wake_w` concurrently.
-            if !q.wake_pending.swap(true, Ordering::AcqRel) {
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if !q.wake_pending.swap(true, Ordering::SeqCst) {
                 let fd = q.wake_w.load(Ordering::Acquire);
                 if fd >= 0 {
                     let b = 1u8;
@@ -679,9 +680,6 @@ mod imp {
 
     #[cfg(unix)]
     fn drain_wake_pipe(wake_r: RawFd) {
-        if let Some(q) = MSG_QUEUE.get() {
-            q.wake_pending.store(false, Ordering::Release);
-        }
         let mut buf = [0u8; 64];
         loop {
             let n = unsafe {
@@ -696,6 +694,10 @@ mod imp {
                 break;
             }
         }
+        if let Some(q) = MSG_QUEUE.get() {
+            q.wake_pending.store(false, Ordering::SeqCst);
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
     }
 
     #[cfg(unix)]
@@ -802,12 +804,15 @@ mod imp {
                 "/sys/kernel/debug/tracing/trace_marker",
             ] {
                 if let Ok(cpath) = CString::new(path) {
-                    let fd = unsafe {
-                        libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC)
-                    };
+                    let fd =
+                        unsafe { libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
                     if fd >= 0 {
-                        match MARKER_FD.compare_exchange(-2, fd, Ordering::AcqRel, Ordering::Acquire)
-                        {
+                        match MARKER_FD.compare_exchange(
+                            -2,
+                            fd,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
                             Ok(_) => return fd,
                             Err(existing) => {
                                 unsafe {
@@ -1013,7 +1018,14 @@ mod imp {
     }
 
     thread_local! {
-        static TLS: RefCell<TlsState> = RefCell::new(TlsState::new());
+        // Drop-free const-initialized flag so `.fini_array` during `dlclose()` never lazily
+        // initializes `TLS` (which registers `__cxa_thread_atexit_impl` pointing into the
+        // DSO being unmapped).
+        static TLS_INIT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        static TLS: RefCell<TlsState> = {
+            TLS_INIT.with(|f| f.set(true));
+            RefCell::new(TlsState::new())
+        };
     }
 
     // ------------------------------------------------------------------------
@@ -1061,7 +1073,7 @@ mod imp {
             x if x == RecKind::Counter as u8 || x == RecKind::GpuStage as u8 => TraceLevel::Frame,
             x if x == RecKind::SliceEnd as u8 => TraceLevel::Frame,
             _ => match rec.name {
-                26 => TraceLevel::All,           // WorkerSleep
+                26 => TraceLevel::All,                      // WorkerSleep
                 13 | 22 | 23 | 24 | 25 => TraceLevel::Tile, // Draw, SuperTile, ComputeWG, ParGeomShard, TransferBand
                 _ => TraceLevel::Frame,
             },
@@ -1238,14 +1250,49 @@ mod imp {
                     gc.write_uint32(3, 2); // Api::VULKAN
                 });
                 for (iid, name, desc, cat) in [
-                    (GPU_QUEUE_IID_BASE + 0, "VROOOM Graphics", "Super-tile raster/FS/ROP", 1u32),
-                    (GPU_QUEUE_IID_BASE + 1, "VROOOM Compute", "Wide-wave compute queue", 2u32),
-                    (GPU_QUEUE_IID_BASE + 2, "VROOOM Transfer", "Clear/Resolve/Copy/Blit", 0u32),
-                    (GPU_STAGE_IID_BASE + 0, "RenderPass", "Graphics render pass", 1u32),
+                    (
+                        GPU_QUEUE_IID_BASE + 0,
+                        "VROOOM Graphics",
+                        "Super-tile raster/FS/ROP",
+                        1u32,
+                    ),
+                    (
+                        GPU_QUEUE_IID_BASE + 1,
+                        "VROOOM Compute",
+                        "Wide-wave compute queue",
+                        2u32,
+                    ),
+                    (
+                        GPU_QUEUE_IID_BASE + 2,
+                        "VROOOM Transfer",
+                        "Clear/Resolve/Copy/Blit",
+                        0u32,
+                    ),
+                    (
+                        GPU_STAGE_IID_BASE + 0,
+                        "RenderPass",
+                        "Graphics render pass",
+                        1u32,
+                    ),
                     (GPU_STAGE_IID_BASE + 1, "Compute", "Compute dispatch", 2u32),
-                    (GPU_STAGE_IID_BASE + 2, "Clear", "Attachment / image clear", 1u32),
-                    (GPU_STAGE_IID_BASE + 3, "Resolve", "MSAA / fast-clear resolve", 1u32),
-                    (GPU_STAGE_IID_BASE + 4, "Transfer", "Image/buffer copy or blit", 0u32),
+                    (
+                        GPU_STAGE_IID_BASE + 2,
+                        "Clear",
+                        "Attachment / image clear",
+                        1u32,
+                    ),
+                    (
+                        GPU_STAGE_IID_BASE + 3,
+                        "Resolve",
+                        "MSAA / fast-clear resolve",
+                        1u32,
+                    ),
+                    (
+                        GPU_STAGE_IID_BASE + 4,
+                        "Transfer",
+                        "Image/buffer copy or blit",
+                        0u32,
+                    ),
                 ] {
                     id.write_msg(24, |gs| {
                         gs.write_uint64(1, iid);
@@ -1496,7 +1543,13 @@ mod imp {
     }
 
     impl FileSink {
-        fn open(path: String, level: TraceLevel, max_bytes: u64, pid: i32, proc_name: &str) -> Option<Self> {
+        fn open(
+            path: String,
+            level: TraceLevel,
+            max_bytes: u64,
+            pid: i32,
+            proc_name: &str,
+        ) -> Option<Self> {
             let file = match File::create(&path) {
                 Ok(f) => f,
                 Err(e) => {
@@ -1527,7 +1580,12 @@ mod imp {
 
         #[inline]
         fn write(&mut self, pkt: &PbBuf) {
-            write_file_packet(&mut self.writer, pkt, &mut self.written_bytes, self.max_bytes);
+            write_file_packet(
+                &mut self.writer,
+                pkt,
+                &mut self.written_bytes,
+                self.max_bytes,
+            );
         }
 
         fn flush(&mut self) {
@@ -1546,7 +1604,11 @@ mod imp {
         }
     }
 
-    fn update_global_enable_flags(file_level: TraceLevel, traced_level: TraceLevel, traced_gpu: bool) {
+    fn update_global_enable_flags(
+        file_level: TraceLevel,
+        traced_level: TraceLevel,
+        traced_gpu: bool,
+    ) {
         let eff_level = file_level.max(traced_level);
         let gpu_on = file_level >= TraceLevel::Frame || traced_gpu;
         let any_on = eff_level > TraceLevel::Off || gpu_on;
@@ -1624,8 +1686,9 @@ mod imp {
         let _alive_guard = WriterAliveGuard { wake_r };
         let pid = current_pid();
         let proc_name = process_name();
-        let mut file_sink = file_cfg
-            .and_then(|(path, lvl, max_bytes)| FileSink::open(path, lvl, max_bytes, pid, &proc_name));
+        let mut file_sink = file_cfg.and_then(|(path, lvl, max_bytes)| {
+            FileSink::open(path, lvl, max_bytes, pid, &proc_name)
+        });
         let file_level = file_sink
             .as_ref()
             .map(|f| f.level)
@@ -1684,9 +1747,14 @@ mod imp {
                             if fs.written_bytes < fs.max_bytes {
                                 for rec in &chunk {
                                     if record_min_level(rec) <= fs.level {
-                                        encode_record_packets(pkt, rec, Some(TRUSTED_SEQ_ID), |p| {
-                                            fs.write(p);
-                                        });
+                                        encode_record_packets(
+                                            pkt,
+                                            rec,
+                                            Some(TRUSTED_SEQ_ID),
+                                            |p| {
+                                                fs.write(p);
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -1791,18 +1859,22 @@ mod imp {
         };
 
         loop {
-            // Drain any pending messages before entering poll().
+            // Drain the wake pipe and clear `wake_pending` with SeqCst BEFORE the final
+            // queue check (Dekker protocol paired with `send_msg`) so a producer pushing a
+            // Flush/Sync/Shutdown message can never have its wake byte lost before `poll()`.
+            drain_wake_pipe(wake_r);
             pop_all_msgs(&mut msgs);
-            if !msgs.is_empty()
-                && process_msgs(
+            if !msgs.is_empty() {
+                if process_msgs(
                     &mut msgs,
                     &mut file_sink,
                     &mut traced,
                     &mut known_threads,
                     &mut pkt,
-                )
-            {
-                break;
+                ) {
+                    break;
+                }
+                continue;
             }
 
             let mut pfds = [
@@ -1833,6 +1905,11 @@ mod imp {
                 break;
             }
 
+            if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                && (pfds[0].revents & libc::POLLIN) == 0
+            {
+                break;
+            }
             if (pfds[0].revents & libc::POLLIN) != 0 {
                 drain_wake_pipe(wake_r);
             }
@@ -2155,7 +2232,7 @@ mod imp {
     }
 
     pub fn flush_current_thread() {
-        if !enabled() {
+        if !enabled() || !TLS_INIT.with(|f| f.get()) {
             return;
         }
         let _ = TLS.try_with(|c| c.borrow_mut().flush());
@@ -2163,7 +2240,7 @@ mod imp {
 
     #[inline(always)]
     pub fn maybe_flush_tls() {
-        if !enabled() {
+        if !enabled() || !TLS_INIT.with(|f| f.get()) {
             return;
         }
         let _ = TLS.try_with(|c| c.borrow_mut().maybe_flush());
@@ -2474,7 +2551,10 @@ mod imp {
         while n > 0 && !name.is_char_boundary(n) {
             n -= 1;
         }
-        let label = truncate_label(&format!("VkObj({object_type:#x}:{handle:#x})={}", &name[..n]));
+        let label = truncate_label(&format!(
+            "VkObj({object_type:#x}:{handle:#x})={}",
+            &name[..n]
+        ));
         emit_dynamic_event(Category::Api, 3, label);
     }
 
@@ -2531,7 +2611,7 @@ mod imp {
             pid,
             proc_name,
         )
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "open failed"))?;
+        .ok_or_else(|| std::io::Error::other("open failed"))?;
 
         let mut pkt = PbBuf::with_capacity(256);
         let t0 = now_ns();
@@ -2706,7 +2786,8 @@ mod imp {
             if let Some(sfd) = attach_fd {
                 unsafe {
                     msg.msg_control = cmsg_buf.0.as_mut_ptr() as *mut libc::c_void;
-                    msg.msg_controllen = libc::CMSG_SPACE(core::mem::size_of::<RawFd>() as u32) as _;
+                    msg.msg_controllen =
+                        libc::CMSG_SPACE(core::mem::size_of::<RawFd>() as u32) as _;
                     let cmsg = libc::CMSG_FIRSTHDR(&msg);
                     (*cmsg).cmsg_level = libc::SOL_SOCKET;
                     (*cmsg).cmsg_type = libc::SCM_RIGHTS;
@@ -2735,7 +2816,9 @@ mod imp {
                         let mut ir = PbReader::new(im);
                         while let Some((ifd, iwt)) = ir.next_tag() {
                             match (ifd, iwt) {
-                                (2, WireType::Varint) => method_id = ir.read_varint().unwrap() as u32,
+                                (2, WireType::Varint) => {
+                                    method_id = ir.read_varint().unwrap() as u32
+                                }
                                 (3, WireType::Len) => args = ir.read_bytes().unwrap().to_vec(),
                                 _ => {
                                     ir.skip(iwt);
@@ -2890,7 +2973,10 @@ mod imp {
         // Drain 2x (RegisterTraceWriter + NotifyDataSourceStarted).
         for _ in 0..4 {
             let (_, mid, _) = parse_invoke(&srv_read_frame(server_fd));
-            assert!(mid == 5 || mid == 7, "expected RegisterTraceWriter or NotifyStarted, got {mid}");
+            assert!(
+                mid == 5 || mid == 7,
+                "expected RegisterTraceWriter or NotifyStarted, got {mid}"
+            );
         }
 
         // 5. Emit preambles + sample TrackEvent and GpuRenderStageEvent packets.
@@ -2999,13 +3085,20 @@ mod imp {
             }
         }
         assert_eq!(flush_ack, 777);
-        assert_eq!(moved.len(), 2, "expected 2 committed SMB pages (track_event + gpu.renderstages)");
+        assert_eq!(
+            moved.len(),
+            2,
+            "expected 2 committed SMB pages (track_event + gpu.renderstages)"
+        );
 
         // Inspect each committed page directly via SharedMemoryABI layout & verify no reserved fields!
         let mut total_packets = 0usize;
         for &(page, _tbuf) in &moved {
             let page_slice = unsafe {
-                core::slice::from_raw_parts(server_smb_ptr.add(page as usize * page_size), page_size)
+                core::slice::from_raw_parts(
+                    server_smb_ptr.add(page as usize * page_size),
+                    page_size,
+                )
             };
             let bitmap = u32::from_le_bytes(page_slice[0..4].try_into().unwrap());
             assert_eq!(
@@ -3021,7 +3114,9 @@ mod imp {
 
             let mut pr = PbReader::new(&page_slice[16..]);
             for _ in 0..pkt_count {
-                let pkt_bytes = pr.read_bytes().expect("valid varint-prefixed TracePacket in SMB");
+                let pkt_bytes = pr
+                    .read_bytes()
+                    .expect("valid varint-prefixed TracePacket in SMB");
                 // Verify PacketStreamValidator rule: NO trusted_packet_sequence_id (field 10)!
                 let mut tr = PbReader::new(pkt_bytes);
                 while let Some((tf, twt)) = tr.next_tag() {
@@ -3060,7 +3155,10 @@ mod imp {
         assert!(!client.has_gpu_renderstages());
         for _ in 0..4 {
             let (_, mid, _) = parse_invoke(&srv_read_frame(server_fd));
-            assert!(mid == 6 || mid == 8, "expected UnregisterTraceWriter or NotifyStopped, got {mid}");
+            assert!(
+                mid == 6 || mid == 8,
+                "expected UnregisterTraceWriter or NotifyStopped, got {mid}"
+            );
         }
 
         // Cleanup

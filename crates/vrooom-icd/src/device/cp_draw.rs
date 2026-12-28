@@ -39,13 +39,7 @@ fn prims_for_segment(topology: u32, len: u64) -> u64 {
         sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY => len / 4,
         sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY => len.saturating_sub(3),
         sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY => len / 6,
-        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY => {
-            if len >= 6 {
-                (len - 4) / 2
-            } else {
-                0
-            }
-        }
+        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY if len >= 6 => (len - 4) / 2,
         _ => 0,
     }
 }
@@ -636,8 +630,16 @@ impl CpTokenSink<'_> {
         let vbs = self.state.cached_vbs;
         // Under VK_KHR_robustness2 (nullDescriptor) + VK_KHR_maintenance6, binding a
         // VK_NULL_HANDLE index buffer is valid and reads index 0 for every element.
-        let ib_ptr: *const u8 = if indexed { self.state.cached_ib.ptr } else { core::ptr::null() };
-        let ib_size: u64 = if indexed && !ib_ptr.is_null() { self.state.cached_ib.size } else { 0 };
+        let ib_ptr: *const u8 = if indexed {
+            self.state.cached_ib.ptr
+        } else {
+            core::ptr::null()
+        };
+        let ib_size: u64 = if indexed && !ib_ptr.is_null() {
+            self.state.cached_ib.size
+        } else {
+            0
+        };
 
         // Resolve static vs dynamic pipeline state (up to MAX_VIEWPORTS = 16).
         let dm = pipe.dynamic_state_mask;
@@ -829,8 +831,7 @@ impl CpTokenSink<'_> {
             }
         }
 
-        let xfb_or_query_active =
-            self.state.xfb_active || self.state.has_xfb_or_pgq_queries();
+        let xfb_or_query_active = self.state.xfb_active || self.state.has_xfb_or_pgq_queries();
         let may_use_multi_vp = pipe.gs.is_some() || pipe.vs.writes_viewport_index;
         let all_clips_empty = if may_use_multi_vp {
             active_vps.all_empty()
@@ -967,10 +968,9 @@ impl CpTokenSink<'_> {
                             | sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY
                             | sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY
                     )
-                    || pipe
-                        .gs
-                        .as_ref()
-                        .is_some_and(|g| matches!(g.output_topology, GeomOutputTopology::LineStrip));
+                    || pipe.gs.as_ref().is_some_and(|g| {
+                        matches!(g.output_topology, GeomOutputTopology::LineStrip)
+                    });
                 let eff_stipple_enable = is_line_draw
                     && if (dm & DYN_LINE_STIPPLE_ENABLE_EXT) != 0 {
                         self.state
@@ -1017,10 +1017,12 @@ impl CpTokenSink<'_> {
                                 &self.shared.graphics_arena.color_packed,
                             );
                         }
-                        self.shared
-                            .graphics_arena
-                            .color_packed
-                            .reset_area(self.state.render_area, 0);
+                        self.shared.graphics_arena.color_packed.reset_area(
+                            self.state.render_area,
+                            self.state.active_colors[0].width,
+                            self.state.active_colors[0].height,
+                            0,
+                        );
                     }
                 }
 
@@ -1039,6 +1041,7 @@ impl CpTokenSink<'_> {
                         &mut dst_state.populated_img_masks,
                         &mut dst_state.populated_samp_masks,
                         &mut dst_state.ext_desc_refs,
+                        &mut dst_state.ext_dyn_buffers,
                         &mut dst_state.inline_ubo_refs,
                     );
                     let view_idx = self.state.current_view_index;
@@ -1065,29 +1068,33 @@ impl CpTokenSink<'_> {
                         eff_stencil_test && self.state.active_stencil_enabled;
                     dst_state.stencil_front = eff_stencil_front;
                     dst_state.stencil_back = eff_stencil_back;
-                    (dst_state.occlusion_query_counter, dst_state.occlusion_query_pool) =
-                        if let Some((ref qp, qidx)) = self.state.active_occlusion_query {
-                            let qi = (qidx + view_ord) as usize;
-                            if qi < qp.values.len() {
-                                (&qp.values[qi] as *const AtomicU64, Some(Arc::clone(qp)))
-                            } else {
-                                (core::ptr::null(), None)
-                            }
+                    (
+                        dst_state.occlusion_query_counter,
+                        dst_state.occlusion_query_pool,
+                    ) = if let Some((ref qp, qidx)) = self.state.active_occlusion_query {
+                        let qi = (qidx + view_ord) as usize;
+                        if qi < qp.values.len() {
+                            (&qp.values[qi] as *const AtomicU64, Some(Arc::clone(qp)))
                         } else {
                             (core::ptr::null(), None)
-                        };
-                    (dst_state.fs_invocations_counter, dst_state.fs_invocations_pool) =
-                        if let Some((ref qp, qidx)) = self.state.active_pipe_stats_query {
-                            match qp.stat_counter(
-                                qidx + view_ord,
-                                sys::VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
-                            ) {
-                                Some(c) => (c as *const AtomicU64, Some(Arc::clone(qp))),
-                                None => (core::ptr::null(), None),
-                            }
-                        } else {
-                            (core::ptr::null(), None)
-                        };
+                        }
+                    } else {
+                        (core::ptr::null(), None)
+                    };
+                    (
+                        dst_state.fs_invocations_counter,
+                        dst_state.fs_invocations_pool,
+                    ) = if let Some((ref qp, qidx)) = self.state.active_pipe_stats_query {
+                        match qp.stat_counter(
+                            qidx + view_ord,
+                            sys::VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
+                        ) {
+                            Some(c) => (c as *const AtomicU64, Some(Arc::clone(qp))),
+                            None => (core::ptr::null(), None),
+                        }
+                    } else {
+                        (core::ptr::null(), None)
+                    };
                     dst_state.early_z_fn = if !self.state.active_depth.ptr.is_null() {
                         Some(resolve_early_z_fn(
                             self.state.active_depth.format,
@@ -1110,9 +1117,12 @@ impl CpTokenSink<'_> {
                     dst_state.rt_wave_fns = [None; MAX_COLOR_ATTACHMENTS];
                     dst_state.rt_tile_fns = [None; MAX_COLOR_ATTACHMENTS];
                     dst_state.depth_cache_disabled = self.state.active_depth_cache_disabled;
+                    let eff_blends = self.effective_color_blends(&pipe);
+                    let eff_multisample = self.effective_multisample(&pipe);
                     if non_identity_locs {
                         let locs = eff_color_locs.unwrap();
-                        dst_state.color_targets = [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
+                        dst_state.color_targets =
+                            [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
                         dst_state.color_blends =
                             [crate::graphics::ColorBlendState::default(); MAX_COLOR_ATTACHMENTS];
                         dst_state.color_cache_plans =
@@ -1133,7 +1143,7 @@ impl CpTokenSink<'_> {
                                         view_idx,
                                     )
                                 };
-                                dst_state.color_blends[dst_rt] = pipe.blends[att_i];
+                                dst_state.color_blends[dst_rt] = eff_blends[att_i];
                                 max_loc = max_loc.max(dst_rt + 1);
                             }
                         }
@@ -1155,11 +1165,13 @@ impl CpTokenSink<'_> {
                                 [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
                             let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
                             for rt in 0..rt_cnt {
-                                dst_state.color_targets[rt] =
-                                    offset_attachment_layer(&self.state.active_colors[rt], view_idx);
+                                dst_state.color_targets[rt] = offset_attachment_layer(
+                                    &self.state.active_colors[rt],
+                                    view_idx,
+                                );
                             }
                         }
-                        dst_state.color_blends = pipe.blends;
+                        dst_state.color_blends = eff_blends;
                         dst_state.color_target_count = self.state.active_color_count;
                         dst_state.color_cache_plans = self.state.active_color_cache_plans;
                         let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
@@ -1202,17 +1214,22 @@ impl CpTokenSink<'_> {
                     dst_state.sample_locations_custom = sample_locs_custom;
                     dst_state.sample_shading_enable = pipe.sample_shading_enable;
                     dst_state.min_sample_shading = pipe.min_sample_shading;
-                    dst_state.sample_mask = pipe.sample_mask;
-                    dst_state.alpha_to_coverage_enable = pipe.alpha_to_coverage_enable;
-                    dst_state.alpha_to_one_enable = pipe.alpha_to_one_enable;
+                    (
+                        dst_state.sample_mask,
+                        dst_state.alpha_to_coverage_enable,
+                        dst_state.alpha_to_one_enable,
+                    ) = eff_multisample;
                     dst_state.color0_replicate_packed =
                         !self.state.active_color0_discard_on_end || self.state.active_fb_layers > 1;
                     dst_state.depth_replicate_packed = !self.state.active_depth_discard_on_end
                         || !self.state.active_depth_resolve.ptr.is_null()
                         || !self.state.active_stencil_resolve.ptr.is_null()
                         || self.state.active_fb_layers > 1;
-                    dst_state.disable_packed_table =
-                        self.state.active_fb_layers > 1 || non_identity_locs;
+                    let (c0_aliased, ds_aliased) = self.packed_attachment_aliasing();
+                    dst_state.disable_packed_table = self.state.active_fb_layers > 1
+                        || non_identity_locs
+                        || c0_aliased
+                        || ds_aliased;
                     let mut any_tracked_rt = false;
                     for rt in 0..dst_state.color_target_count.min(MAX_COLOR_ATTACHMENTS) {
                         let p = dst_state.color_targets[rt].ptr;
@@ -1232,7 +1249,11 @@ impl CpTokenSink<'_> {
                             || (dst_state.stencil_back.write_mask & 0xFF) != 0);
                     let mut track_s_dirty = false;
                     if stencil_may_write
-                        && self.shared.graphics_arena.stencil_dirty.has_tracked_ptr(ds_p)
+                        && self
+                            .shared
+                            .graphics_arena
+                            .stencil_dirty
+                            .has_tracked_ptr(ds_p)
                     {
                         if self.state.active_fb_layers == 1 && self.state.active_view_mask == 0 {
                             track_s_dirty = true;
@@ -1256,17 +1277,18 @@ impl CpTokenSink<'_> {
                         // Keep independent VS & GS descriptor copies and retained Arcs in
                         // `vs_scratch` so multi-layer state-ring wraps can never invalidate
                         // VS/GS descriptor pointers or backing ext/inline slabs mid-draw.
-                        *self.state.vs_scratch.vs_descriptors = dst_state.descriptors;
-                        self.state.vs_scratch.vs_ext_desc_refs = dst_state.ext_desc_refs.clone();
-                        self.state.vs_scratch.vs_inline_ubo_refs =
-                            dst_state.inline_ubo_refs.clone();
+                        // Copy `gs_descriptors` from the repointed `vs_descriptors` BEFORE
+                        // VS sampler-site resolution so GS inherits the scratch-owned
+                        // `ext_dyn_buffers` pointers rather than aliasing `dst_state`.
+                        self.state.vs_scratch.snapshot_descriptors_from(dst_state);
+                        *self.state.vs_scratch.gs_descriptors =
+                            *self.state.vs_scratch.vs_descriptors;
                         if !pipe.vs.sample_sites.is_empty() {
                             pipe.vs.resolve_sampler_sites(
                                 &mut self.state.vs_scratch.vs_descriptors,
                                 &self.shared.sampler_cache,
                             );
                         }
-                        *self.state.vs_scratch.gs_descriptors = dst_state.descriptors;
                         if !gs.sample_sites.is_empty() {
                             gs.resolve_sampler_sites(
                                 &mut self.state.vs_scratch.gs_descriptors,
@@ -1290,11 +1312,7 @@ impl CpTokenSink<'_> {
                         if pipe.vs.writes_layer || !pipe.vs.sample_sites.is_empty() {
                             // Keep an independent VS descriptor copy and retained Arcs so layered
                             // state-ring wraps cannot invalidate VS descriptors or ext/inline slabs.
-                            *self.state.vs_scratch.vs_descriptors = dst_state.descriptors;
-                            self.state.vs_scratch.vs_ext_desc_refs =
-                                dst_state.ext_desc_refs.clone();
-                            self.state.vs_scratch.vs_inline_ubo_refs =
-                                dst_state.inline_ubo_refs.clone();
+                            self.state.vs_scratch.snapshot_descriptors_from(dst_state);
                             if !pipe.vs.sample_sites.is_empty() {
                                 pipe.vs.resolve_sampler_sites(
                                     &mut self.state.vs_scratch.vs_descriptors,
@@ -1335,8 +1353,15 @@ impl CpTokenSink<'_> {
         if pipe.fs.as_ref().is_some_and(|fs| fs.has_mem_writes) {
             self.state.async_mem_write_dirty = true;
         }
+        if pipe.vs.has_mem_writes || pipe.gs.as_ref().is_some_and(|gs| gs.has_mem_writes) {
+            self.state.sync_tex_write_dirty = true;
+        }
 
-        let base_vertex = if indexed { vertex_offset } else { first_elem as i32 };
+        let base_vertex = if indexed {
+            vertex_offset
+        } else {
+            first_elem as i32
+        };
         if crate::stats::profile_enabled() {
             let p = &crate::stats::PROF;
             if pipe.rasterization_samples > 1 {
@@ -1473,7 +1498,12 @@ impl CpTokenSink<'_> {
                 eff_bias_const,
                 eff_bias_clamp,
                 eff_bias_slope,
-                unsafe { self.shared.graphics_arena.state_ref(state_slot).blend_constants },
+                unsafe {
+                    self.shared
+                        .graphics_arena
+                        .state_ref(state_slot)
+                        .blend_constants
+                },
                 eff_depth_test,
                 eff_depth_write,
                 eff_depth_cmp,
@@ -1568,12 +1598,9 @@ impl CpTokenSink<'_> {
                                        chunk_units: u32,
                                        chunk_tris_stat: u32,
                                        num_shards: u32| {
-                let shard_units = (chunk_units + num_shards - 1) / num_shards;
-                let actual_shards = (chunk_units + shard_units - 1) / shard_units;
-                let gen = gb
-                    .next_gen_counter
-                    .fetch_add(1, Ordering::Relaxed)
-                    .max(1);
+                let shard_units = chunk_units.div_ceil(num_shards);
+                let actual_shards = chunk_units.div_ceil(shard_units);
+                let gen = gb.next_gen_counter.fetch_add(1, Ordering::Relaxed).max(1);
                 unsafe {
                     *gb.params.get() = GeomBatchParams {
                         state_slot,
@@ -1626,9 +1653,7 @@ impl CpTokenSink<'_> {
                 // Wake worker helpers on PipelineStage::Geometry; CP itself joins both Phase A & B!
                 // Cap enqueued tokens by actual_shards (and existing ring depth) so small/medium
                 // batches don't wake idle workers or pile up stale tokens across chunks.
-                let helper_jobs = actual_shards
-                    .saturating_sub(1)
-                    .min(worker_threads as u32);
+                let helper_jobs = actual_shards.saturating_sub(1).min(worker_threads as u32);
                 let existing_geom = self.shared.scheduler.geometry.approx_len();
                 let to_enqueue = (helper_jobs as usize).saturating_sub(existing_geom);
                 for _ in 0..to_enqueue {
@@ -1731,7 +1756,9 @@ impl CpTokenSink<'_> {
                         ce_sum += st[2];
                         sv_sum += st[3];
                     }
-                    crate::stats::STATS.verts.fetch_add(v_sum, Ordering::Relaxed);
+                    crate::stats::STATS
+                        .verts
+                        .fetch_add(v_sum, Ordering::Relaxed);
                     crate::stats::STATS
                         .tris_in
                         .fetch_add(chunk_tris_stat as u64, Ordering::Relaxed);
@@ -1754,8 +1781,8 @@ impl CpTokenSink<'_> {
                     let chunk_insts = (instance_count - inst_base).min(max_chunk_insts);
                     let chunk_tris = chunk_insts.saturating_mul(tris_per_inst);
                     let num_shards = if chunk_tris >= 4096 {
-                        (worker_threads.max(32))
-                            .min(MAX_GEOM_SHARDS)
+                        worker_threads
+                            .clamp(32, MAX_GEOM_SHARDS)
                             .min(chunk_insts as usize) as u32
                     } else {
                         (chunk_tris / 128)
@@ -1772,18 +1799,13 @@ impl CpTokenSink<'_> {
                     while macro_base < tris_per_inst {
                         let chunk_tris = (tris_per_inst - macro_base).min(max_chunk_tris);
                         let num_shards = if chunk_tris >= 1024 {
-                            (worker_threads.max(32)).min(MAX_GEOM_SHARDS) as u32
+                            worker_threads.clamp(32, MAX_GEOM_SHARDS) as u32
                         } else {
                             (chunk_tris / 64)
                                 .clamp(2, (worker_threads as u32).min(MAX_GEOM_SHARDS as u32))
                         };
                         dispatch_geom_chunk(
-                            false,
-                            inst_off,
-                            macro_base,
-                            chunk_tris,
-                            chunk_tris,
-                            num_shards,
+                            false, inst_off, macro_base, chunk_tris, chunk_tris, num_shards,
                         );
                         macro_base += chunk_tris;
                     }
@@ -1811,7 +1833,6 @@ impl CpTokenSink<'_> {
         // Persistent CP-thread initialized clip scratch (zero 6+ KiB per-draw memset, zero UB).
         let cp_clip_ptr = get_cp_clip_scratch();
         let clip_poly: &mut [ClipVertex] = unsafe { &mut (*cp_clip_ptr).clip_poly };
-        let mut prim_id = 0u32;
         let ib_is_u16 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT16 as u32;
         let ib_is_u8 = self.state.bound_ib_type == sys::VK_INDEX_TYPE_UINT8 as u32;
 
@@ -1873,7 +1894,11 @@ impl CpTokenSink<'_> {
                     &base_vidxs[..vpi],
                     vpi,
                     batch_insts,
-                    if !per_vertex_ready { max_batch } else { batch_insts },
+                    if !per_vertex_ready {
+                        max_batch
+                    } else {
+                        batch_insts
+                    },
                     first_instance,
                     cur_inst,
                     !per_vertex_ready,
@@ -1900,7 +1925,9 @@ impl CpTokenSink<'_> {
                     pre_rast_view_idx,
                 );
                 if let Some(t0) = t_vs {
-                    crate::stats::STATS.verts.fetch_add(lanes as u64, Ordering::Relaxed);
+                    crate::stats::STATS
+                        .verts
+                        .fetch_add(lanes as u64, Ordering::Relaxed);
                     crate::stats::STATS
                         .cp_vs_ns
                         .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1934,7 +1961,11 @@ impl CpTokenSink<'_> {
                             let b = base_l + t + 1;
                             let c = base_l + t + 2;
                             if (t & 1) == 0 {
-                                if pipe.provoking_vertex_last { (c, a, b) } else { (a, b, c) }
+                                if pipe.provoking_vertex_last {
+                                    (c, a, b)
+                                } else {
+                                    (a, b, c)
+                                }
                             } else if pipe.provoking_vertex_last {
                                 (c, b, a)
                             } else {
@@ -2048,6 +2079,7 @@ impl CpTokenSink<'_> {
 
             for inst_off in 0..instance_count {
                 let instance_idx = first_instance.wrapping_add(inst_off);
+                let mut prim_id = 0u32;
                 self.state.vs_scratch.vert_cache.begin_instance();
                 let inst_gen = self.state.vs_scratch.vert_cache.gen;
 
@@ -2057,7 +2089,8 @@ impl CpTokenSink<'_> {
                     let mut chunk_tri_count = 0usize;
                     let mut miss_count = 0usize;
 
-                    while count.saturating_sub(elem_cursor) >= 3 && chunk_tri_count < CHUNK_MAX_TRIS {
+                    while count.saturating_sub(elem_cursor) >= 3 && chunk_tri_count < CHUNK_MAX_TRIS
+                    {
                         let e0 = (first_elem as u64) + (elem_cursor as u64);
                         let r0 =
                             unsafe { read_index_val(ib_ptr, ib_size, e0, ib_is_u16, ib_is_u8) };
@@ -2085,7 +2118,9 @@ impl CpTokenSink<'_> {
                         let s2 = (v2 as usize) & VERT_CACHE_MASK;
 
                         // Degenerate stride-2048 self-collision inside a single triangle: skip fast cache for this tri.
-                        if (s0 == s1 && v0 != v1) || (s0 == s2 && v0 != v2) || (s1 == s2 && v1 != v2)
+                        if (s0 == s1 && v0 != v1)
+                            || (s0 == s2 && v0 != v2)
+                            || (s1 == s2 && v1 != v2)
                         {
                             if chunk_tri_count > 0 {
                                 break;
@@ -2152,7 +2187,8 @@ impl CpTokenSink<'_> {
                                 viewport_index: 0,
                             };
                             prim_id = prim_id.wrapping_add(1);
-                            let (mut dummy_clip, mut dummy_cull, mut dummy_surv) = (0u64, 0u64, 0u64);
+                            let (mut dummy_clip, mut dummy_cull, mut dummy_surv) =
+                                (0u64, 0u64, 0u64);
                             self.clip_and_submit_cp_tri(
                                 &cvs[a],
                                 &cvs[b],
@@ -2358,21 +2394,8 @@ impl CpTokenSink<'_> {
                                 let v1 = vc.screen[s1];
                                 let v2 = vc.screen[s2];
                                 precheck_triangle_pretransformed(
-                                    v0.fx,
-                                    v0.fy,
-                                    v0.z,
-                                    v0.q,
-                                    v1.fx,
-                                    v1.fy,
-                                    v1.z,
-                                    v1.q,
-                                    v2.fx,
-                                    v2.fy,
-                                    v2.z,
-                                    v2.q,
-                                    clip_rect,
-                                    cull_mode,
-                                    front_face,
+                                    v0.fx, v0.fy, v0.z, v0.q, v1.fx, v1.fy, v1.z, v1.q, v2.fx,
+                                    v2.fy, v2.z, v2.q, clip_rect, cull_mode, front_face,
                                 )
                             }) else {
                                 n_cull_empty += 1;
@@ -2507,9 +2530,8 @@ impl CpTokenSink<'_> {
                     for l in 0..lanes {
                         let e = (first_elem as u64) + (local_v as u64) + (l as u64);
                         let vidx = if indexed {
-                            let raw = unsafe {
-                                read_index_val(ib_ptr, ib_size, e, ib_is_u16, ib_is_u8)
-                            };
+                            let raw =
+                                unsafe { read_index_val(ib_ptr, ib_size, e, ib_is_u16, ib_is_u8) };
                             (raw as i64) + (vertex_offset as i64)
                         } else {
                             e as i64
@@ -2549,7 +2571,9 @@ impl CpTokenSink<'_> {
                         pre_rast_view_idx,
                     );
                     if let Some(t0) = t_vs {
-                        crate::stats::STATS.verts.fetch_add(lanes as u64, Ordering::Relaxed);
+                        crate::stats::STATS
+                            .verts
+                            .fetch_add(lanes as u64, Ordering::Relaxed);
                         crate::stats::STATS
                             .cp_vs_ns
                             .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -2581,7 +2605,11 @@ impl CpTokenSink<'_> {
                                 let b = ti + 1;
                                 let c = ti + 2;
                                 if (t_idx & 1) == 0 {
-                                    if pipe.provoking_vertex_last { (c, a, b) } else { (a, b, c) }
+                                    if pipe.provoking_vertex_last {
+                                        (c, a, b)
+                                    } else {
+                                        (a, b, c)
+                                    }
                                 } else if pipe.provoking_vertex_last {
                                     (c, b, a)
                                 } else {
@@ -2697,8 +2725,12 @@ impl CpTokenSink<'_> {
                     | sys::VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY
                     | sys::VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY
             );
-        let eff_blend_constants =
-            unsafe { self.shared.graphics_arena.state_ref(state_slot).blend_constants };
+        let eff_blend_constants = unsafe {
+            self.shared
+                .graphics_arena
+                .state_ref(state_slot)
+                .blend_constants
+        };
 
         #[inline(always)]
         fn copy_cv_compact(
@@ -2723,6 +2755,7 @@ impl CpTokenSink<'_> {
 
         for inst_off in 0..instance_count {
             let instance_idx = first_instance.wrapping_add(inst_off);
+            let mut prim_id = 0u32;
             let mut emitted_in_inst = 0u32;
             let mut stipple_counter = 0.0f32;
 
@@ -2828,8 +2861,8 @@ impl CpTokenSink<'_> {
                         continue;
                     }
                     cv_tmp.pos = [
-                        self.state.vs_scratch.out_pos.0[0 * 64 + lane],
-                        self.state.vs_scratch.out_pos.0[1 * 64 + lane],
+                        self.state.vs_scratch.out_pos.0[lane],
+                        self.state.vs_scratch.out_pos.0[64 + lane],
                         self.state.vs_scratch.out_pos.0[2 * 64 + lane],
                         self.state.vs_scratch.out_pos.0[3 * 64 + lane],
                     ];
@@ -3058,69 +3091,72 @@ impl CpTokenSink<'_> {
                                             wave_width,
                                             is_line_draw,
                                         ) {
-                                        let rast_opts = RasterOptions {
-                                            depth_clamp: eff_depth_clamp_enable,
-                                            depth_bias_enable: false,
-                                            depth_bias_constant: 0.0,
-                                            depth_bias_slope: 0.0,
-                                            depth_bias_clamp: 0.0,
-                                            depth_res_r,
-                                            prim_id: cur_prim_id,
-                                            layer: prov.layer,
-                                            viewport_index: prov.viewport_index,
-                                        };
-                                        let (flat_mask, nopersp_mask) = pipe
-                                            .fs
-                                            .as_ref()
-                                            .map(|fs| (fs.flat_varying_mask, fs.nopersp_varying_mask))
-                                            .unwrap_or((0, 0));
-                                        let v0_prov;
-                                        let la = if pipe.provoking_vertex_last && flat_mask != 0 {
-                                            let mut c0 = ring_verts[0];
-                                            let n_user =
-                                                active_varyings.min(CLIP_DIST_VARYING_BASE);
-                                            let mut fm = flat_mask;
-                                            while fm != 0 {
-                                                let c = fm.trailing_zeros() as usize;
-                                                fm &= fm - 1;
-                                                if c < n_user {
-                                                    c0.varyings[c] = ring_verts[1].varyings[c];
+                                            let rast_opts = RasterOptions {
+                                                depth_clamp: eff_depth_clamp_enable,
+                                                depth_bias_enable: false,
+                                                depth_bias_constant: 0.0,
+                                                depth_bias_slope: 0.0,
+                                                depth_bias_clamp: 0.0,
+                                                depth_res_r,
+                                                prim_id: cur_prim_id,
+                                                layer: prov.layer,
+                                                viewport_index: prov.viewport_index,
+                                            };
+                                            let (flat_mask, nopersp_mask) = pipe
+                                                .fs
+                                                .as_ref()
+                                                .map(|fs| {
+                                                    (fs.flat_varying_mask, fs.nopersp_varying_mask)
+                                                })
+                                                .unwrap_or((0, 0));
+                                            let v0_prov;
+                                            let la = if pipe.provoking_vertex_last && flat_mask != 0
+                                            {
+                                                let mut c0 = ring_verts[0];
+                                                let n_user =
+                                                    active_varyings.min(CLIP_DIST_VARYING_BASE);
+                                                let mut fm = flat_mask;
+                                                while fm != 0 {
+                                                    let c = fm.trailing_zeros() as usize;
+                                                    fm &= fm - 1;
+                                                    if c < n_user {
+                                                        c0.varyings[c] = ring_verts[1].varyings[c];
+                                                    }
                                                 }
+                                                v0_prov = c0;
+                                                &v0_prov
+                                            } else {
+                                                &ring_verts[0]
+                                            };
+                                            let lb = &ring_verts[1];
+                                            if let Some((q, next_stipple)) =
+                                                clip_and_expand_line_vulkan_with_interp(
+                                                    la,
+                                                    lb,
+                                                    active_varyings,
+                                                    l_vp,
+                                                    eff_line_width,
+                                                    eff_depth_clamp_enable,
+                                                    clip_dist_count,
+                                                    cull_dist_count,
+                                                    pipe.line_rasterization_mode,
+                                                    cur_stipple,
+                                                    flat_mask,
+                                                    nopersp_mask,
+                                                )
+                                            {
+                                                if is_strip_topo {
+                                                    stipple_counter = next_stipple;
+                                                }
+                                                self.submit_expanded_quad(
+                                                    &q,
+                                                    l_vp,
+                                                    l_cr,
+                                                    active_varyings,
+                                                    &rast_opts,
+                                                    target_slot,
+                                                );
                                             }
-                                            v0_prov = c0;
-                                            &v0_prov
-                                        } else {
-                                            &ring_verts[0]
-                                        };
-                                        let lb = &ring_verts[1];
-                                        if let Some((q, next_stipple)) =
-                                            clip_and_expand_line_vulkan_with_interp(
-                                                la,
-                                                lb,
-                                                active_varyings,
-                                                l_vp,
-                                                eff_line_width,
-                                                eff_depth_clamp_enable,
-                                                clip_dist_count,
-                                                cull_dist_count,
-                                                pipe.line_rasterization_mode,
-                                                cur_stipple,
-                                                flat_mask,
-                                                nopersp_mask,
-                                            )
-                                        {
-                                            if is_strip_topo {
-                                                stipple_counter = next_stipple;
-                                            }
-                                            self.submit_expanded_quad(
-                                                &q,
-                                                l_vp,
-                                                l_cr,
-                                                active_varyings,
-                                                &rast_opts,
-                                                target_slot,
-                                            );
-                                        }
                                         }
                                     }
                                 }
@@ -3313,7 +3349,8 @@ impl CpTokenSink<'_> {
                                 let cur_prim_id = prim_id;
                                 prim_id = prim_id.wrapping_add(1);
                                 if xfb_or_query_active {
-                                    let xfb_verts: [&ClipVertex; 3] = if pipe.provoking_vertex_last {
+                                    let xfb_verts: [&ClipVertex; 3] = if pipe.provoking_vertex_last
+                                    {
                                         [tv1, tv2, tv0]
                                     } else {
                                         [tv0, tv1, tv2]
@@ -3383,7 +3420,6 @@ impl CpTokenSink<'_> {
                                     eff_polygon_mode,
                                     eff_depth_clamp_enable,
                                 );
-
                             }
                         }
                     }
@@ -3415,7 +3451,6 @@ impl CpTokenSink<'_> {
                 .fetch_add(par_total_tris as u64, Ordering::Relaxed);
         }
     }
-
 }
 
 #[cfg(test)]

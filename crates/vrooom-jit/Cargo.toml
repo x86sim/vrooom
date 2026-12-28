@@ -14,9 +14,14 @@
 
 [package]
 name = "vrooom-jit"
+description = "Cranelift wide-wave SPIR-V SIMD JIT compiler and ray query runtime for VROOOM"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish = false
 
 [features]
 default = []
@@ -34,3 +39,6 @@ vrooom-rast = { path = "../vrooom-rast" }
 vrooom-sched = { path = "../vrooom-sched" }
 vrooom-spirv = { path = "../vrooom-spirv" }
 vrooom-tex = { path = "../vrooom-tex" }
+
+[lints]
+workspace = true

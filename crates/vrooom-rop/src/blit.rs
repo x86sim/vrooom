@@ -98,19 +98,19 @@ fn downsample_2x2_row_unorm8_simd<S: Simd, const SWAP_RB: bool>(
         let s_off = x * 8;
         let d_off = x * 4;
         let a0 = S::u8s::from_slice(simd, &r0_b[s_off..s_off + src_half]).bitcast::<S::u32s>();
-        let a1 =
-            S::u8s::from_slice(simd, &r0_b[s_off + src_half..s_off + src_chunk]).bitcast::<S::u32s>();
+        let a1 = S::u8s::from_slice(simd, &r0_b[s_off + src_half..s_off + src_chunk])
+            .bitcast::<S::u32s>();
         let b0 = S::u8s::from_slice(simd, &r1_b[s_off..s_off + src_half]).bitcast::<S::u32s>();
-        let b1 =
-            S::u8s::from_slice(simd, &r1_b[s_off + src_half..s_off + src_chunk]).bitcast::<S::u32s>();
+        let b1 = S::u8s::from_slice(simd, &r1_b[s_off + src_half..s_off + src_chunk])
+            .bitcast::<S::u32s>();
 
         let p00 = a0.unzip_low(a1);
         let p10 = a0.unzip_high(a1);
         let p01 = b0.unzip_low(b1);
         let p11 = b0.unzip_high(b1);
 
-        let rb = ((p00 & mask_rb) + (p10 & mask_rb) + (p01 & mask_rb) + (p11 & mask_rb) + round2)
-            >> 2;
+        let rb =
+            ((p00 & mask_rb) + (p10 & mask_rb) + (p01 & mask_rb) + (p11 & mask_rb) + round2) >> 2;
         let ga = (((p00 >> 8) & mask_rb)
             + ((p10 >> 8) & mask_rb)
             + ((p01 >> 8) & mask_rb)

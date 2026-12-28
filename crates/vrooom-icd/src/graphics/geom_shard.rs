@@ -505,7 +505,12 @@ impl GraphicsArena {
     /// Phase B: Merge pre-binned `(st_idx, tri_idx)` entries for modulo bucket `bucket` across
     /// all shards `0..num_shards` in strict submission order, packing 63-tri `BinBlock`s and
     /// enqueuing them directly to `st_sched` completely lock-free across disjoint buckets.
-    pub(super) fn execute_one_bin_bucket(&self, worker_id: usize, params: &GeomBatchParams, bucket: usize) {
+    pub(super) fn execute_one_bin_bucket(
+        &self,
+        worker_id: usize,
+        params: &GeomBatchParams,
+        bucket: usize,
+    ) {
         const BUCKET_STS: usize = MAX_SUPER_TILES / NUM_BIN_BUCKETS; // 2048 (65536 / 32)
         const DIRTY_WORDS: usize = BUCKET_STS / 64; // 32
         let num_shards = params.num_shards as usize;
@@ -765,7 +770,12 @@ impl GraphicsArena {
         }
     }
 
-    pub(super) fn execute_one_geom_shard(&self, worker_id: usize, params: &GeomBatchParams, shard_id: usize) {
+    pub(super) fn execute_one_geom_shard(
+        &self,
+        worker_id: usize,
+        params: &GeomBatchParams,
+        shard_id: usize,
+    ) {
         let state = unsafe { self.state_ref(params.state_slot) };
         let Some(ref pipe) = state.pipeline else {
             self.geom_batch.shard_bucket_masks[shard_id].store(0, Ordering::Release);
@@ -807,8 +817,9 @@ impl GraphicsArena {
             });
             buf.as_mut_ptr()
         });
-        let clip_poly: &mut [ClipVertex] =
-            unsafe { core::slice::from_raw_parts_mut(clip_poly_ptr, vrooom_rast::MAX_CLIP_POLY_VERTS) };
+        let clip_poly: &mut [ClipVertex] = unsafe {
+            core::slice::from_raw_parts_mut(clip_poly_ptr, vrooom_rast::MAX_CLIP_POLY_VERTS)
+        };
 
         GEOM_SCRATCH.with(|cell| {
             let mut opt = cell.borrow_mut();
@@ -864,7 +875,11 @@ impl GraphicsArena {
                             &base_vidxs[..vpi],
                             vpi,
                             batch_insts,
-                            if !per_vertex_ready { max_batch } else { batch_insts },
+                            if !per_vertex_ready {
+                                max_batch
+                            } else {
+                                batch_insts
+                            },
                             params.first_instance,
                             cur_inst,
                             !per_vertex_ready,
@@ -900,7 +915,11 @@ impl GraphicsArena {
                                         let b = base_l + t + 1;
                                         let c = base_l + t + 2;
                                         if (t & 1) == 0 {
-                                            if params.provoking_vertex_last { (c, a, b) } else { (a, b, c) }
+                                            if params.provoking_vertex_last {
+                                                (c, a, b)
+                                            } else {
+                                                (a, b, c)
+                                            }
                                         } else if params.provoking_vertex_last {
                                             (c, b, a)
                                         } else {
@@ -998,7 +1017,11 @@ impl GraphicsArena {
                             } else {
                                 lanes / 3
                             };
-                            let base_t = if params.is_strip { local_v } else { local_v / 3 };
+                            let base_t = if params.is_strip {
+                                local_v
+                            } else {
+                                local_v / 3
+                            };
                             for ti in 0..batch_tris {
                                 let t_idx = base_t + ti as u32;
                                 let (l0, l1, l2) = if params.is_strip {
@@ -1006,7 +1029,11 @@ impl GraphicsArena {
                                     let b = ti + 1;
                                     let c = ti + 2;
                                     if (t_idx & 1) == 0 {
-                                        if params.provoking_vertex_last { (c, a, b) } else { (a, b, c) }
+                                        if params.provoking_vertex_last {
+                                            (c, a, b)
+                                        } else {
+                                            (a, b, c)
+                                        }
                                     } else if params.provoking_vertex_last {
                                         (c, b, a)
                                     } else {
@@ -1295,9 +1322,18 @@ impl GraphicsArena {
                             );
                             stat_surv += 1;
                         } else {
-                            let mut c0 = ClipVertex { pos: p0, ..ClipVertex::default() };
-                            let mut c1 = ClipVertex { pos: p1, ..ClipVertex::default() };
-                            let mut c2 = ClipVertex { pos: p2, ..ClipVertex::default() };
+                            let mut c0 = ClipVertex {
+                                pos: p0,
+                                ..ClipVertex::default()
+                            };
+                            let mut c1 = ClipVertex {
+                                pos: p1,
+                                ..ClipVertex::default()
+                            };
+                            let mut c2 = ClipVertex {
+                                pos: p2,
+                                ..ClipVertex::default()
+                            };
                             c0.varyings[..active_varyings]
                                 .copy_from_slice(&scratch.vc_varyings[s0][..active_varyings]);
                             c1.varyings[..active_varyings]
@@ -1336,8 +1372,7 @@ impl GraphicsArena {
                 while local_v + 3 <= v_total {
                     let lanes = ((v_total - local_v) as usize).min(max_lanes);
                     for l in 0..lanes {
-                        let vidx =
-                            read_shard_vidx(params, v_start + (local_v as u64) + (l as u64));
+                        let vidx = read_shard_vidx(params, v_start + (local_v as u64) + (l as u64));
                         scratch.vertex_indices.0[l] = vidx as i32;
                         scratch.fetch_indices[l] = vidx;
                     }
@@ -1380,7 +1415,11 @@ impl GraphicsArena {
                             let b = ti + 1;
                             let c = ti + 2;
                             let (l0, l1, l2) = if (k_global & 1) == 0 {
-                                if params.provoking_vertex_last { (c, a, b) } else { (a, b, c) }
+                                if params.provoking_vertex_last {
+                                    (c, a, b)
+                                } else {
+                                    (a, b, c)
+                                }
                             } else if params.provoking_vertex_last {
                                 (c, b, a)
                             } else {

@@ -31,6 +31,7 @@
 #define VROOOM_MAX_WSI_IMAGES 8
 #define VK_FORMAT_R8G8B8A8_UNORM 37
 #define VK_FORMAT_R8G8B8A8_SRGB 43
+#define VK_FORMAT_A2B10G10R10_UNORM_PACK32 64
 #define VK_FORMAT_R16G16B16A16_SFLOAT 97
 
 static inline uint8_t f16_to_u8_clamped(uint16_t h) {
@@ -76,6 +77,7 @@ typedef struct {
     uint32_t image_count;
     uint32_t next_idx;
     int needs_rb_swizzle;
+    int is_a2b10g10r10;
     int is_fp16;
     int using_shm;
     int has_scaling;
@@ -178,6 +180,7 @@ VrooomXcbSwapchain *vrooom_xcb_swapchain_create(
     }
 
     int is_fp16 = (vk_format == VK_FORMAT_R16G16B16A16_SFLOAT);
+    int is_a2b10g10r10 = (vk_format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
     uint32_t bpp = is_fp16 ? 8u : 4u;
     uint64_t stride64 = (((uint64_t)width * (uint64_t)bpp) + 63ULL) & ~63ULL;
     if (stride64 < 64ULL) stride64 = 64ULL;
@@ -198,6 +201,7 @@ VrooomXcbSwapchain *vrooom_xcb_swapchain_create(
     sc->stride = (uint32_t)stride64;
     sc->image_count = image_count;
     sc->has_scaling = has_scaling;
+    sc->is_a2b10g10r10 = is_a2b10g10r10;
     sc->is_fp16 = is_fp16;
     sc->needs_rb_swizzle =
         (vk_format == VK_FORMAT_R8G8B8A8_UNORM || vk_format == VK_FORMAT_R8G8B8A8_SRGB);
@@ -222,8 +226,11 @@ VrooomXcbSwapchain *vrooom_xcb_swapchain_create(
     }
     size_t alloc_size = (size_t)alloc64;
 
-    // MIT-SHM works zero-copy when format is already 32-bit BGRA/BGRX matching window depth 24/32.
-    int try_shm = (!sc->needs_rb_swizzle) && (!sc->is_fp16) && (depth == 24 || depth == 32)
+    // MIT-SHM works zero-copy only when the pixel layout matches the window's native X11 depth.
+    // A2B10G10R10 requires software channel conversion on 24/32-bit X11 visuals (and RGB10A2
+    // bit-repacking on 30-bit BGR10 visuals).
+    int try_shm = (!sc->needs_rb_swizzle) && (!sc->is_fp16) && (!sc->is_a2b10g10r10)
+                  && (depth == 24 || depth == 32)
                   && ((sc->stride / 4u) <= 0xFFFFu) && xcb_has_shm(conn);
     sc->using_shm = try_shm;
 
@@ -314,7 +321,7 @@ int vrooom_xcb_swapchain_present(VrooomXcbSwapchain *sc, uint32_t index) {
         return -1;
     }
     VrooomXcbImage *img = &sc->images[index];
-    if (img->is_shm && !sc->needs_rb_swizzle && !sc->is_fp16) {
+    if (img->is_shm && !sc->needs_rb_swizzle && !sc->is_fp16 && !sc->is_a2b10g10r10) {
         uint16_t total_w = (uint16_t)(sc->stride / 4u);
         xcb_shm_put_image(
             sc->conn,
@@ -361,6 +368,33 @@ int vrooom_xcb_swapchain_present(VrooomXcbSwapchain *sc, uint32_t index) {
                         drow[x * 4 + 1] = f16_to_u8_clamped(hrow[x * 4 + 1]);
                         drow[x * 4 + 2] = f16_to_u8_clamped(hrow[x * 4 + 0]);
                         drow[x * 4 + 3] = f16_to_u8_clamped(hrow[x * 4 + 3]);
+                    }
+                } else if (sc->is_a2b10g10r10) {
+                    const uint32_t *wrow = (const uint32_t *)srow;
+                    if (sc->depth == 30) {
+                        // X11 depth-30 TrueColor visuals typically use R[29:20] G[19:10] B[9:0].
+                        uint32_t *dwrow = (uint32_t *)drow;
+                        for (uint32_t x = 0; x < sc->width; x++) {
+                            uint32_t w = wrow[x];
+                            uint32_t r = w & 0x3FFu;
+                            uint32_t g = (w >> 10) & 0x3FFu;
+                            uint32_t b = (w >> 20) & 0x3FFu;
+                            uint32_t a = (w >> 30) & 0x3u;
+                            dwrow[x] = (a << 30) | (r << 20) | (g << 10) | b;
+                        }
+                    } else {
+                        // Convert A2B10G10R10 (R[9:0], G[19:10], B[29:20], A[31:30]) -> 8-bit BGRA.
+                        for (uint32_t x = 0; x < sc->width; x++) {
+                            uint32_t w = wrow[x];
+                            uint32_t r10 = w & 0x3FFu;
+                            uint32_t g10 = (w >> 10) & 0x3FFu;
+                            uint32_t b10 = (w >> 20) & 0x3FFu;
+                            uint32_t a2 = (w >> 30) & 0x3u;
+                            drow[x * 4 + 0] = (uint8_t)((b10 * 255u + 511u) / 1023u);
+                            drow[x * 4 + 1] = (uint8_t)((g10 * 255u + 511u) / 1023u);
+                            drow[x * 4 + 2] = (uint8_t)((r10 * 255u + 511u) / 1023u);
+                            drow[x * 4 + 3] = (uint8_t)(a2 * 85u);
+                        }
                     }
                 } else if (sc->needs_rb_swizzle) {
                     for (uint32_t x = 0; x < sc->width; x++) {

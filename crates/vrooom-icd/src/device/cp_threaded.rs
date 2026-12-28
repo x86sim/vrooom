@@ -29,7 +29,11 @@ type CpCmdFn = unsafe fn(&mut CpTokenSink<'_>, *const u8, u32) -> *const u8;
 pub(super) const MAX_CP_TAIL_CHAIN: u32 = 16;
 
 #[inline(always)]
-pub(super) unsafe fn cp_tail_next(sink: &mut CpTokenSink<'_>, next_pc: *const u8, budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_tail_next(
+    sink: &mut CpTokenSink<'_>,
+    next_pc: *const u8,
+    budget: u32,
+) -> *const u8 {
     if budget > 0 {
         let next_hdr = &*(next_pc as *const TokenHeader);
         let next_fn: CpCmdFn = core::mem::transmute(next_hdr.handler.0);
@@ -77,30 +81,52 @@ pub(super) fn execute_chunk_threaded(chunk: &TokenChunk, sink: &mut CpTokenSink<
     total_tokens
 }
 
-pub(super) unsafe fn cp_cmd_end_slab(_sink: &mut CpTokenSink<'_>, _pc: *const u8, _budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_end_slab(
+    _sink: &mut CpTokenSink<'_>,
+    _pc: *const u8,
+    _budget: u32,
+) -> *const u8 {
     core::ptr::null()
 }
 
-pub(super) unsafe fn cp_cmd_nop(sink: &mut CpTokenSink<'_>, pc: *const u8, budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_nop(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     cp_tail_next(sink, next_pc, budget)
 }
 
 /// Cold/infrequent opcode fallback: reconstructs `TokenPacket` and delegates to `TokenSink::on_token`,
 /// then returns `next_pc` to the trampoline.
-pub(super) unsafe fn cp_cmd_cold(sink: &mut CpTokenSink<'_>, pc: *const u8, _budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_cold(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    _budget: u32,
+) -> *const u8 {
     let hdr = core::ptr::read_unaligned(pc as *const TokenHeader);
     let len = hdr.byte_len as usize;
     let hdr_sz = core::mem::size_of::<TokenHeader>();
     let payload_len = len.saturating_sub(hdr_sz);
     let payload = core::slice::from_raw_parts(pc.add(hdr_sz), payload_len);
     if let Some(op) = hdr.opcode_enum() {
-        sink.on_token(op, TokenPacket { header: hdr, payload });
+        sink.on_token(
+            op,
+            TokenPacket {
+                header: hdr,
+                payload,
+            },
+        );
     }
     pc.add(len)
 }
 
-pub(super) unsafe fn cp_cmd_bind_pipeline(sink: &mut CpTokenSink<'_>, pc: *const u8, budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_bind_pipeline(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let p = cp_read_pod::<CmdBindPipelinePayload>(pc);
     sink.exec_bind_pipeline(p);
@@ -184,21 +210,33 @@ pub(super) unsafe fn cp_cmd_bind_index_buffer3(
     cp_tail_next(sink, next_pc, budget)
 }
 
-pub(super) unsafe fn cp_cmd_set_viewport(sink: &mut CpTokenSink<'_>, pc: *const u8, budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_set_viewport(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let p = cp_read_pod::<CmdSetViewportPayload>(pc);
     sink.exec_set_viewport(p);
     cp_tail_next(sink, next_pc, budget)
 }
 
-pub(super) unsafe fn cp_cmd_set_scissor(sink: &mut CpTokenSink<'_>, pc: *const u8, budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_set_scissor(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let p = cp_read_pod::<CmdSetScissorPayload>(pc);
     sink.exec_set_scissor(p);
     cp_tail_next(sink, next_pc, budget)
 }
 
-pub(super) unsafe fn cp_cmd_set_cull_mode(sink: &mut CpTokenSink<'_>, pc: *const u8, budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_set_cull_mode(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let raw = cp_read_pod::<u32>(pc);
     sink.state.dynamic_cull_mode = Some(vk_cull_mode_to_rast(raw));
@@ -414,6 +452,50 @@ pub(super) unsafe fn cp_cmd_set_polygon_mode_ext(
     cp_tail_next(sink, next_pc, budget)
 }
 
+pub(super) unsafe fn cp_cmd_set_sample_mask_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.exec_set_sample_mask_ext(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_alpha_to_coverage_enable_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.exec_set_alpha_to_coverage_enable_ext(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_alpha_to_one_enable_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.exec_set_alpha_to_one_enable_ext(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_color_write_mask_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let p = cp_read_pod::<CmdSetColorWriteMaskPayload>(pc);
+    sink.exec_set_color_write_mask_ext(p);
+    cp_tail_next(sink, next_pc, budget)
+}
+
 pub(super) unsafe fn cp_cmd_set_depth_bias_enable(
     sink: &mut CpTokenSink<'_>,
     pc: *const u8,
@@ -436,7 +518,11 @@ pub(super) unsafe fn cp_cmd_set_primitive_restart_enable(
     cp_tail_next(sink, next_pc, budget)
 }
 
-pub(super) unsafe fn cp_cmd_set_logic_op(sink: &mut CpTokenSink<'_>, pc: *const u8, budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_set_logic_op(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let raw = cp_read_pod::<u32>(pc);
     sink.exec_set_logic_op(raw);
@@ -476,7 +562,11 @@ pub(super) unsafe fn cp_cmd_set_vertex_input(
     cp_tail_next(sink, next_pc, budget)
 }
 
-pub(super) unsafe fn cp_cmd_draw(sink: &mut CpTokenSink<'_>, pc: *const u8, budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_draw(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let p = cp_read_pod::<CmdDrawPayload>(pc);
     sink.execute_draw(
@@ -491,7 +581,11 @@ pub(super) unsafe fn cp_cmd_draw(sink: &mut CpTokenSink<'_>, pc: *const u8, budg
     cp_tail_next(sink, next_pc, budget)
 }
 
-pub(super) unsafe fn cp_cmd_draw_indexed(sink: &mut CpTokenSink<'_>, pc: *const u8, budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_draw_indexed(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let p = cp_read_pod::<CmdDrawIndexedPayload>(pc);
     sink.execute_draw(
@@ -508,7 +602,11 @@ pub(super) unsafe fn cp_cmd_draw_indexed(sink: &mut CpTokenSink<'_>, pc: *const 
 
 // Heavy / pass-boundary handlers: execute and return `next_pc` to the trampoline (resets budget).
 
-pub(super) unsafe fn cp_cmd_draw_indirect(sink: &mut CpTokenSink<'_>, pc: *const u8, _budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_draw_indirect(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    _budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let p = cp_read_pod::<CmdDrawIndirectPayload>(pc);
     sink.execute_draw_indirect(false, p.buffer, p.offset, p.draw_count, p.stride);
@@ -526,14 +624,22 @@ pub(super) unsafe fn cp_cmd_draw_indexed_indirect(
     next_pc
 }
 
-pub(super) unsafe fn cp_cmd_dispatch(sink: &mut CpTokenSink<'_>, pc: *const u8, _budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_dispatch(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    _budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let p = cp_read_pod::<CmdDispatchPayload>(pc);
     sink.dispatch_compute_base([0, 0, 0], p);
     next_pc
 }
 
-pub(super) unsafe fn cp_cmd_dispatch_base(sink: &mut CpTokenSink<'_>, pc: *const u8, _budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_dispatch_base(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    _budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     let p = cp_read_pod::<CmdDispatchBasePayload>(pc);
     sink.dispatch_compute_base(
@@ -606,7 +712,11 @@ pub(super) unsafe fn cp_cmd_begin_render_pass(
     next_pc
 }
 
-pub(super) unsafe fn cp_cmd_next_subpass(sink: &mut CpTokenSink<'_>, pc: *const u8, _budget: u32) -> *const u8 {
+pub(super) unsafe fn cp_cmd_next_subpass(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    _budget: u32,
+) -> *const u8 {
     let next_pc = cp_next_pc(pc);
     sink.advance_subpass();
     next_pc
@@ -667,7 +777,8 @@ pub(super) const fn build_cp_dispatch_table() -> [CmdFnPtr; CmdOpcode::COUNT] {
     t[CmdOpcode::PushConstants as usize] = CmdFnPtr(cp_cmd_push_constants as *const ());
     t[CmdOpcode::BindVertexBuffers as usize] = CmdFnPtr(cp_cmd_bind_vertex_buffers as *const ());
     t[CmdOpcode::BindVertexBuffers2 as usize] = CmdFnPtr(cp_cmd_bind_vertex_buffers2 as *const ());
-    t[CmdOpcode::BindVertexBuffers3KHR as usize] = CmdFnPtr(cp_cmd_bind_vertex_buffers3 as *const ());
+    t[CmdOpcode::BindVertexBuffers3KHR as usize] =
+        CmdFnPtr(cp_cmd_bind_vertex_buffers3 as *const ());
     t[CmdOpcode::BindIndexBuffer as usize] = CmdFnPtr(cp_cmd_bind_index_buffer as *const ());
     t[CmdOpcode::BindIndexBuffer2 as usize] = CmdFnPtr(cp_cmd_bind_index_buffer as *const ());
     t[CmdOpcode::BindIndexBuffer3KHR as usize] = CmdFnPtr(cp_cmd_bind_index_buffer3 as *const ());
@@ -703,8 +814,14 @@ pub(super) const fn build_cp_dispatch_table() -> [CmdFnPtr; CmdOpcode::COUNT] {
     t[CmdOpcode::SetDepthBiasEnable as usize] = CmdFnPtr(cp_cmd_set_depth_bias_enable as *const ());
     t[CmdOpcode::SetDepthClampEnableEXT as usize] =
         CmdFnPtr(cp_cmd_set_depth_clamp_enable_ext as *const ());
-    t[CmdOpcode::SetPolygonModeEXT as usize] =
-        CmdFnPtr(cp_cmd_set_polygon_mode_ext as *const ());
+    t[CmdOpcode::SetPolygonModeEXT as usize] = CmdFnPtr(cp_cmd_set_polygon_mode_ext as *const ());
+    t[CmdOpcode::SetSampleMaskEXT as usize] = CmdFnPtr(cp_cmd_set_sample_mask_ext as *const ());
+    t[CmdOpcode::SetAlphaToCoverageEnableEXT as usize] =
+        CmdFnPtr(cp_cmd_set_alpha_to_coverage_enable_ext as *const ());
+    t[CmdOpcode::SetAlphaToOneEnableEXT as usize] =
+        CmdFnPtr(cp_cmd_set_alpha_to_one_enable_ext as *const ());
+    t[CmdOpcode::SetColorWriteMaskEXT as usize] =
+        CmdFnPtr(cp_cmd_set_color_write_mask_ext as *const ());
     t[CmdOpcode::SetPrimitiveRestartEnable as usize] =
         CmdFnPtr(cp_cmd_set_primitive_restart_enable as *const ());
     t[CmdOpcode::SetLogicOpEXT as usize] = CmdFnPtr(cp_cmd_set_logic_op as *const ());
@@ -768,7 +885,7 @@ pub(super) unsafe fn replicate_packed_tiles_msaa4(
     if att.ptr.is_null()
         || att.samples <= 1
         || att.sample_stride == 0
-        || (att.bpp != 1 && att.bpp != 4 && att.bpp != 8)
+        || !matches!(att.bpp, 1 | 2 | 4 | 8)
     {
         return;
     }
@@ -782,48 +899,11 @@ pub(super) unsafe fn replicate_packed_tiles_msaa4(
         return;
     }
     let (tx0, ty0, tx1, ty1) = bounds.tile_bounds();
-    let stride = att.row_stride as usize;
-    let s_stride = att.sample_stride as usize;
-    let n_samp = (att.samples as usize).min(4);
-    let is_8b = att.bpp == 8;
-    let is_1b = att.bpp == 1;
     for ty in ty0..ty1 {
-        let tile_y0 = ty * 8;
         for tx in tx0..tx1 {
-            let tile_x0 = tx * 8;
             let p = packed_table.get(morton_tile_idx(tx as u32, ty as u32));
-            if p == 0 {
-                continue;
-            }
-            let mut m = p;
-            while m != 0 {
-                let tlane = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let (qx, qy) = Z_ORDER_QUAD_OFFSETS[tlane >> 2];
-                let px = tile_x0 + (qx as i32) + ((tlane & 1) as i32);
-                let py = tile_y0 + (qy as i32) + (((tlane >> 1) & 1) as i32);
-                if px < 0 || py < 0 || (px as u32) >= att.width || (py as u32) >= att.height {
-                    continue;
-                }
-                if is_8b {
-                    let off = (py as usize) * stride + (px as usize) * 8;
-                    let w = (att.ptr.add(off) as *const u64).read_unaligned();
-                    for s in 1..n_samp {
-                        (att.ptr.add(s * s_stride + off) as *mut u64).write_unaligned(w);
-                    }
-                } else if is_1b {
-                    let off = (py as usize) * stride + (px as usize);
-                    let v = *att.ptr.add(off);
-                    for s in 1..n_samp {
-                        *att.ptr.add(s * s_stride + off) = v;
-                    }
-                } else {
-                    let off = (py as usize) * stride + (px as usize) * 4;
-                    let w = (att.ptr.add(off) as *const u32).read_unaligned();
-                    for s in 1..n_samp {
-                        (att.ptr.add(s * s_stride + off) as *mut u32).write_unaligned(w);
-                    }
-                }
+            if p != 0 {
+                MsaaPackedTable::replicate_tile_msaa4(att, tx, ty, p);
             }
         }
     }
@@ -841,4 +921,3 @@ pub(super) fn offset_attachment_layer(att: &ActiveAttachment, layer: u32) -> Act
     out.ptr = unsafe { att.ptr.add((layer as usize) * (att.layer_stride as usize)) };
     out
 }
-

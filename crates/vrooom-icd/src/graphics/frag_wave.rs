@@ -26,7 +26,6 @@ pub(super) fn expand_to_quad_exec(live: u64) -> u64 {
     any * 0xFu64
 }
 
-
 /// Convert fragment output alpha `[0, 1]` to a monotonic 4-bit MSAA coverage mask (Vulkan §27.9).
 #[inline(always)]
 pub(super) fn alpha_to_coverage_mask_4x(alpha: f32) -> u8 {
@@ -137,6 +136,7 @@ unsafe fn add_msaa4_occlusion_samples(
     mask: u64,
     base_lane: usize,
     sample_cov: &[u8; 64],
+    valid_sample_mask: u8,
 ) {
     let mut passed_samples = 0u64;
     let mut m = mask;
@@ -145,7 +145,7 @@ unsafe fn add_msaa4_occlusion_samples(
         m &= m - 1;
         let tlane = base_lane + lane;
         if tlane < 64 {
-            passed_samples += (sample_cov[tlane] & 0xF).count_ones() as u64;
+            passed_samples += (sample_cov[tlane] & valid_sample_mask).count_ones() as u64;
         }
     }
     if passed_samples != 0 {
@@ -578,7 +578,8 @@ impl GraphicsArena {
                         surviving_mask.count_ones() as u64,
                     );
                 }
-                let interior = is_tile_interior(env.tile_px_x, env.tile_px_y, att.width, att.height);
+                let interior =
+                    is_tile_interior(env.tile_px_x, env.tile_px_y, att.width, att.height);
                 let overwrite_all = allow_overwrite_all
                     && interior
                     && env.quad_base == 0
@@ -731,8 +732,8 @@ impl GraphicsArena {
         mut constant: Option<&mut ConstantRun>,
     ) -> Option<(f32, f32, u32)> {
         let depth_att = state.depth_target;
-        let depth_interior =
-            use_depth_cache && is_tile_interior(tile_px_x, tile_px_y, depth_att.width, depth_att.height);
+        let depth_interior = use_depth_cache
+            && is_tile_interior(tile_px_x, tile_px_y, depth_att.width, depth_att.height);
         let fs_writes_depth = pipe.fs.as_ref().is_some_and(|fs| fs.writes_depth);
         let fs_early_frag_tests = pipe.fs.as_ref().is_some_and(|fs| fs.early_fragment_tests);
         let fs_uses_sample_mask_in = pipe.fs.as_ref().is_some_and(|fs| fs.uses_sample_mask_in);
@@ -740,8 +741,10 @@ impl GraphicsArena {
         let fs_writes_stencil_ref = pipe.fs.as_ref().is_some_and(|fs| fs.writes_stencil_ref);
         let fs_has_mem_writes = pipe.fs.as_ref().is_some_and(|fs| fs.has_mem_writes);
         let fs_uses_subgroup_ops = pipe.fs.as_ref().is_some_and(|fs| fs.uses_subgroup_ops);
-        let fs_reads_helper_invocation =
-            pipe.fs.as_ref().is_some_and(|fs| fs.reads_helper_invocation);
+        let fs_reads_helper_invocation = pipe
+            .fs
+            .as_ref()
+            .is_some_and(|fs| fs.reads_helper_invocation);
         let no_color_writes = (0..color_count).all(|rt| {
             state.color_targets[rt].ptr.is_null() || (state.color_blends[rt].write_mask & 0xF) == 0
         });
@@ -957,7 +960,7 @@ impl GraphicsArena {
             && !fs_uses_subgroup_ops
             && hiz_res == HiZResult::Indeterminate
         {
-            if state.early_z_fn.is_some() {
+            if let Some(early_z_fn) = state.early_z_fn {
                 let t_ez = if stats_on {
                     Some(std::time::Instant::now())
                 } else {
@@ -987,7 +990,6 @@ impl GraphicsArena {
                         )
                     }
                 } else {
-                    let early_z_fn = state.early_z_fn.unwrap();
                     unsafe {
                         early_z_fn(
                             &depth_att,
@@ -1139,66 +1141,67 @@ impl GraphicsArena {
 
         // Vulkan §26.1: `OpExecutionMode EarlyFragmentTests` executes depth/stencil tests,
         // depth/stencil buffer updates, and occlusion queries BEFORE the fragment shader.
-        if fs_early_frag_tests && !early_ds_done && !early_stencil_done && state.ds_wave_fn.is_some() {
-            let t_ds_early = if stats_on {
-                Some(std::time::Instant::now())
-            } else {
-                None
-            };
-            if format_has_depth(depth_att.format) {
-                unsafe {
-                    fill_tile_depth_from_plane(
-                        tri,
-                        tile_px_x,
-                        tile_px_y,
-                        quad_base,
-                        sample_pos_x,
-                        sample_pos_y,
-                        pre_live_mask,
-                        out_depth_ptr,
-                    );
+        if fs_early_frag_tests && !early_ds_done && !early_stencil_done {
+            if let Some(ds_fn) = state.ds_wave_fn {
+                let t_ds_early = if stats_on {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                if format_has_depth(depth_att.format) {
+                    unsafe {
+                        fill_tile_depth_from_plane(
+                            tri,
+                            tile_px_x,
+                            tile_px_y,
+                            quad_base,
+                            sample_pos_x,
+                            sample_pos_y,
+                            pre_live_mask,
+                            out_depth_ptr,
+                        );
+                    }
                 }
-            }
-            let out_depth_slice: &[f32; 64] = unsafe { &*(out_depth_ptr as *const [f32; 64]) };
-            let ds_fn = state.ds_wave_fn.unwrap();
-            let summary = self.run_ds_wave_1x(
-                &env,
-                cache,
-                ds_fn,
-                pre_live_mask,
-                out_depth_slice,
-                None,
-                early_z_passed,
-                false,
-                false,
-            );
-            if summary.wrote_any_depth {
-                early_depth_write_info = Some((
-                    summary.written_z_min,
-                    summary.written_z_max,
-                    summary.written_depth_count,
-                ));
-            }
-            if let Some(t0) = t_ds_early {
-                crate::stats::STATS
-                    .worker_ds_ns
-                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                if summary.surviving_mask != 0 {
-                    *stat_ds_surv += 1;
+                let out_depth_slice: &[f32; 64] = unsafe { &*(out_depth_ptr as *const [f32; 64]) };
+                let summary = self.run_ds_wave_1x(
+                    &env,
+                    cache,
+                    ds_fn,
+                    pre_live_mask,
+                    out_depth_slice,
+                    None,
+                    early_z_passed,
+                    false,
+                    false,
+                );
+                if summary.wrote_any_depth {
+                    early_depth_write_info = Some((
+                        summary.written_z_min,
+                        summary.written_z_max,
+                        summary.written_depth_count,
+                    ));
                 }
-            }
-            pre_live_mask = summary.surviving_mask;
-            if pre_live_mask != 0 && !state.occlusion_query_counter.is_null() {
-                unsafe {
-                    (*state.occlusion_query_counter)
-                        .fetch_add(pre_live_mask.count_ones() as u64, Ordering::Relaxed);
+                if let Some(t0) = t_ds_early {
+                    crate::stats::STATS
+                        .worker_ds_ns
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if summary.surviving_mask != 0 {
+                        *stat_ds_surv += 1;
+                    }
                 }
+                pre_live_mask = summary.surviving_mask;
+                if pre_live_mask != 0 && !state.occlusion_query_counter.is_null() {
+                    unsafe {
+                        (*state.occlusion_query_counter)
+                            .fetch_add(pre_live_mask.count_ones() as u64, Ordering::Relaxed);
+                    }
+                }
+                if pre_live_mask == 0 {
+                    return early_depth_write_info;
+                }
+                w_exec_eff = expand_to_quad_exec(pre_live_mask);
+                early_ds_done = true;
             }
-            if pre_live_mask == 0 {
-                return early_depth_write_info;
-            }
-            w_exec_eff = expand_to_quad_exec(pre_live_mask);
-            early_ds_done = true;
         }
 
         let skip_ds_after_fs = early_stencil_done
@@ -1290,7 +1293,8 @@ impl GraphicsArena {
                 );
                 let fast_ok = skip_ds_after_fs && !state.sample_locations_custom;
                 let fs = state.fs_version.as_ref().unwrap_or(fs);
-                let entry = select_fs_entry_fn(fs, state, tri, quad_base, w_exec_eff, fast_ok, fast_ok);
+                let entry =
+                    select_fs_entry_fn(fs, state, tri, quad_base, w_exec_eff, fast_ok, fast_ok);
                 unsafe {
                     entry(&mut ctx);
                 }
@@ -1684,8 +1688,10 @@ impl GraphicsArena {
         kill: crate::stats::KillStage,
     ) -> Option<(f32, f32, u32)> {
         let depth_att = state.depth_target;
-        let depth_interior =
-            use_depth_cache && is_tile_interior(tile_px_x, tile_px_y, depth_att.width, depth_att.height);
+        let n_samples = state.rasterization_samples.clamp(1, 4) as usize;
+        let valid_sample_mask = (1u8 << n_samples) - 1;
+        let depth_interior = use_depth_cache
+            && is_tile_interior(tile_px_x, tile_px_y, depth_att.width, depth_att.height);
         let base_lane = (quad_base as usize) * 4;
         let ww = (state.wave_width as usize).min(64);
         let fs_writes_depth = pipe.fs.as_ref().is_some_and(|fs| fs.writes_depth);
@@ -1696,8 +1702,10 @@ impl GraphicsArena {
         let fs_uses_centroid = pipe.fs.as_ref().is_some_and(|fs| fs.uses_centroid_interp);
         let fs_has_mem_writes = pipe.fs.as_ref().is_some_and(|fs| fs.has_mem_writes);
         let fs_uses_subgroup_ops = pipe.fs.as_ref().is_some_and(|fs| fs.uses_subgroup_ops);
-        let fs_reads_helper_invocation =
-            pipe.fs.as_ref().is_some_and(|fs| fs.reads_helper_invocation);
+        let fs_reads_helper_invocation = pipe
+            .fs
+            .as_ref()
+            .is_some_and(|fs| fs.reads_helper_invocation);
         let no_color_writes = (0..color_count).all(|rt| {
             state.color_targets[rt].ptr.is_null() || (state.color_blends[rt].write_mask & 0xF) == 0
         });
@@ -1985,6 +1993,7 @@ impl GraphicsArena {
                         pre_live_mask,
                         base_lane,
                         sample_cov,
+                        valid_sample_mask,
                     );
                 }
             }
@@ -2022,7 +2031,7 @@ impl GraphicsArena {
             let mut total_z_max = f32::NEG_INFINITY;
             let mut total_write_cnt = 0u32;
 
-            for s in 0..4usize {
+            for s in 0..n_samples {
                 let s_bit = 1u8 << s;
                 let mut s_live = 0u64;
                 let mut s_exec = 0u64;
@@ -2284,7 +2293,7 @@ impl GraphicsArena {
             for lane in 0..ww {
                 let tlane = base_lane + lane;
                 sm_in_buf[lane] = if ((pre_live_mask >> lane) & 1) != 0 && tlane < 64 {
-                    (sample_cov[tlane] & 0xF) as u32
+                    (sample_cov[tlane] & valid_sample_mask) as u32
                 } else {
                     0
                 };
@@ -2555,6 +2564,7 @@ impl GraphicsArena {
                     surviving_mask,
                     base_lane,
                     sample_cov,
+                    valid_sample_mask,
                 );
             }
         }
@@ -2589,13 +2599,8 @@ impl GraphicsArena {
             return live_mask;
         }
         if use_depth_cache {
-            let z_tile_ptr = cache.get_depth_tile_ptr_mut(
-                sub_idx,
-                tile_px_x,
-                tile_px_y,
-                depth_interior,
-                false,
-            );
+            let z_tile_ptr =
+                cache.get_depth_tile_ptr_mut(sub_idx, tile_px_x, tile_px_y, depth_interior, false);
             apply_depth_bounds_tile_1x(
                 z_tile_ptr,
                 depth_att.format,
@@ -2675,4 +2680,3 @@ impl GraphicsArena {
         }
     }
 }
-

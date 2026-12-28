@@ -46,7 +46,10 @@ pub(super) enum DsCopyAspect {
 }
 
 #[inline]
-pub(super) fn classify_ds_copy_aspect(format: sys::VkFormat, aspect_mask: u32) -> (DsCopyAspect, usize) {
+pub(super) fn classify_ds_copy_aspect(
+    format: sys::VkFormat,
+    aspect_mask: u32,
+) -> (DsCopyAspect, usize) {
     let is_depth = (aspect_mask & sys::VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
     let is_stencil = (aspect_mask & sys::VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
     match (format, is_depth, is_stencil) {
@@ -60,11 +63,7 @@ pub(super) fn classify_ds_copy_aspect(format: sys::VkFormat, aspect_mask: u32) -
     }
 }
 
-pub fn copy_image_to_buffer(
-    img: &ImageState,
-    dst: &BufferState,
-    p: &CmdCopyImageToBufferPayload,
-) {
+pub fn copy_image_to_buffer(img: &ImageState, dst: &BufferState, p: &CmdCopyImageToBufferPayload) {
     if dst.bound_ptr.is_null() {
         return;
     }
@@ -217,7 +216,9 @@ pub fn copy_image_to_buffer(
                 else {
                     break;
                 };
-                if src_off.checked_add(copy_img_row_bytes).is_some_and(|e| e <= img_size)
+                if src_off
+                    .checked_add(copy_img_row_bytes)
+                    .is_some_and(|e| e <= img_size)
                     && dst_off
                         .checked_add(copy_buf_row_bytes)
                         .is_some_and(|e| e <= dst_bound_size)
@@ -228,14 +229,10 @@ pub fn copy_image_to_buffer(
                         match ds_aspect {
                             DsCopyAspect::Whole => {
                                 if img_pstride == img_bpp {
-                                    core::ptr::copy_nonoverlapping(
-                                        s_ptr,
-                                        d_ptr,
-                                        copy_buf_row_bytes,
-                                    );
+                                    core::ptr::copy(s_ptr, d_ptr, copy_buf_row_bytes);
                                 } else {
                                     for x in 0..copy_bx {
-                                        core::ptr::copy_nonoverlapping(
+                                        core::ptr::copy(
                                             s_ptr.add(x * img_pstride),
                                             d_ptr.add(x * img_bpp),
                                             img_bpp,
@@ -250,7 +247,8 @@ pub fn copy_image_to_buffer(
                             }
                             DsCopyAspect::D24S8Depth => {
                                 for x in 0..copy_w {
-                                    let v = core::ptr::read_unaligned(s_ptr.add(x * 4) as *const u32);
+                                    let v =
+                                        core::ptr::read_unaligned(s_ptr.add(x * 4) as *const u32);
                                     core::ptr::write_unaligned(
                                         d_ptr.add(x * 4) as *mut u32,
                                         v & 0x00FF_FFFF,
@@ -264,7 +262,8 @@ pub fn copy_image_to_buffer(
                             }
                             DsCopyAspect::D32S8Depth => {
                                 for x in 0..copy_w {
-                                    let v = core::ptr::read_unaligned(s_ptr.add(x * 8) as *const u32);
+                                    let v =
+                                        core::ptr::read_unaligned(s_ptr.add(x * 8) as *const u32);
                                     core::ptr::write_unaligned(d_ptr.add(x * 4) as *mut u32, v);
                                 }
                             }
@@ -275,7 +274,8 @@ pub fn copy_image_to_buffer(
                             }
                             DsCopyAspect::D16S8Depth => {
                                 for x in 0..copy_w {
-                                    let v = core::ptr::read_unaligned(s_ptr.add(x * 4) as *const u16);
+                                    let v =
+                                        core::ptr::read_unaligned(s_ptr.add(x * 4) as *const u16);
                                     core::ptr::write_unaligned(d_ptr.add(x * 2) as *mut u16, v);
                                 }
                             }
@@ -287,11 +287,7 @@ pub fn copy_image_to_buffer(
     }
 }
 
-pub fn copy_buffer_to_image(
-    src: &BufferState,
-    dst: &ImageState,
-    p: &CmdCopyBufferToImagePayload,
-) {
+pub fn copy_buffer_to_image(src: &BufferState, dst: &ImageState, p: &CmdCopyBufferToImagePayload) {
     if src.bound_ptr.is_null() {
         return;
     }
@@ -449,7 +445,7 @@ pub fn copy_buffer_to_image(
                             .is_some_and(|e| e <= img_size)
                     {
                         unsafe {
-                            core::ptr::copy_nonoverlapping(
+                            core::ptr::copy(
                                 src.bound_ptr.add(buf_slice_off),
                                 img_ptr.add(dst_off),
                                 total_bytes,
@@ -486,14 +482,10 @@ pub fn copy_buffer_to_image(
                         match ds_aspect {
                             DsCopyAspect::Whole => {
                                 if img_pstride == img_bpp {
-                                    core::ptr::copy_nonoverlapping(
-                                        s_ptr,
-                                        d_ptr,
-                                        copy_buf_row_bytes,
-                                    );
+                                    core::ptr::copy(s_ptr, d_ptr, copy_buf_row_bytes);
                                 } else {
                                     for x in 0..copy_bx {
-                                        core::ptr::copy_nonoverlapping(
+                                        core::ptr::copy(
                                             s_ptr.add(x * img_bpp),
                                             d_ptr.add(x * img_pstride),
                                             img_bpp,
@@ -508,8 +500,10 @@ pub fn copy_buffer_to_image(
                             }
                             DsCopyAspect::D24S8Depth => {
                                 for x in 0..copy_w {
-                                    let cur = core::ptr::read_unaligned(d_ptr.add(x * 4) as *const u32);
-                                    let dval = core::ptr::read_unaligned(s_ptr.add(x * 4) as *const u32);
+                                    let cur =
+                                        core::ptr::read_unaligned(d_ptr.add(x * 4) as *const u32);
+                                    let dval =
+                                        core::ptr::read_unaligned(s_ptr.add(x * 4) as *const u32);
                                     core::ptr::write_unaligned(
                                         d_ptr.add(x * 4) as *mut u32,
                                         (cur & 0xFF00_0000) | (dval & 0x00FF_FFFF),
@@ -523,7 +517,8 @@ pub fn copy_buffer_to_image(
                             }
                             DsCopyAspect::D32S8Depth => {
                                 for x in 0..copy_w {
-                                    let dval = core::ptr::read_unaligned(s_ptr.add(x * 4) as *const u32);
+                                    let dval =
+                                        core::ptr::read_unaligned(s_ptr.add(x * 4) as *const u32);
                                     core::ptr::write_unaligned(d_ptr.add(x * 8) as *mut u32, dval);
                                 }
                             }
@@ -534,7 +529,8 @@ pub fn copy_buffer_to_image(
                             }
                             DsCopyAspect::D16S8Depth => {
                                 for x in 0..copy_w {
-                                    let dval = core::ptr::read_unaligned(s_ptr.add(x * 2) as *const u16);
+                                    let dval =
+                                        core::ptr::read_unaligned(s_ptr.add(x * 2) as *const u16);
                                     core::ptr::write_unaligned(d_ptr.add(x * 4) as *mut u16, dval);
                                 }
                             }
@@ -547,7 +543,11 @@ pub fn copy_buffer_to_image(
 }
 
 #[inline]
-pub(super) fn image_aspect_byte_slice(format: sys::VkFormat, aspect_mask: u32, bpp: usize) -> (usize, usize) {
+pub(super) fn image_aspect_byte_slice(
+    format: sys::VkFormat,
+    aspect_mask: u32,
+    bpp: usize,
+) -> (usize, usize) {
     let is_depth = (aspect_mask & sys::VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
     let is_stencil = (aspect_mask & sys::VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
     match (format, is_depth, is_stencil) {
@@ -737,11 +737,8 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
         Some(v) => v,
         None => return,
     };
-    let contiguous_copy = whole_pixel_copy
-        && s_bx == 0
-        && d_bx == 0
-        && s_stride == d_stride
-        && row_bytes == s_stride;
+    let contiguous_copy =
+        whole_pixel_copy && s_bx == 0 && d_bx == 0 && s_stride == d_stride && row_bytes == s_stride;
     let copy_samples = src.samples.min(dst.samples).max(1) as usize;
     let s_sample_stride = src.sample_stride as usize;
     let d_sample_stride = dst.sample_stride as usize;
@@ -785,8 +782,10 @@ pub fn copy_image(src: &ImageState, dst: &ImageState, p: &CmdCopyImagePayload) {
         }
         if contiguous_copy && copy_by > 0 {
             if let (Some(s_off), Some(d_off), Some(total_bytes)) = (
-                s_by.checked_mul(s_stride).and_then(|o| s_slice.checked_add(o)),
-                d_by.checked_mul(d_stride).and_then(|o| d_slice.checked_add(o)),
+                s_by.checked_mul(s_stride)
+                    .and_then(|o| s_slice.checked_add(o)),
+                d_by.checked_mul(d_stride)
+                    .and_then(|o| d_slice.checked_add(o)),
                 copy_by.checked_mul(s_stride),
             ) {
                 if s_off.checked_add(total_bytes).is_some_and(|e| e <= s_size)
@@ -969,7 +968,11 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
     let dst_span_x = (dx1 as i64 - dx0 as i64) as f32;
     let dst_span_y = (dy1 as i64 - dy0 as i64) as f32;
     let is_3d = src.image_type == sys::VK_IMAGE_TYPE_3D || dst.image_type == sys::VK_IMAGE_TYPE_3D;
-    let dst_span_z = if is_3d { (dz1 as i64 - dz0 as i64) as f32 } else { 1.0 };
+    let dst_span_z = if is_3d {
+        (dz1 as i64 - dz0 as i64) as f32
+    } else {
+        1.0
+    };
     if dst_span_x.abs() < 1e-6 || dst_span_y.abs() < 1e-6 || (is_3d && dst_span_z.abs() < 1e-6) {
         return;
     }
@@ -979,7 +982,10 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
     let d_min_y = dy0.min(dy1).clamp(0, dh_clamped);
     let d_max_y = dy0.max(dy1).clamp(0, dh_clamped);
     let (d_min_z, d_max_z) = if is_3d {
-        (dz0.min(dz1).clamp(0, dd_clamped), dz0.max(dz1).clamp(0, dd_clamped))
+        (
+            dz0.min(dz1).clamp(0, dd_clamped),
+            dz0.max(dz1).clamp(0, dd_clamped),
+        )
     } else {
         (0, 1)
     };
@@ -1022,15 +1028,28 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
     let exact_1to1_x = src_dx == dst_dx && dst_dx > 0;
     let exact_1to1_y = src_dy.abs() == dst_dy.abs() && dst_dy != 0;
     // A depth/stencil blit uses matching formats, aspects and nearest filtering.
-    let depth_stencil = p.aspect_mask & (sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    let depth_stencil =
+        p.aspect_mask & (sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
     let (start, count) = image_aspect_byte_slice(src.format, p.aspect_mask, src.bpp as usize);
-    if depth_stencil && (src.format != dst.format || src.bpp != dst.bpp || start + count > src.bpp as usize) {
+    if depth_stencil
+        && (src.format != dst.format || src.bpp != dst.bpp || start + count > src.bpp as usize)
+    {
         return;
     }
     let same_fmt_exact = src.format == dst.format && count == src.bpp as usize;
     let swap_rb_exact = ((is_rgba8(src.format) && is_bgra8(dst.format))
         || (is_bgra8(src.format) && is_rgba8(dst.format)))
         && is_srgb(src.format) == is_srgb(dst.format);
+
+    // Compute byte-range overlap across the backing allocations upfront (covering distinct
+    // `VkImage`s aliased onto overlapping ranges of the same `VkDeviceMemory`) so neither
+    // Fast Path 1 (`swap_rb_row_u32` / row-direction copy) nor Fast Path 1b (`downsample_2x2`)
+    // can ever alias `&[u8]`/`&mut [u8]` or overwrite uncopied rows.
+    let s_addr_lo = src.bound_ptr as usize;
+    let s_addr_hi = s_addr_lo.saturating_add(src.bound_size as usize);
+    let d_addr_lo = dst.bound_ptr as usize;
+    let d_addr_hi = d_addr_lo.saturating_add(dst.bound_size as usize);
+    let backing_overlaps = s_addr_lo < d_addr_hi && d_addr_lo < s_addr_hi;
 
     if !is_3d
         && src.layout_kind == IMG_LAYOUT_LINEAR
@@ -1051,7 +1070,7 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
             && d_max_x == dx1
             && d_min_y == dy0.min(dy1)
             && d_max_y == dy0.max(dy1)
-            && (src.bound_ptr != dst.bound_ptr || (!flip_y && same_fmt_exact))
+            && (!backing_overlaps || (!flip_y && same_fmt_exact && s_stride == d_stride))
         {
             let bpp = src.bpp as usize;
             let copy_w = (d_max_x - d_min_x) as usize;
@@ -1063,10 +1082,16 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                 && d_min_x == 0
                 && s_stride == d_stride
                 && row_bytes == s_stride;
-            let reverse_rows = src.bound_ptr == dst.bound_ptr && !flip_y && d_min_y > s_y_min;
             for l in 0..layers {
                 let s_base = src.subresource_offset(src_mip, p.src_base_layer + l) as usize;
                 let d_base = dst.subresource_offset(dst_mip, p.dst_base_layer + l) as usize;
+                let s_first_addr = s_addr_lo
+                    .saturating_add(s_base)
+                    .saturating_add((s_y_min as usize).saturating_mul(s_stride));
+                let d_first_addr = d_addr_lo
+                    .saturating_add(d_base)
+                    .saturating_add((d_min_y as usize).saturating_mul(d_stride));
+                let reverse_rows = backing_overlaps && !flip_y && d_first_addr > s_first_addr;
                 if contiguous_blit && rows > 0 {
                     let s_off = (s_y_min as usize)
                         .checked_mul(s_stride)
@@ -1150,30 +1175,18 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
         || src.format == sys::VK_FORMAT_B8G8R8A8_UNORM)
         && (dst.format == sys::VK_FORMAT_R8G8B8A8_UNORM
             || dst.format == sys::VK_FORMAT_B8G8R8A8_UNORM);
-    // Reject overlapping 2×2 blits (including distinct `VkImage`s aliased onto overlapping
-    // backing memory ranges) so `downsample_2x2_row_unorm8` never aliases `&[u8]`/`&mut [u8]`.
-    let s_addr_lo = src.bound_ptr as usize;
-    let s_addr_hi = s_addr_lo.saturating_add(src.bound_size as usize);
-    let d_addr_lo = dst.bound_ptr as usize;
-    let d_addr_hi = d_addr_lo.saturating_add(dst.bound_size as usize);
-    let backing_overlaps = s_addr_lo < d_addr_hi && d_addr_lo < s_addr_hi;
-    let self_overlap_1b = if !backing_overlaps {
-        false
-    } else if layers == 0 {
+    let self_overlap_1b = if !backing_overlaps || layers == 0 {
         false
     } else {
         let mut ranges_overlap = false;
         let last_l = layers - 1;
-        let s_lo = s_addr_lo
-            .saturating_add(src.subresource_offset(src_mip, p.src_base_layer) as usize);
+        let s_lo =
+            s_addr_lo.saturating_add(src.subresource_offset(src_mip, p.src_base_layer) as usize);
         let s_hi_off = (src.subresource_offset(src_mip, p.src_base_layer + last_l) as usize)
-            .saturating_add(
-                (p.src_offsets[1][1].max(0) as usize)
-                    .saturating_mul(s_stride),
-            );
+            .saturating_add((p.src_offsets[1][1].max(0) as usize).saturating_mul(s_stride));
         let s_hi = s_addr_lo.saturating_add(s_hi_off).min(s_addr_hi);
-        let d_lo = d_addr_lo
-            .saturating_add(dst.subresource_offset(dst_mip, p.dst_base_layer) as usize);
+        let d_lo =
+            d_addr_lo.saturating_add(dst.subresource_offset(dst_mip, p.dst_base_layer) as usize);
         let d_hi_off = (dst.subresource_offset(dst_mip, p.dst_base_layer + last_l) as usize)
             .saturating_add((d_max_y.max(0) as usize).saturating_mul(d_stride));
         let d_hi = d_addr_lo.saturating_add(d_hi_off).min(d_addr_hi);
@@ -1262,7 +1275,8 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                 for r in 0..out_h {
                     let r0 = s_ptr.add((sy_base + r * 2) * s_stride + sx_base * 4);
                     let r1 = s_ptr.add((sy_base + r * 2 + 1) * s_stride + sx_base * 4);
-                    let dp = d_ptr.add(((d_min_y as usize) + r) * d_stride + (d_min_x as usize) * 4);
+                    let dp =
+                        d_ptr.add(((d_min_y as usize) + r) * d_stride + (d_min_x as usize) * 4);
                     vrooom_rop::blit::downsample_2x2_row_unorm8(r0, r1, dp, out_w, swap_rb);
                 }
             }
@@ -1291,13 +1305,21 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
             let s_ok = (sh as usize)
                 .saturating_sub(1)
                 .checked_mul(s_stride)
-                .and_then(|ro| (sw as usize).checked_mul(4).and_then(|xo| ro.checked_add(xo)))
+                .and_then(|ro| {
+                    (sw as usize)
+                        .checked_mul(4)
+                        .and_then(|xo| ro.checked_add(xo))
+                })
                 .and_then(|tot| s_base.checked_add(tot))
                 .is_some_and(|end| end <= s_end);
             let d_ok = (d_max_y as usize)
                 .saturating_sub(1)
                 .checked_mul(d_stride)
-                .and_then(|ro| (d_max_x as usize).checked_mul(4).and_then(|xo| ro.checked_add(xo)))
+                .and_then(|ro| {
+                    (d_max_x as usize)
+                        .checked_mul(4)
+                        .and_then(|xo| ro.checked_add(xo))
+                })
                 .and_then(|tot| d_base.checked_add(tot))
                 .is_some_and(|end| end <= d_end);
             if !s_ok || !d_ok {
@@ -1406,10 +1428,16 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                 let off = cz
                     .checked_mul(s_slice_stride)
                     .and_then(|z| by.checked_mul(s_stride).and_then(|y| z.checked_add(y)))
-                    .and_then(|zy| bx.checked_mul(src.bpp as usize).and_then(|x| zy.checked_add(x)))
+                    .and_then(|zy| {
+                        bx.checked_mul(src.bpp as usize)
+                            .and_then(|x| zy.checked_add(x))
+                    })
                     .and_then(|zyx| s_base.checked_add(zyx));
                 if let Some(off) = off {
-                    if off.checked_add(src.bpp as usize).is_some_and(|end| end <= src.bound_size as usize) {
+                    if off
+                        .checked_add(src.bpp as usize)
+                        .is_some_and(|end| end <= src.bound_size as usize)
+                    {
                         let p = unsafe { src.bound_ptr.add(off) };
                         return match src.layout_kind {
                             IMG_LAYOUT_ETC2_EAC => unsafe {
@@ -1457,7 +1485,10 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                         .checked_mul(d_stride)
                         .and_then(|y| (dx as usize).checked_mul(dst.bpp as usize)?.checked_add(y))
                         .and_then(|yx| d_slice_off.checked_add(yx))
-                        .filter(|off| off.checked_add(dst.bpp as usize).is_some_and(|end| end <= dst.bound_size as usize))
+                        .filter(|off| {
+                            off.checked_add(dst.bpp as usize)
+                                .is_some_and(|end| end <= dst.bound_size as usize)
+                        })
                     else {
                         continue;
                     };
@@ -1477,7 +1508,11 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                         continue;
                     }
                     let rgba = if !linear {
-                        read_src(sx_f.floor() as i32, sy_f.floor() as i32, sz_f.floor() as i32)
+                        read_src(
+                            sx_f.floor() as i32,
+                            sy_f.floor() as i32,
+                            sz_f.floor() as i32,
+                        )
                     } else {
                         let u = sx_f - 0.5;
                         let v = sy_f - 0.5;
@@ -1555,22 +1590,22 @@ pub(super) fn clamp_int_for_blit(dst_format: sys::VkFormat, rgba: [f32; 4]) -> [
             f32::from_bits((rgba[2].to_bits() as i32).clamp(-128, 127) as u32),
             f32::from_bits((rgba[3].to_bits() as i32).clamp(-128, 127) as u32),
         ],
-        sys::VK_FORMAT_R16_UINT
-        | sys::VK_FORMAT_R16G16_UINT
-        | sys::VK_FORMAT_R16G16B16A16_UINT => [
-            f32::from_bits(rgba[0].to_bits().min(65_535)),
-            f32::from_bits(rgba[1].to_bits().min(65_535)),
-            f32::from_bits(rgba[2].to_bits().min(65_535)),
-            f32::from_bits(rgba[3].to_bits().min(65_535)),
-        ],
-        sys::VK_FORMAT_R16_SINT
-        | sys::VK_FORMAT_R16G16_SINT
-        | sys::VK_FORMAT_R16G16B16A16_SINT => [
-            f32::from_bits((rgba[0].to_bits() as i32).clamp(-32_768, 32_767) as u32),
-            f32::from_bits((rgba[1].to_bits() as i32).clamp(-32_768, 32_767) as u32),
-            f32::from_bits((rgba[2].to_bits() as i32).clamp(-32_768, 32_767) as u32),
-            f32::from_bits((rgba[3].to_bits() as i32).clamp(-32_768, 32_767) as u32),
-        ],
+        sys::VK_FORMAT_R16_UINT | sys::VK_FORMAT_R16G16_UINT | sys::VK_FORMAT_R16G16B16A16_UINT => {
+            [
+                f32::from_bits(rgba[0].to_bits().min(65_535)),
+                f32::from_bits(rgba[1].to_bits().min(65_535)),
+                f32::from_bits(rgba[2].to_bits().min(65_535)),
+                f32::from_bits(rgba[3].to_bits().min(65_535)),
+            ]
+        }
+        sys::VK_FORMAT_R16_SINT | sys::VK_FORMAT_R16G16_SINT | sys::VK_FORMAT_R16G16B16A16_SINT => {
+            [
+                f32::from_bits((rgba[0].to_bits() as i32).clamp(-32_768, 32_767) as u32),
+                f32::from_bits((rgba[1].to_bits() as i32).clamp(-32_768, 32_767) as u32),
+                f32::from_bits((rgba[2].to_bits() as i32).clamp(-32_768, 32_767) as u32),
+                f32::from_bits((rgba[3].to_bits() as i32).clamp(-32_768, 32_767) as u32),
+            ]
+        }
         sys::VK_FORMAT_A2B10G10R10_UINT_PACK32 | sys::VK_FORMAT_A2R10G10B10_UINT_PACK32 => [
             f32::from_bits(rgba[0].to_bits().min(1023)),
             f32::from_bits(rgba[1].to_bits().min(1023)),
@@ -1743,4 +1778,3 @@ pub fn clear_depth_stencil_image(img: &ImageState, p: &CmdClearDepthStencilImage
         }
     }
 }
-

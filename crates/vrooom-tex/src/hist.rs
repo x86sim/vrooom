@@ -295,11 +295,19 @@ pub fn pack_tex_sample_key(
         7 => 7, // Buffer
         _ => {
             if (flags & SAMPLE_FLAG_DIM_CUBE) != 0 {
-                if (flags & SAMPLE_FLAG_ARRAYED) != 0 { 6 } else { 3 }
+                if (flags & SAMPLE_FLAG_ARRAYED) != 0 {
+                    6
+                } else {
+                    3
+                }
             } else if (flags & SAMPLE_FLAG_DIM_3D) != 0 {
                 2
             } else if (flags & SAMPLE_FLAG_DIM_1D) != 0 {
-                if (flags & SAMPLE_FLAG_ARRAYED) != 0 { 4 } else { 1 }
+                if (flags & SAMPLE_FLAG_ARRAYED) != 0 {
+                    4
+                } else {
+                    1
+                }
             } else if (flags & SAMPLE_FLAG_ARRAYED) != 0 {
                 5
             } else {
@@ -369,8 +377,8 @@ pub fn pack_tex_sample_key(
     if (flags & SAMPLE_FLAG_HAS_MIN_LOD) != 0 {
         k1 |= 1 << 1;
     }
-    let is_stencil = img.format == 127
-        || ((img.aspect_mask & 0x4) != 0 && (img.aspect_mask & 0x2) == 0);
+    let is_stencil =
+        img.format == 127 || ((img.aspect_mask & 0x4) != 0 && (img.aspect_mask & 0x2) == 0);
     if is_stencil {
         k1 |= 1 << 2;
     }
@@ -507,10 +515,14 @@ mod enabled {
                 let s = &self.slots[idx];
                 let cur0 = s.k0.load(Ordering::Relaxed);
                 if cur0 == k0 && s.k1.load(Ordering::Relaxed) == k1 {
-                    s.calls
-                        .store(s.calls.load(Ordering::Relaxed).wrapping_add(calls), Ordering::Relaxed);
-                    s.units
-                        .store(s.units.load(Ordering::Relaxed).wrapping_add(units), Ordering::Relaxed);
+                    s.calls.store(
+                        s.calls.load(Ordering::Relaxed).wrapping_add(calls),
+                        Ordering::Relaxed,
+                    );
+                    s.units.store(
+                        s.units.load(Ordering::Relaxed).wrapping_add(units),
+                        Ordering::Relaxed,
+                    );
                     return;
                 }
                 if cur0 == 0 {
@@ -530,6 +542,7 @@ mod enabled {
     }
 
     static REGISTRY: OnceLock<Mutex<Vec<Arc<ThreadHist>>>> = OnceLock::new();
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     static ATEXIT_INSTALLED: core::sync::atomic::AtomicBool =
         core::sync::atomic::AtomicBool::new(false);
     static DUMPED_ON_EXIT: core::sync::atomic::AtomicBool =
@@ -574,8 +587,16 @@ mod enabled {
         }
     }
 
+    // Use ELF `.fini_array` on Linux/Android so histogram dump runs cleanly on BOTH `dlclose`
+    // and normal process exit, avoiding dangling `libc::atexit` callbacks after `dlclose`.
+    #[used]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[link_section = ".fini_array"]
+    static VROOOM_HIST_FINI: extern "C" fn() = hist_atexit_dump;
+
     thread_local! {
         static LOCAL_HIST: Arc<ThreadHist> = {
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             if !ATEXIT_INSTALLED.swap(true, Ordering::AcqRel) {
                 unsafe {
                     libc::atexit(hist_atexit_dump);
@@ -671,8 +692,8 @@ mod enabled {
         has_lod: bool,
         lanes: u64,
     ) {
-        let is_stencil = img.format == 127
-            || ((img.aspect_mask & 0x4) != 0 && (img.aspect_mask & 0x2) == 0);
+        let is_stencil =
+            img.format == 127 || ((img.aspect_mask & 0x4) != 0 && (img.aspect_mask & 0x2) == 0);
         let swizzled = !((img.swizzle[0] == 0 || img.swizzle[0] == 3)
             && (img.swizzle[1] == 0 || img.swizzle[1] == 4)
             && (img.swizzle[2] == 0 || img.swizzle[2] == 5)
@@ -893,9 +914,9 @@ mod enabled {
                 _ => {}
             }
         }
-        tex_rows.sort_by(|a, b| b.3.cmp(&a.3));
-        img_rows.sort_by(|a, b| b.3.cmp(&a.3));
-        fb_rows.sort_by(|a, b| b.3.cmp(&a.3));
+        tex_rows.sort_by_key(|a| std::cmp::Reverse(a.3));
+        img_rows.sort_by_key(|a| std::cmp::Reverse(a.3));
+        fb_rows.sort_by_key(|a| std::cmp::Reverse(a.3));
 
         let mut out = String::new();
         use core::fmt::Write as _;
@@ -948,20 +969,48 @@ mod enabled {
                     0.0
                 };
                 let mut fl = String::new();
-                if expl { fl.push_str(" expl"); }
-                if dref { fl.push_str(" dref"); }
-                if aniso { fl.push_str(" aniso"); }
-                if bias { fl.push_str(" bias"); }
-                if off { fl.push_str(" off"); }
-                if grad { fl.push_str(" grad"); }
-                if min_lod { fl.push_str(" minlod"); }
-                if unnorm { fl.push_str(" unnorm"); }
-                if uncached { fl.push_str(" uncached"); }
-                if swiz { fl.push_str(" swiz"); }
-                if stencil { fl.push_str(" stencil"); }
-                if lay == 1 { fl.push_str(" ASTC"); }
-                if lay == 2 { fl.push_str(" ETC2"); }
-                if lay == 3 { fl.push_str(" YCBCR"); }
+                if expl {
+                    fl.push_str(" expl");
+                }
+                if dref {
+                    fl.push_str(" dref");
+                }
+                if aniso {
+                    fl.push_str(" aniso");
+                }
+                if bias {
+                    fl.push_str(" bias");
+                }
+                if off {
+                    fl.push_str(" off");
+                }
+                if grad {
+                    fl.push_str(" grad");
+                }
+                if min_lod {
+                    fl.push_str(" minlod");
+                }
+                if unnorm {
+                    fl.push_str(" unnorm");
+                }
+                if uncached {
+                    fl.push_str(" uncached");
+                }
+                if swiz {
+                    fl.push_str(" swiz");
+                }
+                if stencil {
+                    fl.push_str(" stencil");
+                }
+                if lay == 1 {
+                    fl.push_str(" ASTC");
+                }
+                if lay == 2 {
+                    fl.push_str(" ETC2");
+                }
+                if lay == 3 {
+                    fl.push_str(" YCBCR");
+                }
                 let _ = writeln!(
                     out,
                     "  {:5.1}% | {:14} | {:20} {:7} filt={}{}/{} mips={} addr={}/{} | calls={:>9} lanes={:>8.2}M{}",
@@ -1018,10 +1067,18 @@ mod enabled {
                     0.0
                 };
                 let mut fl = String::new();
-                if stencil { fl.push_str(" stencil"); }
-                if has_lod { fl.push_str(" lod"); }
-                if uncached { fl.push_str(" uncached"); }
-                if swiz { fl.push_str(" swiz"); }
+                if stencil {
+                    fl.push_str(" stencil");
+                }
+                if has_lod {
+                    fl.push_str(" lod");
+                }
+                if uncached {
+                    fl.push_str(" uncached");
+                }
+                if swiz {
+                    fl.push_str(" swiz");
+                }
                 let _ = writeln!(
                     out,
                     "  {:5.1}% | {:7} {:12} | {:20} {:5} {:>2}x | calls={:>9} lanes={:>8.2}M{}",
@@ -1076,12 +1133,7 @@ mod enabled {
                     FbOpKind::ClearColor | FbOpKind::ClearDs => "Mpx",
                     FbOpKind::ResolveColor | FbOpKind::ResolveDs | FbOpKind::Blit => "Mpx",
                 };
-                let _ = writeln!(
-                    out,
-                    "  --- {} (FAST={:.1}%) ---",
-                    op_kind.name(),
-                    fast_pct
-                );
+                let _ = writeln!(out, "  --- {} (FAST={:.1}%) ---", op_kind.name(), fast_pct);
                 for (k0, _k1, calls, units) in matching.iter().take(16) {
                     let path = FbPath::from_u8(((k0 >> 3) & 0x1F) as u8);
                     let fmt = ((k0 >> 12) & 0xFFFF_FFFF) as u32;
@@ -1098,7 +1150,11 @@ mod enabled {
                         FbOpKind::RopColor => rop_mode_name(mode),
                         FbOpKind::ClearColor | FbOpKind::ClearDs => clear_mode_name(mode),
                         FbOpKind::Blit => {
-                            if mode == 1 { "LINEAR" } else { "NEAREST" }
+                            if mode == 1 {
+                                "LINEAR"
+                            } else {
+                                "NEAREST"
+                            }
                         }
                         FbOpKind::RopDs => match mode {
                             1 => "D_ONLY",
@@ -1109,7 +1165,9 @@ mod enabled {
                         _ => "-",
                     };
                     let mut fl = String::new();
-                    if uncached { fl.push_str(" uncached"); }
+                    if uncached {
+                        fl.push_str(" uncached");
+                    }
                     if extra {
                         match op_kind {
                             FbOpKind::RopColor | FbOpKind::RopDs => fl.push_str(" fc_or_pack"),

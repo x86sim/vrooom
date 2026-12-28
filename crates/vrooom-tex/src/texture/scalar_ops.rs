@@ -456,11 +456,7 @@ pub(super) unsafe fn sample_level_3d(
     );
     let slice1 = lerp4(
         lerp4(fetch_one(x0, y0, z1), fetch_one(x1, y0, z1), fx),
-        lerp4(
-            fetch_one(x0, y1, z1),
-            fetch_one(x1, y1, z1),
-            fx,
-        ),
+        lerp4(fetch_one(x0, y1, z1), fetch_one(x1, y1, z1), fx),
         fy,
     );
     lerp4(slice0, slice1, fz)
@@ -489,8 +485,9 @@ static DEFAULT_SAMPLER_BINDING: DescriptorSamplerBinding = DescriptorSamplerBind
     ycbcr_y_chroma_offset: 0,
     ycbcr_chroma_filter: 0,
     ycbcr_force_explicit: 0,
-    _ycbcr_pad: 0,
+    border_swizzle_enable: 0,
     ycbcr_components: [0; 4],
+    border_swizzle: [0; 4],
     custom_border: [0; 4],
 };
 
@@ -499,7 +496,10 @@ pub(super) fn lookup_img_samp(
     desc: *const DescriptorTable,
     img_sb: u32,
     samp_sb: u32,
-) -> Option<(&'static DescriptorImageBinding, &'static DescriptorSamplerBinding)> {
+) -> Option<(
+    &'static DescriptorImageBinding,
+    &'static DescriptorSamplerBinding,
+)> {
     if desc.is_null() {
         return None;
     }
@@ -616,7 +616,7 @@ pub extern "C" fn vrooom_sample_2d_quad(
     if kill_tex_enabled() && !out_rgba4.is_null() {
         unsafe {
             for lane in 0..4 {
-                *out_rgba4.add(0 * 4 + lane) = 0.5;
+                *out_rgba4.add(lane) = 0.5;
                 *out_rgba4.add(1 * 4 + lane) = 0.5;
                 *out_rgba4.add(2 * 4 + lane) = 0.5;
                 *out_rgba4.add(3 * 4 + lane) = 1.0;
@@ -723,10 +723,10 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                     .saturating_add((cx * 4) as u64);
                 if off.checked_add(4).is_some_and(|e| e <= img.size) {
                     let bits = core::ptr::read_unaligned(img.ptr.add(off as usize) as *const u32);
-                    *out_rgba4.add(0 * 4 + lane) = f16_to_f32_bits(bits as u16);
+                    *out_rgba4.add(lane) = f16_to_f32_bits(bits as u16);
                     *out_rgba4.add(1 * 4 + lane) = f16_to_f32_bits((bits >> 16) as u16);
                 } else {
-                    *out_rgba4.add(0 * 4 + lane) = 0.0;
+                    *out_rgba4.add(lane) = 0.0;
                     *out_rgba4.add(1 * 4 + lane) = 0.0;
                 }
                 *out_rgba4.add(2 * 4 + lane) = 0.0;
@@ -977,25 +977,26 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             }
             (a, b, [0.0; 4], c, d, [0.0; 4])
         } else {
-            let dudx0 = (u[1] - u[0]) * base_w;
-            let dudx1 = (u[3] - u[2]) * base_w;
-            let dvdx0 = (v[1] - v[0]) * base_h;
-            let dvdx1 = (v[3] - v[2]) * base_h;
-            let dwdx0 = if is_3d { (w_coord[1] - w_coord[0]) * base_d } else { 0.0 };
-            let dwdx1 = if is_3d { (w_coord[3] - w_coord[2]) * base_d } else { 0.0 };
-            let dudy0 = (u[2] - u[0]) * base_w;
-            let dudy1 = (u[3] - u[1]) * base_w;
-            let dvdy0 = (v[2] - v[0]) * base_h;
-            let dvdy1 = (v[3] - v[1]) * base_h;
-            let dwdy0 = if is_3d { (w_coord[2] - w_coord[0]) * base_d } else { 0.0 };
-            let dwdy1 = if is_3d { (w_coord[3] - w_coord[1]) * base_d } else { 0.0 };
+            // Coarse P0 derivatives: Vulkan allows an implementation to derive the quad
+            // derivatives either per lane (fine) or from the bottom-left fragment P0 (coarse),
+            // provided it is consistent. Use the same coarse convention as the fast/wave
+            // samplers so non-affine quads do not disagree between paths or OpImageQueryLod.
+            let dudx = (u[1] - u[0]) * base_w;
+            let dvdx = (v[1] - v[0]) * base_h;
+            let dwdx = if is_3d {
+                (w_coord[1] - w_coord[0]) * base_d
+            } else {
+                0.0
+            };
+            let dudy = (u[2] - u[0]) * base_w;
+            let dvdy = (v[2] - v[0]) * base_h;
+            let dwdy = if is_3d {
+                (w_coord[2] - w_coord[0]) * base_d
+            } else {
+                0.0
+            };
             (
-                [dudx0, dudx0, dudx1, dudx1],
-                [dvdx0, dvdx0, dvdx1, dvdx1],
-                [dwdx0, dwdx0, dwdx1, dwdx1],
-                [dudy0, dudy1, dudy0, dudy1],
-                [dvdy0, dvdy1, dvdy0, dvdy1],
-                [dwdy0, dwdy1, dwdy0, dwdy1],
+                [dudx; 4], [dvdx; 4], [dwdx; 4], [dudy; 4], [dvdy; 4], [dwdy; 4],
             )
         }
     } else {
@@ -1033,13 +1034,13 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         );
         let is_srgb = matches!(
             img.format,
-            VK_FORMAT_R8G8B8A8_SRGB
-                | VK_FORMAT_A8B8G8R8_SRGB_PACK32
-                | VK_FORMAT_B8G8R8A8_SRGB
+            VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_A8B8G8R8_SRGB_PACK32 | VK_FORMAT_B8G8R8A8_SRGB
         );
 
         // Ultra-fast vectorized quad-hoisted path for 2D AND same-face Cubemap/2DArray quads!
-        let uniform_layer = !is_arrayed && (!is_cube || (layers[0] == layers[1] && layers[0] == layers[2] && layers[0] == layers[3]));
+        let uniform_layer = !is_arrayed
+            && (!is_cube
+                || (layers[0] == layers[1] && layers[0] == layers[2] && layers[0] == layers[3]));
         if !is_explicit && !has_grad && !has_bias && !has_min_lod && uniform_layer {
             let qlayer = layers[0];
             let (lod, use_linear) = if max_mip_idx == 0 && samp.min_filter == samp.mag_filter {
@@ -1049,8 +1050,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 let rho_y_sq = du_dy[0] * du_dy[0] + dv_dy[0] * dv_dy[0];
                 let rho_sq = rho_x_sq.max(rho_y_sq);
                 let base_lambda = 0.5 * footprint_log2(rho_sq);
-                let lambda_prime =
-                    (base_lambda + clamp_lod_bias(samp.mip_lod_bias, 0.0)).clamp(samp_min_lod, samp_max_lod);
+                let lambda_prime = (base_lambda + clamp_lod_bias(samp.mip_lod_bias, 0.0))
+                    .clamp(samp_min_lod, samp_max_lod);
                 let ul = if lambda_prime <= 0.0 {
                     samp.mag_filter == VK_FILTER_LINEAR
                 } else {
@@ -1063,10 +1064,18 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let sample_q = |m: u32| -> [[f32; 4]; 4] {
                 unsafe {
                     match (is_bgra, is_srgb) {
-                        (false, false) => sample_quad_rgba8_level_soa::<false, false>(img, samp, m, qlayer, &u, &v, use_linear),
-                        (true, false) => sample_quad_rgba8_level_soa::<true, false>(img, samp, m, qlayer, &u, &v, use_linear),
-                        (false, true) => sample_quad_rgba8_level_soa::<false, true>(img, samp, m, qlayer, &u, &v, use_linear),
-                        (true, true) => sample_quad_rgba8_level_soa::<true, true>(img, samp, m, qlayer, &u, &v, use_linear),
+                        (false, false) => sample_quad_rgba8_level_soa::<false, false>(
+                            img, samp, m, qlayer, &u, &v, use_linear,
+                        ),
+                        (true, false) => sample_quad_rgba8_level_soa::<true, false>(
+                            img, samp, m, qlayer, &u, &v, use_linear,
+                        ),
+                        (false, true) => sample_quad_rgba8_level_soa::<false, true>(
+                            img, samp, m, qlayer, &u, &v, use_linear,
+                        ),
+                        (true, true) => sample_quad_rgba8_level_soa::<true, true>(
+                            img, samp, m, qlayer, &u, &v, use_linear,
+                        ),
                     }
                 }
             };
@@ -1092,10 +1101,18 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let sample_one = |m: u32, layer: u32, lu: f32, lv: f32, ul: bool| -> [f32; 4] {
                 unsafe {
                     match (is_bgra, is_srgb) {
-                        (false, false) => sample_level_rgba8_fast::<false, false>(img, samp, m, layer, lu, lv, ul),
-                        (true, false) => sample_level_rgba8_fast::<true, false>(img, samp, m, layer, lu, lv, ul),
-                        (false, true) => sample_level_rgba8_fast::<false, true>(img, samp, m, layer, lu, lv, ul),
-                        (true, true) => sample_level_rgba8_fast::<true, true>(img, samp, m, layer, lu, lv, ul),
+                        (false, false) => {
+                            sample_level_rgba8_fast::<false, false>(img, samp, m, layer, lu, lv, ul)
+                        }
+                        (true, false) => {
+                            sample_level_rgba8_fast::<true, false>(img, samp, m, layer, lu, lv, ul)
+                        }
+                        (false, true) => {
+                            sample_level_rgba8_fast::<false, true>(img, samp, m, layer, lu, lv, ul)
+                        }
+                        (true, true) => {
+                            sample_level_rgba8_fast::<true, true>(img, samp, m, layer, lu, lv, ul)
+                        }
                     }
                 }
             };
@@ -1124,7 +1141,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                     samp.min_filter == VK_FILTER_LINEAR
                 };
                 let lod = lambda_prime.clamp(0.0, max_mip_f);
-                let rgba = if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR {
+                let rgba = if max_mip_idx == 0 || samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR
+                {
                     let m = nearest_mip_from_lod(lod, max_mip_idx);
                     sample_one(m, layers[lane], u[lane], v[lane], use_linear)
                 } else {
@@ -1138,7 +1156,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                     }
                 };
                 unsafe {
-                    *out_rgba4.add(0 * 4 + lane) = rgba[0];
+                    *out_rgba4.add(lane) = rgba[0];
                     *out_rgba4.add(1 * 4 + lane) = rgba[1];
                     *out_rgba4.add(2 * 4 + lane) = rgba[2];
                     *out_rgba4.add(3 * 4 + lane) = rgba[3];
@@ -1184,8 +1202,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 || crate::astc::is_astc_unorm_format(img.format)))
             || (img.layout_kind == IMG_LAYOUT_ETC2_EAC
                 && crate::etc2::is_etc2_8bit_format(img.format))
-            || (img.layout_kind == IMG_LAYOUT_BC
-                && crate::bc::is_bc_8bit_format(img.format)));
+            || (img.layout_kind == IMG_LAYOUT_BC && crate::bc::is_bc_8bit_format(img.format)));
 
     if fast_compressed_8bit {
         let is_astc = img.layout_kind == IMG_LAYOUT_ASTC_LDR;
@@ -1205,8 +1222,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let rho_y_sq = du_dy[0] * du_dy[0] + dv_dy[0] * dv_dy[0];
             let rho_sq = rho_x_sq.max(rho_y_sq);
             let base_lambda = 0.5 * footprint_log2(rho_sq);
-            let lambda_prime =
-                    (base_lambda + clamp_lod_bias(samp.mip_lod_bias, 0.0)).clamp(samp_min_lod, samp_max_lod);
+            let lambda_prime = (base_lambda + clamp_lod_bias(samp.mip_lod_bias, 0.0))
+                .clamp(samp_min_lod, samp_max_lod);
             let ul = if lambda_prime <= 0.0 {
                 samp.mag_filter == VK_FILTER_LINEAR
             } else {
@@ -1295,9 +1312,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         );
         let is_srgb = matches!(
             img.format,
-            VK_FORMAT_R8G8B8A8_SRGB
-                | VK_FORMAT_A8B8G8R8_SRGB_PACK32
-                | VK_FORMAT_B8G8R8A8_SRGB
+            VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_A8B8G8R8_SRGB_PACK32 | VK_FORMAT_B8G8R8A8_SRGB
         );
         let max_aniso = samp.max_anisotropy.clamp(1.0, 16.0);
         let inv_w = 1.0 / base_w.max(1.0);
@@ -1307,11 +1322,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let py = (du_dy[lane] * du_dy[lane] + dv_dy[lane] * dv_dy[lane]).sqrt();
             let p_max = px.max(py);
             let p_min = px.min(py);
-            let eta = if p_min <= 1e-20 {
-                if p_max <= 1e-20 { 1.0 } else { max_aniso }
-            } else {
-                (p_max / p_min).min(max_aniso)
-            };
+            let eta = aniso_ratio(p_max, p_min, max_aniso);
             let aniso_n = (fast_ceil_i32(eta).max(1) as u32).min(16);
             let (ax_u, ax_v) = if px >= py {
                 (du_dx[lane] * inv_w, dv_dx[lane] * inv_h)
@@ -1338,25 +1349,61 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let rgba = unsafe {
                 match (is_bgra, is_srgb) {
                     (false, false) => sample_lane_rgba8_aniso_fast::<false, false>(
-                        img, samp, layers[lane], u[lane], v[lane], ax_u, ax_v, aniso_n, lod,
-                        use_linear, max_mip_idx,
+                        img,
+                        samp,
+                        layers[lane],
+                        u[lane],
+                        v[lane],
+                        ax_u,
+                        ax_v,
+                        aniso_n,
+                        lod,
+                        use_linear,
+                        max_mip_idx,
                     ),
                     (true, false) => sample_lane_rgba8_aniso_fast::<true, false>(
-                        img, samp, layers[lane], u[lane], v[lane], ax_u, ax_v, aniso_n, lod,
-                        use_linear, max_mip_idx,
+                        img,
+                        samp,
+                        layers[lane],
+                        u[lane],
+                        v[lane],
+                        ax_u,
+                        ax_v,
+                        aniso_n,
+                        lod,
+                        use_linear,
+                        max_mip_idx,
                     ),
                     (false, true) => sample_lane_rgba8_aniso_fast::<false, true>(
-                        img, samp, layers[lane], u[lane], v[lane], ax_u, ax_v, aniso_n, lod,
-                        use_linear, max_mip_idx,
+                        img,
+                        samp,
+                        layers[lane],
+                        u[lane],
+                        v[lane],
+                        ax_u,
+                        ax_v,
+                        aniso_n,
+                        lod,
+                        use_linear,
+                        max_mip_idx,
                     ),
                     (true, true) => sample_lane_rgba8_aniso_fast::<true, true>(
-                        img, samp, layers[lane], u[lane], v[lane], ax_u, ax_v, aniso_n, lod,
-                        use_linear, max_mip_idx,
+                        img,
+                        samp,
+                        layers[lane],
+                        u[lane],
+                        v[lane],
+                        ax_u,
+                        ax_v,
+                        aniso_n,
+                        lod,
+                        use_linear,
+                        max_mip_idx,
                     ),
                 }
             };
             unsafe {
-                *out_rgba4.add(0 * 4 + lane) = rgba[0];
+                *out_rgba4.add(lane) = rgba[0];
                 *out_rgba4.add(1 * 4 + lane) = rgba[1];
                 *out_rgba4.add(2 * 4 + lane) = rgba[2];
                 *out_rgba4.add(3 * 4 + lane) = rgba[3];
@@ -1395,11 +1442,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let p_max = px.max(py);
             let p_min = px.min(py);
             let max_aniso = samp.max_anisotropy.clamp(1.0, 16.0);
-            let eta = if p_min <= 1e-20 {
-                if p_max <= 1e-20 { 1.0 } else { max_aniso }
-            } else {
-                (p_max / p_min).min(max_aniso)
-            };
+            let eta = aniso_ratio(p_max, p_min, max_aniso);
             aniso_n = (fast_ceil_i32(eta).max(1) as u32).min(16);
             aniso_axis = if px >= py {
                 (du_dx[lane] / base_w, dv_dx[lane] / base_h)
@@ -1455,37 +1498,24 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                             let wx = wrap_texel_coord(ix, mw, samp.address_u);
                             let wy = wrap_texel_coord(iy, mh, samp.address_v);
                             match (wx, wy) {
-                                (Some(x), Some(y)) => {
-                                    read_texel_with_fn(img, read_fn, is_int, m, layers[lane], x, y, 0)
-                                }
+                                (Some(x), Some(y)) => read_texel_with_fn(
+                                    img,
+                                    read_fn,
+                                    is_int,
+                                    m,
+                                    layers[lane],
+                                    x,
+                                    y,
+                                    0,
+                                ),
                                 _ => border_color_for_image(img, samp),
                             }
                         },
                     )
                 } else if is_3d {
-                    sample_level_3d(
-                        img,
-                        samp,
-                        m,
-                        lu,
-                        lv,
-                        w_coord[lane],
-                        ox,
-                        oy,
-                        oz,
-                        use_linear,
-                    )
+                    sample_level_3d(img, samp, m, lu, lv, w_coord[lane], ox, oy, oz, use_linear)
                 } else if is_cube {
-                    sample_level_cube_seamless(
-                        img,
-                        samp,
-                        m,
-                        layers[lane],
-                        lu,
-                        lv,
-                        use_linear,
-                        dref,
-                    )
+                    sample_level_cube_seamless(img, samp, m, layers[lane], lu, lv, use_linear, dref)
                 } else {
                     sample_level_2d(
                         img,
@@ -1529,13 +1559,18 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 acc[2] += s[2];
                 acc[3] += s[3];
             }
-            [acc[0] * inv_n, acc[1] * inv_n, acc[2] * inv_n, acc[3] * inv_n]
+            [
+                acc[0] * inv_n,
+                acc[1] * inv_n,
+                acc[2] * inv_n,
+                acc[3] * inv_n,
+            ]
         } else {
             sample_uv(u[lane], v[lane])
         };
 
         unsafe {
-            *out_rgba4.add(0 * 4 + lane) = rgba[0];
+            *out_rgba4.add(lane) = rgba[0];
             *out_rgba4.add(1 * 4 + lane) = rgba[1];
             *out_rgba4.add(2 * 4 + lane) = rgba[2];
             *out_rgba4.add(3 * 4 + lane) = rgba[3];
@@ -1689,7 +1724,7 @@ pub extern "C" fn vrooom_image_gather_quad(
                                 let cy1 = y0.saturating_add(1).clamp(0, max_y) as usize;
                                 let r0 = base_ptr.add(cy0 * stride);
                                 let r1 = base_ptr.add(cy1 * stride);
-                                *out_rgba4.add(0 * 4 + lane) = (*r1.add(cx0)) as f32 * INV255;
+                                *out_rgba4.add(lane) = (*r1.add(cx0)) as f32 * INV255;
                                 *out_rgba4.add(1 * 4 + lane) = (*r1.add(cx1)) as f32 * INV255;
                                 *out_rgba4.add(2 * 4 + lane) = (*r0.add(cx1)) as f32 * INV255;
                                 *out_rgba4.add(3 * 4 + lane) = (*r0.add(cx0)) as f32 * INV255;
@@ -1718,7 +1753,7 @@ pub extern "C" fn vrooom_image_gather_quad(
                                 let h10 = core::ptr::read_unaligned(r1.add(cx1 * 4) as *const u16);
                                 let h11 = core::ptr::read_unaligned(r0.add(cx1 * 4) as *const u16);
                                 let h01 = core::ptr::read_unaligned(r0.add(cx0 * 4) as *const u16);
-                                *out_rgba4.add(0 * 4 + lane) = f16_to_f32_bits(h00);
+                                *out_rgba4.add(lane) = f16_to_f32_bits(h00);
                                 *out_rgba4.add(1 * 4 + lane) = f16_to_f32_bits(h10);
                                 *out_rgba4.add(2 * 4 + lane) = f16_to_f32_bits(h11);
                                 *out_rgba4.add(3 * 4 + lane) = f16_to_f32_bits(h01);
@@ -1756,7 +1791,7 @@ pub extern "C" fn vrooom_image_gather_quad(
                             let cy1 = y0.saturating_add(1).clamp(0, max_y) as usize;
                             let r0 = base_ptr.add(cy0 * stride + byte_off);
                             let r1 = base_ptr.add(cy1 * stride + byte_off);
-                            *out_rgba4.add(0 * 4 + lane) = (*r1.add(cx0 * 4)) as f32 * INV255;
+                            *out_rgba4.add(lane) = (*r1.add(cx0 * 4)) as f32 * INV255;
                             *out_rgba4.add(1 * 4 + lane) = (*r1.add(cx1 * 4)) as f32 * INV255;
                             *out_rgba4.add(2 * 4 + lane) = (*r0.add(cx1 * 4)) as f32 * INV255;
                             *out_rgba4.add(3 * 4 + lane) = (*r0.add(cx0 * 4)) as f32 * INV255;
@@ -1790,13 +1825,15 @@ pub extern "C" fn vrooom_image_gather_quad(
         let (u, v, layer) = if is_cube {
             let (face, cu, cv) = cube_dir_to_face_uv(u_in[lane], v_in[lane], w_coord[lane]);
             let arr = if is_arrayed {
-                (arr_coord[lane] + 0.5)
-                    .floor()
-                    .clamp(0.0, max_cube as f32) as u32
+                (arr_coord[lane] + 0.5).floor().clamp(0.0, max_cube as f32) as u32
             } else {
                 0
             };
-            (cu, cv, arr.saturating_mul(6).saturating_add(face).min(max_layer))
+            (
+                cu,
+                cv,
+                arr.saturating_mul(6).saturating_add(face).min(max_layer),
+            )
         } else {
             let lyr = if is_arrayed {
                 w_coord[lane].round().clamp(0.0, max_layer as f32) as u32
@@ -1864,10 +1901,22 @@ pub extern "C" fn vrooom_image_gather_quad(
                 let size = mw.min(mh);
                 let coords = if has_const_offsets {
                     [
-                        (x0.saturating_add(const_offsets[0].0), y0.saturating_add(const_offsets[0].1)),
-                        (x0.saturating_add(const_offsets[1].0), y0.saturating_add(const_offsets[1].1)),
-                        (x0.saturating_add(const_offsets[2].0), y0.saturating_add(const_offsets[2].1)),
-                        (x0.saturating_add(const_offsets[3].0), y0.saturating_add(const_offsets[3].1)),
+                        (
+                            x0.saturating_add(const_offsets[0].0),
+                            y0.saturating_add(const_offsets[0].1),
+                        ),
+                        (
+                            x0.saturating_add(const_offsets[1].0),
+                            y0.saturating_add(const_offsets[1].1),
+                        ),
+                        (
+                            x0.saturating_add(const_offsets[2].0),
+                            y0.saturating_add(const_offsets[2].1),
+                        ),
+                        (
+                            x0.saturating_add(const_offsets[3].0),
+                            y0.saturating_add(const_offsets[3].1),
+                        ),
                     ]
                 } else {
                     let gx0 = x0.saturating_add(ox);
@@ -1917,7 +1966,7 @@ pub extern "C" fn vrooom_image_gather_quad(
                     *out_rgba4.add(k * 4 + lane) = vals[k];
                 }
             } else if has_const_offsets {
-                *out_rgba4.add(0 * 4 + lane) = tap(
+                *out_rgba4.add(lane) = tap(
                     x0.saturating_add(const_offsets[0].0),
                     y0.saturating_add(const_offsets[0].1),
                 );
@@ -1938,7 +1987,7 @@ pub extern "C" fn vrooom_image_gather_quad(
                 let gy0 = y0.saturating_add(oy);
                 let gx1 = gx0.saturating_add(1);
                 let gy1 = gy0.saturating_add(1);
-                *out_rgba4.add(0 * 4 + lane) = tap(gx0, gy1);
+                *out_rgba4.add(lane) = tap(gx0, gy1);
                 *out_rgba4.add(1 * 4 + lane) = tap(gx1, gy1);
                 *out_rgba4.add(2 * 4 + lane) = tap(gx1, gy0);
                 *out_rgba4.add(3 * 4 + lane) = tap(gx0, gy0);
@@ -1972,11 +2021,11 @@ pub extern "C" fn vrooom_image_query_lod_quad(
             w[l] = *out_xy4.add(l);
         }
     }
-    let is_1d = img.view_type == VK_IMAGE_VIEW_TYPE_1D
-        || img.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+    let is_1d =
+        img.view_type == VK_IMAGE_VIEW_TYPE_1D || img.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
     let is_3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
-    let is_cube = img.view_type == VK_IMAGE_VIEW_TYPE_CUBE
-        || img.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    let is_cube =
+        img.view_type == VK_IMAGE_VIEW_TYPE_CUBE || img.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
 
     let base_w = mip_dim(img.width, img.base_mip) as f32;
     let base_h = if is_1d {
@@ -2020,44 +2069,22 @@ pub extern "C" fn vrooom_image_query_lod_quad(
         }
         (a, b, [0.0f32; 4], c, d, [0.0f32; 4])
     } else {
+        let dudx = (u[1] - u[0]) * base_w;
+        let dvdx = (v[1] - v[0]) * base_h;
+        let dwdx = (w[1] - w[0]) * base_d;
+        let dudy = (u[2] - u[0]) * base_w;
+        let dvdy = (v[2] - v[0]) * base_h;
+        let dwdy = (w[2] - w[0]) * base_d;
         (
-            [
-                (u[1] - u[0]) * base_w,
-                (u[1] - u[0]) * base_w,
-                (u[3] - u[2]) * base_w,
-                (u[3] - u[2]) * base_w,
-            ],
-            [
-                (v[1] - v[0]) * base_h,
-                (v[1] - v[0]) * base_h,
-                (v[3] - v[2]) * base_h,
-                (v[3] - v[2]) * base_h,
-            ],
-            [
-                (w[1] - w[0]) * base_d,
-                (w[1] - w[0]) * base_d,
-                (w[3] - w[2]) * base_d,
-                (w[3] - w[2]) * base_d,
-            ],
-            [
-                (u[2] - u[0]) * base_w,
-                (u[3] - u[1]) * base_w,
-                (u[2] - u[0]) * base_w,
-                (u[3] - u[1]) * base_w,
-            ],
-            [
-                (v[2] - v[0]) * base_h,
-                (v[3] - v[1]) * base_h,
-                (v[2] - v[0]) * base_h,
-                (v[3] - v[1]) * base_h,
-            ],
-            [
-                (w[2] - w[0]) * base_d,
-                (w[3] - w[1]) * base_d,
-                (w[2] - w[0]) * base_d,
-                (w[3] - w[1]) * base_d,
-            ],
+            [dudx; 4], [dvdx; 4], [dwdx; 4], [dudy; 4], [dvdy; 4], [dwdy; 4],
         )
+    };
+
+    // As in `sample_2d_quad_resolved`, only 2D views are filtered anisotropically.
+    let max_aniso = if samp.anisotropy_enable != 0 && !is_1d && !is_3d && !is_cube {
+        samp.max_anisotropy.clamp(1.0, 16.0)
+    } else {
+        1.0
     };
 
     for lane in 0..4 {
@@ -2067,9 +2094,12 @@ pub extern "C" fn vrooom_image_query_lod_quad(
         let raw_lambda = if rho_sq <= 0.0 {
             f32::NEG_INFINITY
         } else {
-            0.5 * rho_sq.log2() + clamp_lod_bias(samp.mip_lod_bias, 0.0)
+            let eta = aniso_ratio(rho_sq.sqrt(), rx.min(ry).sqrt(), max_aniso);
+            0.5 * rho_sq.log2() - eta.log2() + clamp_lod_bias(samp.mip_lod_bias, 0.0)
         };
-        let clamped = raw_lambda.clamp(samp_min_lod, samp_max_lod).clamp(0.0, max_mip);
+        let clamped = raw_lambda
+            .clamp(samp_min_lod, samp_max_lod)
+            .clamp(0.0, max_mip);
         // Vulkan Spec §16.9.2: for VK_SAMPLER_MIPMAP_MODE_NEAREST, OpImageQueryLod.x returns
         // the integer mip level `d_l = clamp(ceil(lambda_prime + 0.5) - 1, 0, max_mip)`.
         let mip_sel = if samp.mipmap_mode == 0 {
@@ -2082,7 +2112,7 @@ pub extern "C" fn vrooom_image_query_lod_quad(
             clamped
         };
         unsafe {
-            *out_xy4.add(0 * 4 + lane) = mip_sel;
+            *out_xy4.add(lane) = mip_sel;
             *out_xy4.add(1 * 4 + lane) = raw_lambda;
         }
     }
@@ -2190,368 +2220,369 @@ pub extern "C" fn vrooom_image_fetch_quad(
     };
     let stencil_only = (img.aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0
         && (img.aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0;
-    if !is_buf
-        && !is_1d
-        && !is_3d
-        && uniform_layer.is_some()
-        && uniform_lod.is_some()
-        && img.layout_kind == IMG_LAYOUT_LINEAR
-        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
-        && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
-        && ((!has_sample && img.samples <= 1) || msaa_uniform_sample)
-        && is_identity_swizzle(img.swizzle)
-        && !img.ptr.is_null()
-        && ((stencil_only
-            && matches!(
-                img.format,
-                VK_FORMAT_D24_UNORM_S8_UINT | VK_FORMAT_D32_SFLOAT_S8_UINT | VK_FORMAT_S8_UINT
-            ))
-            || (!stencil_only
+    if let (Some(layer_idx), Some(lod_idx)) = (uniform_layer, uniform_lod) {
+        if !is_buf
+            && !is_1d
+            && !is_3d
+            && img.layout_kind == IMG_LAYOUT_LINEAR
+            && u32::from(img.plane_pixel_strides[0]) <= img.bpp
+            && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
+            && ((!has_sample && img.samples <= 1) || msaa_uniform_sample)
+            && is_identity_swizzle(img.swizzle)
+            && !img.ptr.is_null()
+            && ((stencil_only
                 && matches!(
                     img.format,
-                    VK_FORMAT_A2B10G10R10_UNORM_PACK32
-                        | VK_FORMAT_R8G8B8A8_UNORM
-                        | VK_FORMAT_A8B8G8R8_UNORM_PACK32
-                        | VK_FORMAT_B8G8R8A8_UNORM
-                        | VK_FORMAT_R16G16B16A16_SFLOAT
-                        | VK_FORMAT_R16G16_SFLOAT
-                        | VK_FORMAT_R16_SFLOAT
-                        | VK_FORMAT_R16_UINT
-                        | VK_FORMAT_R32_UINT
-                        | VK_FORMAT_R8_UNORM
-                        | VK_FORMAT_D32_SFLOAT
-                        | VK_FORMAT_D32_SFLOAT_S8_UINT
-                        | VK_FORMAT_D24_UNORM_S8_UINT
-                        | VK_FORMAT_X8_D24_UNORM_PACK32
-                )))
-    {
-        let layer_idx = uniform_layer.unwrap();
-        let abs_mip = (img.base_mip + uniform_lod.unwrap()).min((MAX_MIP_LEVELS - 1) as u32);
-        let mw = mip_dim(img.width, abs_mip) as i32;
-        let mh = mip_dim(img.height, abs_mip) as i32;
-        let stride = img.mip_strides[abs_mip as usize] as usize;
-        let sample_off = if msaa_uniform_sample {
-            (sample_lanes[0] as u64).saturating_mul(img.sample_stride)
-        } else {
-            0
-        };
-        let base_off_u64 = ((img.base_layer + layer_idx) as u64)
-            .saturating_mul(img.layer_stride)
-            .saturating_add(sample_off)
-            .saturating_add(img.mip_offsets[abs_mip as usize]);
-        let bpp = img.bpp as usize;
-        let plane_end = if mw > 0 && mh > 0 {
-            base_off_u64
-                .saturating_add(((mh - 1) as u64).saturating_mul(stride as u64))
-                .saturating_add((mw as u64).saturating_mul(bpp as u64))
-        } else {
-            base_off_u64
-        };
-        if plane_end <= img.size {
-            crate::hist::record_img_op(
-                crate::hist::ImgOpKind::Fetch,
-                crate::hist::ImgOpPath::QuadFast,
-                img,
-                has_lod,
-                4,
-            );
-            let base_ptr = unsafe { img.ptr.add(base_off_u64 as usize) };
-            unsafe {
-                if stencil_only {
-                    let s_off = match img.format {
-                        VK_FORMAT_D16_UNORM_S8_UINT => 2usize,
-                        VK_FORMAT_D24_UNORM_S8_UINT => 3usize,
-                        VK_FORMAT_D32_SFLOAT_S8_UINT => 4usize,
-                        _ => 0usize,
-                    };
-                    if bpp > s_off {
-                        for lane in 0..4 {
-                            let x = xs[lane];
-                            let y = ys[lane];
-                            let sv = if x >= 0 && x < mw && y >= 0 && y < mh {
-                                (*base_ptr.add((y as usize) * stride + (x as usize) * bpp + s_off))
-                                    as u32
-                            } else {
-                                0u32
-                            };
-                            *out_rgba4.add(lane) = f32::from_bits(sv);
-                            *out_rgba4.add(4 + lane) = 0.0;
-                            *out_rgba4.add(8 + lane) = 0.0;
-                            *out_rgba4.add(12 + lane) = f32::from_bits(1);
+                    VK_FORMAT_D24_UNORM_S8_UINT | VK_FORMAT_D32_SFLOAT_S8_UINT | VK_FORMAT_S8_UINT
+                ))
+                || (!stencil_only
+                    && matches!(
+                        img.format,
+                        VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                            | VK_FORMAT_R8G8B8A8_UNORM
+                            | VK_FORMAT_A8B8G8R8_UNORM_PACK32
+                            | VK_FORMAT_B8G8R8A8_UNORM
+                            | VK_FORMAT_R16G16B16A16_SFLOAT
+                            | VK_FORMAT_R16G16_SFLOAT
+                            | VK_FORMAT_R16_SFLOAT
+                            | VK_FORMAT_R16_UINT
+                            | VK_FORMAT_R32_UINT
+                            | VK_FORMAT_R8_UNORM
+                            | VK_FORMAT_D32_SFLOAT
+                            | VK_FORMAT_D32_SFLOAT_S8_UINT
+                            | VK_FORMAT_D24_UNORM_S8_UINT
+                            | VK_FORMAT_X8_D24_UNORM_PACK32
+                    )))
+        {
+            let abs_mip = (img.base_mip + lod_idx).min((MAX_MIP_LEVELS - 1) as u32);
+            let mw = mip_dim(img.width, abs_mip) as i32;
+            let mh = mip_dim(img.height, abs_mip) as i32;
+            let stride = img.mip_strides[abs_mip as usize] as usize;
+            let sample_off = if msaa_uniform_sample {
+                (sample_lanes[0] as u64).saturating_mul(img.sample_stride)
+            } else {
+                0
+            };
+            let base_off_u64 = ((img.base_layer + layer_idx) as u64)
+                .saturating_mul(img.layer_stride)
+                .saturating_add(sample_off)
+                .saturating_add(img.mip_offsets[abs_mip as usize]);
+            let bpp = img.bpp as usize;
+            let plane_end = if mw > 0 && mh > 0 {
+                base_off_u64
+                    .saturating_add(((mh - 1) as u64).saturating_mul(stride as u64))
+                    .saturating_add((mw as u64).saturating_mul(bpp as u64))
+            } else {
+                base_off_u64
+            };
+            if plane_end <= img.size {
+                crate::hist::record_img_op(
+                    crate::hist::ImgOpKind::Fetch,
+                    crate::hist::ImgOpPath::QuadFast,
+                    img,
+                    has_lod,
+                    4,
+                );
+                let base_ptr = unsafe { img.ptr.add(base_off_u64 as usize) };
+                unsafe {
+                    if stencil_only {
+                        let s_off = match img.format {
+                            VK_FORMAT_D16_UNORM_S8_UINT => 2usize,
+                            VK_FORMAT_D24_UNORM_S8_UINT => 3usize,
+                            VK_FORMAT_D32_SFLOAT_S8_UINT => 4usize,
+                            _ => 0usize,
+                        };
+                        if bpp > s_off {
+                            for lane in 0..4 {
+                                let x = xs[lane];
+                                let y = ys[lane];
+                                let sv = if x >= 0 && x < mw && y >= 0 && y < mh {
+                                    (*base_ptr
+                                        .add((y as usize) * stride + (x as usize) * bpp + s_off))
+                                        as u32
+                                } else {
+                                    0u32
+                                };
+                                *out_rgba4.add(lane) = f32::from_bits(sv);
+                                *out_rgba4.add(4 + lane) = 0.0;
+                                *out_rgba4.add(8 + lane) = 0.0;
+                                *out_rgba4.add(12 + lane) = f32::from_bits(1);
+                            }
+                            return;
                         }
-                        return;
                     }
-                }
-                match img.format {
-                    VK_FORMAT_R16G16B16A16_SFLOAT if bpp == 8 => {
-                        for lane in 0..4 {
-                            let x = xs[lane];
-                            let y = ys[lane];
-                            if x >= 0 && x < mw && y >= 0 && y < mh {
-                                let p = base_ptr.add((y as usize) * stride + (x as usize) * 8);
-                                let bits = core::ptr::read_unaligned(p as *const u64);
-                                if bits == 0 {
+                    match img.format {
+                        VK_FORMAT_R16G16B16A16_SFLOAT if bpp == 8 => {
+                            for lane in 0..4 {
+                                let x = xs[lane];
+                                let y = ys[lane];
+                                if x >= 0 && x < mw && y >= 0 && y < mh {
+                                    let p = base_ptr.add((y as usize) * stride + (x as usize) * 8);
+                                    let bits = core::ptr::read_unaligned(p as *const u64);
+                                    if bits == 0 {
+                                        *out_rgba4.add(lane) = 0.0;
+                                        *out_rgba4.add(4 + lane) = 0.0;
+                                        *out_rgba4.add(8 + lane) = 0.0;
+                                        *out_rgba4.add(12 + lane) = 0.0;
+                                    } else {
+                                        *out_rgba4.add(lane) = f16_to_f32_bits(bits as u16);
+                                        *out_rgba4.add(4 + lane) =
+                                            f16_to_f32_bits((bits >> 16) as u16);
+                                        *out_rgba4.add(8 + lane) =
+                                            f16_to_f32_bits((bits >> 32) as u16);
+                                        *out_rgba4.add(12 + lane) =
+                                            f16_to_f32_bits((bits >> 48) as u16);
+                                    }
+                                } else {
                                     *out_rgba4.add(lane) = 0.0;
                                     *out_rgba4.add(4 + lane) = 0.0;
                                     *out_rgba4.add(8 + lane) = 0.0;
                                     *out_rgba4.add(12 + lane) = 0.0;
-                                } else {
-                                    *out_rgba4.add(lane) = f16_to_f32_bits(bits as u16);
-                                    *out_rgba4.add(4 + lane) =
-                                        f16_to_f32_bits((bits >> 16) as u16);
-                                    *out_rgba4.add(8 + lane) =
-                                        f16_to_f32_bits((bits >> 32) as u16);
-                                    *out_rgba4.add(12 + lane) =
-                                        f16_to_f32_bits((bits >> 48) as u16);
                                 }
-                            } else {
-                                *out_rgba4.add(lane) = 0.0;
+                            }
+                            return;
+                        }
+                        VK_FORMAT_R16G16_SFLOAT if bpp == 4 => {
+                            for lane in 0..4 {
+                                let x = xs[lane];
+                                let y = ys[lane];
+                                if x >= 0 && x < mw && y >= 0 && y < mh {
+                                    let bits = core::ptr::read_unaligned(
+                                        base_ptr.add((y as usize) * stride + (x as usize) * 4)
+                                            as *const u32,
+                                    );
+                                    *out_rgba4.add(lane) = f16_to_f32_bits(bits as u16);
+                                    *out_rgba4.add(4 + lane) = f16_to_f32_bits((bits >> 16) as u16);
+                                } else {
+                                    *out_rgba4.add(lane) = 0.0;
+                                    *out_rgba4.add(4 + lane) = 0.0;
+                                }
+                                *out_rgba4.add(8 + lane) = 0.0;
+                                *out_rgba4.add(12 + lane) = 1.0;
+                            }
+                            return;
+                        }
+                        VK_FORMAT_R16_UINT if bpp == 2 => {
+                            for lane in 0..4 {
+                                let x = xs[lane];
+                                let y = ys[lane];
+                                let v = if x >= 0 && x < mw && y >= 0 && y < mh {
+                                    core::ptr::read_unaligned(
+                                        base_ptr.add((y as usize) * stride + (x as usize) * 2)
+                                            as *const u16,
+                                    ) as u32
+                                } else {
+                                    0u32
+                                };
+                                *out_rgba4.add(lane) = f32::from_bits(v);
                                 *out_rgba4.add(4 + lane) = 0.0;
                                 *out_rgba4.add(8 + lane) = 0.0;
-                                *out_rgba4.add(12 + lane) = 0.0;
+                                *out_rgba4.add(12 + lane) = f32::from_bits(1);
                             }
+                            return;
                         }
-                        return;
-                    }
-                    VK_FORMAT_R16G16_SFLOAT if bpp == 4 => {
-                        for lane in 0..4 {
-                            let x = xs[lane];
-                            let y = ys[lane];
-                            if x >= 0 && x < mw && y >= 0 && y < mh {
-                                let bits = core::ptr::read_unaligned(
-                                    base_ptr.add((y as usize) * stride + (x as usize) * 4)
-                                        as *const u32,
-                                );
-                                *out_rgba4.add(lane) = f16_to_f32_bits(bits as u16);
-                                *out_rgba4.add(4 + lane) = f16_to_f32_bits((bits >> 16) as u16);
-                            } else {
-                                *out_rgba4.add(lane) = 0.0;
-                                *out_rgba4.add(4 + lane) = 0.0;
-                            }
-                            *out_rgba4.add(8 + lane) = 0.0;
-                            *out_rgba4.add(12 + lane) = 1.0;
-                        }
-                        return;
-                    }
-                    VK_FORMAT_R16_UINT if bpp == 2 => {
-                        for lane in 0..4 {
-                            let x = xs[lane];
-                            let y = ys[lane];
-                            let v = if x >= 0 && x < mw && y >= 0 && y < mh {
-                                core::ptr::read_unaligned(
-                                    base_ptr.add((y as usize) * stride + (x as usize) * 2)
-                                        as *const u16,
-                                ) as u32
-                            } else {
-                                0u32
-                            };
-                            *out_rgba4.add(lane) = f32::from_bits(v);
-                            *out_rgba4.add(4 + lane) = 0.0;
-                            *out_rgba4.add(8 + lane) = 0.0;
-                            *out_rgba4.add(12 + lane) = f32::from_bits(1);
-                        }
-                        return;
-                    }
-                    VK_FORMAT_R32_UINT if bpp == 4 => {
-                        for lane in 0..4 {
-                            let x = xs[lane];
-                            let y = ys[lane];
-                            let v = if x >= 0 && x < mw && y >= 0 && y < mh {
-                                core::ptr::read_unaligned(
-                                    base_ptr.add((y as usize) * stride + (x as usize) * 4)
-                                        as *const u32,
-                                )
-                            } else {
-                                0u32
-                            };
-                            *out_rgba4.add(lane) = f32::from_bits(v);
-                            *out_rgba4.add(4 + lane) = 0.0;
-                            *out_rgba4.add(8 + lane) = 0.0;
-                            *out_rgba4.add(12 + lane) = f32::from_bits(1);
-                        }
-                        return;
-                    }
-                    VK_FORMAT_D24_UNORM_S8_UINT | VK_FORMAT_X8_D24_UNORM_PACK32 if bpp == 4 => {
-                        for lane in 0..4 {
-                            let x = xs[lane];
-                            let y = ys[lane];
-                            let d = if x >= 0 && x < mw && y >= 0 && y < mh {
-                                let v = core::ptr::read_unaligned(
-                                    base_ptr.add((y as usize) * stride + (x as usize) * 4)
-                                        as *const u32,
-                                ) & 0x00FF_FFFF;
-                                (v as f32) / 16_777_215.0
-                            } else {
-                                0.0
-                            };
-                            *out_rgba4.add(lane) = d;
-                            *out_rgba4.add(4 + lane) = 0.0;
-                            *out_rgba4.add(8 + lane) = 0.0;
-                            *out_rgba4.add(12 + lane) = 1.0;
-                        }
-                        return;
-                    }
-                    VK_FORMAT_R16_SFLOAT if bpp == 2 => {
-                        for lane in 0..4 {
-                            let x = xs[lane];
-                            let y = ys[lane];
-                            let r = if x >= 0 && x < mw && y >= 0 && y < mh {
-                                let h = core::ptr::read_unaligned(
-                                    base_ptr.add((y as usize) * stride + (x as usize) * 2)
-                                        as *const u16,
-                                );
-                                if h == 0 {
-                                    0.0
+                        VK_FORMAT_R32_UINT if bpp == 4 => {
+                            for lane in 0..4 {
+                                let x = xs[lane];
+                                let y = ys[lane];
+                                let v = if x >= 0 && x < mw && y >= 0 && y < mh {
+                                    core::ptr::read_unaligned(
+                                        base_ptr.add((y as usize) * stride + (x as usize) * 4)
+                                            as *const u32,
+                                    )
                                 } else {
-                                    f16_to_f32_bits(h)
-                                }
-                            } else {
-                                0.0
-                            };
-                            *out_rgba4.add(lane) = r;
-                            *out_rgba4.add(4 + lane) = 0.0;
-                            *out_rgba4.add(8 + lane) = 0.0;
-                            *out_rgba4.add(12 + lane) = 1.0;
-                        }
-                        return;
-                    }
-                    VK_FORMAT_R8_UNORM if bpp == 1 => {
-                        const INV255: f32 = 1.0 / 255.0;
-                        for lane in 0..4 {
-                            let x = xs[lane];
-                            let y = ys[lane];
-                            let r = if x >= 0 && x < mw && y >= 0 && y < mh {
-                                (*base_ptr.add((y as usize) * stride + (x as usize))) as f32
-                                    * INV255
-                            } else {
-                                0.0
-                            };
-                            *out_rgba4.add(lane) = r;
-                            *out_rgba4.add(4 + lane) = 0.0;
-                            *out_rgba4.add(8 + lane) = 0.0;
-                            *out_rgba4.add(12 + lane) = 1.0;
-                        }
-                        return;
-                    }
-                    VK_FORMAT_D32_SFLOAT if bpp == 4 => {
-                        for lane in 0..4 {
-                            let x = xs[lane];
-                            let y = ys[lane];
-                            let d = if x >= 0 && x < mw && y >= 0 && y < mh {
-                                core::ptr::read_unaligned(
-                                    base_ptr.add((y as usize) * stride + (x as usize) * 4)
-                                        as *const f32,
-                                )
-                            } else {
-                                0.0
-                            };
-                            *out_rgba4.add(lane) = d;
-                            *out_rgba4.add(4 + lane) = 0.0;
-                            *out_rgba4.add(8 + lane) = 0.0;
-                            *out_rgba4.add(12 + lane) = 1.0;
-                        }
-                        return;
-                    }
-                    VK_FORMAT_D32_SFLOAT_S8_UINT if bpp == 8 => {
-                        for lane in 0..4 {
-                            let x = xs[lane];
-                            let y = ys[lane];
-                            let d = if x >= 0 && x < mw && y >= 0 && y < mh {
-                                core::ptr::read_unaligned(
-                                    base_ptr.add((y as usize) * stride + (x as usize) * 8)
-                                        as *const f32,
-                                )
-                            } else {
-                                0.0
-                            };
-                            *out_rgba4.add(lane) = d;
-                            *out_rgba4.add(4 + lane) = 0.0;
-                            *out_rgba4.add(8 + lane) = 0.0;
-                            *out_rgba4.add(12 + lane) = 1.0;
-                        }
-                        return;
-                    }
-                    VK_FORMAT_A2B10G10R10_UNORM_PACK32
-                    | VK_FORMAT_R8G8B8A8_UNORM
-                    | VK_FORMAT_A8B8G8R8_UNORM_PACK32
-                    | VK_FORMAT_B8G8R8A8_UNORM
-                        if bpp == 4 =>
-                    {
-                        let mut p = [0u32; 4];
-                        let mut in_bounds = 0u8;
-                        for lane in 0..4 {
-                            let x = xs[lane];
-                            let y = ys[lane];
-                            if x >= 0 && x < mw && y >= 0 && y < mh {
-                                in_bounds |= 1u8 << lane;
-                                p[lane] = core::ptr::read_unaligned(
-                                    base_ptr.add((y as usize) * stride + (x as usize) * 4)
-                                        as *const u32,
-                                );
+                                    0u32
+                                };
+                                *out_rgba4.add(lane) = f32::from_bits(v);
+                                *out_rgba4.add(4 + lane) = 0.0;
+                                *out_rgba4.add(8 + lane) = 0.0;
+                                *out_rgba4.add(12 + lane) = f32::from_bits(1);
                             }
+                            return;
                         }
-                        match img.format {
-                            VK_FORMAT_A2B10G10R10_UNORM_PACK32 => {
-                                const INV1023: f32 = 1.0 / 1023.0;
-                                const INV3: f32 = 1.0 / 3.0;
-                                for lane in 0..4 {
-                                    if (in_bounds & (1u8 << lane)) != 0 {
-                                        let v = p[lane];
-                                        *out_rgba4.add(lane) = (v & 0x3FF) as f32 * INV1023;
-                                        *out_rgba4.add(4 + lane) =
-                                            ((v >> 10) & 0x3FF) as f32 * INV1023;
-                                        *out_rgba4.add(8 + lane) =
-                                            ((v >> 20) & 0x3FF) as f32 * INV1023;
-                                        *out_rgba4.add(12 + lane) = (v >> 30) as f32 * INV3;
+                        VK_FORMAT_D24_UNORM_S8_UINT | VK_FORMAT_X8_D24_UNORM_PACK32 if bpp == 4 => {
+                            for lane in 0..4 {
+                                let x = xs[lane];
+                                let y = ys[lane];
+                                let d = if x >= 0 && x < mw && y >= 0 && y < mh {
+                                    let v = core::ptr::read_unaligned(
+                                        base_ptr.add((y as usize) * stride + (x as usize) * 4)
+                                            as *const u32,
+                                    ) & 0x00FF_FFFF;
+                                    (v as f32) / 16_777_215.0
+                                } else {
+                                    0.0
+                                };
+                                *out_rgba4.add(lane) = d;
+                                *out_rgba4.add(4 + lane) = 0.0;
+                                *out_rgba4.add(8 + lane) = 0.0;
+                                *out_rgba4.add(12 + lane) = 1.0;
+                            }
+                            return;
+                        }
+                        VK_FORMAT_R16_SFLOAT if bpp == 2 => {
+                            for lane in 0..4 {
+                                let x = xs[lane];
+                                let y = ys[lane];
+                                let r = if x >= 0 && x < mw && y >= 0 && y < mh {
+                                    let h = core::ptr::read_unaligned(
+                                        base_ptr.add((y as usize) * stride + (x as usize) * 2)
+                                            as *const u16,
+                                    );
+                                    if h == 0 {
+                                        0.0
                                     } else {
-                                        *out_rgba4.add(lane) = 0.0;
-                                        *out_rgba4.add(4 + lane) = 0.0;
-                                        *out_rgba4.add(8 + lane) = 0.0;
-                                        *out_rgba4.add(12 + lane) = 0.0;
+                                        f16_to_f32_bits(h)
+                                    }
+                                } else {
+                                    0.0
+                                };
+                                *out_rgba4.add(lane) = r;
+                                *out_rgba4.add(4 + lane) = 0.0;
+                                *out_rgba4.add(8 + lane) = 0.0;
+                                *out_rgba4.add(12 + lane) = 1.0;
+                            }
+                            return;
+                        }
+                        VK_FORMAT_R8_UNORM if bpp == 1 => {
+                            const INV255: f32 = 1.0 / 255.0;
+                            for lane in 0..4 {
+                                let x = xs[lane];
+                                let y = ys[lane];
+                                let r = if x >= 0 && x < mw && y >= 0 && y < mh {
+                                    (*base_ptr.add((y as usize) * stride + (x as usize))) as f32
+                                        * INV255
+                                } else {
+                                    0.0
+                                };
+                                *out_rgba4.add(lane) = r;
+                                *out_rgba4.add(4 + lane) = 0.0;
+                                *out_rgba4.add(8 + lane) = 0.0;
+                                *out_rgba4.add(12 + lane) = 1.0;
+                            }
+                            return;
+                        }
+                        VK_FORMAT_D32_SFLOAT if bpp == 4 => {
+                            for lane in 0..4 {
+                                let x = xs[lane];
+                                let y = ys[lane];
+                                let d = if x >= 0 && x < mw && y >= 0 && y < mh {
+                                    core::ptr::read_unaligned(
+                                        base_ptr.add((y as usize) * stride + (x as usize) * 4)
+                                            as *const f32,
+                                    )
+                                } else {
+                                    0.0
+                                };
+                                *out_rgba4.add(lane) = d;
+                                *out_rgba4.add(4 + lane) = 0.0;
+                                *out_rgba4.add(8 + lane) = 0.0;
+                                *out_rgba4.add(12 + lane) = 1.0;
+                            }
+                            return;
+                        }
+                        VK_FORMAT_D32_SFLOAT_S8_UINT if bpp == 8 => {
+                            for lane in 0..4 {
+                                let x = xs[lane];
+                                let y = ys[lane];
+                                let d = if x >= 0 && x < mw && y >= 0 && y < mh {
+                                    core::ptr::read_unaligned(
+                                        base_ptr.add((y as usize) * stride + (x as usize) * 8)
+                                            as *const f32,
+                                    )
+                                } else {
+                                    0.0
+                                };
+                                *out_rgba4.add(lane) = d;
+                                *out_rgba4.add(4 + lane) = 0.0;
+                                *out_rgba4.add(8 + lane) = 0.0;
+                                *out_rgba4.add(12 + lane) = 1.0;
+                            }
+                            return;
+                        }
+                        VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                        | VK_FORMAT_R8G8B8A8_UNORM
+                        | VK_FORMAT_A8B8G8R8_UNORM_PACK32
+                        | VK_FORMAT_B8G8R8A8_UNORM
+                            if bpp == 4 =>
+                        {
+                            let mut p = [0u32; 4];
+                            let mut in_bounds = 0u8;
+                            for lane in 0..4 {
+                                let x = xs[lane];
+                                let y = ys[lane];
+                                if x >= 0 && x < mw && y >= 0 && y < mh {
+                                    in_bounds |= 1u8 << lane;
+                                    p[lane] = core::ptr::read_unaligned(
+                                        base_ptr.add((y as usize) * stride + (x as usize) * 4)
+                                            as *const u32,
+                                    );
+                                }
+                            }
+                            match img.format {
+                                VK_FORMAT_A2B10G10R10_UNORM_PACK32 => {
+                                    const INV1023: f32 = 1.0 / 1023.0;
+                                    const INV3: f32 = 1.0 / 3.0;
+                                    for lane in 0..4 {
+                                        if (in_bounds & (1u8 << lane)) != 0 {
+                                            let v = p[lane];
+                                            *out_rgba4.add(lane) = (v & 0x3FF) as f32 * INV1023;
+                                            *out_rgba4.add(4 + lane) =
+                                                ((v >> 10) & 0x3FF) as f32 * INV1023;
+                                            *out_rgba4.add(8 + lane) =
+                                                ((v >> 20) & 0x3FF) as f32 * INV1023;
+                                            *out_rgba4.add(12 + lane) = (v >> 30) as f32 * INV3;
+                                        } else {
+                                            *out_rgba4.add(lane) = 0.0;
+                                            *out_rgba4.add(4 + lane) = 0.0;
+                                            *out_rgba4.add(8 + lane) = 0.0;
+                                            *out_rgba4.add(12 + lane) = 0.0;
+                                        }
+                                    }
+                                }
+                                VK_FORMAT_B8G8R8A8_UNORM => {
+                                    const INV255: f32 = 1.0 / 255.0;
+                                    for lane in 0..4 {
+                                        if (in_bounds & (1u8 << lane)) != 0 {
+                                            let v = p[lane];
+                                            *out_rgba4.add(lane) =
+                                                ((v >> 16) & 0xFF) as f32 * INV255;
+                                            *out_rgba4.add(4 + lane) =
+                                                ((v >> 8) & 0xFF) as f32 * INV255;
+                                            *out_rgba4.add(8 + lane) = (v & 0xFF) as f32 * INV255;
+                                            *out_rgba4.add(12 + lane) = (v >> 24) as f32 * INV255;
+                                        } else {
+                                            *out_rgba4.add(lane) = 0.0;
+                                            *out_rgba4.add(4 + lane) = 0.0;
+                                            *out_rgba4.add(8 + lane) = 0.0;
+                                            *out_rgba4.add(12 + lane) = 0.0;
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    const INV255: f32 = 1.0 / 255.0;
+                                    for lane in 0..4 {
+                                        if (in_bounds & (1u8 << lane)) != 0 {
+                                            let v = p[lane];
+                                            *out_rgba4.add(lane) = (v & 0xFF) as f32 * INV255;
+                                            *out_rgba4.add(4 + lane) =
+                                                ((v >> 8) & 0xFF) as f32 * INV255;
+                                            *out_rgba4.add(8 + lane) =
+                                                ((v >> 16) & 0xFF) as f32 * INV255;
+                                            *out_rgba4.add(12 + lane) = (v >> 24) as f32 * INV255;
+                                        } else {
+                                            *out_rgba4.add(lane) = 0.0;
+                                            *out_rgba4.add(4 + lane) = 0.0;
+                                            *out_rgba4.add(8 + lane) = 0.0;
+                                            *out_rgba4.add(12 + lane) = 0.0;
+                                        }
                                     }
                                 }
                             }
-                            VK_FORMAT_B8G8R8A8_UNORM => {
-                                const INV255: f32 = 1.0 / 255.0;
-                                for lane in 0..4 {
-                                    if (in_bounds & (1u8 << lane)) != 0 {
-                                        let v = p[lane];
-                                        *out_rgba4.add(lane) = ((v >> 16) & 0xFF) as f32 * INV255;
-                                        *out_rgba4.add(4 + lane) =
-                                            ((v >> 8) & 0xFF) as f32 * INV255;
-                                        *out_rgba4.add(8 + lane) = (v & 0xFF) as f32 * INV255;
-                                        *out_rgba4.add(12 + lane) = (v >> 24) as f32 * INV255;
-                                    } else {
-                                        *out_rgba4.add(lane) = 0.0;
-                                        *out_rgba4.add(4 + lane) = 0.0;
-                                        *out_rgba4.add(8 + lane) = 0.0;
-                                        *out_rgba4.add(12 + lane) = 0.0;
-                                    }
-                                }
-                            }
-                            _ => {
-                                const INV255: f32 = 1.0 / 255.0;
-                                for lane in 0..4 {
-                                    if (in_bounds & (1u8 << lane)) != 0 {
-                                        let v = p[lane];
-                                        *out_rgba4.add(lane) = (v & 0xFF) as f32 * INV255;
-                                        *out_rgba4.add(4 + lane) =
-                                            ((v >> 8) & 0xFF) as f32 * INV255;
-                                        *out_rgba4.add(8 + lane) =
-                                            ((v >> 16) & 0xFF) as f32 * INV255;
-                                        *out_rgba4.add(12 + lane) = (v >> 24) as f32 * INV255;
-                                    } else {
-                                        *out_rgba4.add(lane) = 0.0;
-                                        *out_rgba4.add(4 + lane) = 0.0;
-                                        *out_rgba4.add(8 + lane) = 0.0;
-                                        *out_rgba4.add(12 + lane) = 0.0;
-                                    }
-                                }
-                            }
+                            return;
                         }
-                        return;
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
@@ -2656,7 +2687,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
             }
         };
         unsafe {
-            *out_rgba4.add(0 * 4 + lane) = c[0];
+            *out_rgba4.add(lane) = c[0];
             *out_rgba4.add(1 * 4 + lane) = c[1];
             *out_rgba4.add(2 * 4 + lane) = c[2];
             *out_rgba4.add(3 * 4 + lane) = c[3];
@@ -2904,27 +2935,26 @@ pub extern "C" fn vrooom_image_write_quad(
         } else {
             unsafe { *layer_or_z4.add(lane) }
         };
-        let (y, layer, z) = if img.view_type == VIEW_TYPE_BUFFER
-            || img.view_type == VK_IMAGE_VIEW_TYPE_1D
-        {
-            (0, 0, 0)
-        } else if is_1d_arr {
-            if ys[lane] < 0 || (ys[lane] as u32) >= layer_limit {
-                continue;
-            }
-            (0, ys[lane] as u32, 0)
-        } else if is_3d {
-            (ys[lane], 0, z_or_l)
-        } else if is_2d_arr {
-            if z_or_l < 0 || (z_or_l as u32) >= layer_limit {
-                continue;
-            }
-            (ys[lane], z_or_l as u32, 0)
-        } else {
-            (ys[lane], 0, 0)
-        };
+        let (y, layer, z) =
+            if img.view_type == VIEW_TYPE_BUFFER || img.view_type == VK_IMAGE_VIEW_TYPE_1D {
+                (0, 0, 0)
+            } else if is_1d_arr {
+                if ys[lane] < 0 || (ys[lane] as u32) >= layer_limit {
+                    continue;
+                }
+                (0, ys[lane] as u32, 0)
+            } else if is_3d {
+                (ys[lane], 0, z_or_l)
+            } else if is_2d_arr {
+                if z_or_l < 0 || (z_or_l as u32) >= layer_limit {
+                    continue;
+                }
+                (ys[lane], z_or_l as u32, 0)
+            } else {
+                (ys[lane], 0, 0)
+            };
         let c = [
-            vals[0 * 4 + lane],
+            vals[lane],
             vals[1 * 4 + lane],
             vals[2 * 4 + lane],
             vals[3 * 4 + lane],
@@ -3028,14 +3058,11 @@ pub extern "C" fn vrooom_atomic_u32(
             0
         }
         ATOMIC_OP_EXCHANGE => atom.swap(val, Ordering::SeqCst),
-        ATOMIC_OP_COMPARE_EXCHANGE => match atom.compare_exchange(
-            cmp,
-            val,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(prev) | Err(prev) => prev,
-        },
+        ATOMIC_OP_COMPARE_EXCHANGE => {
+            match atom.compare_exchange(cmp, val, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(prev) | Err(prev) => prev,
+            }
+        }
         ATOMIC_OP_IADD => atom.fetch_add(val, Ordering::SeqCst),
         ATOMIC_OP_ISUB => atom.fetch_sub(val, Ordering::SeqCst),
         ATOMIC_OP_UMIN => atom.fetch_min(val, Ordering::SeqCst),
@@ -3097,14 +3124,11 @@ pub extern "C" fn vrooom_atomic_u64(
             0
         }
         ATOMIC_OP_EXCHANGE => atom.swap(val, Ordering::SeqCst),
-        ATOMIC_OP_COMPARE_EXCHANGE => match atom.compare_exchange(
-            cmp,
-            val,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(prev) | Err(prev) => prev,
-        },
+        ATOMIC_OP_COMPARE_EXCHANGE => {
+            match atom.compare_exchange(cmp, val, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(prev) | Err(prev) => prev,
+            }
+        }
         ATOMIC_OP_IADD => atom.fetch_add(val, Ordering::SeqCst),
         ATOMIC_OP_ISUB => atom.fetch_sub(val, Ordering::SeqCst),
         ATOMIC_OP_UMIN => atom.fetch_min(val, Ordering::SeqCst),
@@ -3415,9 +3439,15 @@ pub extern "C" fn vrooom_image_gather_quad_nu(
     out_rgba4: *mut f32,
 ) {
     unsafe {
-        waterfall_quad_nu::<16, 16, 4>(img_sb4, Some(samp_sb4), mask4, out_rgba4, |isb, ssb, tmp| {
-            vrooom_image_gather_quad(desc, isb, ssb, u4, v4, extra4, flags, tmp);
-        });
+        waterfall_quad_nu::<16, 16, 4>(
+            img_sb4,
+            Some(samp_sb4),
+            mask4,
+            out_rgba4,
+            |isb, ssb, tmp| {
+                vrooom_image_gather_quad(desc, isb, ssb, u4, v4, extra4, flags, tmp);
+            },
+        );
     }
 }
 
@@ -3496,5 +3526,4 @@ pub extern "C" fn vrooom_image_write_quad_nu(
         }
     }
 }
-
 

@@ -17,10 +17,10 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use vrooom_rast::PixelRect;
+use vrooom_rast::{PixelRect, Z_ORDER_QUAD_OFFSETS};
 use vrooom_sched::{
-    box_zeroed_array, morton_st_idx, morton_tile_idx, CachePadded, SuperTileSize, MAX_SUPER_TILES,
-    MAX_TILES, TILE_GRID_DIM,
+    box_zeroed_array, morton_st_idx, morton_st_xy, morton_tile_idx, CachePadded, SuperTileSize,
+    MAX_SUPER_TILES, MAX_TILES, TILE_GRID_DIM,
 };
 use vrooom_vk::sys;
 
@@ -76,7 +76,6 @@ pub fn att_matches(a: &ActiveAttachment, b: &ActiveAttachment) -> bool {
         && a.sample_stride == b.sample_stride
 }
 
-
 #[derive(Copy, Clone, Debug)]
 pub struct ColorBlendState {
     pub enable: bool,
@@ -103,7 +102,6 @@ impl Default for ColorBlendState {
         }
     }
 }
-
 
 #[derive(Copy, Clone, Default)]
 struct FastClearMeta {
@@ -530,8 +528,8 @@ impl FastClearPlane {
         }
         let word = meta.clear_word;
         let is_d32s8 = meta.att.format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
-        let is_u8 = meta.att.format == sys::VK_FORMAT_S8_UINT
-            || meta.att.format == sys::VK_FORMAT_R8_UNORM;
+        let is_u8 =
+            meta.att.format == sys::VK_FORMAT_S8_UINT || meta.att.format == sys::VK_FORMAT_R8_UNORM;
         let word64 = (word as u64) | ((meta.clear_s8 as u64) << 32);
         let fill_rect = |x0: usize, y0: usize, rw: usize, rh: usize| {
             if is_u8 {
@@ -648,7 +646,11 @@ impl FastClearPlane {
             return;
         }
         let meta = *self.meta.get();
-        if meta.att.ptr != att.ptr {
+        if !att_matches(&meta.att, att) {
+            return;
+        }
+        let (stx, sty) = morton_st_xy(st_idx);
+        if stx < meta.stx0 || stx >= meta.stx1 || sty < meta.sty0 || sty >= meta.sty1 {
             return;
         }
         let cell = self.masks[st_idx].get();
@@ -669,8 +671,8 @@ impl FastClearPlane {
         };
         let word = meta.clear_word;
         let is_d32s8 = meta.att.format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
-        let is_u8 = meta.att.format == sys::VK_FORMAT_S8_UINT
-            || meta.att.format == sys::VK_FORMAT_R8_UNORM;
+        let is_u8 =
+            meta.att.format == sys::VK_FORMAT_S8_UINT || meta.att.format == sys::VK_FORMAT_R8_UNORM;
         let word64 = (word as u64) | ((meta.clear_s8 as u64) << 32);
         let fill_rect = |x0: usize, y0: usize, rw: usize, rh: usize| {
             if is_u8 {
@@ -687,7 +689,12 @@ impl FastClearPlane {
             let x1 = (st_px_x + st_px).min(bounds.max_x);
             let y1 = (st_px_y + st_px).min(bounds.max_y);
             if x0 < x1 && y0 < y1 {
-                fill_rect(x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize);
+                fill_rect(
+                    x0 as usize,
+                    y0 as usize,
+                    (x1 - x0) as usize,
+                    (y1 - y0) as usize,
+                );
             }
             return;
         }
@@ -709,7 +716,12 @@ impl FastClearPlane {
                 let x0 = tx_px.max(bounds.min_x);
                 let x1 = (tx_px + 8).min(bounds.max_x);
                 if x0 < x1 {
-                    fill_rect(x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize);
+                    fill_rect(
+                        x0 as usize,
+                        y0 as usize,
+                        (x1 - x0) as usize,
+                        (y1 - y0) as usize,
+                    );
                 }
             }
         }
@@ -733,10 +745,14 @@ impl FastClearPlane {
             max_y: dst.height as i32,
         });
         let word = meta.clear_word;
+        let is_d32s8 = dst.format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
         let is_u8 = dst.bpp == 1;
+        let word64 = (word as u64) | ((meta.clear_s8 as u64) << 32);
         let fill_dst = |x0: usize, y0: usize, rw: usize, rh: usize| {
             if is_u8 {
                 fill_rect_u8(dst, x0, y0, rw, rh, meta.clear_s8);
+            } else if is_d32s8 {
+                fill_rect_d32s8(dst, x0, y0, rw, rh, word64);
             } else {
                 fill_rect_u32(dst, x0, y0, rw, rh, word);
             }
@@ -876,19 +892,19 @@ impl FastClearTable {
         stencil: u32,
     ) -> bool {
         if att.ptr.is_null() || (!clear_depth && !clear_stencil) {
-            return true;
+            return false;
         }
         let d_clamped = depth.clamp(0.0, 1.0);
         let word = match att.format {
             sys::VK_FORMAT_D32_SFLOAT => {
                 if !clear_depth {
-                    return true;
+                    return false;
                 }
                 d_clamped.to_bits()
             }
             sys::VK_FORMAT_X8_D24_UNORM_PACK32 => {
                 if !clear_depth {
-                    return true;
+                    return false;
                 }
                 crate::depth_stencil::quantize_d24(d_clamped)
             }
@@ -912,7 +928,7 @@ impl FastClearTable {
             }
             sys::VK_FORMAT_S8_UINT => {
                 if !clear_stencil {
-                    return true;
+                    return false;
                 }
                 return self
                     .depth
@@ -991,17 +1007,129 @@ impl MsaaPackedTable {
     }
 
     /// Initialize packed bitmasks for all 8×8 tiles overlapping `area` (`u64::MAX` on CLEAR/DONT_CARE, `0` on LOAD).
-    pub fn reset_area(&self, area: PixelRect, value: u64) {
+    ///
+    /// When `value != 0`, only tiles whose in-attachment pixel span is completely covered by
+    /// `area` are marked `value`; partially-covered boundary tiles are set to `0` (unpacked) so
+    /// preserved MSAA samples outside a non-8×8-aligned `renderArea` are never overwritten.
+    pub fn reset_area(&self, area: PixelRect, att_w: u32, att_h: u32, value: u64) {
         let (tx0, ty0, tx1, ty1) = area.tile_bounds();
         let tx0 = tx0.clamp(0, TILE_GRID_DIM as i32);
         let ty0 = ty0.clamp(0, TILE_GRID_DIM as i32);
         let tx1 = tx1.clamp(0, TILE_GRID_DIM as i32);
         let ty1 = ty1.clamp(0, TILE_GRID_DIM as i32);
+        let aw = att_w as i32;
+        let ah = att_h as i32;
         for ty in ty0..ty1 {
+            let py0 = ty * 8;
+            let py1 = (py0 + 8).min(ah);
+            let y_full = py0 < py1 && py0 >= area.min_y && py1 <= area.max_y;
             for tx in tx0..tx1 {
+                let px0 = tx * 8;
+                let px1 = (px0 + 8).min(aw);
+                let tile_val = if value == 0 {
+                    0
+                } else if y_full && px0 < px1 && px0 >= area.min_x && px1 <= area.max_x {
+                    value
+                } else {
+                    0
+                };
                 let idx = morton_tile_idx(tx as u32, ty as u32);
                 unsafe {
-                    *self.tiles[idx].get() = value;
+                    *self.tiles[idx].get() = tile_val;
+                }
+            }
+        }
+    }
+
+    /// Replicate single-sample packed pixels (`s0 -> s1..n_samp`) in backing MSAA DRAM for a
+    /// single 8×8 tile `(tx, ty)` given its packed bitmask `packed`.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive access to tile `(tx, ty)` of `att`'s backing memory.
+    #[inline]
+    pub unsafe fn replicate_tile_msaa4(att: &ActiveAttachment, tx: i32, ty: i32, packed: u64) {
+        if packed == 0
+            || att.ptr.is_null()
+            || att.samples <= 1
+            || att.sample_stride == 0
+            || !matches!(att.bpp, 1 | 2 | 4 | 8)
+        {
+            return;
+        }
+        let tile_x0 = tx * 8;
+        let tile_y0 = ty * 8;
+        let stride = att.row_stride as usize;
+        let s_stride = att.sample_stride as usize;
+        let n_samp = (att.samples as usize).min(4);
+        let mut m = packed;
+        while m != 0 {
+            let tlane = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let (qx, qy) = Z_ORDER_QUAD_OFFSETS[tlane >> 2];
+            let px = tile_x0 + (qx as i32) + ((tlane & 1) as i32);
+            let py = tile_y0 + (qy as i32) + (((tlane >> 1) & 1) as i32);
+            if px < 0 || py < 0 || (px as u32) >= att.width || (py as u32) >= att.height {
+                continue;
+            }
+            match att.bpp {
+                8 => {
+                    let off = (py as usize) * stride + (px as usize) * 8;
+                    let w = (att.ptr.add(off) as *const u64).read_unaligned();
+                    for s in 1..n_samp {
+                        (att.ptr.add(s * s_stride + off) as *mut u64).write_unaligned(w);
+                    }
+                }
+                4 => {
+                    let off = (py as usize) * stride + (px as usize) * 4;
+                    let w = (att.ptr.add(off) as *const u32).read_unaligned();
+                    for s in 1..n_samp {
+                        (att.ptr.add(s * s_stride + off) as *mut u32).write_unaligned(w);
+                    }
+                }
+                2 => {
+                    let off = (py as usize) * stride + (px as usize) * 2;
+                    let w = (att.ptr.add(off) as *const u16).read_unaligned();
+                    for s in 1..n_samp {
+                        (att.ptr.add(s * s_stride + off) as *mut u16).write_unaligned(w);
+                    }
+                }
+                1 => {
+                    let off = (py as usize) * stride + (px as usize);
+                    let v = *att.ptr.add(off);
+                    for s in 1..n_samp {
+                        *att.ptr.add(s * s_stride + off) = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Replicate packed pixels (`s0 -> s1..n_samp`) when `replicate == true` and clear packed bits
+    /// to `0` for all 8×8 tiles in the super-tile rooted at `(st_tx0, st_ty0)`.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive `TILE_OWNED` ownership of the super-tile `(st_tx0, st_ty0)`.
+    #[inline]
+    pub unsafe fn replicate_and_clear_supertile(
+        &self,
+        att: &ActiveAttachment,
+        st_tx0: i32,
+        st_ty0: i32,
+        tiles_per_side: i32,
+        replicate: bool,
+    ) {
+        for ly in 0..tiles_per_side {
+            let ty = st_ty0 + ly;
+            for lx in 0..tiles_per_side {
+                let tx = st_tx0 + lx;
+                let tidx = morton_tile_idx(tx as u32, ty as u32);
+                let packed = self.get(tidx);
+                if packed != 0 {
+                    if replicate {
+                        Self::replicate_tile_msaa4(att, tx, ty, packed);
+                    }
+                    self.set(tidx, 0);
                 }
             }
         }
@@ -1017,4 +1145,3 @@ impl MsaaPackedTable {
         *self.tiles[tile_idx].get() = val;
     }
 }
-

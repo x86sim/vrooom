@@ -240,15 +240,27 @@ fn decode_ise(dst: &mut [IseVal], count: usize, r: &mut BitReader, params: IsePa
                 let mut t56 = r.get_next(2);
                 m[4] = r.get_next(nb);
                 let mut t7 = r.get_next(1);
-                if n < 5 { t7 = 0; }
-                if n < 4 { t56 = 0; }
-                if n < 3 { t4 = 0; }
-                if n < 2 { t23 = 0; }
+                if n < 5 {
+                    t7 = 0;
+                }
+                if n < 4 {
+                    t56 = 0;
+                }
+                if n < 3 {
+                    t4 = 0;
+                }
+                if n < 2 {
+                    t23 = 0;
+                }
                 let t = (t7 << 7) | (t56 << 5) | (t4 << 4) | (t23 << 2) | t01;
                 let trits = ASTC_TRITS[(t & 0xFF) as usize];
                 for i in 0..n {
                     let tq = trits[i] as u32;
-                    dst[idx + i] = IseVal { m: m[i], tq, v: (tq << nb) + m[i] };
+                    dst[idx + i] = IseVal {
+                        m: m[i],
+                        tq,
+                        v: (tq << nb) + m[i],
+                    };
                 }
                 idx += n;
             }
@@ -264,13 +276,21 @@ fn decode_ise(dst: &mut [IseVal], count: usize, r: &mut BitReader, params: IsePa
                 let mut q34 = r.get_next(2);
                 m[2] = r.get_next(nb);
                 let mut q56 = r.get_next(2);
-                if n < 3 { q56 = 0; }
-                if n < 2 { q34 = 0; }
+                if n < 3 {
+                    q56 = 0;
+                }
+                if n < 2 {
+                    q34 = 0;
+                }
                 let q = (q56 << 5) | (q34 << 3) | q012;
                 let quints = ASTC_QUINTS[(q & 0x7F) as usize];
                 for i in 0..n {
                     let tq = quints[i] as u32;
-                    dst[idx + i] = IseVal { m: m[i], tq, v: (tq << nb) + m[i] };
+                    dst[idx + i] = IseVal {
+                        m: m[i],
+                        tq,
+                        v: (tq << nb) + m[i],
+                    };
                 }
                 idx += n;
             }
@@ -303,7 +323,12 @@ fn bit_replicate(v: u32, src_bits: u32, dst_bits: u32) -> u32 {
     res
 }
 
-fn unquantize_color_endpoints(dst: &mut [u32; 18], src: &[IseVal; 18], count: usize, params: IseParams) {
+fn unquantize_color_endpoints(
+    dst: &mut [u32; 18],
+    src: &[IseVal; 18],
+    count: usize,
+    params: IseParams,
+) {
     match params.mode {
         IseMode::PlainBit => {
             for i in 0..count {
@@ -438,7 +463,8 @@ fn decode_ldr_endpoint_pair(mode: u32, v: &[u32]) -> Option<([u32; 4], [u32; 4])
         }
         4 => ([v[0], v[0], v[0], v[2]], [v[1], v[1], v[1], v[3]]),
         5 => {
-            let (mut v0, mut v1, mut v2, mut v3) = (v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32);
+            let (mut v0, mut v1, mut v2, mut v3) =
+                (v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32);
             bit_transfer_signed(&mut v1, &mut v0);
             bit_transfer_signed(&mut v3, &mut v2);
             (
@@ -447,7 +473,12 @@ fn decode_ldr_endpoint_pair(mode: u32, v: &[u32]) -> Option<([u32; 4], [u32; 4])
             )
         }
         6 => (
-            [(v[0] * v[3]) >> 8, (v[1] * v[3]) >> 8, (v[2] * v[3]) >> 8, 0xFF],
+            [
+                (v[0] * v[3]) >> 8,
+                (v[1] * v[3]) >> 8,
+                (v[2] * v[3]) >> 8,
+                0xFF,
+            ],
             [v[0], v[1], v[2], 0xFF],
         ),
         8 => {
@@ -462,17 +493,25 @@ fn decode_ldr_endpoint_pair(mode: u32, v: &[u32]) -> Option<([u32; 4], [u32; 4])
         }
         9 => {
             let mut vv = [
-                v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32, v[4] as i32, v[5] as i32,
+                v[0] as i32,
+                v[1] as i32,
+                v[2] as i32,
+                v[3] as i32,
+                v[4] as i32,
+                v[5] as i32,
             ];
             let (mut a0, mut b0) = (vv[1], vv[0]);
             bit_transfer_signed(&mut a0, &mut b0);
-            vv[1] = a0; vv[0] = b0;
+            vv[1] = a0;
+            vv[0] = b0;
             let (mut a1, mut b1) = (vv[3], vv[2]);
             bit_transfer_signed(&mut a1, &mut b1);
-            vv[3] = a1; vv[2] = b1;
+            vv[3] = a1;
+            vv[2] = b1;
             let (mut a2, mut b2) = (vv[5], vv[4]);
             bit_transfer_signed(&mut a2, &mut b2);
-            vv[5] = a2; vv[4] = b2;
+            vv[5] = a2;
+            vv[4] = b2;
             if vv[1] + vv[3] + vv[5] >= 0 {
                 (
                     clamp_rgba_u32(vv[0], vv[2], vv[4], 0xFF),
@@ -486,7 +525,12 @@ fn decode_ldr_endpoint_pair(mode: u32, v: &[u32]) -> Option<([u32; 4], [u32; 4])
             }
         }
         10 => (
-            [(v[0] * v[3]) >> 8, (v[1] * v[3]) >> 8, (v[2] * v[3]) >> 8, v[4]],
+            [
+                (v[0] * v[3]) >> 8,
+                (v[1] * v[3]) >> 8,
+                (v[2] * v[3]) >> 8,
+                v[4],
+            ],
             [v[0], v[1], v[2], v[5]],
         ),
         12 => {
@@ -501,8 +545,14 @@ fn decode_ldr_endpoint_pair(mode: u32, v: &[u32]) -> Option<([u32; 4], [u32; 4])
         }
         13 => {
             let mut vv = [
-                v[0] as i32, v[1] as i32, v[2] as i32, v[3] as i32,
-                v[4] as i32, v[5] as i32, v[6] as i32, v[7] as i32,
+                v[0] as i32,
+                v[1] as i32,
+                v[2] as i32,
+                v[3] as i32,
+                v[4] as i32,
+                v[5] as i32,
+                v[6] as i32,
+                v[7] as i32,
             ];
             for k in 0..4 {
                 let (mut a, mut b) = (vv[2 * k + 1], vv[2 * k]);
@@ -543,7 +593,13 @@ fn hash52(mut p: u32) -> u32 {
 }
 
 #[inline]
-fn select_partition_2d(seed_in: u32, x_in: u32, y_in: u32, num_parts: u32, small_block: bool) -> usize {
+fn select_partition_2d(
+    seed_in: u32,
+    x_in: u32,
+    y_in: u32,
+    num_parts: u32,
+    small_block: bool,
+) -> usize {
     let x = if small_block { x_in << 1 } else { x_in };
     let y = if small_block { y_in << 1 } else { y_in };
     let seed = seed_in + 1024 * (num_parts - 1);
@@ -600,7 +656,10 @@ fn decode_block_mode_2d(bm: u32) -> Option<BlockMode2D> {
             is_dual_plane: false,
             grid_w: 0,
             grid_h: 0,
-            weight_ise: IseParams { mode: IseMode::PlainBit, num_bits: 0 },
+            weight_ise: IseParams {
+                mode: IseMode::PlainBit,
+                num_bits: 0,
+            },
         });
     }
     if ((bm & 3) == 0 && ((bm >> 6) & 7) == 7) || (bm & 0xF) == 0 {
@@ -613,7 +672,11 @@ fn decode_block_mode_2d(bm: u32) -> Option<BlockMode2D> {
         let r = (r2 << 2) | (r1 << 1) | r0;
         let i78 = (bm >> 7) & 3;
         let (gw, gh) = if i78 == 3 {
-            if ((bm >> 5) & 1) != 0 { (10, 6) } else { (6, 10) }
+            if ((bm >> 5) & 1) != 0 {
+                (10, 6)
+            } else {
+                (6, 10)
+            }
         } else {
             let a = (bm >> 5) & 3;
             match i78 {
@@ -632,7 +695,11 @@ fn decode_block_mode_2d(bm: u32) -> Option<BlockMode2D> {
         let a = (bm >> 5) & 3;
         let (gw, gh) = if i23 == 3 {
             let b = (bm >> 7) & 1;
-            if ((bm >> 8) & 1) != 0 { (b + 2, a + 2) } else { (a + 2, b + 6) }
+            if ((bm >> 8) & 1) != 0 {
+                (b + 2, a + 2)
+            } else {
+                (a + 2, b + 6)
+            }
         } else {
             let b = (bm >> 7) & 3;
             match i23 {
@@ -648,22 +715,58 @@ fn decode_block_mode_2d(bm: u32) -> Option<BlockMode2D> {
     let is_dual_plane = !zero_dh && ((bm >> 10) & 1) != 0;
     let weight_ise = if h {
         match r {
-            2 => IseParams { mode: IseMode::Quint, num_bits: 1 },
-            3 => IseParams { mode: IseMode::Trit, num_bits: 2 },
-            4 => IseParams { mode: IseMode::PlainBit, num_bits: 4 },
-            5 => IseParams { mode: IseMode::Quint, num_bits: 2 },
-            6 => IseParams { mode: IseMode::Trit, num_bits: 3 },
-            7 => IseParams { mode: IseMode::PlainBit, num_bits: 5 },
+            2 => IseParams {
+                mode: IseMode::Quint,
+                num_bits: 1,
+            },
+            3 => IseParams {
+                mode: IseMode::Trit,
+                num_bits: 2,
+            },
+            4 => IseParams {
+                mode: IseMode::PlainBit,
+                num_bits: 4,
+            },
+            5 => IseParams {
+                mode: IseMode::Quint,
+                num_bits: 2,
+            },
+            6 => IseParams {
+                mode: IseMode::Trit,
+                num_bits: 3,
+            },
+            7 => IseParams {
+                mode: IseMode::PlainBit,
+                num_bits: 5,
+            },
             _ => return None,
         }
     } else {
         match r {
-            2 => IseParams { mode: IseMode::PlainBit, num_bits: 1 },
-            3 => IseParams { mode: IseMode::Trit, num_bits: 0 },
-            4 => IseParams { mode: IseMode::PlainBit, num_bits: 2 },
-            5 => IseParams { mode: IseMode::Quint, num_bits: 0 },
-            6 => IseParams { mode: IseMode::Trit, num_bits: 1 },
-            7 => IseParams { mode: IseMode::PlainBit, num_bits: 3 },
+            2 => IseParams {
+                mode: IseMode::PlainBit,
+                num_bits: 1,
+            },
+            3 => IseParams {
+                mode: IseMode::Trit,
+                num_bits: 0,
+            },
+            4 => IseParams {
+                mode: IseMode::PlainBit,
+                num_bits: 2,
+            },
+            5 => IseParams {
+                mode: IseMode::Quint,
+                num_bits: 0,
+            },
+            6 => IseParams {
+                mode: IseMode::Trit,
+                num_bits: 1,
+            },
+            7 => IseParams {
+                mode: IseMode::PlainBit,
+                num_bits: 3,
+            },
             _ => return None,
         }
     };
@@ -756,13 +859,23 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
         let b = get_bits_u128(block, 96, 111);
         let a = get_bits_u128(block, 112, 127);
         if OUT_U32 {
-            let p = pack_rgba8((r >> 8) as u8, (g >> 8) as u8, (b >> 8) as u8, (a >> 8) as u8);
+            let p = pack_rgba8(
+                (r >> 8) as u8,
+                (g >> 8) as u8,
+                (b >> 8) as u8,
+                (a >> 8) as u8,
+            );
             for i in 0..n_texels {
                 *out_u32.add(i) = p;
             }
         } else {
             let px = if is_srgb {
-                [(r >> 8) as u16, (g >> 8) as u16, (b >> 8) as u16, (a >> 8) as u16]
+                [
+                    (r >> 8) as u16,
+                    (g >> 8) as u16,
+                    (b >> 8) as u16,
+                    (a >> 8) as u16,
+                ]
             } else {
                 [r as u16, g as u16, b as u16, a as u16]
             };
@@ -803,7 +916,8 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
     }
     let avail_ce_bits = avail_ce_bits as u32;
 
-    let extra_cem_start: i32 = 127 - (weight_bits as i32)
+    let extra_cem_start: i32 = 127
+        - (weight_bits as i32)
         - if is_single_cem {
             -1
         } else if num_parts == 4 {
@@ -886,12 +1000,21 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
     // Decode & unquantize weights ONCE for the whole block.
     let mut w_raw = [IseVal::default(); 64];
     let mut w_reader = BitReader::new_reverse_from_top(block, weight_bits);
-    decode_ise(&mut w_raw, num_weights as usize, &mut w_reader, bm.weight_ise);
+    decode_ise(
+        &mut w_raw,
+        num_weights as usize,
+        &mut w_reader,
+        bm.weight_ise,
+    );
     let mut w_unq = [0u32; 64];
     unquantize_weights(&mut w_unq, &w_raw, num_weights as usize, bm.weight_ise);
 
     let ccs: i32 = if bm.is_dual_plane {
-        get_bits_u128(block, (extra_cem_start - 2) as u32, (extra_cem_start - 1) as u32) as i32
+        get_bits_u128(
+            block,
+            (extra_cem_start - 2) as u32,
+            (extra_cem_start - 1) as u32,
+        ) as i32
     } else {
         -1
     };
@@ -1136,10 +1259,7 @@ pub const fn is_astc_srgb_le8_format(fmt: u32) -> bool {
 /// Returns `true` if `fmt` is any ASTC LDR UNORM format (`4x4`..=`12x12`).
 #[inline(always)]
 pub const fn is_astc_unorm_format(fmt: u32) -> bool {
-    match astc_ldr_info(fmt) {
-        Some((_, _, false)) => true,
-        _ => false,
-    }
+    matches!(astc_ldr_info(fmt), Some((_, _, false)))
 }
 
 /// Looks up (or decodes and caches) a packed RGBA8 `[u32; 64]` ASTC LDR sRGB block (`bw*bh <= 64`).
@@ -1220,12 +1340,7 @@ pub unsafe fn get_astc_gen16_block(fmt: u32, block_ptr: *const u8) -> *const [u1
 /// # Safety
 /// `block_ptr` must point to at least 16 readable bytes.
 #[inline]
-pub unsafe fn decode_astc_ldr_texel(
-    fmt: u32,
-    block_ptr: *const u8,
-    lx: u32,
-    ly: u32,
-) -> [f32; 4] {
+pub unsafe fn decode_astc_ldr_texel(fmt: u32, block_ptr: *const u8, lx: u32, ly: u32) -> [f32; 4] {
     let Some((bw, bh, is_srgb)) = astc_ldr_info(fmt) else {
         return error_color();
     };
@@ -1250,10 +1365,26 @@ pub unsafe fn decode_astc_ldr_texel(
     } else {
         const INV65536: f32 = 1.0 / 65536.0;
         [
-            if px[0] == 65535 { 1.0 } else { px[0] as f32 * INV65536 },
-            if px[1] == 65535 { 1.0 } else { px[1] as f32 * INV65536 },
-            if px[2] == 65535 { 1.0 } else { px[2] as f32 * INV65536 },
-            if px[3] == 65535 { 1.0 } else { px[3] as f32 * INV65536 },
+            if px[0] == 65535 {
+                1.0
+            } else {
+                px[0] as f32 * INV65536
+            },
+            if px[1] == 65535 {
+                1.0
+            } else {
+                px[1] as f32 * INV65536
+            },
+            if px[2] == 65535 {
+                1.0
+            } else {
+                px[2] as f32 * INV65536
+            },
+            if px[3] == 65535 {
+                1.0
+            } else {
+                px[3] as f32 * INV65536
+            },
         ]
     }
 }
@@ -1271,13 +1402,16 @@ mod tests {
         let blk = ((hi as u128) << 64) | (lo as u128);
         let bytes = blk.to_le_bytes();
 
-        let px = unsafe { decode_astc_ldr_texel(VK_FORMAT_ASTC_4X4_UNORM_BLOCK, bytes.as_ptr(), 1, 2) };
+        let px =
+            unsafe { decode_astc_ldr_texel(VK_FORMAT_ASTC_4X4_UNORM_BLOCK, bytes.as_ptr(), 1, 2) };
         assert!((px[0] - 1.0).abs() < 1e-6);
         assert!((px[1] - 0.5).abs() < 1e-5);
         assert!((px[2] - 0.0).abs() < 1e-6);
         assert!((px[3] - 1.0).abs() < 1e-6);
 
-        let srgb = unsafe { decode_astc_ldr_texel(VK_FORMAT_ASTC_4X4_UNORM_BLOCK + 1, bytes.as_ptr(), 3, 3) };
+        let srgb = unsafe {
+            decode_astc_ldr_texel(VK_FORMAT_ASTC_4X4_UNORM_BLOCK + 1, bytes.as_ptr(), 3, 3)
+        };
         assert!((srgb[0] - 1.0).abs() < 1e-6);
         assert!((srgb[1] - srgb_u8_to_linear(0x80)).abs() < 1e-6);
         assert!((srgb[2] - 0.0).abs() < 1e-6);
@@ -1287,7 +1421,8 @@ mod tests {
     #[test]
     fn astc_invalid_block_mode_returns_magenta() {
         let zero = [0u8; 16];
-        let px = unsafe { decode_astc_ldr_texel(VK_FORMAT_ASTC_4X4_UNORM_BLOCK, zero.as_ptr(), 0, 0) };
+        let px =
+            unsafe { decode_astc_ldr_texel(VK_FORMAT_ASTC_4X4_UNORM_BLOCK, zero.as_ptr(), 0, 0) };
         assert_eq!(px, [1.0, 0.0, 1.0, 1.0]);
     }
 }

@@ -45,15 +45,17 @@ pub use vrooom_vk::{
 
 pub use formats::f16_table;
 pub use formats::{
-    resolve_texel_read_fn, resolve_texel_read_fn_with_aspect, resolve_texel_write_fn,
-    vrooom_f16_to_f32, vrooom_f32_to_f16, vrooom_f32_to_f16_rtz,
+    border_color_for_image, resolve_texel_read_fn, resolve_texel_read_fn_with_aspect,
+    resolve_texel_write_fn, swizzle_source, vrooom_f16_to_f32, vrooom_f32_to_f16,
+    vrooom_f32_to_f16_rtz, SwizzleSource,
 };
 pub use quad_fast::{
     select_wave_compressed_8bit, select_wave_compressed_bc_8bit, select_wave_rgba8_aniso,
-    vrooom_sample_2d_mip_rgba8_fast,
+    vrooom_sample_2d_mip_rgba8_fast, vrooom_sample_2d_mip_rgba8_swizzled,
     vrooom_sample_2d_single_mip_cached, vrooom_sample_2d_single_mip_fast,
-    vrooom_sample_wave_astc_unorm, vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_fallback,
-    vrooom_sample_wave_kill, vrooom_sample_wave_rgba8_aniso,
+    vrooom_sample_2d_single_mip_swizzled, vrooom_sample_wave_astc_unorm,
+    vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_fallback, vrooom_sample_wave_kill,
+    vrooom_sample_wave_rgba8_aniso,
 };
 #[cfg(target_arch = "x86_64")]
 pub use scalar_ops::{has_avx2_fma_f16c, vrooom_sample_2d_quad_planned, TEX_SCRATCH_OUT};
@@ -218,7 +220,11 @@ pub(super) fn trilinear_mip_pair(lod: f32, max_mip_idx: u32) -> (u32, u32, f32) 
 #[inline(always)]
 pub(crate) fn bilinear_frac(s: f32, fl: f32) -> f32 {
     let f = s - fl;
-    if f.is_nan() { 0.0 } else { f }
+    if f.is_nan() {
+        0.0
+    } else {
+        f
+    }
 }
 
 // Sample flags bitfield shared with compiler.rs
@@ -302,11 +308,24 @@ mod non_finite_coord_tests {
                             base_ptr, 4, 4, 16, true, true, 2, 2, u, v, linear,
                         );
                         let c3 = sample_level_2d(
-                            &img, &samp, 0, 0, u, v, i32::MAX, i32::MIN, linear, None, false,
+                            &img,
+                            &samp,
+                            0,
+                            0,
+                            u,
+                            v,
+                            i32::MAX,
+                            i32::MIN,
+                            linear,
+                            None,
+                            false,
                         );
                         for ch in 0..4 {
                             assert!(!c1[ch].is_nan(), "sample_rgba8_prepared NaN for ({u},{v})");
-                            assert!(!c2[ch].is_nan(), "sample_rgba8_srgb_prepared NaN for ({u},{v})");
+                            assert!(
+                                !c2[ch].is_nan(),
+                                "sample_rgba8_srgb_prepared NaN for ({u},{v})"
+                            );
                             assert!(!c3[ch].is_nan(), "sample_level_2d NaN for ({u},{v})");
                         }
                     }
@@ -319,7 +338,12 @@ mod non_finite_coord_tests {
         let mut desc = Box::new(crate::abi::DescriptorTable::default());
         desc.images[0][0] = img;
         desc.samplers[0][0] = samp;
-        let u4 = [f32::from_bits(0x7FA0_0001), f32::INFINITY, f32::NEG_INFINITY, 1.0e9];
+        let u4 = [
+            f32::from_bits(0x7FA0_0001),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.0e9,
+        ];
         let v4 = [1.0, f32::NEG_INFINITY, f32::INFINITY, -1.0e9];
         let zero4 = [0.0f32; 4];
         let mut out_fast = [0.0f32; 16];
@@ -327,7 +351,14 @@ mod non_finite_coord_tests {
         unsafe {
             // Matching RGBA8_UNORM fast path vs true scalar `sample_level_2d` (via CONST_OFFSET=0).
             vrooom_sample_2d_single_mip_fast::<false, false, true>(
-                &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+                &*desc,
+                0,
+                0,
+                u4.as_ptr(),
+                v4.as_ptr(),
+                zero4.as_ptr(),
+                0,
+                out_fast.as_mut_ptr(),
             );
             vrooom_sample_2d_quad(
                 &*desc,
@@ -355,7 +386,14 @@ mod non_finite_coord_tests {
         desc.images[0][0].format = VK_FORMAT_B8G8R8A8_SRGB;
         unsafe {
             vrooom_sample_2d_single_mip_fast::<true, true, true>(
-                &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+                &*desc,
+                0,
+                0,
+                u4.as_ptr(),
+                v4.as_ptr(),
+                zero4.as_ptr(),
+                0,
+                out_fast.as_mut_ptr(),
             );
             vrooom_sample_2d_quad(
                 &*desc,
@@ -369,8 +407,14 @@ mod non_finite_coord_tests {
             );
         }
         for i in 0..16 {
-            assert!(!out_fast[i].is_nan(), "BGRA8_SRGB fast quad sampler NaN at {i}");
-            assert!(!out_scalar[i].is_nan(), "BGRA8_SRGB scalar quad sampler NaN at {i}");
+            assert!(
+                !out_fast[i].is_nan(),
+                "BGRA8_SRGB fast quad sampler NaN at {i}"
+            );
+            assert!(
+                !out_scalar[i].is_nan(),
+                "BGRA8_SRGB scalar quad sampler NaN at {i}"
+            );
             assert!((out_fast[i] - out_scalar[i]).abs() < 1e-3);
         }
 
@@ -416,8 +460,14 @@ mod non_finite_coord_tests {
                 );
             }
             for i in 0..16 {
-                assert!(!out_mip_fast[i].is_nan(), "trilinear fast NaN for flag={flag} i={i}");
-                assert!(!out_mip_scalar[i].is_nan(), "trilinear scalar NaN for flag={flag} i={i}");
+                assert!(
+                    !out_mip_fast[i].is_nan(),
+                    "trilinear fast NaN for flag={flag} i={i}"
+                );
+                assert!(
+                    !out_mip_scalar[i].is_nan(),
+                    "trilinear scalar NaN for flag={flag} i={i}"
+                );
                 assert!(
                     (out_mip_fast[i] - out_mip_scalar[i]).abs() < 1e-4,
                     "trilinear NaN LOD/bias mismatch for flag={flag} i={i}: {} vs {}",
@@ -441,17 +491,18 @@ mod non_finite_coord_tests {
             _pad: [0; 8],
             data: [[0.0; 64]; 4],
         };
-        for l in 0..4 {
-            req.data[0][l] = u4[l];
-            req.data[1][l] = v4[l];
-            req.data[0][4 + l] = u4[l];
-            req.data[1][4 + l] = v4[l];
-        }
+        req.data[0][..4].copy_from_slice(&u4);
+        req.data[1][..4].copy_from_slice(&v4);
+        req.data[0][4..8].copy_from_slice(&u4);
+        req.data[1][4..8].copy_from_slice(&v4);
         let wave_fn = select_wave_2d_single(false, false, true, wave_simd::ADDR_CLAMP_BORDER);
         unsafe { wave_fn(&mut req) };
         for ch in 0..4 {
             for l in 0..8 {
-                assert!(!req.data[ch][l].is_nan(), "wave border sampler NaN ch={ch} l={l}");
+                assert!(
+                    !req.data[ch][l].is_nan(),
+                    "wave border sampler NaN ch={ch} l={l}"
+                );
             }
         }
 
@@ -481,10 +532,26 @@ mod non_finite_coord_tests {
         for &force_explicit in &[0u8, 1u8] {
             y_samp.ycbcr_force_explicit = force_explicit;
             for &u in &bad_coords {
-                for &v in &[0.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.0e9, -1.0e9] {
+                for &v in &[
+                    0.5,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NAN,
+                    1.0e9,
+                    -1.0e9,
+                ] {
                     let c = unsafe {
                         crate::ycbcr::sample_ycbcr_2d(
-                            &y_img, &y_samp, 0, 0, u, v, 0, 0, true, |_, _| [0.0; 4],
+                            &y_img,
+                            &y_samp,
+                            0,
+                            0,
+                            u,
+                            v,
+                            0,
+                            0,
+                            true,
+                            |_, _| [0.0; 4],
                         )
                     };
                     for ch in 0..3 {

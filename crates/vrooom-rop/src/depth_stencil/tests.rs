@@ -220,9 +220,21 @@ fn s8_uint_cached_tile_1x_and_msaa4_match_generic() {
         for i in 0..64usize {
             cov_ref[i] = match mode {
                 1 => ((i as u8).wrapping_mul(3) & 0xF).max(if (i & 3) == 0 { 0xF } else { 0 }),
-                2 => if (i & 1) == 0 { 0x5 } else { 0xF },
+                2 => {
+                    if (i & 1) == 0 {
+                        0x5
+                    } else {
+                        0xF
+                    }
+                }
                 3 => 0xF,
-                _ => if (i % 3) == 0 { 0xF } else { 0xA },
+                _ => {
+                    if (i % 3) == 0 {
+                        0xF
+                    } else {
+                        0xA
+                    }
+                }
             };
         }
         let mut cov_cached = cov_ref;
@@ -265,7 +277,10 @@ fn s8_uint_cached_tile_1x_and_msaa4_match_generic() {
                 face,
             )
         };
-        assert_eq!(s_cached.surviving_mask, s_ref.surviving_mask, "step {step} mask");
+        assert_eq!(
+            s_cached.surviving_mask, s_ref.surviving_mask,
+            "step {step} mask"
+        );
         assert_eq!(cov_cached, cov_ref, "step {step} sample_cov");
         if step == 2 {
             // After Pass 3 (full-cov NOTEQUAL 0 -> ZERO), every pixel must have re-packed!
@@ -558,7 +573,8 @@ fn simd_s8_d24s8_d32s8_and_d32f_partial_mask_match_scalar() {
                             } else {
                                 fail_op
                             };
-                            let next = mask_stencil_write(dst, apply_stencil_op(op, dst, r_u8), wm_u8);
+                            let next =
+                                mask_stencil_write(dst, apply_stencil_op(op, dst, r_u8), wm_u8);
                             if next != dst {
                                 ref_s[lane] = next;
                                 exp_dirty = true;
@@ -589,9 +605,18 @@ fn simd_s8_d24s8_d32s8_and_d32f_partial_mask_match_scalar() {
                                 &face,
                             )
                         };
-                        assert_eq!(sum.surviving_mask, exp_surv, "S8 surv mismatch cmp={cmp_op} f={fail_op} p={pass_op}");
-                        assert_eq!(dirty, exp_dirty, "S8 dirty mismatch cmp={cmp_op} f={fail_op} p={pass_op}");
-                        assert_eq!(s8_tile, ref_s, "S8 bytes mismatch cmp={cmp_op} f={fail_op} p={pass_op}");
+                        assert_eq!(
+                            sum.surviving_mask, exp_surv,
+                            "S8 surv mismatch cmp={cmp_op} f={fail_op} p={pass_op}"
+                        );
+                        assert_eq!(
+                            dirty, exp_dirty,
+                            "S8 dirty mismatch cmp={cmp_op} f={fail_op} p={pass_op}"
+                        );
+                        assert_eq!(
+                            s8_tile, ref_s,
+                            "S8 bytes mismatch cmp={cmp_op} f={fail_op} p={pass_op}"
+                        );
 
                         // D24_UNORM_S8_UINT stencil-only (depth bits must stay untouched)
                         let mut d24s8 = TileU32(core::array::from_fn(|i| {
@@ -730,7 +755,10 @@ fn simd_s8_d24s8_d32s8_and_d32f_partial_mask_match_scalar() {
                             }
                         }
                     }
-                    assert_eq!(sum.surviving_mask, exp_surv, "D32F surv cmp={cmp} wd={write_depth} ez={early_z} m={live_mask:#x}");
+                    assert_eq!(
+                        sum.surviving_mask, exp_surv,
+                        "D32F surv cmp={cmp} wd={write_depth} ez={early_z} m={live_mask:#x}"
+                    );
                     assert_eq!(dirty, exp_cnt > 0);
                     assert_eq!(sum.written_depth_count, exp_cnt);
                     for i in 0..64 {
@@ -785,7 +813,7 @@ fn simd_d16_and_d24_depth_and_early_z_match_scalar() {
             3 => 1.5,
             4 => f32::NAN,
             5 => (k16 as f32) * D16_INV, // exact tie for D16
-            6 => d24_to_f32(k24), // exact tie for D24
+            6 => d24_to_f32(k24),        // exact tie for D24
             _ => (((63 - i) * 1000) as f32) * D16_INV,
         };
     }
@@ -827,13 +855,21 @@ fn simd_d16_and_d24_depth_and_early_z_match_scalar() {
                         if ((live_mask >> i) & 1) == 0 {
                             continue;
                         }
-                        let sq = if src_z[i].is_nan() { 0 } else { quantize_d16(src_z[i]) };
+                        let sq = if src_z[i].is_nan() {
+                            0
+                        } else {
+                            quantize_d16(src_z[i])
+                        };
                         let pass = if cmp == sys::VK_COMPARE_OP_NEVER {
                             false
                         } else if early_z || cmp == sys::VK_COMPARE_OP_ALWAYS {
                             true
                         } else {
-                            depth_compare(cmp, (sq as f32) * D16_INV, (init_d16[i] as f32) * D16_INV)
+                            depth_compare(
+                                cmp,
+                                (sq as f32) * D16_INV,
+                                (init_d16[i] as f32) * D16_INV,
+                            )
                         };
                         if pass {
                             exp_surv |= 1u64 << i;
@@ -845,10 +881,16 @@ fn simd_d16_and_d24_depth_and_early_z_match_scalar() {
                             }
                         }
                     }
-                    assert_eq!(sum.surviving_mask, exp_surv, "D16 surv cmp={cmp} wd={write_depth} ez={early_z} m={live_mask:#x}");
+                    assert_eq!(
+                        sum.surviving_mask, exp_surv,
+                        "D16 surv cmp={cmp} wd={write_depth} ez={early_z} m={live_mask:#x}"
+                    );
                     assert_eq!(dirty, exp_cnt > 0);
                     assert_eq!(sum.written_depth_count, exp_cnt);
-                    assert_eq!(tile, exp_tile, "D16 tile cmp={cmp} wd={write_depth} ez={early_z} m={live_mask:#x}");
+                    assert_eq!(
+                        tile, exp_tile,
+                        "D16 tile cmp={cmp} wd={write_depth} ez={early_z} m={live_mask:#x}"
+                    );
                     if exp_cnt > 0 {
                         assert_eq!(sum.written_z_min, (exp_min as f32) * D16_INV);
                         assert_eq!(sum.written_z_max, (exp_max as f32) * D16_INV);
@@ -859,7 +901,10 @@ fn simd_d16_and_d24_depth_and_early_z_match_scalar() {
     }
 
     // 2. D24_UNORM_S8_UINT & X8_D24_UNORM_PACK32 ds_wave_tile_32 (stencil byte preserved!)
-    for fmt in [sys::VK_FORMAT_D24_UNORM_S8_UINT, sys::VK_FORMAT_X8_D24_UNORM_PACK32] {
+    for fmt in [
+        sys::VK_FORMAT_D24_UNORM_S8_UINT,
+        sys::VK_FORMAT_X8_D24_UNORM_PACK32,
+    ] {
         for &cmp in &cmp_ops {
             for write_depth in [false, true] {
                 for early_z in [false, true] {
@@ -923,10 +968,16 @@ fn simd_d16_and_d24_depth_and_early_z_match_scalar() {
                                 }
                             }
                         }
-                        assert_eq!(sum.surviving_mask, exp_surv, "D24 surv fmt={fmt} cmp={cmp} wd={write_depth} ez={early_z}");
+                        assert_eq!(
+                            sum.surviving_mask, exp_surv,
+                            "D24 surv fmt={fmt} cmp={cmp} wd={write_depth} ez={early_z}"
+                        );
                         assert_eq!(dirty, exp_cnt > 0);
                         assert_eq!(sum.written_depth_count, exp_cnt);
-                        assert_eq!(tile.0, exp_tile, "D24 tile fmt={fmt} cmp={cmp} wd={write_depth} ez={early_z}");
+                        assert_eq!(
+                            tile.0, exp_tile,
+                            "D24 tile fmt={fmt} cmp={cmp} wd={write_depth} ez={early_z}"
+                        );
                         if exp_cnt > 0 {
                             assert_eq!(sum.written_z_min, d24_to_f32(exp_min));
                             assert_eq!(sum.written_z_max, d24_to_f32(exp_max));
@@ -998,9 +1049,15 @@ fn simd_d16_and_d24_depth_and_early_z_match_scalar() {
                 let (qx, qy) = Z_ORDER_QUAD_OFFSETS[lane >> 2];
                 let px = (qx as i32) + ((lane & 1) as i32);
                 let py = (qy as i32) + (((lane >> 1) & 1) as i32);
-                let z = tri.eval_depth_at(px as f32 + 0.5, py as f32 + 0.5).clamp(0.0, 1.0);
+                let z = tri
+                    .eval_depth_at(px as f32 + 0.5, py as f32 + 0.5)
+                    .clamp(0.0, 1.0);
                 let q16 = (z * D16_MAX).round_ties_even() as u16;
-                if depth_compare(cmp, (q16 as f32) * D16_INV, (init_d16[lane] as f32) * D16_INV) {
+                if depth_compare(
+                    cmp,
+                    (q16 as f32) * D16_INV,
+                    (init_d16[lane] as f32) * D16_INV,
+                ) {
                     exp_d16 |= 1u64 << lane;
                 }
                 let q24 = quantize_d24(z);
@@ -1008,8 +1065,14 @@ fn simd_d16_and_d24_depth_and_early_z_match_scalar() {
                     exp_d24 |= 1u64 << lane;
                 }
             }
-            assert_eq!(got_d16, exp_d16, "early_z D16 cmp={cmp} mask={live_mask:#x}");
-            assert_eq!(got_d24, exp_d24, "early_z D24 cmp={cmp} mask={live_mask:#x}");
+            assert_eq!(
+                got_d16, exp_d16,
+                "early_z D16 cmp={cmp} mask={live_mask:#x}"
+            );
+            assert_eq!(
+                got_d24, exp_d24,
+                "early_z D24 cmp={cmp} mask={live_mask:#x}"
+            );
         }
     }
 }
@@ -1062,11 +1125,13 @@ fn multipass_equal_depth_invariance_early_ds_vs_eval_depth_at() {
             out_depth[lane] = tri.eval_depth_at(px as f32 + 0.5, py as f32 + 0.5);
         }
         for &fmt in &[sys::VK_FORMAT_D32_SFLOAT, sys::VK_FORMAT_D24_UNORM_S8_UINT] {
-            let mut tile = TileU32([if fmt == sys::VK_FORMAT_D32_SFLOAT {
-                1.0f32.to_bits()
-            } else {
-                0x00FF_FFFF
-            }; 64]);
+            let mut tile = TileU32(
+                [if fmt == sys::VK_FORMAT_D32_SFLOAT {
+                    1.0f32.to_bits()
+                } else {
+                    0x00FF_FFFF
+                }; 64],
+            );
             let (pass1, _) = unsafe {
                 early_ds_tile_1x(
                     tile.0.as_mut_ptr() as *mut u8,
@@ -1082,7 +1147,8 @@ fn multipass_equal_depth_invariance_early_ds_vs_eval_depth_at() {
             }
             .expect("early_ds_tile_1x supports D32F and D24S8");
             assert_eq!(
-                pass1.surviving_mask, u64::MAX,
+                pass1.surviving_mask,
+                u64::MAX,
                 "prepass should accept all lanes fmt={fmt}"
             );
             let (pass2, _) = unsafe {
@@ -1224,7 +1290,10 @@ fn depth_bounds_filters_attachment_and_skips_when_no_depth() {
         ..ActiveAttachment::default()
     };
     let s8_live = unsafe { apply_depth_bounds_attachment_1x(&s8_att, 0, 0, 0, 0b0011, bounds) };
-    assert_eq!(s8_live, 0b0011, "depth bounds is a no-op without a depth aspect");
+    assert_eq!(
+        s8_live, 0b0011,
+        "depth bounds is a no-op without a depth aspect"
+    );
 }
 
 #[test]
@@ -1261,7 +1330,10 @@ fn depth_bounds_filters_msaa4_per_sample_coverage() {
         )
     };
     assert_eq!(surviving, 0b0001);
-    assert_eq!(sample_cov[0], 0b1010, "only samples 1 and 3 are inside [0.25, 0.75]");
+    assert_eq!(
+        sample_cov[0], 0b1010,
+        "only samples 1 and 3 are inside [0.25, 0.75]"
+    );
 }
 
 #[inline]
@@ -1316,10 +1388,7 @@ fn ref_d24_resolve(
     let ed = match dm {
         sys::VK_RESOLVE_MODE_AVERAGE_BIT => {
             // Exact round-ties-even `(s / 4.0).round_ties_even()`, matching `quantize_d24`.
-            let s = (words[0] & dm24)
-                + (words[1] & dm24)
-                + (words[2] & dm24)
-                + (words[3] & dm24);
+            let s = (words[0] & dm24) + (words[1] & dm24) + (words[2] & dm24) + (words[3] & dm24);
             (s + 1 + ((s >> 2) & 1)) >> 2
         }
         sys::VK_RESOLVE_MODE_MIN_BIT => (words[0] & dm24)
@@ -1373,20 +1442,70 @@ fn msaa_ds_resolve_fast_matches_reference_all_modes() {
     let snan_bits: u32 = 0x7F81_4623;
     let special_f32: [[u32; 4]; 10] = [
         // qNaN in sample 0, 1, 2, 3
-        [f32::NAN.to_bits(), f32::INFINITY.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits()],
-        [0.25f32.to_bits(), f32::NAN.to_bits(), 0.75f32.to_bits(), 0.5f32.to_bits()],
-        [0.25f32.to_bits(), 0.75f32.to_bits(), f32::NAN.to_bits(), 0.5f32.to_bits()],
-        [0.25f32.to_bits(), 0.75f32.to_bits(), 0.5f32.to_bits(), f32::NAN.to_bits()],
+        [
+            f32::NAN.to_bits(),
+            f32::INFINITY.to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+        ],
+        [
+            0.25f32.to_bits(),
+            f32::NAN.to_bits(),
+            0.75f32.to_bits(),
+            0.5f32.to_bits(),
+        ],
+        [
+            0.25f32.to_bits(),
+            0.75f32.to_bits(),
+            f32::NAN.to_bits(),
+            0.5f32.to_bits(),
+        ],
+        [
+            0.25f32.to_bits(),
+            0.75f32.to_bits(),
+            0.5f32.to_bits(),
+            f32::NAN.to_bits(),
+        ],
         // sNaN in sample 0 and sample 1 (catches AVX-512 VRANGEPS / NEON FMAXNM sNaN hazard)
-        [snan_bits, 1.0f32.to_bits(), (-1.0f32).to_bits(), (-2.0f32).to_bits()],
-        [1.0f32.to_bits(), snan_bits, (-1.0f32).to_bits(), (-2.0f32).to_bits()],
+        [
+            snan_bits,
+            1.0f32.to_bits(),
+            (-1.0f32).to_bits(),
+            (-2.0f32).to_bits(),
+        ],
+        [
+            1.0f32.to_bits(),
+            snan_bits,
+            (-1.0f32).to_bits(),
+            (-2.0f32).to_bits(),
+        ],
         // All-NaN (mix of qNaN and sNaN)
-        [f32::NAN.to_bits(), snan_bits, f32::NAN.to_bits(), f32::NAN.to_bits()],
+        [
+            f32::NAN.to_bits(),
+            snan_bits,
+            f32::NAN.to_bits(),
+            f32::NAN.to_bits(),
+        ],
         // -Inf and +Inf
-        [f32::NEG_INFINITY.to_bits(), (-1.0f32).to_bits(), 0.5f32.to_bits(), f32::INFINITY.to_bits()],
-        [0.25f32.to_bits(), f32::NEG_INFINITY.to_bits(), (-0.5f32).to_bits(), 0.0f32.to_bits()],
+        [
+            f32::NEG_INFINITY.to_bits(),
+            (-1.0f32).to_bits(),
+            0.5f32.to_bits(),
+            f32::INFINITY.to_bits(),
+        ],
+        [
+            0.25f32.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            (-0.5f32).to_bits(),
+            0.0f32.to_bits(),
+        ],
         // -0.0 and +0.0 together
-        [(-0.0f32).to_bits(), 0.0f32.to_bits(), (-0.0f32).to_bits(), 0.0f32.to_bits()],
+        [
+            (-0.0f32).to_bits(),
+            0.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+            0.0f32.to_bits(),
+        ],
     ];
     for format in [
         sys::VK_FORMAT_D32_SFLOAT,
@@ -1394,15 +1513,19 @@ fn msaa_ds_resolve_fast_matches_reference_all_modes() {
         sys::VK_FORMAT_D24_UNORM_S8_UINT,
         sys::VK_FORMAT_X8_D24_UNORM_PACK32,
     ] {
-        let bpp = if format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT { 8 } else { 4 };
+        let bpp = if format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT {
+            8
+        } else {
+            4
+        };
         let stride = w * bpp + 4;
         let plane = stride * h;
         let mut src_buf = vec![0u8; plane * 4];
         for b in src_buf.iter_mut() {
             *b = rnd() as u8;
         }
-        let is_d32 = format == sys::VK_FORMAT_D32_SFLOAT
-            || format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
+        let is_d32 =
+            format == sys::VK_FORMAT_D32_SFLOAT || format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
         if is_d32 {
             // Place special f32 edge cases in both the SIMD vector body (row 0) and scalar tail (row 1).
             for (idx, quad) in special_f32.iter().enumerate() {
@@ -1411,7 +1534,10 @@ fn msaa_ds_resolve_fast_matches_reference_all_modes() {
                     src_buf[off..off + 4].copy_from_slice(&bits.to_le_bytes());
                 }
             }
-            for (tail_i, &quad) in [special_f32[1], special_f32[4], special_f32[7]].iter().enumerate() {
+            for (tail_i, &quad) in [special_f32[1], special_f32[4], special_f32[7]]
+                .iter()
+                .enumerate()
+            {
                 let px = w - 3 + tail_i;
                 for (k, &bits) in quad.iter().enumerate() {
                     let off = k * plane + stride + px * bpp;
@@ -1444,7 +1570,12 @@ fn msaa_ds_resolve_fast_matches_reference_all_modes() {
                         sample_stride: 0,
                         ..src_att
                     };
-                    let area = PixelRect { min_x: x0, min_y: 0, max_x: w as i32, max_y: h as i32 };
+                    let area = PixelRect {
+                        min_x: x0,
+                        min_y: 0,
+                        max_x: w as i32,
+                        max_y: h as i32,
+                    };
                     unsafe {
                         resolve_depth_stencil_attachment_msaa4(
                             &src_att,
@@ -1475,18 +1606,12 @@ fn msaa_ds_resolve_fast_matches_reference_all_modes() {
                                 u32::from_le_bytes(src_buf[off..off + 4].try_into().unwrap())
                             });
                             let doff = py * stride + px * bpp;
-                            let got = u32::from_le_bytes(dst_buf[doff..doff + 4].try_into().unwrap());
+                            let got =
+                                u32::from_le_bytes(dst_buf[doff..doff + 4].try_into().unwrap());
                             if !is_d32 {
                                 let is_x8 = format == sys::VK_FORMAT_X8_D24_UNORM_PACK32;
-                                let exp = ref_d24_resolve(
-                                    words,
-                                    dm,
-                                    sm,
-                                    do_d,
-                                    do_s,
-                                    is_x8,
-                                    0xA5A5_A5A5,
-                                );
+                                let exp =
+                                    ref_d24_resolve(words, dm, sm, do_d, do_s, is_x8, 0xA5A5_A5A5);
                                 assert_eq!(
                                     got, exp,
                                     "D24 fmt={format} dm={dm} sm={sm} do_d={do_d} do_s={do_s} px={px} py={py} got={got:#010x} exp={exp:#010x}"
@@ -1545,10 +1670,10 @@ fn msaa_ds_resolve_unaligned_subvector_and_border_guard() {
         let has_stencil = format_has_stencil(format);
         // Test sub-vector counts (1, 2, 3) and a multi-vector+tail count (19) with non-zero x0/y0.
         for &(w, h, x0, x1, y0, y1) in &[
-            (5usize, 3usize, 1i32, 2i32, 1i32, 2i32),   // count = 1
-            (6, 3, 2, 4, 1, 3),                         // count = 2
-            (7, 3, 2, 5, 0, 2),                         // count = 3
-            (25, 3, 3, 22, 1, 3),                       // count = 19 (SIMD + tail)
+            (5usize, 3usize, 1i32, 2i32, 1i32, 2i32), // count = 1
+            (6, 3, 2, 4, 1, 3),                       // count = 2
+            (7, 3, 2, 5, 0, 2),                       // count = 3
+            (25, 3, 3, 22, 1, 3),                     // count = 19 (SIMD + tail)
         ] {
             let bpp = 4usize;
             // Odd stride (not a multiple of 4) combined with +1 base offset tests every row unaligned.
@@ -1643,9 +1768,8 @@ fn msaa_ds_resolve_unaligned_subvector_and_border_guard() {
                                     let off = 1 + s * plane + py * stride + px * bpp;
                                     u32::from_le_bytes(src_raw[off..off + 4].try_into().unwrap())
                                 });
-                                let got = u32::from_le_bytes(
-                                    dst_raw[doff..doff + 4].try_into().unwrap(),
-                                );
+                                let got =
+                                    u32::from_le_bytes(dst_raw[doff..doff + 4].try_into().unwrap());
                                 if is_d32 {
                                     let ed = ref_d32_resolve(words.map(f32::from_bits), dm);
                                     let gf = f32::from_bits(got);
@@ -1791,21 +1915,15 @@ fn msaa_ds_resolve_fast_clear_inactive_and_active_tiles() {
                                 u32::from_le_bytes(src_buf[off..off + 4].try_into().unwrap())
                             });
                             let doff = py * stride + px * bpp;
-                            let got = u32::from_le_bytes(dst_buf[doff..doff + 4].try_into().unwrap());
+                            let got =
+                                u32::from_le_bytes(dst_buf[doff..doff + 4].try_into().unwrap());
                             if is_d32 {
                                 let ed = ref_d32_resolve(words.map(f32::from_bits), dm);
                                 let gf = f32::from_bits(got);
                                 assert!(gf == ed || (gf.is_nan() && ed.is_nan()));
                             } else {
-                                let exp = ref_d24_resolve(
-                                    words,
-                                    dm,
-                                    sm,
-                                    do_d,
-                                    do_s,
-                                    is_x8,
-                                    0xA5A5_A5A5,
-                                );
+                                let exp =
+                                    ref_d24_resolve(words, dm, sm, do_d, do_s, is_x8, 0xA5A5_A5A5);
                                 assert_eq!(
                                     got, exp,
                                     "inactive fc fmt={format} dm={dm} sm={sm} do_d={do_d} do_s={do_s} px={px} py={py}"
@@ -1840,8 +1958,7 @@ fn msaa_ds_resolve_fast_clear_inactive_and_active_tiles() {
                 has_stencil,
                 clear_s,
             ));
-            let (mask_ptr, mut mask, _, _) =
-                active_fc.depth.lookup_supertile_ds(0, 0, 0, &src_att);
+            let (mask_ptr, mut mask, _, _) = active_fc.depth.lookup_supertile_ds(0, 0, 0, &src_att);
             assert!(!mask_ptr.is_null());
             for &(tx, ty) in &touched_tiles {
                 // SuperTileSize::S64 has 8 tiles per side.
@@ -1890,9 +2007,8 @@ fn msaa_ds_resolve_fast_clear_inactive_and_active_tiles() {
                                     );
                                     continue;
                                 }
-                                let got = u32::from_le_bytes(
-                                    dst_buf[doff..doff + 4].try_into().unwrap(),
-                                );
+                                let got =
+                                    u32::from_le_bytes(dst_buf[doff..doff + 4].try_into().unwrap());
                                 let tx = (px >> 3) as u32;
                                 let ty = (py >> 3) as u32;
                                 let is_touched = touched_tiles.contains(&(tx, ty));
@@ -1950,14 +2066,7 @@ fn msaa_ds_resolve_fast_clear_inactive_and_active_tiles() {
         };
         let other_fc = FastClearTable::new_boxed();
         unsafe {
-            assert!(other_fc.try_arm_depth(
-                &other_att,
-                full_area,
-                true,
-                0.25,
-                has_stencil,
-                0xEE,
-            ));
+            assert!(other_fc.try_arm_depth(&other_att, full_area, true, 0.25, has_stencil, 0xEE,));
         }
         let mut dst_buf = vec![0xA5u8; plane];
         let dst_att = ActiveAttachment {
@@ -1989,7 +2098,10 @@ fn msaa_ds_resolve_fast_clear_inactive_and_active_tiles() {
                 let doff = py * stride + px * bpp;
                 let got = u32::from_le_bytes(dst_buf[doff..doff + 4].try_into().unwrap());
                 if is_d32 {
-                    let ed = ref_d32_resolve(words.map(f32::from_bits), sys::VK_RESOLVE_MODE_AVERAGE_BIT);
+                    let ed = ref_d32_resolve(
+                        words.map(f32::from_bits),
+                        sys::VK_RESOLVE_MODE_AVERAGE_BIT,
+                    );
                     let gf = f32::from_bits(got);
                     assert!(gf == ed || (gf.is_nan() && ed.is_nan()));
                 } else {
@@ -2002,7 +2114,10 @@ fn msaa_ds_resolve_fast_clear_inactive_and_active_tiles() {
                         is_x8,
                         0xA5A5_A5A5,
                     );
-                    assert_eq!(got, exp, "mismatched active fc fmt={format} px={px} py={py}");
+                    assert_eq!(
+                        got, exp,
+                        "mismatched active fc fmt={format} px={px} py={py}"
+                    );
                 }
             }
         }
@@ -2082,12 +2197,16 @@ fn msaa_ds_resolve_bench() {
     use std::time::Instant;
     let (w, h) = (1920usize, 1080usize);
     for format in [sys::VK_FORMAT_D24_UNORM_S8_UINT, sys::VK_FORMAT_D32_SFLOAT] {
-        let bpp = if format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT { 8 } else { 4 };
+        let bpp = if format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT {
+            8
+        } else {
+            4
+        };
         let stride = w * bpp;
         let plane = stride * h;
         let mut src_buf = vec![0u8; plane * 4];
         let mut state = 0x9E37_79B9u32;
-        for chunk in src_buf.chunks_exact_mut(4) {
+        for chunk in src_buf.as_chunks_mut::<4>().0 {
             state ^= state << 13;
             state ^= state >> 17;
             state ^= state << 5;
@@ -2116,7 +2235,12 @@ fn msaa_ds_resolve_bench() {
             sample_stride: 0,
             ..src_att
         };
-        let area = PixelRect { min_x: 0, min_y: 0, max_x: w as i32, max_y: h as i32 };
+        let area = PixelRect {
+            min_x: 0,
+            min_y: 0,
+            max_x: w as i32,
+            max_y: h as i32,
+        };
         let mut best = [f64::MAX; 2];
         for _ in 0..5 {
             let t = Instant::now();
@@ -2131,13 +2255,24 @@ fn msaa_ds_resolve_bench() {
                         mx = mx.max(ss);
                     }
                     let _ = mn;
-                    unsafe { write_depth_stencil_sample(&dst_att, px, py, 0, true, sum * 0.25, true, mx) };
+                    unsafe {
+                        write_depth_stencil_sample(&dst_att, px, py, 0, true, sum * 0.25, true, mx)
+                    };
                 }
             }
             black_box(&dst_buf);
             best[0] = best[0].min(t.elapsed().as_nanos() as f64 / (w * h) as f64);
             let t = Instant::now();
-            unsafe { resolve_depth_stencil_attachment_msaa4(&src_att, &dst_att, area, sys::VK_RESOLVE_MODE_AVERAGE_BIT, sys::VK_RESOLVE_MODE_MAX_BIT, None) };
+            unsafe {
+                resolve_depth_stencil_attachment_msaa4(
+                    &src_att,
+                    &dst_att,
+                    area,
+                    sys::VK_RESOLVE_MODE_AVERAGE_BIT,
+                    sys::VK_RESOLVE_MODE_MAX_BIT,
+                    None,
+                )
+            };
             black_box(&dst_buf);
             best[1] = best[1].min(t.elapsed().as_nanos() as f64 / (w * h) as f64);
         }
@@ -2228,7 +2363,11 @@ fn d24_msaa4_average_round_ties_even_and_d32f_snan_tail() {
     let samples_p1 = [1u32, 2, 3, 8];
     for s in 0..4usize {
         for px in 0..w as usize {
-            let v = if px % 2 == 0 { samples_p0[s] } else { samples_p1[s] };
+            let v = if px % 2 == 0 {
+                samples_p0[s]
+            } else {
+                samples_p1[s]
+            };
             let word = (v & 0x00FF_FFFF) | ((s as u32) << 24);
             let off = s * plane + px * 4;
             src_buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
@@ -2251,7 +2390,12 @@ fn d24_msaa4_average_round_ties_even_and_d32f_snan_tail() {
         sample_stride: 0,
         ..src_att
     };
-    let area = PixelRect { min_x: 0, min_y: 0, max_x: w as i32, max_y: 1 };
+    let area = PixelRect {
+        min_x: 0,
+        min_y: 0,
+        max_x: w as i32,
+        max_y: 1,
+    };
     unsafe {
         resolve_depth_stencil_attachment_msaa4(
             &src_att,
@@ -2265,7 +2409,11 @@ fn d24_msaa4_average_round_ties_even_and_d32f_snan_tail() {
     for px in 0..w as usize {
         let word = u32::from_le_bytes(dst_buf[px * 4..px * 4 + 4].try_into().unwrap());
         let expected = if px % 2 == 0 { 2 } else { 4 };
-        assert_eq!(word & 0x00FF_FFFF, expected, "D24 tie rounding mismatch at px={px}");
+        assert_eq!(
+            word & 0x00FF_FFFF,
+            expected,
+            "D24 tie rounding mismatch at px={px}"
+        );
         assert_eq!(word >> 24, 3, "stencil MAX mismatch at px={px}");
     }
 
@@ -2275,13 +2423,7 @@ fn d24_msaa4_average_round_ties_even_and_d32f_snan_tail() {
     let mut fdst = vec![0u8; 4 * 3];
     for s in 0..4usize {
         for px in 0..3usize {
-            let v = if px == 0 {
-                snan
-            } else if s == 0 {
-                snan
-            } else {
-                0.25
-            };
+            let v = if px == 0 || s == 0 { snan } else { 0.25 };
             let off = s * 12 + px * 4;
             fsrc[off..off + 4].copy_from_slice(&v.to_bits().to_le_bytes());
         }
@@ -2303,7 +2445,12 @@ fn d24_msaa4_average_round_ties_even_and_d32f_snan_tail() {
         sample_stride: 0,
         ..fsrc_att
     };
-    let area3 = PixelRect { min_x: 0, min_y: 0, max_x: 3, max_y: 1 };
+    let area3 = PixelRect {
+        min_x: 0,
+        min_y: 0,
+        max_x: 3,
+        max_y: 1,
+    };
     unsafe {
         resolve_depth_stencil_attachment_msaa4(
             &fsrc_att,
@@ -2316,7 +2463,14 @@ fn d24_msaa4_average_round_ties_even_and_d32f_snan_tail() {
     }
     let out0 = u32::from_le_bytes(fdst[0..4].try_into().unwrap());
     assert!(f32::from_bits(out0).is_nan());
-    assert_ne!(out0 & 0x0040_0000, 0, "all-sNaN D32F MIN must output quiet NaN, got {out0:#x}");
+    assert_ne!(
+        out0 & 0x0040_0000,
+        0,
+        "all-sNaN D32F MIN must output quiet NaN, got {out0:#x}"
+    );
     let out1 = f32::from_bits(u32::from_le_bytes(fdst[4..8].try_into().unwrap()));
-    assert_eq!(out1, 0.25, "mixed sNaN + finite D32F MIN must select finite 0.25");
+    assert_eq!(
+        out1, 0.25,
+        "mixed sNaN + finite D32F MIN must select finite 0.25"
+    );
 }

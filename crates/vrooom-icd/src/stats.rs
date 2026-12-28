@@ -19,11 +19,11 @@
 //! rasterizer, and fragment workers, printing periodic summaries and immediate
 //! anomaly/error diagnostics to stderr.
 
-use vrooom_sched::PoisonExt;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+use vrooom_sched::PoisonExt;
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
 static PROFILE_ENABLED: OnceLock<bool> = OnceLock::new();
@@ -339,7 +339,8 @@ pub fn prof_touch_origin(worker_threads: usize) {
 pub fn prof_record_gfx_claim(ns: u64) {
     PROF.worker_gfx_ns.fetch_add(ns, Ordering::Relaxed);
     PROF.worker_gfx_claims.fetch_add(1, Ordering::Relaxed);
-    PROF.worker_gfx_max_claim_ns.fetch_max(ns, Ordering::Relaxed);
+    PROF.worker_gfx_max_claim_ns
+        .fetch_max(ns, Ordering::Relaxed);
 }
 
 #[inline]
@@ -461,7 +462,7 @@ pub fn dump_profile() {
     }
     let g = profile_map().lock().unpoisoned();
     let mut comps: Vec<_> = g.compute.iter().collect();
-    comps.sort_by(|a, b| b.1.worker_ns.cmp(&a.1.worker_ns));
+    comps.sort_by_key(|a| std::cmp::Reverse(a.1.worker_ns));
     let total_cs_ns: u64 = comps.iter().map(|(_, e)| e.worker_ns).sum();
     let wall_ns = PROFILE_ORIGIN
         .get()
@@ -513,7 +514,11 @@ pub fn dump_profile() {
         ms(gfx_ns),
         pct_w(gfx_ns),
         gfx_claims,
-        if gfx_claims > 0 { (gfx_ns as f64 / 1e3) / gfx_claims as f64 } else { 0.0 },
+        if gfx_claims > 0 {
+            (gfx_ns as f64 / 1e3) / gfx_claims as f64
+        } else {
+            0.0
+        },
         gfx_max_ns as f64 / 1e3,
     );
     let xfer_cc_ns = PROF.xfer_clear_color_ns.load(Ordering::Relaxed);
@@ -653,7 +658,7 @@ pub fn dump_profile() {
 
     eprintln!("=== [vrooom-profile] Fragment Shaders (sorted by workerSum ms) ===");
     let mut frags: Vec<_> = g.frags.iter().collect();
-    frags.sort_by(|a, b| b.1.total_ns.cmp(&a.1.total_ns));
+    frags.sort_by_key(|a| std::cmp::Reverse(a.1.total_ns));
     for (k, e) in frags.iter().take(12) {
         eprintln!(
             "  FS 0x{:x} msaa4={} fmt={} blend={}(sc={} dc={} sa={} da={} wm=0x{:x}) dual={} disc={} sr={} sites={} fastAff={} vars={} | waves={} workerSum={:.1}ms (avg {:.2}us/w)",
@@ -693,10 +698,10 @@ pub fn dump_profile() {
         );
     }
     let mut blits: Vec<_> = g.blits.iter().collect();
-    blits.sort_by(|a, b| b.1.ns.cmp(&a.1.ns));
+    blits.sort_by_key(|a| std::cmp::Reverse(a.1.ns));
     eprintln!("=== [vrooom-profile] ResolveImage (sorted by CP wall ms) ===");
     let mut ress: Vec<_> = g.resolves.iter().collect();
-    ress.sort_by(|a, b| b.1.ns.cmp(&a.1.ns));
+    ress.sort_by_key(|a| std::cmp::Reverse(a.1.ns));
     for (&(sf, df, samp, w, h), e) in ress.iter().take(12) {
         eprintln!(
             "  RESOLVE fmt={}->{} {}x ({}x{}) calls={} wall={:.1}ms (avg {:.2}ms)",

@@ -155,7 +155,7 @@ impl VrooomDriver {
             return sys::VK_ERROR_SURFACE_LOST_KHR;
         }
         let surf = &*(surface as *const VrooomSurface);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(not(target_os = "android"), feature = "wsi"))]
         let cur_extent = if surf.base.platform == sys::VK_ICD_WSI_PLATFORM_XCB {
             if let Some((w, h)) = wsi::xcb_get_window_size(surf.xcb.connection, surf.xcb.window) {
                 sys::VkExtent2D {
@@ -170,7 +170,8 @@ impl VrooomDriver {
             }
         } else if surf.base.platform == sys::VK_ICD_WSI_PLATFORM_XLIB {
             let conn = wsi::xlib_display_to_xcb(surf.xlib.dpy);
-            if let Some((w, h)) = wsi::xcb_get_window_size(conn, surf.xlib.window as sys::xcb_window_t)
+            if let Some((w, h)) =
+                wsi::xcb_get_window_size(conn, surf.xlib.window as sys::xcb_window_t)
             {
                 sys::VkExtent2D {
                     width: w,
@@ -185,6 +186,14 @@ impl VrooomDriver {
         } else {
             // Per VK_KHR_wayland_surface & VK_EXT_headless_surface, 0xFFFFFFFF lets the
             // application pick its window/xdg_toplevel extent when creating the swapchain.
+            sys::VkExtent2D {
+                width: u32::MAX,
+                height: u32::MAX,
+            }
+        };
+        #[cfg(all(not(target_os = "android"), not(feature = "wsi")))]
+        let cur_extent = {
+            let _ = surf;
             sys::VkExtent2D {
                 width: u32::MAX,
                 height: u32::MAX,
@@ -293,57 +302,56 @@ impl VrooomDriver {
                 compat_len += 1;
             }
         }
-        walk_pnext_mut((*p_surface_capabilities).pNext, |node| match (*node).sType {
-            sys::VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR => {
-                let sc = &mut *(node as *mut sys::VkSurfacePresentScalingCapabilitiesKHR);
-                sc.supportedPresentScaling = sys::VK_PRESENT_SCALING_ONE_TO_ONE_BIT_KHR;
-                sc.supportedPresentGravityX = sys::VK_PRESENT_GRAVITY_MIN_BIT_KHR;
-                sc.supportedPresentGravityY = sys::VK_PRESENT_GRAVITY_MIN_BIT_KHR;
-                sc.minScaledImageExtent = caps.minImageExtent;
-                sc.maxScaledImageExtent = caps.maxImageExtent;
-            }
-            sys::VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR => {
-                let pmc = &mut *(node as *mut sys::VkSurfacePresentModeCompatibilityKHR);
-                if pmc.pPresentModes.is_null() {
-                    pmc.presentModeCount = compat_len as u32;
-                } else {
-                    let n = (pmc.presentModeCount as usize).min(compat_len);
-                    for k in 0..n {
-                        *pmc.pPresentModes.add(k) = compat_modes[k];
-                    }
-                    pmc.presentModeCount = n as u32;
+        walk_pnext_mut((*p_surface_capabilities).pNext, |node| {
+            match (*node).sType {
+                sys::VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR => {
+                    let sc = &mut *(node as *mut sys::VkSurfacePresentScalingCapabilitiesKHR);
+                    sc.supportedPresentScaling = sys::VK_PRESENT_SCALING_ONE_TO_ONE_BIT_KHR;
+                    sc.supportedPresentGravityX = sys::VK_PRESENT_GRAVITY_MIN_BIT_KHR;
+                    sc.supportedPresentGravityY = sys::VK_PRESENT_GRAVITY_MIN_BIT_KHR;
+                    sc.minScaledImageExtent = caps.minImageExtent;
+                    sc.maxScaledImageExtent = caps.maxImageExtent;
                 }
+                sys::VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR => {
+                    let pmc = &mut *(node as *mut sys::VkSurfacePresentModeCompatibilityKHR);
+                    if pmc.pPresentModes.is_null() {
+                        pmc.presentModeCount = compat_len as u32;
+                    } else {
+                        let n = (pmc.presentModeCount as usize).min(compat_len);
+                        for k in 0..n {
+                            *pmc.pPresentModes.add(k) = compat_modes[k];
+                        }
+                        pmc.presentModeCount = n as u32;
+                    }
+                }
+                sys::VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR => {
+                    let p = &mut *(node as *mut sys::VkSurfaceCapabilitiesPresentId2KHR);
+                    p.presentId2Supported = sys::VK_TRUE;
+                }
+                sys::VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR => {
+                    let p = &mut *(node as *mut sys::VkSurfaceCapabilitiesPresentWait2KHR);
+                    p.presentWait2Supported = sys::VK_TRUE;
+                }
+                sys::VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT => {
+                    let pt = &mut *(node as *mut sys::VkPresentTimingSurfaceCapabilitiesEXT);
+                    pt.presentTimingSupported = sys::VK_FALSE;
+                    pt.presentAtAbsoluteTimeSupported = sys::VK_FALSE;
+                    pt.presentAtRelativeTimeSupported = sys::VK_FALSE;
+                    pt.presentStageQueries = 0;
+                }
+                sys::VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR => {
+                    let u2 = &mut *(node as *mut sys::VkImageUsageFlags2CreateInfoKHR);
+                    u2.usage = caps.supportedUsageFlags as u64;
+                }
+                _ => {}
             }
-            sys::VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_ID_2_KHR => {
-                let p = &mut *(node as *mut sys::VkSurfaceCapabilitiesPresentId2KHR);
-                p.presentId2Supported = sys::VK_TRUE;
-            }
-            sys::VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_PRESENT_WAIT_2_KHR => {
-                let p = &mut *(node as *mut sys::VkSurfaceCapabilitiesPresentWait2KHR);
-                p.presentWait2Supported = sys::VK_TRUE;
-            }
-            sys::VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT => {
-                let pt = &mut *(node as *mut sys::VkPresentTimingSurfaceCapabilitiesEXT);
-                pt.presentTimingSupported = sys::VK_TRUE;
-                pt.presentAtAbsoluteTimeSupported = sys::VK_TRUE;
-                pt.presentAtRelativeTimeSupported = sys::VK_TRUE;
-                pt.presentStageQueries = sys::VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT
-                    | sys::VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT
-                    | sys::VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT
-                    | sys::VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
-            }
-            sys::VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR => {
-                let u2 = &mut *(node as *mut sys::VkImageUsageFlags2CreateInfoKHR);
-                u2.usage = caps.supportedUsageFlags as u64;
-            }
-            _ => {}
         });
         sys::VK_SUCCESS
     }
 
     pub(crate) unsafe fn get_physical_device_surface_formats_khr(
         _physical_device: sys::VkPhysicalDevice,
-        _surface: sys::VkSurfaceKHR,
+        surface: sys::VkSurfaceKHR,
         p_surface_format_count: *mut u32,
         p_surface_formats: *mut sys::VkSurfaceFormatKHR,
     ) -> sys::VkResult {
@@ -392,18 +400,49 @@ impl VrooomDriver {
                 colorSpace: sys::VK_COLOR_SPACE_PASS_THROUGH_EXT,
             },
         ];
-        let total = FORMATS.len() as u32;
+        #[cfg(all(not(target_os = "android"), feature = "wsi"))]
+        let fmt_mask: u32 = if !surface.is_null() {
+            let surf = &*(surface as *const VrooomSurface);
+            if surf.base.platform == sys::VK_ICD_WSI_PLATFORM_WAYLAND {
+                wsi::wl_query_surface_formats(surf.wayland.display)
+            } else {
+                0xFu32
+            }
+        } else {
+            0xFu32
+        };
+        #[cfg(any(target_os = "android", not(feature = "wsi")))]
+        let fmt_mask: u32 = {
+            let _ = surface;
+            0xFu32
+        };
+        let mut filtered = [sys::VkSurfaceFormatKHR::default(); FORMATS.len()];
+        let mut total = 0usize;
+        for &sf in &FORMATS {
+            let bit = match sf.format {
+                sys::VK_FORMAT_B8G8R8A8_UNORM | sys::VK_FORMAT_B8G8R8A8_SRGB => 1u32 << 0,
+                sys::VK_FORMAT_R8G8B8A8_UNORM | sys::VK_FORMAT_R8G8B8A8_SRGB => 1u32 << 1,
+                sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 => 1u32 << 2,
+                sys::VK_FORMAT_R16G16B16A16_SFLOAT => 1u32 << 3,
+                _ => 1u32 << 0,
+            };
+            if (fmt_mask & bit) != 0 {
+                filtered[total] = sf;
+                total += 1;
+            }
+        }
+        let total_u32 = total as u32;
         if p_surface_formats.is_null() {
-            *p_surface_format_count = total;
+            *p_surface_format_count = total_u32;
             return sys::VK_SUCCESS;
         }
         let cap = *p_surface_format_count;
-        let n = cap.min(total);
+        let n = cap.min(total_u32);
         for i in 0..n as usize {
-            *p_surface_formats.add(i) = FORMATS[i];
+            *p_surface_formats.add(i) = filtered[i];
         }
         *p_surface_format_count = n;
-        if n < total {
+        if n < total_u32 {
             sys::VK_INCOMPLETE
         } else {
             sys::VK_SUCCESS
@@ -550,6 +589,9 @@ impl VrooomDriver {
         if ci.surface.is_null() || ci.imageExtent.width == 0 || ci.imageExtent.height == 0 {
             return sys::VK_ERROR_SURFACE_LOST_KHR;
         }
+        if ci.imageExtent.width > MAX_FB_DIM || ci.imageExtent.height > MAX_FB_DIM {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         let comp_res = check_image_compression_control(ci.pNext);
         if comp_res != sys::VK_SUCCESS {
             return comp_res;
@@ -579,7 +621,7 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let created = match surf.base.platform {
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             sys::VK_ICD_WSI_PLATFORM_WAYLAND => SwapchainState::create_wayland(
                 surf.wayland.display,
                 surf.wayland.surface,
@@ -590,7 +632,7 @@ impl VrooomDriver {
                 ci.presentMode,
                 ci.compositeAlpha,
             ),
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             sys::VK_ICD_WSI_PLATFORM_XCB => SwapchainState::create_xcb(
                 surf.xcb.connection,
                 surf.xcb.window,
@@ -600,7 +642,7 @@ impl VrooomDriver {
                 ci.minImageCount,
                 has_scaling,
             ),
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             sys::VK_ICD_WSI_PLATFORM_XLIB => {
                 let conn = wsi::xlib_display_to_xcb(surf.xlib.dpy);
                 SwapchainState::create_xcb(
@@ -897,10 +939,8 @@ impl VrooomDriver {
         let pi = &*p_present_info;
         perfetto::refresh_atrace();
         perfetto::maybe_flush_tls();
-        let _trace_pres = perfetto::scope_frame(
-            perfetto::Category::Api,
-            perfetto::EventName::QueuePresent,
-        );
+        let _trace_pres =
+            perfetto::scope_frame(perfetto::Category::Api, perfetto::EventName::QueuePresent);
         let pres_t0 = if stats::enabled() || stats::profile_enabled() {
             stats::prof_touch_origin(dev.cp_shared.scheduler.config.worker_threads);
             Some(std::time::Instant::now())
@@ -911,45 +951,41 @@ impl VrooomDriver {
 
         // Wait on all wait semaphores first (released by CP after wait_all_work_idle()).
         {
-        let _trace_sem = perfetto::scope_frame(
-            perfetto::Category::Api,
-            perfetto::EventName::PresentSemWait,
-        );
-        if pi.waitSemaphoreCount > 0 && !pi.pWaitSemaphores.is_null() {
-            let n = pi.waitSemaphoreCount as usize;
-            let mut stack_waits: [Option<Arc<SemaphoreState>>; 8] = Default::default();
-            let mut extra_waits: Vec<Arc<SemaphoreState>> = Vec::new();
-            let mut stack_len = 0usize;
-            {
-                let sems = dev.pools.semaphores.lock().unpoisoned();
-                for i in 0..n {
-                    let h = GenHandle::from_raw_handle(*pi.pWaitSemaphores.add(i));
-                    if let Some(sem) = sems.get(h.slot(), h.generation()) {
-                        if stack_len < 8 {
-                            stack_waits[stack_len] = Some(Arc::clone(sem));
-                            stack_len += 1;
-                        } else {
-                            extra_waits.push(Arc::clone(sem));
+            let _trace_sem =
+                perfetto::scope_frame(perfetto::Category::Api, perfetto::EventName::PresentSemWait);
+            if pi.waitSemaphoreCount > 0 && !pi.pWaitSemaphores.is_null() {
+                let n = pi.waitSemaphoreCount as usize;
+                let mut stack_waits: [Option<Arc<SemaphoreState>>; 8] = Default::default();
+                let mut extra_waits: Vec<Arc<SemaphoreState>> = Vec::new();
+                let mut stack_len = 0usize;
+                {
+                    let sems = dev.pools.semaphores.lock().unpoisoned();
+                    for i in 0..n {
+                        let h = GenHandle::from_raw_handle(*pi.pWaitSemaphores.add(i));
+                        if let Some(sem) = sems.get(h.slot(), h.generation()) {
+                            if stack_len < 8 {
+                                stack_waits[stack_len] = Some(Arc::clone(sem));
+                                stack_len += 1;
+                            } else {
+                                extra_waits.push(Arc::clone(sem));
+                            }
                         }
                     }
                 }
-            }
-            for slot in &mut stack_waits[..stack_len] {
-                if let Some(sem) = slot.take() {
+                for slot in &mut stack_waits[..stack_len] {
+                    if let Some(sem) = slot.take() {
+                        sem.wait_and_consume(&dev.cp_shared.shutdown);
+                    }
+                }
+                for sem in extra_waits {
                     sem.wait_and_consume(&dev.cp_shared.shutdown);
                 }
+            } else {
+                let _ = Self::queue_wait_idle(queue);
             }
-            for sem in extra_waits {
-                sem.wait_and_consume(&dev.cp_shared.shutdown);
-            }
-        } else {
-            let _ = Self::queue_wait_idle(queue);
         }
-        }
-        let _trace_wsi = perfetto::scope_frame(
-            perfetto::Category::Api,
-            perfetto::EventName::PresentWsi,
-        );
+        let _trace_wsi =
+            perfetto::scope_frame(perfetto::Category::Api, perfetto::EventName::PresentWsi);
         let wsi_t0 = if let Some(t0) = pres_t0 {
             if stats::profile_enabled() {
                 stats::PROF
@@ -1025,7 +1061,8 @@ impl VrooomDriver {
                         } else {
                             None
                         };
-                        if et.is_some_and(|(_, _, _, sm)| sm != 0) && sc.is_ext_timing_queue_full() {
+                        if et.is_some_and(|(_, _, _, sm)| sm != 0) && sc.is_ext_timing_queue_full()
+                        {
                             sys::VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT
                         } else {
                             let r = sc.present(img_idx);
@@ -1106,9 +1143,7 @@ impl VrooomDriver {
         let Some(sc) = sc_opt else {
             return sys::VK_ERROR_OUT_OF_DATE_KHR;
         };
-        if !ri.pImageIndices.is_null() && ri.imageIndexCount > 0 {
-            let indices =
-                core::slice::from_raw_parts(ri.pImageIndices, ri.imageIndexCount as usize);
+        if let Some(indices) = checked_raw_slice(ri.pImageIndices, ri.imageIndexCount as usize) {
             sc.release_images(indices);
         }
         sys::VK_SUCCESS
@@ -1833,13 +1868,14 @@ impl VrooomDriver {
         {
             return;
         }
-        let Some(mut accel_structs) =
-            try_vec_with_capacity(acceleration_structure_count as usize)
+        let Some(mut accel_structs) = try_vec_with_capacity(acceleration_structure_count as usize)
         else {
             return;
         };
         for i in 0..acceleration_structure_count as usize {
-            accel_structs.push(GenHandle::from_raw_handle(*p_acceleration_structures.add(i)));
+            accel_structs.push(GenHandle::from_raw_handle(
+                *p_acceleration_structures.add(i),
+            ));
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
         cb.as_jobs.push(Arc::new(AsCmdJob::WriteProperties {
@@ -2054,9 +2090,7 @@ pub(crate) unsafe fn collect_as_build_entries(
             let Some(geom) = geom_opt else {
                 continue;
             };
-            let range = range_base
-                .map(|rb| *rb.add(g))
-                .unwrap_or_else(sys::VkAccelerationStructureBuildRangeInfoKHR::default);
+            let range = range_base.map(|rb| *rb.add(g)).unwrap_or_default();
             match geom.geometryType {
                 sys::VK_GEOMETRY_TYPE_TRIANGLES_KHR => {
                     let t = geom.geometry.triangles;
@@ -2112,4 +2146,3 @@ pub(crate) unsafe fn collect_as_build_entries(
     }
     entries
 }
-

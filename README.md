@@ -10,18 +10,41 @@
 - **Bounded Allocation & Shared Multi-Buffered JIT Arena**: Pre-allocated generational object pools, lazy `StateRing` & demand-zero `TriangleSetupPool` slabs, 64B-aligned chained command token slabs, 512B bin blocks, 128B cache-line-padded lock-free rings, 64 GiB heap / 16 GiB allocation cap, and a shared per-device W^X `JitArenaPool` with SHA-256 content-addressed shader/sampler caching and epoch reclamation (routing OOM cleanly to `VK_ERROR_OUT_OF_HOST_MEMORY`).
 - **Out-of-Order Multicore Scheduler**: Per-device Command Processor (CP) thread + fixed-size worker pool (`SuperTileScheduler` supporting up to 8K render targets, `ParallelGeomBatch`, dedicated `ComputeUnit`s with 64 KiB LDS) with adaptive backpressure ("join the party").
 - **Configurable Wide-Wave SIMD & Variable Subgroups via Cranelift**: Logical wave widths (`W ∈ {4, 16, 64}` — 1 quad, 4×4 half-tile, or full 8×8 tile) lowered to 128-bit Cranelift `F32X4`/`I32X4` vectors, variable compute subgroup sizes (`4/8/16/32/64` via `VK_EXT_subgroup_size_control`), SIMD integer dot-product (`OpSDot`/`*AccSat`) & ML compute ops, `depthBounds`, 4× MSAA, `multiViewport` (16 viewports), Geometry Shaders, Transform Feedback, BC1–BC7/ASTC/ETC2/YCbCr, `VK_EXT_memory_budget`, and `VK_KHR_ray_query` / `VK_KHR_acceleration_structure`.
-- **Desktop & Android WSI**: Wayland (`VK_KHR_wayland_surface`, `zwp_linux_dmabuf_v1` + `wl_shm` fallback), X11 (`VK_KHR_xcb_surface` & `VK_KHR_xlib_surface`, `MIT-SHM` + `xcb_put_image`), `VK_EXT_headless_surface` for CI/CTS, and Android 18 SP-HAL (`vulkan.vrooom.so`).
+- **Desktop, Headless & Android WSI**: Wayland (`VK_KHR_wayland_surface`, `zwp_linux_dmabuf_v1` + `wl_shm` fallback), X11 (`VK_KHR_xcb_surface` & `VK_KHR_xlib_surface`, `MIT-SHM` + `xcb_put_image`), `VK_EXT_headless_surface` for CI/CTS (plus `--no-default-features` pure-offscreen Linux builds with zero Wayland/XCB dependencies), and Android 18 SP-HAL (`vulkan.vrooom.so`).
 - **Optional Cargo Features**: `--features hardened` (best-effort runtime BDA/AS/texture/loop-fuel bounds and validation checks), `--features perfetto` (standalone `.pftrace`, `traced` ProducerPort IPC, `VK_EXT_debug_utils` label/marker forwarding, and Android ATrace), and `--features workload-hist` (texture/ROP profiling histograms).
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture, [AGENTS.md](AGENTS.md) for the 9-crate module map and invariants, or explore the interactive 3D [**VROOOM Explainer for Humans**](docs/explainer/index.html) (`docs/explainer/index.html` — built with Three.js, light/dark themes, and live GPU pipeline animations).
 
-## Quick Start (Linux Host)
+## Installing a Release (Linux)
+
+Prebuilt Linux `x86_64` and `aarch64` archives are published on the [GitHub Releases](https://github.com/google/vrooom/releases) page with `SHA256SUMS` and SLSA build-provenance attestations.
+
+Each archive (`vrooom-<version>-linux-<arch>.tar.gz`) contains `libvulkan_vrooom.so`, `vrooom_icd.<arch>.json` (preconfigured with `"library_path": "./libvulkan_vrooom.so"`), `LICENSE`, `README.md`, and `CHANGELOG.md`.
+
+### Per-Command Use (No Root Required)
+```bash
+mkdir -p "$HOME/.local/lib/vrooom"
+tar -xzf vrooom-v0.1.0-linux-x86_64.tar.gz -C "$HOME/.local/lib/vrooom"
+
+VK_DRIVER_FILES="$HOME/.local/lib/vrooom/vrooom_icd.x86_64.json" vulkaninfo --summary
+```
+
+### System-Wide Installation
+```bash
+sudo install -Dm755 libvulkan_vrooom.so /usr/local/lib/libvulkan_vrooom.so
+sudo mkdir -p /usr/share/vulkan/icd.d
+sed "s|./libvulkan_vrooom.so|/usr/local/lib/libvulkan_vrooom.so|g" \
+    vrooom_icd.x86_64.json | sudo tee /usr/share/vulkan/icd.d/vrooom_icd.x86_64.json >/dev/null
+```
+
+## Quick Start (Building from Source on Linux)
 
 Pre-generated Vulkan 1.4 / SPIR-V bindings are checked into the repo, so you do **not** need git submodules just to build and test VROOOM.
 
 ### Prerequisites
-- Rust toolchain (`cargo`, `rustc`)
-- `clang`, `wayland-scanner`, `wayland-protocols`, `libwayland-dev`, `libxcb1-dev`, `libxcb-shm0-dev`
+- Rust toolchain (`cargo`, `rustc` **1.96.0+**, MSRV required by Cranelift 0.136)
+- For default desktop WSI build: `clang`, `wayland-scanner`, `wayland-protocols`, `libwayland-dev`, `libxcb1-dev`, `libxcb-shm0-dev`
+- For pure offscreen/headless Linux builds (`cargo build --release -p vrooom-icd --no-default-features`): Rust toolchain only (no Wayland/XCB headers or libraries required; `VK_EXT_headless_surface` remains enabled)
 - For E2E tests / inspection: `libvulkan-dev`, `vulkan-tools` (`vulkaninfo`), `glslang-tools` (`glslangValidator`)
 
 ### 1. Build the Release ICD & Run Unit Tests

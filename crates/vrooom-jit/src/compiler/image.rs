@@ -148,10 +148,12 @@ impl<'a> WaveLowerer<'a> {
                     } else {
                         let mut comps = Vec::with_capacity(comp_tys.len());
                         for (c, vty) in comp_tys.into_iter().enumerate() {
-                            let v = self
-                                .fb
-                                .ins()
-                                .load(vty, mf, lane_base, data_base + (c as i32) * 256);
+                            let v = self.fb.ins().load(
+                                vty,
+                                mf,
+                                lane_base,
+                                data_base + (c as i32) * 256,
+                            );
                             comps.push(v);
                         }
                         self.define_ssa(rid, rt, SimdVal::Vector(comps));
@@ -193,7 +195,15 @@ impl<'a> WaveLowerer<'a> {
                 binding,
                 dyn_binding,
                 image_ty,
-            } => (set, binding, dyn_binding, set, binding, dyn_binding, image_ty),
+            } => (
+                set,
+                binding,
+                dyn_binding,
+                set,
+                binding,
+                dyn_binding,
+                image_ty,
+            ),
             _ => {
                 return Err(CompileError::Unsupported(
                     "image sample operand is not a SampledImage".into(),
@@ -220,6 +230,14 @@ impl<'a> WaveLowerer<'a> {
             ));
         }
         let (u_v, v_v, w_v, cube_arr_v, proj_q_v) = if is_proj {
+            if !coord
+                .iter()
+                .all(|&c| self.fb.func.dfg.value_type(c) == types::F32X4)
+            {
+                return Err(CompileError::Unsupported(
+                    "projected image sample requires 32-bit float coordinates".into(),
+                ));
+            }
             let q_idx = match dim {
                 0 => 1usize,
                 2 => 3usize,
@@ -259,6 +277,11 @@ impl<'a> WaveLowerer<'a> {
         let dref_v = if is_dref {
             let d = self.eval_val(ops[4])?.as_scalar()?;
             if let Some(q_v) = proj_q_v {
+                if self.fb.func.dfg.value_type(d) != types::F32X4 {
+                    return Err(CompileError::Unsupported(
+                        "projected image Dref operand must be 32-bit float".into(),
+                    ));
+                }
                 Some(self.fb.ins().fdiv(d, q_v))
             } else {
                 Some(d)
@@ -345,9 +368,8 @@ impl<'a> WaveLowerer<'a> {
             flags_u32 |= SAMPLE_FLAG_DYN_OFFSET;
         } else if let Some(cid) = const_offset_id {
             let (ox, oy) = self.decode_const_ivec2(cid);
-            flags_u32 |= SAMPLE_FLAG_CONST_OFFSET
-                | ((ox as u8 as u32) << 16)
-                | ((oy as u8 as u32) << 24);
+            flags_u32 |=
+                SAMPLE_FLAG_CONST_OFFSET | ((ox as u8 as u32) << 16) | ((oy as u8 as u32) << 24);
         }
 
         let extra_v = if let Some(dv) = dref_v {
@@ -385,6 +407,7 @@ impl<'a> WaveLowerer<'a> {
             && (img_binding as usize) < MAX_BINDINGS_PER_SET
             && (samp_set as usize) < MAX_DESCRIPTOR_SETS
             && (samp_binding as usize) < MAX_BINDINGS_PER_SET
+            && self.fb.func.dfg.value_type(extra_v) == types::F32X4
             && !crate::texture::kill_tex_enabled();
         if can_inline_lod_rg16f {
             let comp_tys = self.type_component_types(rt);
@@ -411,14 +434,28 @@ impl<'a> WaveLowerer<'a> {
             }
         }
 
-        let u4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
-        let v4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
-        let extra4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
-        let out_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
+        let u4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
+        let v4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
+        let extra4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
+        let out_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
 
         self.fb.ins().store(MemFlagsData::new(), u_v, u4_ptr, 0);
         self.fb.ins().store(MemFlagsData::new(), v_v, v4_ptr, 0);
-        self.fb.ins().store(MemFlagsData::new(), extra_v, extra4_ptr, 0);
+        self.fb
+            .ins()
+            .store(MemFlagsData::new(), extra_v, extra4_ptr, 0);
         if let Some(wv) = w_v {
             self.fb.ins().store(MemFlagsData::new(), wv, out_ptr, 0);
         }
@@ -475,6 +512,14 @@ impl<'a> WaveLowerer<'a> {
             let ox_v = oc.first().copied().unwrap_or(zero_i);
             let oy_v = oc.get(1).copied().unwrap_or(zero_i);
             let oz_v = oc.get(2).copied().unwrap_or(zero_i);
+            if self.fb.func.dfg.value_type(ox_v) != types::I32X4
+                || self.fb.func.dfg.value_type(oy_v) != types::I32X4
+                || self.fb.func.dfg.value_type(oz_v) != types::I32X4
+            {
+                return Err(CompileError::Unsupported(
+                    "OpImageSample dynamic offset must be <=32-bit integer".into(),
+                ));
+            }
             self.fb.ins().store(MemFlagsData::new(), ox_v, out_ptr, 208);
             self.fb.ins().store(MemFlagsData::new(), oy_v, out_ptr, 224);
             self.fb.ins().store(MemFlagsData::new(), oz_v, out_ptr, 240);
@@ -593,14 +638,21 @@ impl<'a> WaveLowerer<'a> {
             self.define_ssa(rid, rt, SimdVal::Scalar(r));
         } else {
             let comp_tys = self.type_component_types(rt);
-            if comp_tys.len() > 4 {
+            if comp_tys.is_empty()
+                || comp_tys.len() > 4
+                || !comp_tys
+                    .iter()
+                    .all(|&t| t == types::F32X4 || t == types::I32X4)
+            {
                 return Err(CompileError::Unsupported(
-                    "OpImageSample result type exceeds 4 components".into(),
+                    "OpImageSample result type must be 1..=4 lanes of 32-bit float/int".into(),
                 ));
             }
-            if comp_tys.len() <= 1 {
-                let vty = comp_tys.first().copied().unwrap_or(types::F32X4);
-                let r = self.fb.ins().load(vty, MemFlagsData::new(), out_ptr, 0);
+            if comp_tys.len() == 1 {
+                let r = self
+                    .fb
+                    .ins()
+                    .load(comp_tys[0], MemFlagsData::new(), out_ptr, 0);
                 self.define_ssa(rid, rt, SimdVal::Scalar(r));
             } else {
                 let mut comps = Vec::with_capacity(comp_tys.len());
@@ -661,7 +713,15 @@ impl<'a> WaveLowerer<'a> {
                 binding,
                 dyn_binding,
                 image_ty,
-            } => (set, binding, dyn_binding, set, binding, dyn_binding, image_ty),
+            } => (
+                set,
+                binding,
+                dyn_binding,
+                set,
+                binding,
+                dyn_binding,
+                image_ty,
+            ),
             _ => {
                 return Err(CompileError::Unsupported(
                     "image gather operand is not a SampledImage".into(),
@@ -700,13 +760,25 @@ impl<'a> WaveLowerer<'a> {
         }
         let extra_v = if is_dref {
             flags_u32 |= SAMPLE_FLAG_DREF;
-            self.eval_val(ops[4])?.as_scalar()?
+            let v = self.eval_val(ops[4])?.as_scalar()?;
+            if self.fb.func.dfg.value_type(v) != types::F32X4 {
+                return Err(CompileError::Unsupported(
+                    "OpImageDrefGather Dref operand must be f32".into(),
+                ));
+            }
+            v
         } else if let Some(comp) = self.const_u32(ops[4]) {
             flags_u32 |= (comp & 3) << 12;
             self.splat_f32(0.0)
         } else {
             flags_u32 |= SAMPLE_FLAG_DYN_COMP;
-            self.eval_val(ops[4])?.as_scalar()?
+            let v = self.eval_val(ops[4])?.as_scalar()?;
+            if self.fb.func.dfg.value_type(v) != types::I32X4 {
+                return Err(CompileError::Unsupported(
+                    "OpImageGather dynamic component must be <=32-bit integer".into(),
+                ));
+            }
+            v
         };
 
         let mut dyn_offset_v: Option<(Value, Value)> = None;
@@ -714,9 +786,15 @@ impl<'a> WaveLowerer<'a> {
         if ops.len() > 5 {
             let mask = ops[5];
             let mut cursor = 6;
-            if (mask & 0x0001) != 0 && cursor < ops.len() { cursor += 1; }
-            if (mask & 0x0002) != 0 && cursor < ops.len() { cursor += 1; }
-            if (mask & 0x0004) != 0 && cursor + 1 < ops.len() { cursor += 2; }
+            if (mask & 0x0001) != 0 && cursor < ops.len() {
+                cursor += 1;
+            }
+            if (mask & 0x0002) != 0 && cursor < ops.len() {
+                cursor += 1;
+            }
+            if (mask & 0x0004) != 0 && cursor + 1 < ops.len() {
+                cursor += 2;
+            }
             if (mask & 0x0008) != 0 && cursor < ops.len() {
                 let (ox, oy) = self.decode_const_ivec2(ops[cursor]);
                 flags_u32 |= SAMPLE_FLAG_CONST_OFFSET
@@ -726,8 +804,23 @@ impl<'a> WaveLowerer<'a> {
             }
             if (mask & 0x0010) != 0 && cursor < ops.len() {
                 let off_comps = self.eval_val(ops[cursor])?.as_components();
+                if off_comps.is_empty() {
+                    return Err(CompileError::Unsupported(
+                        "OpImageGather dynamic offset has 0 components".into(),
+                    ));
+                }
                 let ox = off_comps[0];
-                let oy = off_comps.get(1).copied().unwrap_or_else(|| self.splat_i32(0));
+                let oy = off_comps
+                    .get(1)
+                    .copied()
+                    .unwrap_or_else(|| self.splat_i32(0));
+                if self.fb.func.dfg.value_type(ox) != types::I32X4
+                    || self.fb.func.dfg.value_type(oy) != types::I32X4
+                {
+                    return Err(CompileError::Unsupported(
+                        "OpImageGather dynamic offset must be <=32-bit integer".into(),
+                    ));
+                }
                 dyn_offset_v = Some((ox, oy));
                 flags_u32 |= SAMPLE_FLAG_DYN_OFFSET;
                 cursor += 1;
@@ -744,7 +837,11 @@ impl<'a> WaveLowerer<'a> {
 
         // Zero-FFI inline fast path for 2D linear CLAMP_TO_EDGE `textureGather[Offset]`
         // on `R8_UNORM` & `R16G16_SFLOAT` (zero stack traffic on the fast path!).
-        let const_comp_opt = if !is_dref { self.const_u32(ops[4]) } else { None };
+        let const_comp_opt = if !is_dref {
+            self.const_u32(ops[4])
+        } else {
+            None
+        };
         let can_inline_gather = !is_dref
             && !is_arrayed
             && !is_cube
@@ -788,14 +885,28 @@ impl<'a> WaveLowerer<'a> {
             }
         }
 
-        let u4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
-        let v4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
-        let extra4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
-        let out_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
+        let u4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
+        let v4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
+        let extra4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
+        let out_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
 
         self.fb.ins().store(MemFlagsData::new(), u_v, u4_ptr, 0);
         self.fb.ins().store(MemFlagsData::new(), v_v, v4_ptr, 0);
-        self.fb.ins().store(MemFlagsData::new(), extra_v, extra4_ptr, 0);
+        self.fb
+            .ins()
+            .store(MemFlagsData::new(), extra_v, extra4_ptr, 0);
         if let Some(wv) = w_v {
             self.fb.ins().store(MemFlagsData::new(), wv, out_ptr, 0);
         }
@@ -809,8 +920,12 @@ impl<'a> WaveLowerer<'a> {
             for (k, (ox, oy)) in offs.iter().enumerate() {
                 let vx = self.fb.ins().iconst(types::I32, *ox as i64);
                 let vy = self.fb.ins().iconst(types::I32, *oy as i64);
-                self.fb.ins().store(MemFlagsData::new(), vx, out_ptr, (32 + k * 8) as i32);
-                self.fb.ins().store(MemFlagsData::new(), vy, out_ptr, (32 + k * 8 + 4) as i32);
+                self.fb
+                    .ins()
+                    .store(MemFlagsData::new(), vx, out_ptr, (32 + k * 8) as i32);
+                self.fb
+                    .ins()
+                    .store(MemFlagsData::new(), vy, out_ptr, (32 + k * 8 + 4) as i32);
             }
         }
 
@@ -818,12 +933,27 @@ impl<'a> WaveLowerer<'a> {
             let img_sb4_v = self.emit_sb_i32x4(img_set, img_binding, img_dyn_binding);
             let samp_sb4_v = self.emit_sb_i32x4(samp_set, samp_binding, samp_dyn_binding);
             let mask_v = self.fb.use_var(self.exec_mask_var);
-            let img_sb4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 192);
-            let samp_sb4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 208);
-            let mask4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 224);
-            self.fb.ins().store(MemFlagsData::new(), img_sb4_v, img_sb4_ptr, 0);
-            self.fb.ins().store(MemFlagsData::new(), samp_sb4_v, samp_sb4_ptr, 0);
-            self.fb.ins().store(MemFlagsData::new(), mask_v, mask4_ptr, 0);
+            let img_sb4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 192);
+            let samp_sb4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 208);
+            let mask4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 224);
+            self.fb
+                .ins()
+                .store(MemFlagsData::new(), img_sb4_v, img_sb4_ptr, 0);
+            self.fb
+                .ins()
+                .store(MemFlagsData::new(), samp_sb4_v, samp_sb4_ptr, 0);
+            self.fb
+                .ins()
+                .store(MemFlagsData::new(), mask_v, mask4_ptr, 0);
             self.fb.ins().call(
                 self.math.image_gather_nu,
                 &[
@@ -857,9 +987,14 @@ impl<'a> WaveLowerer<'a> {
         }
 
         let comp_tys = self.type_component_types(rt);
-        if comp_tys.len() > 4 {
+        if comp_tys.is_empty()
+            || comp_tys.len() > 4
+            || !comp_tys
+                .iter()
+                .all(|&t| t == types::F32X4 || t == types::I32X4)
+        {
             return Err(CompileError::Unsupported(
-                "OpImageGather result type exceeds 4 components".into(),
+                "OpImageGather result type must be 1..=4 lanes of 32-bit float/int".into(),
             ));
         }
         let mut comps = Vec::with_capacity(comp_tys.len());
@@ -916,9 +1051,18 @@ impl<'a> WaveLowerer<'a> {
         let u_v = coord[0];
         let v_v = coord.get(1).copied().unwrap_or_else(|| self.splat_f32(0.0));
         let w_v = coord.get(2).copied().unwrap_or_else(|| self.splat_f32(0.0));
-        let u4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
-        let v4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
-        let out_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
+        let u4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
+        let v4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
+        let out_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
         self.fb.ins().store(MemFlagsData::new(), u_v, u4_ptr, 0);
         self.fb.ins().store(MemFlagsData::new(), v_v, v4_ptr, 0);
         self.fb.ins().store(MemFlagsData::new(), w_v, out_ptr, 0);
@@ -927,12 +1071,27 @@ impl<'a> WaveLowerer<'a> {
             let img_sb4_v = self.emit_sb_i32x4(img_set, img_binding, img_dyn_binding);
             let samp_sb4_v = self.emit_sb_i32x4(samp_set, samp_binding, samp_dyn_binding);
             let mask_v = self.fb.use_var(self.exec_mask_var);
-            let img_sb4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 192);
-            let samp_sb4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 208);
-            let mask4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 224);
-            self.fb.ins().store(MemFlagsData::new(), img_sb4_v, img_sb4_ptr, 0);
-            self.fb.ins().store(MemFlagsData::new(), samp_sb4_v, samp_sb4_ptr, 0);
-            self.fb.ins().store(MemFlagsData::new(), mask_v, mask4_ptr, 0);
+            let img_sb4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 192);
+            let samp_sb4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 208);
+            let mask4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 224);
+            self.fb
+                .ins()
+                .store(MemFlagsData::new(), img_sb4_v, img_sb4_ptr, 0);
+            self.fb
+                .ins()
+                .store(MemFlagsData::new(), samp_sb4_v, samp_sb4_ptr, 0);
+            self.fb
+                .ins()
+                .store(MemFlagsData::new(), mask_v, mask4_ptr, 0);
             self.fb.ins().call(
                 self.math.image_query_lod_nu,
                 &[
@@ -950,7 +1109,14 @@ impl<'a> WaveLowerer<'a> {
             let samp_sb_v = self.emit_sb_i32(samp_set, samp_binding, None);
             self.fb.ins().call(
                 self.math.image_query_lod,
-                &[self.desc_table_ptr, img_sb_v, samp_sb_v, u4_ptr, v4_ptr, out_ptr],
+                &[
+                    self.desc_table_ptr,
+                    img_sb_v,
+                    samp_sb_v,
+                    u4_ptr,
+                    v4_ptr,
+                    out_ptr,
+                ],
             );
         }
         let x = self
@@ -965,7 +1131,10 @@ impl<'a> WaveLowerer<'a> {
         Ok(())
     }
 
-    pub(super) fn emit_image_fetch_or_read(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
+    pub(super) fn emit_image_fetch_or_read(
+        &mut self,
+        inst: &SpirvInst,
+    ) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;
         if self.type_component_types(rt).len() > 4 {
             return Err(CompileError::Unsupported(
@@ -1001,9 +1170,13 @@ impl<'a> WaveLowerer<'a> {
         let is_buf = dim == 5;
         let is_subpass = dim == 6;
         let coord = self.eval_val(ops[3])?.as_components();
-        if coord.is_empty() {
+        if coord.is_empty()
+            || !coord
+                .iter()
+                .all(|&v| self.fb.func.dfg.value_type(v) == types::I32X4)
+        {
             return Err(CompileError::Unsupported(
-                "OpImageFetch/Read coordinate operand has 0 components".into(),
+                "OpImageFetch/Read coordinate must be <=32-bit integer".into(),
             ));
         }
         let (mut x_v, mut y_v) = if is_subpass && self.stage == CompileStage::Fragment {
@@ -1057,6 +1230,14 @@ impl<'a> WaveLowerer<'a> {
         }
         for oid in [const_offset_id, offset_id].into_iter().flatten() {
             let off_comps = self.eval_val(oid)?.as_components();
+            if !off_comps
+                .iter()
+                .all(|&v| self.fb.func.dfg.value_type(v) == types::I32X4)
+            {
+                return Err(CompileError::Unsupported(
+                    "OpImageFetch/Read offset must be <=32-bit integer".into(),
+                ));
+            }
             if !off_comps.is_empty() {
                 x_v = self.fb.ins().iadd(x_v, off_comps[0]);
             }
@@ -1084,33 +1265,55 @@ impl<'a> WaveLowerer<'a> {
             flags_u32 |= SAMPLE_FLAG_DIM_BUFFER;
         }
 
-        let x4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
-        let y4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
-        let extra4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
-        let out_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
+        let x4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
+        let y4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
+        let extra4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
+        let out_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
 
+        let eval_i32x4_opt =
+            |this: &mut Self, id: u32, what: &str| -> Result<Value, CompileError> {
+                let v = this.eval_val(id)?.as_scalar()?;
+                if this.fb.func.dfg.value_type(v) != types::I32X4 {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpImageFetch/Read {what} must be <=32-bit integer"
+                    )));
+                }
+                Ok(v)
+            };
         let mut subpass_sample_v_opt: Option<Value> = None;
         let extra_v = if is_subpass && self.stage == CompileStage::Fragment {
             flags_u32 |= SAMPLE_FLAG_ARRAYED;
             if let Some(sid) = sample_id {
                 flags_u32 |= SAMPLE_FLAG_HAS_SAMPLE;
-                subpass_sample_v_opt = Some(self.eval_val(sid)?.as_scalar()?);
+                subpass_sample_v_opt = Some(eval_i32x4_opt(self, sid, "sample")?);
             }
             self.view_index_v
         } else if (is_3d || is_cube || (is_arrayed && !is_1d)) && z_coord.is_some() {
             if let Some(sid) = sample_id {
                 flags_u32 |= SAMPLE_FLAG_HAS_SAMPLE;
-                let s_v = self.eval_val(sid)?.as_scalar()?;
+                let s_v = eval_i32x4_opt(self, sid, "sample")?;
                 self.fb.ins().store(MemFlagsData::new(), s_v, out_ptr, 0);
             } else if let Some(lid) = lod_id {
                 flags_u32 |= SAMPLE_FLAG_EXPLICIT_LOD;
-                let lod_v = self.eval_val(lid)?.as_scalar()?;
+                let lod_v = eval_i32x4_opt(self, lid, "lod")?;
                 self.fb.ins().store(MemFlagsData::new(), lod_v, out_ptr, 0);
             }
             z_coord.unwrap()
         } else if let Some(sid) = sample_id {
             flags_u32 |= SAMPLE_FLAG_HAS_SAMPLE;
-            let s_v = self.eval_val(sid)?.as_scalar()?;
+            let s_v = eval_i32x4_opt(self, sid, "sample")?;
             if is_arrayed || is_3d || is_cube {
                 self.fb.ins().store(MemFlagsData::new(), s_v, out_ptr, 0);
                 self.splat_i32(0)
@@ -1119,7 +1322,7 @@ impl<'a> WaveLowerer<'a> {
             }
         } else if let Some(lid) = lod_id {
             flags_u32 |= SAMPLE_FLAG_EXPLICIT_LOD;
-            let lod_v = self.eval_val(lid)?.as_scalar()?;
+            let lod_v = eval_i32x4_opt(self, lid, "lod")?;
             if is_arrayed || is_3d || is_cube {
                 self.fb.ins().store(MemFlagsData::new(), lod_v, out_ptr, 0);
                 self.splat_i32(0)
@@ -1194,15 +1397,27 @@ impl<'a> WaveLowerer<'a> {
         }
         self.fb.ins().store(MemFlagsData::new(), x_v, x4_ptr, 0);
         self.fb.ins().store(MemFlagsData::new(), y_v, y4_ptr, 0);
-        self.fb.ins().store(MemFlagsData::new(), extra_v, extra4_ptr, 0);
+        self.fb
+            .ins()
+            .store(MemFlagsData::new(), extra_v, extra4_ptr, 0);
 
         if dyn_binding.is_some() {
             let img_sb4_v = self.emit_sb_i32x4(set, binding, dyn_binding);
             let mask_v = self.fb.use_var(self.exec_mask_var);
-            let img_sb4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 192);
-            let mask4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 224);
-            self.fb.ins().store(MemFlagsData::new(), img_sb4_v, img_sb4_ptr, 0);
-            self.fb.ins().store(MemFlagsData::new(), mask_v, mask4_ptr, 0);
+            let img_sb4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 192);
+            let mask4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 224);
+            self.fb
+                .ins()
+                .store(MemFlagsData::new(), img_sb4_v, img_sb4_ptr, 0);
+            self.fb
+                .ins()
+                .store(MemFlagsData::new(), mask_v, mask4_ptr, 0);
             self.fb.ins().call(
                 self.math.image_fetch_nu,
                 &[
@@ -1233,14 +1448,22 @@ impl<'a> WaveLowerer<'a> {
         }
 
         let comp_tys = self.type_component_types(rt);
-        if comp_tys.len() > 4 {
+        if comp_tys.is_empty()
+            || comp_tys.len() > 4
+            || !comp_tys
+                .iter()
+                .all(|&t| t == types::F32X4 || t == types::I32X4)
+        {
             return Err(CompileError::Unsupported(
-                "OpImageFetch/OpImageRead result type exceeds 4 components".into(),
+                "OpImageFetch/OpImageRead result type must be 1..=4 lanes of 32-bit float/int"
+                    .into(),
             ));
         }
-        if comp_tys.len() <= 1 {
-            let vty = comp_tys.first().copied().unwrap_or(types::F32X4);
-            let r = self.fb.ins().load(vty, MemFlagsData::new(), out_ptr, 0);
+        if comp_tys.len() == 1 {
+            let r = self
+                .fb
+                .ins()
+                .load(comp_tys[0], MemFlagsData::new(), out_ptr, 0);
             self.define_ssa(rid, rt, SimdVal::Scalar(r));
         } else {
             let mut comps = Vec::with_capacity(comp_tys.len());
@@ -1283,17 +1506,26 @@ impl<'a> WaveLowerer<'a> {
         let is_3d = dim == 2;
         let is_cube = dim == 3;
         let coord = self.eval_val(ops[1])?.as_components();
-        if coord.is_empty() {
+        if coord.is_empty()
+            || !coord
+                .iter()
+                .all(|&v| self.fb.func.dfg.value_type(v) == types::I32X4)
+        {
             return Err(CompileError::Unsupported(
-                "OpImageWrite coordinate operand has 0 components".into(),
+                "OpImageWrite coordinate must be <=32-bit integer".into(),
             ));
         }
         let x_v = coord[0];
-        let y_v = coord
-            .get(1)
-            .copied()
-            .unwrap_or_else(|| self.splat_i32(0));
+        let y_v = coord.get(1).copied().unwrap_or_else(|| self.splat_i32(0));
         let texel = self.eval_val(ops[2])?.as_components();
+        if !texel.iter().all(|&v| {
+            let ty = self.fb.func.dfg.value_type(v);
+            ty == types::F32X4 || ty == types::I32X4
+        }) {
+            return Err(CompileError::Unsupported(
+                "OpImageWrite texel must be <=32-bit float/int".into(),
+            ));
+        }
 
         let exec = self.fb.use_var(self.exec_mask_var);
         let eff_mask = if self.stage == CompileStage::Fragment {
@@ -1344,7 +1576,9 @@ impl<'a> WaveLowerer<'a> {
             && !is_arrayed
             && sample_id.is_none()
             && !texel.is_empty()
-            && self.fb.func.dfg.value_type(texel[0]) == types::F32X4
+            && texel
+                .iter()
+                .all(|&v| self.fb.func.dfg.value_type(v) == types::F32X4)
             && self.fb.func.dfg.value_type(x_v) == types::I32X4
             && self.fb.func.dfg.value_type(y_v) == types::I32X4;
         if can_inline_write {
@@ -1365,14 +1599,28 @@ impl<'a> WaveLowerer<'a> {
             return Ok(());
         }
 
-        let x4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
-        let y4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
-        let mask4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 48);
-        let rgba4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
+        let x4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
+        let y4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
+        let mask4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 48);
+        let rgba4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
 
         self.fb.ins().store(MemFlagsData::new(), x_v, x4_ptr, 0);
         self.fb.ins().store(MemFlagsData::new(), y_v, y4_ptr, 0);
-        self.fb.ins().store(MemFlagsData::new(), eff_mask, mask4_ptr, 0);
+        self.fb
+            .ins()
+            .store(MemFlagsData::new(), eff_mask, mask4_ptr, 0);
 
         for c in 0..4usize {
             let cv = texel.get(c).copied().unwrap_or(zero_f);
@@ -1382,7 +1630,10 @@ impl<'a> WaveLowerer<'a> {
         }
 
         let layer_ptr = if (is_arrayed || is_3d || is_cube) && coord.len() >= 3 {
-            let lp = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
+            let lp = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
             self.fb.ins().store(MemFlagsData::new(), coord[2], lp, 0);
             lp
         } else {
@@ -1391,7 +1642,15 @@ impl<'a> WaveLowerer<'a> {
 
         let sample_ptr = if let Some(sid) = sample_id {
             let s_v = self.eval_val(sid)?.as_scalar()?;
-            let sp = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 128);
+            if self.fb.func.dfg.value_type(s_v) != types::I32X4 {
+                return Err(CompileError::Unsupported(
+                    "OpImageWrite sample operand must be <=32-bit integer".into(),
+                ));
+            }
+            let sp = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 128);
             self.fb.ins().store(MemFlagsData::new(), s_v, sp, 0);
             sp
         } else {
@@ -1400,8 +1659,13 @@ impl<'a> WaveLowerer<'a> {
 
         if dyn_binding.is_some() {
             let img_sb4_v = self.emit_sb_i32x4(set, binding, dyn_binding);
-            let img_sb4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 192);
-            self.fb.ins().store(MemFlagsData::new(), img_sb4_v, img_sb4_ptr, 0);
+            let img_sb4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 192);
+            self.fb
+                .ins()
+                .store(MemFlagsData::new(), img_sb4_v, img_sb4_ptr, 0);
             self.fb.ins().call(
                 self.math.image_write_nu,
                 &[
@@ -1445,8 +1709,8 @@ impl<'a> WaveLowerer<'a> {
             + (iset * MAX_BINDINGS_PER_SET + ibind)
                 * core::mem::size_of::<DescriptorImageBinding>()) as i64;
         let inline_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, inline_off);
-        let ext_base = offset_of!(DescriptorTable, set_ext)
-            + iset * core::mem::size_of::<DescriptorSetExt>();
+        let ext_base =
+            offset_of!(DescriptorTable, set_ext) + iset * core::mem::size_of::<DescriptorSetExt>();
         let ext_ptr = self.fb.ins().load(
             self.ptr_ty,
             ro,
@@ -1520,8 +1784,8 @@ impl<'a> WaveLowerer<'a> {
             + (sset * MAX_BINDINGS_PER_SET + sbind)
                 * core::mem::size_of::<DescriptorSamplerBinding>()) as i64;
         let inline_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, inline_off);
-        let ext_base = offset_of!(DescriptorTable, set_ext)
-            + sset * core::mem::size_of::<DescriptorSetExt>();
+        let ext_base =
+            offset_of!(DescriptorTable, set_ext) + sset * core::mem::size_of::<DescriptorSetExt>();
         let ext_ptr = self.fb.ins().load(
             self.ptr_ty,
             ro,
@@ -1717,11 +1981,10 @@ impl<'a> WaveLowerer<'a> {
 
         let ptr_ok = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ptr, 0);
         let layout_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, layout_kind, 0);
-        let pixel_stride_ok = self.fb.ins().icmp(
-            IntCC::UnsignedLessThanOrEqual,
-            pixel_stride_i32,
-            bpp_i32,
-        );
+        let pixel_stride_ok =
+            self.fb
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, pixel_stride_i32, bpp_i32);
         let uncached_bit = self.fb.ins().band_imm_u(chroma_flags, 0x80u8 as i64);
         let cached_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, uncached_bit, 0);
         let vt_2d = self.fb.ins().icmp_imm_u(IntCC::Equal, view_type, 1); // VK_IMAGE_VIEW_TYPE_2D
@@ -1732,7 +1995,10 @@ impl<'a> WaveLowerer<'a> {
             vt_2d
         };
         let w_ok = self.fb.ins().icmp_imm_u(IntCC::SignedGreaterThan, width, 0);
-        let h_ok = self.fb.ins().icmp_imm_u(IntCC::SignedGreaterThan, height, 0);
+        let h_ok = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::SignedGreaterThan, height, 0);
         let cap_ok = self
             .fb
             .ins()
@@ -1752,7 +2018,10 @@ impl<'a> WaveLowerer<'a> {
         ok = self.fb.ins().band(ok, cap_ok);
         ok = self.fb.ins().band(ok, stride_ok);
         if !allow_msaa {
-            let s1_ok = self.fb.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, samples_raw, 1);
+            let s1_ok = self
+                .fb
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, samples_raw, 1);
             ok = self.fb.ins().band(ok, s1_ok);
         }
         if need_identity_swizzle {
@@ -1924,9 +2193,14 @@ impl<'a> WaveLowerer<'a> {
         {
             #[cfg(feature = "workload-hist")]
             {
-                let op_v = self.fb.ins().iconst(types::I32, crate::hist::ImgOpKind::Gather as i64);
+                let op_v = self
+                    .fb
+                    .ins()
+                    .iconst(types::I32, crate::hist::ImgOpKind::Gather as i64);
                 let z_v = self.fb.ins().iconst(types::I32, 0);
-                self.fb.ins().call(self.math.hist_inline_img_op, &[op_v, hdr.img_ptr, z_v]);
+                self.fb
+                    .ins()
+                    .call(self.math.hist_inline_img_op, &[op_v, hdr.img_ptr, z_v]);
             }
             let (cx0, cx1, cy0, cy1) = emit_coords(self);
             let mf = MemFlagsData::trusted();
@@ -1988,9 +2262,14 @@ impl<'a> WaveLowerer<'a> {
         {
             #[cfg(feature = "workload-hist")]
             {
-                let op_v = self.fb.ins().iconst(types::I32, crate::hist::ImgOpKind::Gather as i64);
+                let op_v = self
+                    .fb
+                    .ins()
+                    .iconst(types::I32, crate::hist::ImgOpKind::Gather as i64);
                 let z_v = self.fb.ins().iconst(types::I32, 0);
-                self.fb.ins().call(self.math.hist_inline_img_op, &[op_v, hdr.img_ptr, z_v]);
+                self.fb
+                    .ins()
+                    .call(self.math.hist_inline_img_op, &[op_v, hdr.img_ptr, z_v]);
             }
             let (cx0, cx1, cy0, cy1) = emit_coords(self);
             let mf = MemFlagsData::trusted();
@@ -2044,10 +2323,22 @@ impl<'a> WaveLowerer<'a> {
         self.fb.switch_to_block(slow_blk);
         self.maybe_seal(slow_blk);
         {
-            let u4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
-            let v4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
-            let extra4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
-            let out_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
+            let u4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
+            let v4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
+            let extra4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
+            let out_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
             let mf = MemFlagsData::new();
             self.fb.ins().store(mf, u_v, u4_ptr, 0);
             self.fb.ins().store(mf, v_v, v4_ptr, 0);
@@ -2097,13 +2388,8 @@ impl<'a> WaveLowerer<'a> {
     ) -> Vec<Value> {
         let is_float = comp_tys[0] == types::F32X4;
         let ret_ty = comp_tys[0];
-        let mut hdr = self.emit_img_linear_2d_header(
-            set,
-            binding,
-            true,
-            sample_v_opt.is_some(),
-            is_subpass,
-        );
+        let mut hdr =
+            self.emit_img_linear_2d_header(set, binding, true, sample_v_opt.is_some(), is_subpass);
         if is_subpass {
             let vi0 = self.fb.ins().extractlane(self.view_index_v, 0);
             let vi_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, vi0, 0);
@@ -2112,7 +2398,10 @@ impl<'a> WaveLowerer<'a> {
 
         let has_stencil_bit = self.fb.ins().band_imm_u(hdr.aspect_mask_i32, 4);
         let has_depth_bit = self.fb.ins().band_imm_u(hdr.aspect_mask_i32, 2);
-        let st_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, has_stencil_bit, 0);
+        let st_nz = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::NotEqual, has_stencil_bit, 0);
         let dp_z = self.fb.ins().icmp_imm_u(IntCC::Equal, has_depth_bit, 0);
         let stencil_only = self.fb.ins().band(st_nz, dp_z);
         let not_stencil_only = self.fb.ins().icmp_imm_u(IntCC::Equal, stencil_only, 0);
@@ -2165,8 +2454,13 @@ impl<'a> WaveLowerer<'a> {
                     crate::hist::ImgOpKind::Fetch as i64
                 },
             );
-            let lod_flag = self.fb.ins().band_imm_u(flags_v, SAMPLE_FLAG_EXPLICIT_LOD as i64);
-            self.fb.ins().call(self.math.hist_inline_img_op, &[op_v, hdr.img_ptr, lod_flag]);
+            let lod_flag = self
+                .fb
+                .ins()
+                .band_imm_u(flags_v, SAMPLE_FLAG_EXPLICIT_LOD as i64);
+            self.fb
+                .ins()
+                .call(self.math.hist_inline_img_op, &[op_v, hdr.img_ptr, lod_flag]);
         }
 
         // Straight-line branchless 4-lane loads (all 4 lanes proven in-bounds by `all_ib`).
@@ -2513,7 +2807,9 @@ impl<'a> WaveLowerer<'a> {
             let chk_st_blk = self.fb.create_block();
             let st_blk = self.fb.create_block();
 
-            self.fb.ins().brif(is_r32u, r32u_blk, &[], chk_r16u_blk, &[]);
+            self.fb
+                .ins()
+                .brif(is_r32u, r32u_blk, &[], chk_r16u_blk, &[]);
 
             self.fb.switch_to_block(r32u_blk);
             self.maybe_seal(r32u_blk);
@@ -2528,7 +2824,9 @@ impl<'a> WaveLowerer<'a> {
 
             self.fb.switch_to_block(chk_r16u_blk);
             self.maybe_seal(chk_r16u_blk);
-            self.fb.ins().brif(is_r16u, r16u_blk, &[], chk_r16s_blk, &[]);
+            self.fb
+                .ins()
+                .brif(is_r16u, r16u_blk, &[], chk_r16s_blk, &[]);
 
             self.fb.switch_to_block(r16u_blk);
             self.maybe_seal(r16u_blk);
@@ -2558,7 +2856,9 @@ impl<'a> WaveLowerer<'a> {
 
             self.fb.switch_to_block(chk_st_blk);
             self.maybe_seal(chk_st_blk);
-            self.fb.ins().brif(is_stencil_fetch, st_blk, &[], slow_blk, &[]);
+            self.fb
+                .ins()
+                .brif(is_stencil_fetch, st_blk, &[], slow_blk, &[]);
 
             self.fb.switch_to_block(st_blk);
             self.maybe_seal(st_blk);
@@ -2581,10 +2881,22 @@ impl<'a> WaveLowerer<'a> {
         self.fb.switch_to_block(slow_blk);
         self.maybe_seal(slow_blk);
         {
-            let x4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
-            let y4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
-            let extra4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
-            let out_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
+            let x4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
+            let y4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
+            let extra4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
+            let out_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
             let mf = MemFlagsData::new();
             self.fb.ins().store(mf, x_v, x4_ptr, 0);
             self.fb.ins().store(mf, y_v, y4_ptr, 0);
@@ -2717,9 +3029,14 @@ impl<'a> WaveLowerer<'a> {
             this.maybe_seal(hit_blk);
             #[cfg(feature = "workload-hist")]
             {
-                let op_v = this.fb.ins().iconst(types::I32, crate::hist::ImgOpKind::Write as i64);
+                let op_v = this
+                    .fb
+                    .ins()
+                    .iconst(types::I32, crate::hist::ImgOpKind::Write as i64);
                 let z_v = this.fb.ins().iconst(types::I32, 0);
-                this.fb.ins().call(this.math.hist_inline_img_op, &[op_v, hdr.img_ptr, z_v]);
+                this.fb
+                    .ins()
+                    .call(this.math.hist_inline_img_op, &[op_v, hdr.img_ptr, z_v]);
             }
             body(this);
             this.fb.ins().jump(join_blk, &[]);
@@ -2820,10 +3137,22 @@ impl<'a> WaveLowerer<'a> {
         self.fb.switch_to_block(slow_blk);
         self.maybe_seal(slow_blk);
         {
-            let x4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
-            let y4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
-            let mask4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 48);
-            let rgba4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
+            let x4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
+            let y4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
+            let mask4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 48);
+            let rgba4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
             let null_ptr = self.fb.ins().iconst(self.ptr_ty, 0);
             let mf = MemFlagsData::new();
             self.fb.ins().store(mf, x_v, x4_ptr, 0);
@@ -3035,11 +3364,10 @@ impl<'a> WaveLowerer<'a> {
         ok = self.fb.ins().band(ok, c_ptr);
         let c_lay = self.fb.ins().icmp_imm_u(IntCC::Equal, layout_kind, 0);
         ok = self.fb.ins().band(ok, c_lay);
-        let c_pstride = self.fb.ins().icmp(
-            IntCC::UnsignedLessThanOrEqual,
-            pixel_stride_i32,
-            bpp_i32,
-        );
+        let c_pstride =
+            self.fb
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, pixel_stride_i32, bpp_i32);
         ok = self.fb.ins().band(ok, c_pstride);
         let unc = self.fb.ins().band_imm_u(chroma_flags, 0x80u8 as i64);
         let c_unc = self.fb.ins().icmp_imm_u(IntCC::Equal, unc, 0);
@@ -3069,13 +3397,19 @@ impl<'a> WaveLowerer<'a> {
         ok = self.fb.ins().band(ok, c_av);
         let c_un = self.fb.ins().icmp_imm_u(IntCC::Equal, unnorm, 0);
         ok = self.fb.ins().band(ok, c_un);
-        let c_samp = self.fb.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, samples_i32, 1);
+        let c_samp = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, samples_i32, 1);
         ok = self.fb.ins().band(ok, c_samp);
         let c_yc = self.fb.ins().icmp_imm_u(IntCC::Equal, ycbcr_en, 0);
         ok = self.fb.ins().band(ok, c_yc);
         let c_w = self.fb.ins().icmp_imm_u(IntCC::SignedGreaterThan, width, 0);
         ok = self.fb.ins().band(ok, c_w);
-        let c_h = self.fb.ins().icmp_imm_u(IntCC::SignedGreaterThan, height, 0);
+        let c_h = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::SignedGreaterThan, height, 0);
         ok = self.fb.ins().band(ok, c_h);
 
         let fast_blk = self.fb.create_block();
@@ -3179,14 +3513,14 @@ impl<'a> WaveLowerer<'a> {
             let row_bytes0 = self.fb.ins().ishl_imm_u(mw0_64, 2);
             let plane_span = self.fb.ins().iadd(last_row_off, row_bytes0);
             let plane_end = self.fb.ins().iadd(plane_off0, plane_span);
-            let b_ok0 = self
-                .fb
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThanOrEqual, plane_off0, layer_off);
-            let b_ok_sp = self
-                .fb
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThanOrEqual, plane_span, last_row_off);
+            let b_ok0 =
+                self.fb
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, plane_off0, layer_off);
+            let b_ok_sp =
+                self.fb
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, plane_span, last_row_off);
             let b_ok_pe = self
                 .fb
                 .ins()
@@ -3288,13 +3622,25 @@ impl<'a> WaveLowerer<'a> {
                     let row_off = self.fb.ins().imul(cy64, stride);
                     let col_off = self.fb.ins().ishl_imm_u(cx64, 2);
                     let p0 = self.fb.ins().iadd(layer_off, mip_off);
-                    let nw0 = self.fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, p0, layer_off);
+                    let nw0 = self
+                        .fb
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, p0, layer_off);
                     let p1 = self.fb.ins().iadd(p0, row_off);
-                    let nw1 = self.fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, p1, p0);
+                    let nw1 = self
+                        .fb
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, p1, p0);
                     let off = self.fb.ins().iadd(p1, col_off);
-                    let nw2 = self.fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, off, p1);
+                    let nw2 = self
+                        .fb
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, off, p1);
                     let end = self.fb.ins().iadd_imm_u(off, 4);
-                    let nw3 = self.fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, end, off);
+                    let nw3 = self
+                        .fb
+                        .ins()
+                        .icmp(IntCC::UnsignedGreaterThanOrEqual, end, off);
                     let in_sz = self
                         .fb
                         .ins()
@@ -3348,10 +3694,22 @@ impl<'a> WaveLowerer<'a> {
         self.fb.switch_to_block(slow_blk);
         self.maybe_seal(slow_blk);
         {
-            let u4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
-            let v4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
-            let extra4_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
-            let out_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
+            let u4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
+            let v4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 16);
+            let extra4_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 32);
+            let out_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 64);
             let mf = MemFlagsData::new();
             self.fb.ins().store(mf, u_v, u4_ptr, 0);
             self.fb.ins().store(mf, v_v, v4_ptr, 0);
@@ -3385,12 +3743,10 @@ impl<'a> WaveLowerer<'a> {
             if let Some(site_id) = self.register_sample_site(site_desc) {
                 let fn_off = (offset_of!(DescriptorTable, site_fns)
                     + site_id * core::mem::size_of::<usize>()) as i32;
-                let fn_ptr = self.fb.ins().load(
-                    self.ptr_ty,
-                    ro,
-                    self.desc_table_ptr,
-                    fn_off,
-                );
+                let fn_ptr = self
+                    .fb
+                    .ins()
+                    .load(self.ptr_ty, ro, self.desc_table_ptr, fn_off);
                 self.fb
                     .ins()
                     .call_indirect(self.math.sample_2d_sig, fn_ptr, &args);
@@ -3413,7 +3769,10 @@ impl<'a> WaveLowerer<'a> {
         Some(params[..n].to_vec())
     }
 
-    pub(super) fn emit_image_query_samples(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
+    pub(super) fn emit_image_query_samples(
+        &mut self,
+        inst: &SpirvInst,
+    ) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
         let (set, binding, dyn_binding) = match self.resolve_resource(ops[2])? {
@@ -3470,10 +3829,10 @@ impl<'a> WaveLowerer<'a> {
             out_v
         } else {
             let img_sb_v = self.emit_sb_i32(set, binding, None);
-            let call = self
-                .fb
-                .ins()
-                .call(self.math.image_query_samples, &[self.desc_table_ptr, img_sb_v]);
+            let call = self.fb.ins().call(
+                self.math.image_query_samples,
+                &[self.desc_table_ptr, img_sb_v],
+            );
             let s = self.fb.inst_results(call)[0];
             self.fb.ins().splat(types::I32X4, s)
         };
@@ -3629,7 +3988,10 @@ impl<'a> WaveLowerer<'a> {
             return Ok(());
         }
 
-        let out_ptr = self.fb.ins().stack_addr(self.ptr_ty, self.tex_scratch_slot, 48);
+        let out_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 48);
 
         if has_lod || dyn_binding.is_some() {
             let lod_v = if has_lod {
@@ -3650,12 +4012,24 @@ impl<'a> WaveLowerer<'a> {
                     &[self.desc_table_ptr, sb_s, lod_s, out_ptr],
                 );
                 if levels_only {
-                    let mips = self.fb.ins().load(types::I32, MemFlagsData::new(), out_ptr, 12);
+                    let mips = self
+                        .fb
+                        .ins()
+                        .load(types::I32, MemFlagsData::new(), out_ptr, 12);
                     m_v = self.fb.ins().insertlane(m_v, mips, lane);
                 } else {
-                    let w = self.fb.ins().load(types::I32, MemFlagsData::new(), out_ptr, 0);
-                    let h = self.fb.ins().load(types::I32, MemFlagsData::new(), out_ptr, 4);
-                    let d = self.fb.ins().load(types::I32, MemFlagsData::new(), out_ptr, 8);
+                    let w = self
+                        .fb
+                        .ins()
+                        .load(types::I32, MemFlagsData::new(), out_ptr, 0);
+                    let h = self
+                        .fb
+                        .ins()
+                        .load(types::I32, MemFlagsData::new(), out_ptr, 4);
+                    let d = self
+                        .fb
+                        .ins()
+                        .load(types::I32, MemFlagsData::new(), out_ptr, 8);
                     w_v = self.fb.ins().insertlane(w_v, w, lane);
                     h_v = self.fb.ins().insertlane(h_v, h, lane);
                     l_v = self.fb.ins().insertlane(l_v, d, lane);
@@ -3682,13 +4056,25 @@ impl<'a> WaveLowerer<'a> {
             &[self.desc_table_ptr, img_sb_v, zero, out_ptr],
         );
         if levels_only {
-            let mips = self.fb.ins().load(types::I32, MemFlagsData::new(), out_ptr, 12);
+            let mips = self
+                .fb
+                .ins()
+                .load(types::I32, MemFlagsData::new(), out_ptr, 12);
             let mips_v = self.fb.ins().splat(types::I32X4, mips);
             self.define_ssa(rid, rt, SimdVal::Scalar(mips_v));
         } else {
-            let w = self.fb.ins().load(types::I32, MemFlagsData::new(), out_ptr, 0);
-            let h = self.fb.ins().load(types::I32, MemFlagsData::new(), out_ptr, 4);
-            let d = self.fb.ins().load(types::I32, MemFlagsData::new(), out_ptr, 8);
+            let w = self
+                .fb
+                .ins()
+                .load(types::I32, MemFlagsData::new(), out_ptr, 0);
+            let h = self
+                .fb
+                .ins()
+                .load(types::I32, MemFlagsData::new(), out_ptr, 4);
+            let d = self
+                .fb
+                .ins()
+                .load(types::I32, MemFlagsData::new(), out_ptr, 8);
             let w_v = self.fb.ins().splat(types::I32X4, w);
             let h_v = self.fb.ins().splat(types::I32X4, h);
             let l_v = self.fb.ins().splat(types::I32X4, d);
@@ -3753,7 +4139,10 @@ impl<'a> WaveLowerer<'a> {
             for lane in 0..4u8 {
                 let b_lane = self.fb.ins().extractlane(b_v, lane);
                 let (_base_ptr, size_u64) = self.load_buffer_base_and_size_for_idx(set, b_lane);
-                let has_tail = self.fb.ins().icmp(IntCC::UnsignedGreaterThan, size_u64, off_c);
+                let has_tail = self
+                    .fb
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThan, size_u64, off_c);
                 let diff = self.fb.ins().isub(size_u64, off_c);
                 let avail = self.fb.ins().select(has_tail, diff, zero64);
                 let len_u64 = self.fb.ins().udiv_imm_u(avail, elem_stride as i64);
@@ -3763,7 +4152,10 @@ impl<'a> WaveLowerer<'a> {
             out_v
         } else {
             let (_base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
-            let has_tail = self.fb.ins().icmp(IntCC::UnsignedGreaterThan, size_u64, off_c);
+            let has_tail = self
+                .fb
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, size_u64, off_c);
             let diff = self.fb.ins().isub(size_u64, off_c);
             let avail = self.fb.ins().select(has_tail, diff, zero64);
             let len_u64 = self.fb.ins().udiv_imm_u(avail, elem_stride as i64);
@@ -3774,7 +4166,10 @@ impl<'a> WaveLowerer<'a> {
         Ok(())
     }
 
-    pub(super) fn emit_image_texel_pointer(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
+    pub(super) fn emit_image_texel_pointer(
+        &mut self,
+        inst: &SpirvInst,
+    ) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
         let (set, binding, dyn_binding, image_ty) = match self.resolve_ptr(ops[2]) {
@@ -3897,5 +4292,4 @@ impl<'a> WaveLowerer<'a> {
         );
         Ok(())
     }
-
 }

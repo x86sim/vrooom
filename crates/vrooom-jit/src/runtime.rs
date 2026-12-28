@@ -590,7 +590,11 @@ pub extern "C" fn vrooom_idot_accsat_64(
     }
 
     if acc_signed && (acc as i64) < 0 {
-        add_u192(&mut neg_hi, &mut neg_lo, (acc as i64).unsigned_abs() as u128);
+        add_u192(
+            &mut neg_hi,
+            &mut neg_lo,
+            (acc as i64).unsigned_abs() as u128,
+        );
     } else {
         add_u192(&mut pos_hi, &mut pos_lo, acc as u128);
     }
@@ -735,18 +739,12 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         "vrooom_f32_to_f16_rtz",
         crate::texture::vrooom_f32_to_f16_rtz as *const u8,
     ),
-    (
-        "vrooom_gs_emit_vertex",
-        vrooom_gs_emit_vertex as *const u8,
-    ),
+    ("vrooom_gs_emit_vertex", vrooom_gs_emit_vertex as *const u8),
     (
         "vrooom_gs_end_primitive",
         vrooom_gs_end_primitive as *const u8,
     ),
-    (
-        "vrooom_idot_accsat_64",
-        vrooom_idot_accsat_64 as *const u8,
-    ),
+    ("vrooom_idot_accsat_64", vrooom_idot_accsat_64 as *const u8),
     (
         "vrooom_eval_wave_persp_varyings",
         vrooom_rast::eval_wave_persp_varyings as *const u8,
@@ -758,6 +756,10 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
     (
         "vrooom_ray_query_init_quad",
         crate::rt::vrooom_ray_query_init_quad as *const u8,
+    ),
+    (
+        "vrooom_copy_memory_sized",
+        vrooom_copy_memory_sized as *const u8,
     ),
     #[cfg(feature = "hardened")]
     (
@@ -930,10 +932,65 @@ mod hardened_reg {
 }
 
 pub use hardened_reg::{
-    register_as_range, register_device_memory_range, unregister_as_range,
-    unregister_as_ranges_in, unregister_device_memory_range, validate_as_ptr,
-    validate_device_addr_range,
+    register_as_range, register_device_memory_range, unregister_as_range, unregister_as_ranges_in,
+    unregister_device_memory_range, validate_as_ptr, validate_device_addr_range,
 };
+
+/// Bytes one unit of `hardened` loop fuel pays for in [`vrooom_copy_memory_sized`]: one cache
+/// line, about what one iteration of a copy loop moves.
+#[cfg(feature = "hardened")]
+pub(crate) const COPY_BYTES_PER_FUEL: u64 = 64;
+
+/// `(copied, zeroed)` byte counts of [`vrooom_copy_memory_sized`], both starting at the target.
+/// `dst` and `src` are `[address, lo, hi]`.
+fn plan_sized_copy(dst: [u64; 3], src: [u64; 3], len: u64, budget: u64) -> (usize, usize) {
+    let in_bounds = |[addr, lo, hi]: [u64; 3], n: u64| {
+        if n == 0 || addr == 0 || addr < lo {
+            return 0;
+        }
+        #[cfg(feature = "hardened")]
+        if hi == u64::MAX && !validate_device_addr_range(addr, n) {
+            return 0;
+        }
+        n.min(hi.saturating_sub(addr))
+    };
+    // `ptr::copy` and `write_bytes` are undefined past `isize::MAX` bytes. Only a target without
+    // bounds can get there, and no allocation is that large, so nothing is written.
+    let Ok(dst_len) = isize::try_from(in_bounds(dst, len)) else {
+        return (0, 0);
+    };
+    let dst_len = (dst_len as u64).min(budget);
+    let src_len = in_bounds(src, dst_len);
+    (src_len as usize, (dst_len - src_len) as usize)
+}
+
+/// `OpCopyMemorySized` for one invocation; returns the number of target bytes written. Each
+/// pointer may touch `[lo, hi)`, where a device address has no bounds and passes `0..u64::MAX`.
+/// As with a robust load and store of the same range, bytes past the target bounds are discarded
+/// and bytes past the source bounds read as zero. Under `hardened`, a device address range outside
+/// the live allocations is out of bounds as a whole; the source range is only as long as what the
+/// target can take. At most `budget` bytes are written.
+pub extern "C" fn vrooom_copy_memory_sized(
+    dst: u64,
+    dst_lo: u64,
+    dst_hi: u64,
+    src: u64,
+    src_lo: u64,
+    src_hi: u64,
+    len: u64,
+    budget: u64,
+) -> u64 {
+    let (copied, zeroed) =
+        plan_sized_copy([dst, dst_lo, dst_hi], [src, src_lo, src_hi], len, budget);
+    if copied != 0 {
+        // `copy`, not `copy_nonoverlapping`: SPIR-V does not forbid overlapping ranges.
+        unsafe { core::ptr::copy(src as *const u8, dst as *mut u8, copied) };
+    }
+    if zeroed != 0 {
+        unsafe { core::ptr::write_bytes((dst as *mut u8).add(copied), 0, zeroed) };
+    }
+    (copied + zeroed) as u64
+}
 
 #[cfg(feature = "hardened")]
 pub extern "C" fn vrooom_hardened_check_bda(addr: u64, size: u64) -> u64 {
@@ -981,5 +1038,69 @@ mod hardened_tests {
         assert_eq!(vrooom_hardened_check_as(as_va + 64), 0);
         unregister_as_range(as_va);
         assert_eq!(validate_as_ptr(as_va), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UNBOUNDED: u64 = u64::MAX;
+
+    #[test]
+    fn sized_copy_plan() {
+        let plan = |dst, src, len| plan_sized_copy(dst, src, len, u64::MAX);
+        let bounded = |room: u64| [0x1000, 0x1000, 0x1000 + room];
+        // (target room, source room, length) to (copied, zeroed).
+        for (dst, src, len, expected) in [
+            (64, 64, 16, (16, 0)),
+            (10, 64, 16, (10, 0)),
+            (64, 6, 16, (6, 10)),
+            (10, 6, 16, (6, 4)),
+            // Nothing to zero once the source covers the target, however long the copy is.
+            (16, 16, u64::MAX, (16, 0)),
+            (0, 64, 16, (0, 0)),
+            (64, 0, 16, (0, 16)),
+            (64, 64, 0, (0, 0)),
+        ] {
+            let got = plan(bounded(dst), bounded(src), len);
+            assert_eq!(got, expected, "{dst} <- {src}, {len} bytes");
+        }
+        // Null, and below the lower bound.
+        assert_eq!(plan([0, 0, 0], bounded(64), 16), (0, 0));
+        assert_eq!(plan([0xfff, 0x1000, 0x2000], bounded(64), 16), (0, 0));
+        assert_eq!(plan(bounded(64), [0xfff, 0x1000, 0x2000], 16), (0, 16));
+        // The budget cuts the copy short; it does not zero the rest.
+        assert_eq!(plan_sized_copy(bounded(64), bounded(64), 32, 20), (20, 0));
+        assert_eq!(plan_sized_copy(bounded(64), bounded(8), 32, 20), (8, 12));
+        assert_eq!(plan_sized_copy(bounded(64), bounded(64), 32, 0), (0, 0));
+    }
+
+    #[test]
+    fn sized_copy_plan_never_exceeds_isize_max() {
+        let past = isize::MAX as u64 + 1;
+        for len in [past, u64::MAX - 0x1000, u64::MAX] {
+            let target = [0x1000, 0, UNBOUNDED];
+            assert_eq!(plan_sized_copy(target, target, len, u64::MAX), (0, 0));
+        }
+        // Bounds of that size are not real either, but must not be trusted.
+        let huge = [0x1000, 0x1000, u64::MAX - 1];
+        assert_eq!(plan_sized_copy(huge, huge, u64::MAX, u64::MAX), (0, 0));
+    }
+
+    #[cfg(feature = "hardened")]
+    #[test]
+    fn sized_copy_plan_validates_the_clamped_source_range() {
+        let block = [0u8; 64];
+        let base = block.as_ptr() as u64;
+        register_device_memory_range(base, 64);
+        let src = [base, 0, UNBOUNDED];
+        let dst = |room: u64| [0x1000, 0x1000, 0x1000 + room];
+        assert_eq!(plan_sized_copy(dst(64), src, 4096, u64::MAX), (64, 0));
+        assert_eq!(plan_sized_copy(dst(65), src, 4096, u64::MAX), (0, 65));
+        // A device address target has nothing to clamp to: all of it or nothing.
+        assert_eq!(plan_sized_copy(src, src, 64, u64::MAX), (64, 0));
+        assert_eq!(plan_sized_copy(src, src, 65, u64::MAX), (0, 0));
+        unregister_device_memory_range(base, 64);
     }
 }

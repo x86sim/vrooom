@@ -185,12 +185,8 @@ impl TokenChunk {
 
     #[inline]
     pub fn reset(&mut self) {
-        for u in &mut self.slab_used {
-            *u = 0;
-        }
-        for c in &mut self.slab_tokens {
-            *c = 0;
-        }
+        self.slab_used.fill(0);
+        self.slab_tokens.fill(0);
         self.active_slab = 0;
         self.oom_or_overflow = false;
         self.write_sentinel(0, 0);
@@ -424,9 +420,7 @@ impl<'a> Iterator for TokenCursor<'a> {
             return None;
         }
         let header = unsafe {
-            core::ptr::read_unaligned(
-                self.data.as_ptr().add(self.offset) as *const TokenHeader
-            )
+            core::ptr::read_unaligned(self.data.as_ptr().add(self.offset) as *const TokenHeader)
         };
         let len = header.byte_len as usize;
         if len < size_of::<TokenHeader>() || self.offset + len > self.data.len() {
@@ -670,6 +664,16 @@ pub struct CmdSetRenderingAttachmentLocationsPayload {
     pub has_locations: u32,
     pub count: u32,
     pub locations: [u32; 8],
+}
+
+/// `vkCmdSetColorWriteMaskEXT`: `masks[..attachment_count]` apply from
+/// `first_attachment`; the recorder clamps the range to the array.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CmdSetColorWriteMaskPayload {
+    pub first_attachment: u32,
+    pub attachment_count: u32,
+    pub masks: [u8; 8],
 }
 
 #[repr(C)]

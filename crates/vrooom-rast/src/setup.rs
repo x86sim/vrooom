@@ -234,14 +234,26 @@ pub fn clip_outcode_opts(pos: [f32; 4], depth_clamp: bool, negative_one_to_one: 
         return 0x40;
     }
     let mut oc = 0u8;
-    if pos[0] < -w { oc |= 1 << 0; }
-    if pos[0] > w  { oc |= 1 << 1; }
-    if pos[1] < -w { oc |= 1 << 2; }
-    if pos[1] > w  { oc |= 1 << 3; }
+    if pos[0] < -w {
+        oc |= 1 << 0;
+    }
+    if pos[0] > w {
+        oc |= 1 << 1;
+    }
+    if pos[1] < -w {
+        oc |= 1 << 2;
+    }
+    if pos[1] > w {
+        oc |= 1 << 3;
+    }
     if !depth_clamp {
         let z_min = if negative_one_to_one { -w } else { 0.0 };
-        if pos[2] < z_min { oc |= 1 << 4; }
-        if pos[2] > w     { oc |= 1 << 5; }
+        if pos[2] < z_min {
+            oc |= 1 << 4;
+        }
+        if pos[2] > w {
+            oc |= 1 << 5;
+        }
     }
     oc
 }
@@ -527,7 +539,12 @@ pub fn pretransform_wave_soa(
     };
 
     while i < n {
-        let p = [out_pos[i], out_pos[64 + i], out_pos[128 + i], out_pos[192 + i]];
+        let p = [
+            out_pos[i],
+            out_pos[64 + i],
+            out_pos[128 + i],
+            out_pos[192 + i],
+        ];
         let oc = clip_outcode_opts(p, depth_clamp, negative_one_to_one);
         out.oc[i] = oc;
         if oc == 0 {
@@ -689,21 +706,8 @@ pub fn precheck_triangle_from_wave(
     front_face: FrontFace,
 ) -> Option<PrecheckedTri> {
     precheck_triangle_pretransformed(
-        pw.fx[l0],
-        pw.fy[l0],
-        pw.z[l0],
-        pw.q[l0],
-        pw.fx[l1],
-        pw.fy[l1],
-        pw.z[l1],
-        pw.q[l1],
-        pw.fx[l2],
-        pw.fy[l2],
-        pw.z[l2],
-        pw.q[l2],
-        clip_rect,
-        cull_mode,
-        front_face,
+        pw.fx[l0], pw.fy[l0], pw.z[l0], pw.q[l0], pw.fx[l1], pw.fy[l1], pw.z[l1], pw.q[l1],
+        pw.fx[l2], pw.fy[l2], pw.z[l2], pw.q[l2], clip_rect, cull_mode, front_face,
     )
 }
 
@@ -1290,21 +1294,14 @@ impl TriangleSetup {
     /// Evaluate tile-local linear depth at tile-relative `(cx, cy)` (`0.5..=7.5` for pixel
     /// centers) using the exact 2-FMA order shared with SIMD Early-Z/Early-DS and JIT FS.
     #[inline(always)]
-    pub fn eval_tile_depth_unclamped(
-        z_org: f32,
-        dz_dx: f32,
-        dz_dy: f32,
-        cx: f32,
-        cy: f32,
-    ) -> f32 {
+    pub fn eval_tile_depth_unclamped(z_org: f32, dz_dx: f32, dz_dy: f32, cx: f32, cy: f32) -> f32 {
         cy.mul_add(dz_dy, cx.mul_add(dz_dx, z_org))
     }
 
     /// Evaluate linear interpolated screen-space depth at arbitrary `(px, py)` WITHOUT clamping.
     #[inline]
     pub fn eval_depth_unclamped(&self, px: f32, py: f32) -> f32 {
-        if (-8_388_608.0..=8_388_608.0).contains(&px)
-            && (-8_388_608.0..=8_388_608.0).contains(&py)
+        if (-8_388_608.0..=8_388_608.0).contains(&px) && (-8_388_608.0..=8_388_608.0).contains(&py)
         {
             let tile_px_x = (px.floor() as i32) & !7;
             let tile_px_y = (py.floor() as i32) & !7;
@@ -1521,11 +1518,20 @@ impl<const CAP: usize> TriangleSetupPool<CAP> {
         }
     }
 
+    /// Returns a mutable reference to slot `idx` backed by `UnsafeCell`.
+    ///
+    /// # Safety
+    /// Caller must hold exclusive ownership of slot `idx` (no concurrent reads or writes).
+    #[allow(clippy::mut_from_ref)]
     #[inline]
     pub unsafe fn get_mut(&self, idx: u32) -> &mut TriangleSetup {
         &mut *self.slots[idx as usize].get()
     }
 
+    /// Returns a shared reference to slot `idx` backed by `UnsafeCell`.
+    ///
+    /// # Safety
+    /// Caller must ensure slot `idx` is initialized and not concurrently mutated.
     #[inline]
     pub unsafe fn get(&self, idx: u32) -> &TriangleSetup {
         &*self.slots[idx as usize].get()

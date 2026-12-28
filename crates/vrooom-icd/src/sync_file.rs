@@ -186,7 +186,7 @@ pub fn sync_file_wait(fd: c_int, timeout_ms: c_int) -> bool {
                 if now >= dl {
                     0
                 } else {
-                    let ceil_ms = ((dl - now).as_nanos() + 999_999) / 1_000_000;
+                    let ceil_ms = (dl - now).as_nanos().div_ceil(1_000_000);
                     ceil_ms.clamp(1, i32::MAX as u128) as c_int
                 }
             }

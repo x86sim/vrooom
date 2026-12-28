@@ -68,6 +68,7 @@ pub struct ComputeDispatchState {
     pub populated_img_masks: [u16; MAX_DESCRIPTOR_SETS],
     pub populated_samp_masks: [u16; MAX_DESCRIPTOR_SETS],
     pub ext_desc_refs: [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
+    pub ext_dyn_buffers: [Vec<DescriptorBufferBinding>; MAX_DESCRIPTOR_SETS],
     pub inline_ubo_refs: [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
     pub push_constants: [u8; MAX_PUSH_CONSTANT_BYTES],
     pub push_constants_size: u32,
@@ -77,6 +78,8 @@ pub struct ComputeDispatchState {
     pub wg_invocations: u32,
     pub wave_width: u32,
     pub next_wg: CachePadded<AtomicU64>,
+    /// Number of in-flight CU/wave jobs referencing this state slot (`0` = safe to reuse).
+    pub active_jobs: CachePadded<AtomicU32>,
 }
 
 impl Default for ComputeDispatchState {
@@ -88,6 +91,7 @@ impl Default for ComputeDispatchState {
             populated_img_masks: [0; MAX_DESCRIPTOR_SETS],
             populated_samp_masks: [0; MAX_DESCRIPTOR_SETS],
             ext_desc_refs: core::array::from_fn(|_| None),
+            ext_dyn_buffers: core::array::from_fn(|_| Vec::new()),
             inline_ubo_refs: core::array::from_fn(|_| None),
             push_constants: [0u8; MAX_PUSH_CONSTANT_BYTES],
             push_constants_size: 0,
@@ -97,6 +101,7 @@ impl Default for ComputeDispatchState {
             wg_invocations: 1,
             wave_width: 16,
             next_wg: CachePadded(AtomicU64::new(0)),
+            active_jobs: CachePadded(AtomicU32::new(0)),
         }
     }
 }
@@ -157,6 +162,28 @@ impl ComputeArena {
         self.num_workers
     }
 
+    /// Returns `true` if `slot` has been initialized and still has active compute jobs.
+    ///
+    /// # Safety
+    /// Must only be called from the CP thread (the sole thread mutating `StateRing`).
+    #[inline]
+    pub unsafe fn slot_in_flight(&self, slot: usize) -> bool {
+        if !self.states.is_initialized(slot) {
+            return false;
+        }
+        self.states.read(slot).active_jobs.load(Ordering::Acquire) != 0
+    }
+
+    /// Shared atomic access to a slot's in-flight job counter (safe while workers hold
+    /// `&ComputeDispatchState`).
+    ///
+    /// # Safety
+    /// `slot < STATE_RING_CAP` and `slot` must already have been initialized via `state_mut(slot)`.
+    #[inline]
+    pub unsafe fn slot_active_jobs(&self, slot: usize) -> &AtomicU32 {
+        &self.states.read(slot).active_jobs
+    }
+
     /// Dedicated CU index reserved exclusively for CP thread inline backpressure execution.
     #[inline]
     pub fn cp_cu_id(&self) -> usize {
@@ -164,6 +191,7 @@ impl ComputeArena {
     }
 
     /// Borrow state slot mutably for zero-stack-copy in-place population.
+    #[allow(clippy::mut_from_ref)]
     pub unsafe fn state_mut(&self, slot: usize) -> &mut ComputeDispatchState {
         self.states.prepare(slot)
     }
@@ -194,6 +222,14 @@ impl ComputeArena {
     pub fn execute_cu_workgroups(&self, cu_id: usize, state_slot: usize) {
         let cu = unsafe { &mut *self.cus[cu_id.min(self.cus.len() - 1)].get() };
         let state = unsafe { self.states.read(state_slot) };
+        struct SlotJobGuard<'a>(&'a AtomicU32);
+        impl Drop for SlotJobGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _slot_guard = SlotJobGuard(&state.active_jobs);
         let Some(ref shader) = state.shader else {
             return;
         };
@@ -215,19 +251,19 @@ impl ComputeArena {
         let needs_coro = shader.needs_coroutine();
         let sg_size = shader.subgroup_size.clamp(4, 64);
         let needed_strips = if shader.has_control_barrier {
-            ((wg_inv + 3) / 4) as usize
+            wg_inv.div_ceil(4) as usize
         } else if shader.has_cross_strip_subgroup_ops {
-            ((sg_size + 3) / 4) as usize
+            sg_size.div_ceil(4) as usize
         } else {
             0
         };
         let needed_spill = needed_strips.saturating_mul(spill_stride as usize);
 
         // Zero-alloc for all shaders fitting within the pre-allocated 2 MiB CU spill slab;
-        // fallback heap buffer capped at 8 MiB per CU to prevent multi-GiB dispatch OOM.
-        const MAX_CU_OVERFLOW_SPILL: usize = 8 * 1024 * 1024;
+        // fallback heap buffer shares `vrooom_jit::MAX_CU_OVERFLOW_SPILL` (8 MiB per CU)
+        // enforced at pipeline compile time so valid compiled shaders are never silently dropped.
         let mut overflow_spill: Vec<u8> = if needs_coro && needed_spill > CU_SPILL_BYTES {
-            if needed_spill > MAX_CU_OVERFLOW_SPILL {
+            if needed_spill > vrooom_jit::MAX_CU_OVERFLOW_SPILL {
                 return;
             }
             let mut v = Vec::new();
@@ -319,7 +355,7 @@ impl ComputeArena {
                         unsafe {
                             (shader.entry_fn)(&mut ctx);
                         }
-                        base += wave_width;
+                        base = base.saturating_add(wave_width);
                     }
                 } else if !shader.has_cross_strip_subgroup_ops {
                     // Tier 2a: Workgroup-barrier coroutine only (subgroup_size == 4 or no
@@ -375,7 +411,7 @@ impl ComputeArena {
                             if yielded != 0 {
                                 next_phase = yielded;
                             }
-                            base += wave_width;
+                            base = base.saturating_add(wave_width);
                         }
                         if next_phase == 0 {
                             break;
@@ -510,6 +546,14 @@ impl ComputeArena {
 
         let cu = unsafe { &mut *self.cus[cu_id.min(self.cus.len() - 1)].get() };
         let state = unsafe { self.states.read(job.state_slot as usize) };
+        struct SlotJobGuard<'a>(&'a AtomicU32);
+        impl Drop for SlotJobGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _slot_guard = SlotJobGuard(&state.active_jobs);
         let Some(ref shader) = state.shader else {
             return;
         };
@@ -629,7 +673,10 @@ impl DevicePools {
     #[inline]
     pub fn remove_object_name(&self, obj_type: sys::VkObjectType, handle: u64) {
         if handle != 0 && self.has_object_names.load(Ordering::Relaxed) {
-            self.object_names.lock().unpoisoned().remove(&(obj_type as u32, handle));
+            self.object_names
+                .lock()
+                .unpoisoned()
+                .remove(&(obj_type as u32, handle));
         }
     }
 
@@ -805,9 +852,9 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                     let mut tgeoms = entry.tlas_geoms.clone();
                     if let Some((ind_addr, ind_stride)) = entry.indirect {
                         if ind_addr != 0 {
-                            let range_sz =
-                                core::mem::size_of::<sys::VkAccelerationStructureBuildRangeInfoKHR>()
-                                    as u64;
+                            let range_sz = core::mem::size_of::<
+                                sys::VkAccelerationStructureBuildRangeInfoKHR,
+                            >() as u64;
                             for (gi, g) in tgeoms.iter_mut().enumerate() {
                                 let Some(r_addr) = (gi as u64)
                                     .checked_mul(ind_stride as u64)
@@ -846,17 +893,18 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                         for g in &mut tgeoms {
                             let prim_count = g.primitive_count.min(MAX_HOST_TLAS_INSTS) as usize;
                             let mut resolved = Vec::new();
-                            if prim_count > 0 && g.data != 0 && resolved.try_reserve_exact(prim_count).is_ok() {
+                            if prim_count > 0
+                                && g.data != 0
+                                && resolved.try_reserve_exact(prim_count).is_ok()
+                            {
                                 let base = unsafe {
                                     (g.data as *const u8).add(g.primitive_offset as usize)
                                 };
                                 for idx in 0..prim_count {
                                     let mut raw = unsafe {
                                         if g.array_of_pointers {
-                                            let pp = core::ptr::read_unaligned(
-                                                base.add(idx * 8)
-                                                    as *const *const vrooom_jit::rt::VkAsInstanceRaw,
-                                            );
+                                            let pp = core::ptr::read_unaligned(base.add(idx * 8)
+                                                as *const *const vrooom_jit::rt::VkAsInstanceRaw);
                                             if pp.is_null() {
                                                 vrooom_jit::rt::VkAsInstanceRaw::default()
                                             } else {
@@ -876,7 +924,9 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                                         );
                                         raw.acceleration_structure_reference = as_guard
                                             .get(bh.slot(), bh.generation())
-                                            .map(|a| resolve_as_ptr_size_with_bufs(a, &bufs).0 as u64)
+                                            .map(|a| {
+                                                resolve_as_ptr_size_with_bufs(a, &bufs).0 as u64
+                                            })
                                             .unwrap_or(0);
                                     }
                                     resolved.push(raw);
@@ -908,9 +958,9 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                     let mut bgeoms = entry.blas_geoms.clone();
                     if let Some((ind_addr, ind_stride)) = entry.indirect {
                         if ind_addr != 0 {
-                            let range_sz =
-                                core::mem::size_of::<sys::VkAccelerationStructureBuildRangeInfoKHR>()
-                                    as u64;
+                            let range_sz = core::mem::size_of::<
+                                sys::VkAccelerationStructureBuildRangeInfoKHR,
+                            >() as u64;
                             for (gi, g) in bgeoms.iter_mut().enumerate() {
                                 let Some(r_addr) = (gi as u64)
                                     .checked_mul(ind_stride as u64)
@@ -1066,7 +1116,12 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                     vrooom_jit::register_as_range(d_ptr as u64, d_size);
                 }
                 unsafe {
-                    vrooom_jit::rt::deserialize_as_ext(*src_addr as *const u8, d_ptr, d_size, *is_host);
+                    vrooom_jit::rt::deserialize_as_ext(
+                        *src_addr as *const u8,
+                        d_ptr,
+                        d_size,
+                        *is_host,
+                    );
                 }
             }
         }
@@ -1089,7 +1144,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             let as_guard = pools.accel_structs.lock().unpoisoned();
             for (i, as_h) in accel_structs.iter().enumerate() {
                 let q = (*first_query as usize) + i;
-                if q >= qp.values.len() {
+                if q >= qp.available.len() || q >= qp.values.len() {
                     break;
                 }
                 let val = if let Some(a) = as_guard.get(as_h.slot(), as_h.generation()) {
@@ -1163,3 +1218,28 @@ impl DevicePools {
     }
 }
 
+#[cfg(test)]
+mod compute_slot_tests {
+    use super::*;
+
+    #[test]
+    fn slot_in_flight_is_false_for_uninitialized_slots() {
+        // Poison a matching heap allocation first so recycled pages carry non-zero bytes.
+        let poison_len = core::mem::size_of::<ComputeDispatchState>() * STATE_RING_CAP;
+        let poison = vec![0xAAu8; poison_len];
+        std::hint::black_box(&poison);
+        drop(poison);
+
+        let arena = ComputeArena::new(1);
+        unsafe {
+            assert!(!arena.slot_in_flight(0));
+            assert!(!arena.slot_in_flight(STATE_RING_CAP - 1));
+            let _ = arena.state_mut(0);
+            assert!(!arena.slot_in_flight(0));
+            arena.slot_active_jobs(0).store(1, Ordering::Release);
+            assert!(arena.slot_in_flight(0));
+            arena.slot_active_jobs(0).fetch_sub(1, Ordering::AcqRel);
+            assert!(!arena.slot_in_flight(0));
+        }
+    }
+}

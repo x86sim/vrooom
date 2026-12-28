@@ -67,37 +67,34 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use depth_stencil::StencilFaceState;
-use entry::*;
 use device::{
     execute_as_cmd_job, resolve_as_ptr_size, resolve_as_ptr_size_lockfree,
     resolve_as_ptr_size_with_bufs, vk_cull_mode_to_rast, vk_front_face_to_rast,
     AccelerationStructureState, AsBuildEntry, AsCmdJob, BufferState, CommandPoolState,
     DeferredOperationState, DescriptorPoolState, DescriptorSetLayoutState, DescriptorSetSlot,
     DescriptorSetState, DescriptorUpdateTemplateState, DeviceMemoryReportCallback,
-    DeviceMemoryState, EventState,
-    FenceState, PipelineBinaryState, PipelineCacheState, PipelineLayoutState, PipelineState,
-    PrivateDataSlotState, QueryPoolState, SamplerState, SamplerYcbcrConversionState,
-    SemaphoreState, ShaderModuleState,
-    SubmitPacket, VrooomCommandBuffer, VrooomDevice, VrooomQueue, MAX_INLINE_UBO_SLAB_BYTES,
-    SUBMIT_INLINE_CMDS,
+    DeviceMemoryState, EventState, FenceState, PipelineBinaryState, PipelineCacheState,
+    PipelineLayoutState, PipelineState, PrivateDataSlotState, QueryPoolState, SamplerState,
+    SamplerYcbcrConversionState, SemaphoreState, ShaderModuleState, SubmitPacket,
+    VrooomCommandBuffer, VrooomDevice, VrooomQueue, MAX_INLINE_UBO_SLAB_BYTES, SUBMIT_INLINE_CMDS,
 };
+use entry::*;
 use graphics::{
     BufferViewState, ColorBlendState, DescriptorSetExtStorage, FramebufferState,
     GraphicsPipelineLibraryPart, GraphicsPipelineState, ImageState, ImageViewState, RawStageDesc,
-    RenderPassState, SubpassState,
-    VertexAttrDesc, VertexBindingDesc, DYN_BLEND_CONSTANTS, DYN_CULL_MODE, DYN_DEPTH_BIAS, DYN_DEPTH_BIAS_ENABLE,
-    DYN_DEPTH_CLAMP_ENABLE_EXT, DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE,
-    DYN_DEPTH_WRITE_ENABLE, DYN_DEPTH_BOUNDS,
-    DYN_DEPTH_BOUNDS_TEST_ENABLE, DYN_FRONT_FACE, DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT,
-    DYN_LINE_WIDTH, DYN_LOGIC_OP_EXT, DYN_POLYGON_MODE_EXT,
-    DYN_PATCH_CONTROL_POINTS_EXT, DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY,
-    DYN_RASTERIZER_DISCARD_ENABLE, DYN_SAMPLE_LOCATIONS_EXT, DYN_SCISSOR,
-    DYN_SCISSOR_WITH_COUNT, DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_OP, DYN_STENCIL_REFERENCE,
-    DYN_STENCIL_TEST_ENABLE, DYN_STENCIL_WRITE_MASK, DYN_VERTEX_INPUT_BINDING_STRIDE,
-    DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT, DYN_VIEWPORT_WITH_COUNT, MAX_COLOR_ATTACHMENTS,
-    MAX_VIEWPORTS,
+    RenderPassState, SubpassState, VertexAttrDesc, VertexBindingDesc,
+    DYN_ALPHA_TO_COVERAGE_ENABLE_EXT, DYN_ALPHA_TO_ONE_ENABLE_EXT, DYN_BLEND_CONSTANTS,
+    DYN_COLOR_WRITE_MASK_EXT, DYN_CULL_MODE, DYN_DEPTH_BIAS, DYN_DEPTH_BIAS_ENABLE,
+    DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE, DYN_DEPTH_CLAMP_ENABLE_EXT,
+    DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE, DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE,
+    DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT, DYN_LINE_WIDTH, DYN_LOGIC_OP_EXT,
+    DYN_PATCH_CONTROL_POINTS_EXT, DYN_POLYGON_MODE_EXT, DYN_PRIMITIVE_RESTART_ENABLE,
+    DYN_PRIMITIVE_TOPOLOGY, DYN_RASTERIZER_DISCARD_ENABLE, DYN_SAMPLE_LOCATIONS_EXT,
+    DYN_SAMPLE_MASK_EXT, DYN_SCISSOR, DYN_SCISSOR_WITH_COUNT, DYN_STENCIL_COMPARE_MASK,
+    DYN_STENCIL_OP, DYN_STENCIL_REFERENCE, DYN_STENCIL_TEST_ENABLE, DYN_STENCIL_WRITE_MASK,
+    DYN_VERTEX_INPUT_BINDING_STRIDE, DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT, DYN_VIEWPORT_WITH_COUNT,
+    MAX_COLOR_ATTACHMENTS, MAX_VIEWPORTS,
 };
-use wsi::SwapchainState;
 use vrooom_cmd::{
     ClearAttachmentEntry, CmdAsJobPayload, CmdBeginRenderPassPayload, CmdBeginRenderingPayload,
     CmdBindDescriptorSetsPayload, CmdBindIndexBuffer3Payload, CmdBindIndexBufferPayload,
@@ -107,14 +104,14 @@ use vrooom_cmd::{
     CmdCopyBufferPayload, CmdCopyBufferToImagePayload, CmdCopyImagePayload,
     CmdCopyImageToBufferPayload, CmdCopyMemoryImagePayload, CmdCopyMemoryPayload,
     CmdCopyQueryPoolResultsPayload, CmdCopyQueryPoolResultsToMemoryPayload,
-    CmdDebugUtilsLabelPayload, CmdDispatchBasePayload,
-    CmdDispatchIndirect2Payload, CmdDispatchIndirectPayload, CmdDispatchPayload,
-    CmdDrawIndexedPayload, CmdDrawIndirect2Payload, CmdDrawIndirectByteCountPayload,
-    CmdDrawIndirectCount2Payload, CmdDrawIndirectCountPayload, CmdDrawIndirectPayload,
-    CmdDrawPayload, CmdEventPayload, CmdExecuteCommandsPayload, CmdFillBufferPayload,
-    CmdFillMemoryPayload, CmdPipelineBarrierPayload, CmdPushConstantsPayload,
-    CmdPushDescriptorSetHeader, CmdQueryPayload, CmdResolveImagePayload, CmdSetDepthBiasPayload,
-    CmdSetDepthBoundsPayload, CmdSetLineStipplePayload, CmdSetRenderingAttachmentLocationsPayload,
+    CmdDebugUtilsLabelPayload, CmdDispatchBasePayload, CmdDispatchIndirect2Payload,
+    CmdDispatchIndirectPayload, CmdDispatchPayload, CmdDrawIndexedPayload, CmdDrawIndirect2Payload,
+    CmdDrawIndirectByteCountPayload, CmdDrawIndirectCount2Payload, CmdDrawIndirectCountPayload,
+    CmdDrawIndirectPayload, CmdDrawPayload, CmdEventPayload, CmdExecuteCommandsPayload,
+    CmdFillBufferPayload, CmdFillMemoryPayload, CmdPipelineBarrierPayload, CmdPushConstantsPayload,
+    CmdPushDescriptorSetHeader, CmdQueryPayload, CmdResolveImagePayload,
+    CmdSetColorWriteMaskPayload, CmdSetDepthBiasPayload, CmdSetDepthBoundsPayload,
+    CmdSetLineStipplePayload, CmdSetRenderingAttachmentLocationsPayload,
     CmdSetSampleLocationsPayload, CmdSetScissorPayload, CmdSetStencilFaceValPayload,
     CmdSetStencilOpPayload, CmdSetVertexInputPayload, CmdSetViewportPayload,
     CmdTransformFeedbackCounterPayload, CmdUpdateBufferHeader, CmdUpdateMemoryHeader,
@@ -137,13 +134,55 @@ use vrooom_vk::formats::{format_info, NumericFormat};
 use vrooom_vk::handles::HandleKind;
 use vrooom_vk::{
     checked_raw_slice, checked_raw_slice_mut, sys, vk_make_api_version, walk_pnext, walk_pnext_mut,
-    write_vk_string, DispatchableHeader,
-    GenHandle,
+    write_vk_string, DispatchableHeader, GenHandle,
 };
+use wsi::SwapchainState;
 
 /// Highest Vulkan API version advertised by VROOOM.
 pub const VROOOM_API_VERSION: u32 = vk_make_api_version(0, 1, 4, dispatch::VK_HEADER_VERSION);
-pub const VROOOM_DRIVER_VERSION: u32 = vk_make_api_version(0, 0, 1, 0);
+/// Parse a decimal `u32` from an optional compile-time env string (supports Cargo and Soong).
+const fn parse_pkg_version_part(opt: Option<&str>, fallback: u32) -> u32 {
+    match opt {
+        Some(s) => match u32::from_str_radix(s, 10) {
+            Ok(v) => v,
+            Err(_) => fallback,
+        },
+        None => fallback,
+    }
+}
+
+/// Driver version derived directly from `Cargo.toml` (`CARGO_PKG_VERSION_*`), with Soong fallback.
+pub const VROOOM_DRIVER_VERSION_MAJOR: u32 =
+    parse_pkg_version_part(option_env!("CARGO_PKG_VERSION_MAJOR"), 0);
+pub const VROOOM_DRIVER_VERSION_MINOR: u32 =
+    parse_pkg_version_part(option_env!("CARGO_PKG_VERSION_MINOR"), 1);
+pub const VROOOM_DRIVER_VERSION_PATCH: u32 =
+    parse_pkg_version_part(option_env!("CARGO_PKG_VERSION_PATCH"), 1);
+pub const VROOOM_DRIVER_VERSION: u32 = vk_make_api_version(
+    0,
+    VROOOM_DRIVER_VERSION_MAJOR,
+    VROOOM_DRIVER_VERSION_MINOR,
+    VROOOM_DRIVER_VERSION_PATCH,
+);
+/// Pipeline cache UUID tied to driver version and pipeline binary format revision.
+pub const VROOOM_PIPELINE_CACHE_UUID: [u8; 16] = [
+    b'V',
+    b'R',
+    b'O',
+    b'O',
+    b'O',
+    b'M',
+    b'-',
+    b'P',
+    b'C',
+    b'-',
+    VROOOM_DRIVER_VERSION_MAJOR as u8,
+    VROOOM_DRIVER_VERSION_MINOR as u8,
+    VROOOM_DRIVER_VERSION_PATCH as u8,
+    b'B',
+    b'0',
+    b'7',
+];
 /// Google PCI-SIG vendor ID (distinct from SwiftShader's 0xC0DE deviceID and Mesa's 0x10005,
 /// preventing Chromium from matching ancient Mesa `< 19.3.5` GPU driver bug workarounds against
 /// VROOOM's 0.1.0 driverVersion).
@@ -158,11 +197,11 @@ const INSTANCE_EXTENSIONS: &[&str] = &[
     // `VK_ANDROID_native_buffer`, so the ICD must not advertise duplicate WSI extensions.
     #[cfg(not(target_os = "android"))]
     "VK_KHR_surface",
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(not(target_os = "android"), feature = "wsi"))]
     "VK_KHR_wayland_surface",
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(not(target_os = "android"), feature = "wsi"))]
     "VK_KHR_xcb_surface",
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(not(target_os = "android"), feature = "wsi"))]
     "VK_KHR_xlib_surface",
     "VK_EXT_headless_surface",
     #[cfg(not(target_os = "android"))]
@@ -294,8 +333,6 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_pipeline_library",
     "VK_EXT_graphics_pipeline_library",
     "VK_KHR_pipeline_binary",
-    "VK_KHR_device_fault",
-    "VK_EXT_device_fault",
     "VK_EXT_device_memory_report",
     "VK_EXT_memory_budget",
     "VK_EXT_device_address_binding_report",
@@ -311,8 +348,6 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     #[cfg(not(target_os = "android"))]
     "VK_KHR_swapchain_mutable_format",
     #[cfg(not(target_os = "android"))]
-    "VK_EXT_hdr_metadata",
-    #[cfg(not(target_os = "android"))]
     "VK_EXT_present_mode_fifo_latest_ready",
     #[cfg(not(target_os = "android"))]
     "VK_KHR_present_mode_fifo_latest_ready",
@@ -325,8 +360,6 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     #[cfg(not(target_os = "android"))]
     "VK_KHR_present_wait2",
     #[cfg(not(target_os = "android"))]
-    "VK_EXT_present_timing",
-    #[cfg(not(target_os = "android"))]
     "VK_GOOGLE_display_timing",
     "VK_KHR_shader_integer_dot_product",
     "VK_KHR_shader_expect_assume",
@@ -337,6 +370,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_KHR_shader_quad_control",
     "VK_KHR_compute_shader_derivatives",
     "VK_KHR_workgroup_memory_explicit_layout",
+    "VK_KHR_shader_untyped_pointers",
     "VK_KHR_variable_pointers",
     "VK_KHR_multiview",
     "VK_KHR_device_address_commands",
@@ -431,7 +465,7 @@ pub(crate) union VrooomSurface {
     pub(crate) android: android::VkIcdSurfaceAndroid,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), feature = "wsi"))]
 unsafe extern "system" fn trampoline_vk_create_xlib_surface_khr(
     _instance: sys::VkInstance,
     p_create_info: *const wsi::VkXlibSurfaceCreateInfoKHR,
@@ -464,7 +498,7 @@ unsafe extern "system" fn trampoline_vk_create_xlib_surface_khr(
     })
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), feature = "wsi"))]
 unsafe extern "system" fn trampoline_vk_get_physical_device_xlib_presentation_support_khr(
     _physical_device: sys::VkPhysicalDevice,
     queue_family_index: u32,
@@ -522,7 +556,7 @@ pub unsafe extern "system" fn vk_icdGetPhysicalDeviceProcAddr(
         let Ok(name) = CStr::from_ptr(p_name).to_str() else {
             return None;
         };
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(not(target_os = "android"), feature = "wsi"))]
         if name == "vkGetPhysicalDeviceXlibPresentationSupportKHR"
             && is_supported_extension(wsi::VK_KHR_XLIB_SURFACE_EXTENSION_NAME)
         {
@@ -584,7 +618,7 @@ pub unsafe extern "system" fn vk_icdGetInstanceProcAddr(
             {
                 return Some(f);
             }
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             if is_supported_extension(wsi::VK_KHR_XLIB_SURFACE_EXTENSION_NAME) {
                 match name {
                     "vkCreateXlibSurfaceKHR" => {
@@ -644,7 +678,6 @@ unsafe fn extract_spec_overrides(
     }
     map
 }
-
 
 // ============================================================================
 // VrooomDriver Trait Forwarding (implementations live in `entry/*.rs`)
@@ -833,6 +866,10 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     cmd_set_rasterizer_discard_enable,
     cmd_set_depth_clamp_enable_ext,
     cmd_set_polygon_mode_ext,
+    cmd_set_color_write_mask_ext,
+    cmd_set_sample_mask_ext,
+    cmd_set_alpha_to_coverage_enable_ext,
+    cmd_set_alpha_to_one_enable_ext,
     cmd_set_depth_bias_enable,
     cmd_set_primitive_restart_enable,
     cmd_set_depth_bounds,
@@ -1004,6 +1041,9 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
 });
 
 #[cfg(test)]
+mod feature_coherence_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1070,6 +1110,83 @@ mod tests {
     }
 
     #[test]
+    fn untyped_pointers_extension_and_feature() {
+        assert!(DEVICE_EXTENSIONS.contains(&"VK_KHR_shader_untyped_pointers"));
+        let mut feat = sys::VkPhysicalDeviceShaderUntypedPointersFeaturesKHR {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_UNTYPED_POINTERS_FEATURES_KHR,
+            ..Default::default()
+        };
+        let node = core::ptr::from_mut(&mut feat).cast();
+        assert!(unsafe { fill_feature_struct_node(node) }.is_some());
+        assert_eq!(feat.shaderUntypedPointers, sys::VK_TRUE);
+    }
+
+    #[test]
+    fn rgba4_opaque_black_swizzle_advertise_matches_border_wiring() {
+        // Cross-struct coherence: the extensions are enumerated, their feature
+        // structs report TRUE, and the maintenance10 property must agree with
+        // the border replacement wiring (RGBA order, then view swizzle), which
+        // never swaps the first channel with alpha for 4444 formats.
+        for ext in [
+            "VK_EXT_4444_formats",
+            "VK_EXT_custom_border_color",
+            "VK_EXT_border_color_swizzle",
+            "VK_KHR_maintenance10",
+        ] {
+            assert!(DEVICE_EXTENSIONS.contains(&ext), "{ext} must be enumerated");
+        }
+        let mut f4444 = sys::VkPhysicalDevice4444FormatsFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT,
+            ..Default::default()
+        };
+        assert!(
+            unsafe { fill_feature_struct_node(core::ptr::from_mut(&mut f4444).cast()) }.is_some()
+        );
+        assert_eq!(f4444.formatA4R4G4B4, sys::VK_TRUE);
+        assert_eq!(f4444.formatA4B4G4R4, sys::VK_TRUE);
+
+        let mut custom = sys::VkPhysicalDeviceCustomBorderColorFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+            ..Default::default()
+        };
+        assert!(
+            unsafe { fill_feature_struct_node(core::ptr::from_mut(&mut custom).cast()) }.is_some()
+        );
+        assert_eq!(custom.customBorderColors, sys::VK_TRUE);
+        assert_eq!(custom.customBorderColorWithoutFormat, sys::VK_TRUE);
+
+        let mut swizzle = sys::VkPhysicalDeviceBorderColorSwizzleFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT,
+            ..Default::default()
+        };
+        assert!(
+            unsafe { fill_feature_struct_node(core::ptr::from_mut(&mut swizzle).cast()) }.is_some()
+        );
+        assert_eq!(swizzle.borderColorSwizzle, sys::VK_TRUE);
+        assert_eq!(swizzle.borderColorSwizzleFromImage, sys::VK_TRUE);
+
+        let mut pd = VrooomPhysicalDevice {
+            header: DispatchableHeader::new(),
+            instance: core::ptr::null_mut(),
+            wave_width: WaveWidth::from_env(),
+            device_type: sys::VK_PHYSICAL_DEVICE_TYPE_CPU,
+        };
+        let mut props: sys::VkPhysicalDeviceProperties2 = unsafe { core::mem::zeroed() };
+        let mut m10: sys::VkPhysicalDeviceMaintenance10PropertiesKHR =
+            unsafe { core::mem::zeroed() };
+        props.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        m10.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_10_PROPERTIES_KHR;
+        props.pNext = core::ptr::from_mut(&mut m10).cast();
+        unsafe {
+            VrooomDriver::get_physical_device_properties2(
+                core::ptr::from_mut(&mut pd).cast(),
+                &mut props,
+            );
+        }
+        assert_eq!(m10.rgba4OpaqueBlackSwizzled, sys::VK_TRUE);
+    }
+
+    #[test]
     fn shader_output_layer_feature_is_advertised() {
         let mut feat: sys::VkPhysicalDeviceVulkan12Features = unsafe { core::mem::zeroed() };
         feat.sType = sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -1086,7 +1203,11 @@ mod tests {
         let mut info: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
         info.imageType = sys::VK_IMAGE_TYPE_2D;
         info.format = sys::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
-        info.extent = sys::VkExtent3D { width: 64, height: 32, depth: 1 };
+        info.extent = sys::VkExtent3D {
+            width: 64,
+            height: 32,
+            depth: 1,
+        };
         info.mipLevels = 1;
         info.arrayLayers = 1;
         info.samples = sys::VK_SAMPLE_COUNT_1_BIT;
@@ -1147,7 +1268,11 @@ mod tests {
                 | sys::VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
             ici.imageType = sys::VK_IMAGE_TYPE_2D;
             ici.format = img_fmt;
-            ici.extent = sys::VkExtent3D { width: 24, height: 24, depth: 1 };
+            ici.extent = sys::VkExtent3D {
+                width: 24,
+                height: 24,
+                depth: 1,
+            };
             ici.mipLevels = 1;
             ici.arrayLayers = 1;
             ici.samples = sys::VK_SAMPLE_COUNT_1_BIT;
@@ -1181,29 +1306,47 @@ mod tests {
 
         // Must reject cross-block-size ASTC, cross-codec compressed, and packed-422 -> linear!
         assert_ne!(
-            try_view(sys::VK_FORMAT_ASTC_12x12_UNORM_BLOCK, sys::VK_FORMAT_ASTC_4x4_SRGB_BLOCK),
+            try_view(
+                sys::VK_FORMAT_ASTC_12x12_UNORM_BLOCK,
+                sys::VK_FORMAT_ASTC_4x4_SRGB_BLOCK
+            ),
             sys::VK_SUCCESS
         );
         assert_ne!(
-            try_view(sys::VK_FORMAT_BC7_UNORM_BLOCK, sys::VK_FORMAT_ASTC_4x4_UNORM_BLOCK),
+            try_view(
+                sys::VK_FORMAT_BC7_UNORM_BLOCK,
+                sys::VK_FORMAT_ASTC_4x4_UNORM_BLOCK
+            ),
             sys::VK_SUCCESS
         );
         assert_ne!(
-            try_view(sys::VK_FORMAT_G8B8G8R8_422_UNORM, sys::VK_FORMAT_R8G8B8A8_UNORM),
+            try_view(
+                sys::VK_FORMAT_G8B8G8R8_422_UNORM,
+                sys::VK_FORMAT_R8G8B8A8_UNORM
+            ),
             sys::VK_SUCCESS
         );
         assert_ne!(
-            try_view(sys::VK_FORMAT_R8G8B8A8_UNORM, sys::VK_FORMAT_G8B8G8R8_422_UNORM),
+            try_view(
+                sys::VK_FORMAT_R8G8B8A8_UNORM,
+                sys::VK_FORMAT_G8B8G8R8_422_UNORM
+            ),
             sys::VK_SUCCESS
         );
 
         // Must allow same-block-size ASTC UNORM<->SRGB and block-texel linear view!
         assert_eq!(
-            try_view(sys::VK_FORMAT_ASTC_4x4_UNORM_BLOCK, sys::VK_FORMAT_ASTC_4x4_SRGB_BLOCK),
+            try_view(
+                sys::VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+                sys::VK_FORMAT_ASTC_4x4_SRGB_BLOCK
+            ),
             sys::VK_SUCCESS
         );
         assert_eq!(
-            try_view(sys::VK_FORMAT_ASTC_12x12_UNORM_BLOCK, sys::VK_FORMAT_R32G32B32A32_UINT),
+            try_view(
+                sys::VK_FORMAT_ASTC_12x12_UNORM_BLOCK,
+                sys::VK_FORMAT_R32G32B32A32_UINT
+            ),
             sys::VK_SUCCESS
         );
 
@@ -1215,7 +1358,11 @@ mod tests {
             ici.flags = sys::VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
             ici.imageType = sys::VK_IMAGE_TYPE_2D;
             ici.format = sys::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
-            ici.extent = sys::VkExtent3D { width: 16, height: 16, depth: 1 };
+            ici.extent = sys::VkExtent3D {
+                width: 16,
+                height: 16,
+                depth: 1,
+            };
             ici.mipLevels = 1;
             ici.arrayLayers = 1;
             ici.samples = sys::VK_SAMPLE_COUNT_1_BIT;
@@ -1300,14 +1447,12 @@ mod tests {
                 Some("live_qp")
             );
             unsafe { VrooomDriver::destroy_query_pool(dev, qp, core::ptr::null()) };
-            assert!(
-                !dev_ref
-                    .pools
-                    .object_names
-                    .lock()
-                    .unpoisoned()
-                    .contains_key(&(sys::VK_OBJECT_TYPE_QUERY_POOL as u32, qp as u64))
-            );
+            assert!(!dev_ref
+                .pools
+                .object_names
+                .lock()
+                .unpoisoned()
+                .contains_key(&(sys::VK_OBJECT_TYPE_QUERY_POOL as u32, qp as u64)));
 
             let eci = sys::VkEventCreateInfo {
                 sType: sys::VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,
@@ -1321,7 +1466,10 @@ mod tests {
             );
             set_name(sys::VK_OBJECT_TYPE_EVENT, ev as u64, b"live_ev\0");
             assert_eq!(unsafe { VrooomDriver::set_event(dev, ev) }, sys::VK_SUCCESS);
-            assert_eq!(unsafe { VrooomDriver::reset_event(dev, ev) }, sys::VK_SUCCESS);
+            assert_eq!(
+                unsafe { VrooomDriver::reset_event(dev, ev) },
+                sys::VK_SUCCESS
+            );
             assert_eq!(
                 dev_ref
                     .pools
@@ -1348,7 +1496,10 @@ mod tests {
                 sys::VK_SUCCESS
             );
             set_name(sys::VK_OBJECT_TYPE_COMMAND_POOL, cp as u64, b"live_cp\0");
-            assert_eq!(unsafe { VrooomDriver::reset_command_pool(dev, cp, 0) }, sys::VK_SUCCESS);
+            assert_eq!(
+                unsafe { VrooomDriver::reset_command_pool(dev, cp, 0) },
+                sys::VK_SUCCESS
+            );
             assert_eq!(
                 dev_ref
                     .pools
@@ -1387,7 +1538,8 @@ mod tests {
                 unsafe { VrooomDriver::bind_buffer_memory(dev, buf, mem, 0) },
                 sys::VK_SUCCESS
             );
-            let mut asci: sys::VkAccelerationStructureCreateInfoKHR = unsafe { core::mem::zeroed() };
+            let mut asci: sys::VkAccelerationStructureCreateInfoKHR =
+                unsafe { core::mem::zeroed() };
             asci.sType = sys::VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
             asci.buffer = buf;
             asci.size = 65536;
@@ -1413,7 +1565,9 @@ mod tests {
                 sType: sys::VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
                 pNext: core::ptr::null(),
                 arrayOfPointers: sys::VK_FALSE,
-                data: sys::VkDeviceOrHostAddressConstKHR { hostAddress: core::ptr::null() },
+                data: sys::VkDeviceOrHostAddressConstKHR {
+                    hostAddress: core::ptr::null(),
+                },
             };
             let mut bgi: sys::VkAccelerationStructureBuildGeometryInfoKHR =
                 unsafe { core::mem::zeroed() };
@@ -1481,9 +1635,7 @@ mod tests {
         let mut pdev_cnt = 1u32;
         let mut pdev: sys::VkPhysicalDevice = core::ptr::null_mut();
         assert_eq!(
-            unsafe {
-                VrooomDriver::enumerate_physical_devices(dev_inst, &mut pdev_cnt, &mut pdev)
-            },
+            unsafe { VrooomDriver::enumerate_physical_devices(dev_inst, &mut pdev_cnt, &mut pdev) },
             sys::VK_SUCCESS
         );
         let q_prio = 1.0f32;
@@ -1550,7 +1702,11 @@ mod tests {
         ici.pNext = &drm_ci as *const _ as *const c_void;
         ici.imageType = sys::VK_IMAGE_TYPE_2D;
         ici.format = sys::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
-        ici.extent = sys::VkExtent3D { width: 30, height: 20, depth: 1 };
+        ici.extent = sys::VkExtent3D {
+            width: 30,
+            height: 20,
+            depth: 1,
+        };
         ici.mipLevels = 1;
         ici.arrayLayers = 1;
         ici.samples = sys::VK_SAMPLE_COUNT_1_BIT;
@@ -1580,7 +1736,10 @@ mod tests {
             VrooomDriver::get_image_subresource_layout(dev, tight_img, &sr1, &mut out_l1);
         }
         assert_eq!((out_l0.offset, out_l0.rowPitch, out_l0.size), (0, 30, 600));
-        assert_eq!((out_l1.offset, out_l1.rowPitch, out_l1.size), (600, 30, 300));
+        assert_eq!(
+            (out_l1.offset, out_l1.rowPitch, out_l1.size),
+            (600, 30, 300)
+        );
 
         // Tightly packed 900-byte layout must keep exact alloc_size=900 (no 64B inflation):
         // binding at mem_size - 899 fails with OOM, while binding at mem_size - 900 succeeds!
@@ -1595,7 +1754,14 @@ mod tests {
         );
         let tight_mem_sz = {
             let mh = GenHandle::from_raw_handle(tight_mem);
-            dev_ref.pools.memories.lock().unpoisoned().get(mh.slot(), mh.generation()).unwrap().size as u64
+            dev_ref
+                .pools
+                .memories
+                .lock()
+                .unpoisoned()
+                .get(mh.slot(), mh.generation())
+                .unwrap()
+                .size as u64
         };
         assert_eq!(
             unsafe {
@@ -1649,8 +1815,20 @@ mod tests {
             sys::VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT
         );
         let narrow_layouts = [
-            sys::VkSubresourceLayout { offset: 0, size: 0, rowPitch: 16, arrayPitch: 0, depthPitch: 0 },
-            sys::VkSubresourceLayout { offset: 600, size: 0, rowPitch: 30, arrayPitch: 0, depthPitch: 0 },
+            sys::VkSubresourceLayout {
+                offset: 0,
+                size: 0,
+                rowPitch: 16,
+                arrayPitch: 0,
+                depthPitch: 0,
+            },
+            sys::VkSubresourceLayout {
+                offset: 600,
+                size: 0,
+                rowPitch: 30,
+                arrayPitch: 0,
+                depthPitch: 0,
+            },
         ];
         drm_ci.drmFormatModifierPlaneCount = 2;
         drm_ci.pPlaneLayouts = narrow_layouts.as_ptr();
@@ -1665,7 +1843,11 @@ mod tests {
             let mut single_ci: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
             single_ci.imageType = sys::VK_IMAGE_TYPE_2D;
             single_ci.format = sys::VK_FORMAT_R8G8B8A8_UNORM;
-            single_ci.extent = sys::VkExtent3D { width: 4, height: 4, depth: 1 };
+            single_ci.extent = sys::VkExtent3D {
+                width: 4,
+                height: 4,
+                depth: 1,
+            };
             single_ci.mipLevels = 1;
             single_ci.arrayLayers = 2;
             single_ci.samples = sys::VK_SAMPLE_COUNT_1_BIT;
@@ -1678,8 +1860,16 @@ mod tests {
                 depthPitch: 0,
             };
             apply_drm_modifier_explicit_layout(&mut simg, &[sl]).expect("single-plane multi-layer");
-            assert_eq!(simg.subresource_layout_for(0, 0, sys::VK_IMAGE_ASPECT_COLOR_BIT).offset, 128);
-            assert_eq!(simg.subresource_layout_for(0, 1, sys::VK_IMAGE_ASPECT_COLOR_BIT).offset, 384);
+            assert_eq!(
+                simg.subresource_layout_for(0, 0, sys::VK_IMAGE_ASPECT_COLOR_BIT)
+                    .offset,
+                128
+            );
+            assert_eq!(
+                simg.subresource_layout_for(0, 1, sys::VK_IMAGE_ASPECT_COLOR_BIT)
+                    .offset,
+                384
+            );
             assert_eq!(simg.alloc_size, 640);
         }
 
@@ -1687,14 +1877,30 @@ mod tests {
         // plane 1 offset, MEMORY_PLANE_{0,1}_BIT_EXT memreqs/layout/bind, size validation,
         // plane_mems tracking, and deferred whole-view caching until all planes are bound.
         let disj_layouts = [
-            sys::VkSubresourceLayout { offset: 0, size: 0, rowPitch: 32, arrayPitch: 0, depthPitch: 0 },
-            sys::VkSubresourceLayout { offset: 64, size: 0, rowPitch: 32, arrayPitch: 0, depthPitch: 0 },
+            sys::VkSubresourceLayout {
+                offset: 0,
+                size: 0,
+                rowPitch: 32,
+                arrayPitch: 0,
+                depthPitch: 0,
+            },
+            sys::VkSubresourceLayout {
+                offset: 64,
+                size: 0,
+                rowPitch: 32,
+                arrayPitch: 0,
+                depthPitch: 0,
+            },
         ];
         drm_ci.drmFormatModifierPlaneCount = 2;
         drm_ci.pPlaneLayouts = disj_layouts.as_ptr();
         ici.pNext = &drm_ci as *const _ as *const c_void;
         ici.flags = sys::VK_IMAGE_CREATE_DISJOINT_BIT;
-        ici.extent = sys::VkExtent3D { width: 32, height: 16, depth: 1 };
+        ici.extent = sys::VkExtent3D {
+            width: 32,
+            height: 16,
+            depth: 1,
+        };
         let mut disj_img: sys::VkImage = core::ptr::null_mut();
         assert_eq!(
             unsafe { VrooomDriver::create_image(dev, &ici, core::ptr::null(), &mut disj_img) },
@@ -1759,7 +1965,10 @@ mod tests {
             memory: mem0,
             memoryOffset: 0,
         };
-        assert_eq!(unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi0) }, sys::VK_SUCCESS);
+        assert_eq!(
+            unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi0) },
+            sys::VK_SUCCESS
+        );
 
         // V5-23: Whole-image view created while plane 1 is still unbound must NOT cache yet.
         let mut vci: sys::VkImageViewCreateInfo = unsafe { core::mem::zeroed() };
@@ -1776,14 +1985,20 @@ mod tests {
         };
         let mut partial_view: sys::VkImageView = core::ptr::null_mut();
         assert_eq!(
-            unsafe { VrooomDriver::create_image_view(dev, &vci, core::ptr::null(), &mut partial_view) },
+            unsafe {
+                VrooomDriver::create_image_view(dev, &vci, core::ptr::null(), &mut partial_view)
+            },
             sys::VK_SUCCESS
         );
         {
             let vh = GenHandle::from_raw_handle(partial_view);
             let views = dev_ref.pools.image_views.lock().unpoisoned();
             assert!(
-                views.get(vh.slot(), vh.generation()).unwrap().cached_desc_binding.is_none(),
+                views
+                    .get(vh.slot(), vh.generation())
+                    .unwrap()
+                    .cached_desc_binding
+                    .is_none(),
                 "V5-23: whole multi-plane view must not cache when plane 1 is unbound"
             );
         }
@@ -1792,7 +2007,14 @@ mod tests {
         // Binding plane 1 with fewer than 320 remaining bytes must fail with VK_ERROR_OUT_OF_DEVICE_MEMORY.
         let tiny_mem_sz = {
             let mh = GenHandle::from_raw_handle(tiny_mem);
-            dev_ref.pools.memories.lock().unpoisoned().get(mh.slot(), mh.generation()).unwrap().size as u64
+            dev_ref
+                .pools
+                .memories
+                .lock()
+                .unpoisoned()
+                .get(mh.slot(), mh.generation())
+                .unwrap()
+                .size as u64
         };
         let bind_p1 = sys::VkBindImagePlaneMemoryInfo {
             sType: sys::VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO,
@@ -1828,7 +2050,10 @@ mod tests {
                 memory: mem1,
                 memoryOffset: 0,
             };
-            assert_ne!(unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi_bad) }, sys::VK_SUCCESS);
+            assert_ne!(
+                unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi_bad) },
+                sys::VK_SUCCESS
+            );
         }
 
         // PR34-6: planeAspect on a non-disjoint image must fail, while PLANE_0 on a 1-plane
@@ -1838,7 +2063,11 @@ mod tests {
             plain_ci.sType = sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
             plain_ci.imageType = sys::VK_IMAGE_TYPE_2D;
             plain_ci.format = sys::VK_FORMAT_R16_UNORM;
-            plain_ci.extent = sys::VkExtent3D { width: 16, height: 16, depth: 1 };
+            plain_ci.extent = sys::VkExtent3D {
+                width: 16,
+                height: 16,
+                depth: 1,
+            };
             plain_ci.mipLevels = 1;
             plain_ci.arrayLayers = 1;
             plain_ci.samples = sys::VK_SAMPLE_COUNT_1_BIT;
@@ -1846,7 +2075,9 @@ mod tests {
             plain_ci.usage = sys::VK_IMAGE_USAGE_SAMPLED_BIT;
             let mut non_disj_img: sys::VkImage = core::ptr::null_mut();
             assert_eq!(
-                unsafe { VrooomDriver::create_image(dev, &plain_ci, core::ptr::null(), &mut non_disj_img) },
+                unsafe {
+                    VrooomDriver::create_image(dev, &plain_ci, core::ptr::null(), &mut non_disj_img)
+                },
                 sys::VK_SUCCESS
             );
             let bi_non_disj = sys::VkBindImageMemoryInfo {
@@ -1866,7 +2097,9 @@ mod tests {
             plain_ci.flags = sys::VK_IMAGE_CREATE_DISJOINT_BIT;
             let mut disj_1p_img: sys::VkImage = core::ptr::null_mut();
             assert_eq!(
-                unsafe { VrooomDriver::create_image(dev, &plain_ci, core::ptr::null(), &mut disj_1p_img) },
+                unsafe {
+                    VrooomDriver::create_image(dev, &plain_ci, core::ptr::null(), &mut disj_1p_img)
+                },
                 sys::VK_SUCCESS
             );
             let bi_1p_bad = sys::VkBindImageMemoryInfo {
@@ -1901,7 +2134,11 @@ mod tests {
             let mut img3d_ci: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
             img3d_ci.imageType = sys::VK_IMAGE_TYPE_3D;
             img3d_ci.format = sys::VK_FORMAT_R8G8B8A8_UNORM;
-            img3d_ci.extent = sys::VkExtent3D { width: 4, height: 4, depth: 2 };
+            img3d_ci.extent = sys::VkExtent3D {
+                width: 4,
+                height: 4,
+                depth: 2,
+            };
             img3d_ci.mipLevels = 1;
             img3d_ci.arrayLayers = 1;
             img3d_ci.samples = sys::VK_SAMPLE_COUNT_1_BIT;
@@ -1961,7 +2198,13 @@ mod tests {
             let mut pds = [core::ptr::null_mut(); 1];
             let mut pd_cnt = 1u32;
             assert_eq!(
-                unsafe { VrooomDriver::enumerate_physical_devices(dev_inst, &mut pd_cnt, pds.as_mut_ptr()) },
+                unsafe {
+                    VrooomDriver::enumerate_physical_devices(
+                        dev_inst,
+                        &mut pd_cnt,
+                        pds.as_mut_ptr(),
+                    )
+                },
                 sys::VK_SUCCESS
             );
             let pd = pds[0];
@@ -1971,11 +2214,15 @@ mod tests {
                 | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
             let mut ebp: sys::VkExternalBufferProperties = unsafe { core::mem::zeroed() };
             ebp.sType = sys::VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
-            unsafe { VrooomDriver::get_physical_device_external_buffer_properties(pd, &ebi, &mut ebp) };
+            unsafe {
+                VrooomDriver::get_physical_device_external_buffer_properties(pd, &ebi, &mut ebp)
+            };
             assert_eq!(ebp.externalMemoryProperties.externalMemoryFeatures, 0);
 
             ebi.handleType = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-            unsafe { VrooomDriver::get_physical_device_external_buffer_properties(pd, &ebi, &mut ebp) };
+            unsafe {
+                VrooomDriver::get_physical_device_external_buffer_properties(pd, &ebi, &mut ebp)
+            };
             let udmabuf_ok = crate::device::DeviceMemoryState::udmabuf_available();
             let expected_compat = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
                 | if udmabuf_ok {
@@ -1983,7 +2230,10 @@ mod tests {
                 } else {
                     0
                 };
-            assert_eq!(ebp.externalMemoryProperties.compatibleHandleTypes, expected_compat);
+            assert_eq!(
+                ebp.externalMemoryProperties.compatibleHandleTypes,
+                expected_compat
+            );
             assert_eq!(
                 ebp.externalMemoryProperties.exportFromImportedHandleTypes,
                 expected_compat
@@ -1999,7 +2249,10 @@ mod tests {
             memory: mem1,
             memoryOffset: 0,
         };
-        assert_eq!(unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi1_ok) }, sys::VK_SUCCESS);
+        assert_eq!(
+            unsafe { VrooomDriver::bind_image_memory2(dev, 1, &bi1_ok) },
+            sys::VK_SUCCESS
+        );
         {
             let ih = GenHandle::from_raw_handle(disj_img);
             let m0h = GenHandle::from_raw_handle(mem0);
@@ -2018,14 +2271,20 @@ mod tests {
 
         let mut full_view: sys::VkImageView = core::ptr::null_mut();
         assert_eq!(
-            unsafe { VrooomDriver::create_image_view(dev, &vci, core::ptr::null(), &mut full_view) },
+            unsafe {
+                VrooomDriver::create_image_view(dev, &vci, core::ptr::null(), &mut full_view)
+            },
             sys::VK_SUCCESS
         );
         {
             let vh = GenHandle::from_raw_handle(full_view);
             let views = dev_ref.pools.image_views.lock().unpoisoned();
             assert!(
-                views.get(vh.slot(), vh.generation()).unwrap().cached_desc_binding.is_some(),
+                views
+                    .get(vh.slot(), vh.generation())
+                    .unwrap()
+                    .cached_desc_binding
+                    .is_some(),
                 "V5-23: whole multi-plane view must cache once all planes are bound"
             );
         }
@@ -2167,7 +2426,12 @@ mod tests {
         let mut dsl: sys::VkDescriptorSetLayout = core::ptr::null_mut();
         assert_eq!(
             unsafe {
-                VrooomDriver::create_descriptor_set_layout(dev, &dsl_ci, core::ptr::null(), &mut dsl)
+                VrooomDriver::create_descriptor_set_layout(
+                    dev,
+                    &dsl_ci,
+                    core::ptr::null(),
+                    &mut dsl,
+                )
             },
             sys::VK_SUCCESS
         );
@@ -2191,7 +2455,9 @@ mod tests {
         };
         let mut dp: sys::VkDescriptorPool = core::ptr::null_mut();
         assert_eq!(
-            unsafe { VrooomDriver::create_descriptor_pool(dev, &dp_ci, core::ptr::null(), &mut dp) },
+            unsafe {
+                VrooomDriver::create_descriptor_pool(dev, &dp_ci, core::ptr::null(), &mut dp)
+            },
             sys::VK_SUCCESS
         );
         let ds_ai = sys::VkDescriptorSetAllocateInfo {
@@ -2241,9 +2507,7 @@ mod tests {
         };
         let mut sc: sys::VkSwapchainKHR = core::ptr::null_mut();
         assert_eq!(
-            unsafe {
-                VrooomDriver::create_swapchain_khr(dev, &scci, core::ptr::null(), &mut sc)
-            },
+            unsafe { VrooomDriver::create_swapchain_khr(dev, &scci, core::ptr::null(), &mut sc) },
             sys::VK_SUCCESS
         );
         let mut sc_cnt = 2u32;
@@ -2442,7 +2706,11 @@ mod tests {
                     sType: sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
                     imageType: sys::VK_IMAGE_TYPE_2D,
                     format: sys::VK_FORMAT_R8G8B8A8_UNORM,
-                    extent: sys::VkExtent3D { width: 4, height: 4, depth: 1 },
+                    extent: sys::VkExtent3D {
+                        width: 4,
+                        height: 4,
+                        depth: 1,
+                    },
                     mipLevels: 1,
                     arrayLayers: 1,
                     samples: sys::VK_SAMPLE_COUNT_1_BIT,

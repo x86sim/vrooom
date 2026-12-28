@@ -94,7 +94,11 @@ fn wrap_clamp_or_mode(coord: i32, size: i32, mode: u32) -> i32 {
             // MIRRORED_REPEAT
             let period = size * 2;
             let m = coord.rem_euclid(period);
-            if m < size { m } else { period - 1 - m }
+            if m < size {
+                m
+            } else {
+                period - 1 - m
+            }
         }
         4 => {
             // MIRROR_CLAMP_TO_EDGE
@@ -148,12 +152,7 @@ fn apply_ycbcr_swizzle(raw: [f32; 4], swz: [u8; 4]) -> [f32; 4] {
 /// Applies Vulkan §16.3.6 Y'CbCr range expansion and color model conversion to
 /// swizzled normalized `[Cr (R), Y (G), Cb (B), A]`.
 #[inline]
-pub fn convert_ycbcr_color(
-    c: [f32; 4],
-    model: u8,
-    range: u8,
-    bits: [u32; 4],
-) -> [f32; 4] {
+pub fn convert_ycbcr_color(c: [f32; 4], model: u8, range: u8, bits: [u32; 4]) -> [f32; 4] {
     if model == VK_SAMPLER_YCBCR_MODEL_RGB_IDENTITY {
         return c;
     }
@@ -267,6 +266,7 @@ unsafe fn read_plane_u16_hi10(
 #[inline]
 unsafe fn fetch_raw_luma(
     img: &DescriptorImageBinding,
+    abs_mip: usize,
     layer: u32,
     x: i32,
     y: i32,
@@ -280,9 +280,10 @@ unsafe fn fetch_raw_luma(
     let abs_layer = img.base_layer + layer;
     if img.layout_kind == IMG_LAYOUT_YCBCR_PACKED422 {
         let bx = wx >> 1;
-        let stride = img.mip_strides[0] as u64;
+        let stride = img.mip_strides[abs_mip] as u64;
         let off = (abs_layer as u64)
             .saturating_mul(img.layer_stride)
+            .saturating_add(img.mip_offsets[abs_mip])
             .saturating_add((wy as u64).saturating_mul(stride))
             .saturating_add((bx as u64) * 4);
         if img.ptr.is_null() || off.checked_add(4).is_none_or(|e| e > img.size) {
@@ -290,9 +291,17 @@ unsafe fn fetch_raw_luma(
         }
         let p = img.ptr.add(off as usize);
         let byte = if img.format == VK_FORMAT_G8B8G8R8_422_UNORM {
-            if (wx & 1) == 0 { *p } else { *p.add(2) }
+            if (wx & 1) == 0 {
+                *p
+            } else {
+                *p.add(2)
+            }
         } else {
-            if (wx & 1) == 0 { *p.add(1) } else { *p.add(3) }
+            if (wx & 1) == 0 {
+                *p.add(1)
+            } else {
+                *p.add(3)
+            }
         };
         byte as f32 / 255.0
     } else if img.format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 {
@@ -336,6 +345,7 @@ unsafe fn fetch_raw_luma(
 #[inline]
 unsafe fn fetch_raw_chroma(
     img: &DescriptorImageBinding,
+    abs_mip: usize,
     layer: u32,
     cx: i32,
     cy: i32,
@@ -348,9 +358,10 @@ unsafe fn fetch_raw_chroma(
     let wy = wrap_clamp_or_mode(cy, ch, addr_v);
     let abs_layer = img.base_layer + layer;
     if img.layout_kind == IMG_LAYOUT_YCBCR_PACKED422 {
-        let stride = img.mip_strides[0] as u64;
+        let stride = img.mip_strides[abs_mip] as u64;
         let off = (abs_layer as u64)
             .saturating_mul(img.layer_stride)
+            .saturating_add(img.mip_offsets[abs_mip])
             .saturating_add((wy as u64).saturating_mul(stride))
             .saturating_add((wx as u64) * 4);
         if img.ptr.is_null() || off.checked_add(4).is_none_or(|e| e > img.size) {
@@ -507,6 +518,7 @@ unsafe fn fetch_raw_chroma(
 unsafe fn reconstruct_chroma_explicit(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
+    abs_mip: usize,
     layer: u32,
     i: i32,
     j: i32,
@@ -520,7 +532,7 @@ unsafe fn reconstruct_chroma_explicit(
     if samp.ycbcr_chroma_filter != VK_FILTER_LINEAR || (!sub_x && !sub_y) {
         let cx = if sub_x { i.div_euclid(2) } else { i };
         let cy = if sub_y { j.div_euclid(2) } else { j };
-        return fetch_raw_chroma(img, layer, cx, cy, cw, ch, addr_u, addr_v);
+        return fetch_raw_chroma(img, abs_mip, layer, cx, cy, cw, ch, addr_u, addr_v);
     }
 
     let (sub_i, a) = if !sub_x {
@@ -539,8 +551,18 @@ unsafe fn reconstruct_chroma_explicit(
     };
 
     if !sub_y {
-        let c0 = fetch_raw_chroma(img, layer, sub_i, j, cw, ch, addr_u, addr_v);
-        let c1 = fetch_raw_chroma(img, layer, sub_i.saturating_add(1), j, cw, ch, addr_u, addr_v);
+        let c0 = fetch_raw_chroma(img, abs_mip, layer, sub_i, j, cw, ch, addr_u, addr_v);
+        let c1 = fetch_raw_chroma(
+            img,
+            abs_mip,
+            layer,
+            sub_i.saturating_add(1),
+            j,
+            cw,
+            ch,
+            addr_u,
+            addr_v,
+        );
         return (c0.0 * (1.0 - a) + c1.0 * a, c0.1 * (1.0 - a) + c1.1 * a);
     }
 
@@ -554,10 +576,10 @@ unsafe fn reconstruct_chroma_explicit(
 
     let sub_i1 = sub_i.saturating_add(1);
     let sub_j1 = sub_j.saturating_add(1);
-    let c00 = fetch_raw_chroma(img, layer, sub_i, sub_j, cw, ch, addr_u, addr_v);
-    let c10 = fetch_raw_chroma(img, layer, sub_i1, sub_j, cw, ch, addr_u, addr_v);
-    let c01 = fetch_raw_chroma(img, layer, sub_i, sub_j1, cw, ch, addr_u, addr_v);
-    let c11 = fetch_raw_chroma(img, layer, sub_i1, sub_j1, cw, ch, addr_u, addr_v);
+    let c00 = fetch_raw_chroma(img, abs_mip, layer, sub_i, sub_j, cw, ch, addr_u, addr_v);
+    let c10 = fetch_raw_chroma(img, abs_mip, layer, sub_i1, sub_j, cw, ch, addr_u, addr_v);
+    let c01 = fetch_raw_chroma(img, abs_mip, layer, sub_i, sub_j1, cw, ch, addr_u, addr_v);
+    let c11 = fetch_raw_chroma(img, abs_mip, layer, sub_i1, sub_j1, cw, ch, addr_u, addr_v);
     let top_r = c00.0 * (1.0 - a) + c10.0 * a;
     let bot_r = c01.0 * (1.0 - a) + c11.0 * a;
     let top_b = c00.1 * (1.0 - a) + c10.1 * a;
@@ -569,6 +591,7 @@ unsafe fn reconstruct_chroma_explicit(
 unsafe fn sample_chroma_implicit(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
+    abs_mip: usize,
     layer: u32,
     fu: f32,
     fv: f32,
@@ -596,7 +619,7 @@ unsafe fn sample_chroma_implicit(
     if samp.ycbcr_chroma_filter != VK_FILTER_LINEAR {
         let cx = cu.floor() as i32;
         let cy = cv.floor() as i32;
-        return fetch_raw_chroma(img, layer, cx, cy, cw, ch, addr_u, addr_v);
+        return fetch_raw_chroma(img, abs_mip, layer, cx, cy, cw, ch, addr_u, addr_v);
     }
     let su = cu - 0.5;
     let sv = cv - 0.5;
@@ -608,15 +631,18 @@ unsafe fn sample_chroma_implicit(
     let fy = crate::texture::bilinear_frac(sv, flv);
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
-    let c00 = fetch_raw_chroma(img, layer, x0, y0, cw, ch, addr_u, addr_v);
-    let c10 = fetch_raw_chroma(img, layer, x1, y0, cw, ch, addr_u, addr_v);
-    let c01 = fetch_raw_chroma(img, layer, x0, y1, cw, ch, addr_u, addr_v);
-    let c11 = fetch_raw_chroma(img, layer, x1, y1, cw, ch, addr_u, addr_v);
+    let c00 = fetch_raw_chroma(img, abs_mip, layer, x0, y0, cw, ch, addr_u, addr_v);
+    let c10 = fetch_raw_chroma(img, abs_mip, layer, x1, y0, cw, ch, addr_u, addr_v);
+    let c01 = fetch_raw_chroma(img, abs_mip, layer, x0, y1, cw, ch, addr_u, addr_v);
+    let c11 = fetch_raw_chroma(img, abs_mip, layer, x1, y1, cw, ch, addr_u, addr_v);
     let top_r = c00.0 * (1.0 - fx) + c10.0 * fx;
     let bot_r = c01.0 * (1.0 - fx) + c11.0 * fx;
     let top_b = c00.1 * (1.0 - fx) + c10.1 * fx;
     let bot_b = c01.1 * (1.0 - fx) + c11.1 * fx;
-    (top_r * (1.0 - fy) + bot_r * fy, top_b * (1.0 - fy) + bot_b * fy)
+    (
+        top_r * (1.0 - fy) + bot_r * fy,
+        top_b * (1.0 - fy) + bot_b * fy,
+    )
 }
 
 /// Samples a 2D / 2DArray image with Y'CbCr chroma reconstruction and color model conversion.
@@ -691,10 +717,32 @@ pub unsafe fn sample_ycbcr_2d(
 
     let use_explicit = samp.ycbcr_force_explicit != 0 || (!sub_x && !sub_y);
 
+    let abs_mip_idx = abs_mip as usize;
     if use_explicit {
         let fetch_explicit = |ix: i32, iy: i32| -> [f32; 4] {
-            let y = fetch_raw_luma(img, layer, ix, iy, mw, mh, samp.address_u, samp.address_v);
-            let (cr, cb) = reconstruct_chroma_explicit(img, samp, layer, ix, iy, cw, ch, sub_x, sub_y);
+            let y = fetch_raw_luma(
+                img,
+                abs_mip_idx,
+                layer,
+                ix,
+                iy,
+                mw,
+                mh,
+                samp.address_u,
+                samp.address_v,
+            );
+            let (cr, cb) = reconstruct_chroma_explicit(
+                img,
+                samp,
+                abs_mip_idx,
+                layer,
+                ix,
+                iy,
+                cw,
+                ch,
+                sub_x,
+                sub_y,
+            );
             let raw = [cr, y, cb, 1.0];
             let swz = apply_ycbcr_swizzle(raw, samp.ycbcr_components);
             convert_ycbcr_color(swz, samp.ycbcr_model, samp.ycbcr_range, bits)
@@ -728,6 +776,7 @@ pub unsafe fn sample_ycbcr_2d(
         let y = if !linear {
             fetch_raw_luma(
                 img,
+                abs_mip_idx,
                 layer,
                 fu.floor() as i32,
                 fv.floor() as i32,
@@ -747,15 +796,56 @@ pub unsafe fn sample_ycbcr_2d(
             let fy = crate::texture::bilinear_frac(sv, flv);
             let x1 = x0.saturating_add(1);
             let y1 = y0.saturating_add(1);
-            let y00 = fetch_raw_luma(img, layer, x0, y0, mw, mh, samp.address_u, samp.address_v);
-            let y10 = fetch_raw_luma(img, layer, x1, y0, mw, mh, samp.address_u, samp.address_v);
-            let y01 = fetch_raw_luma(img, layer, x0, y1, mw, mh, samp.address_u, samp.address_v);
-            let y11 = fetch_raw_luma(img, layer, x1, y1, mw, mh, samp.address_u, samp.address_v);
+            let y00 = fetch_raw_luma(
+                img,
+                abs_mip_idx,
+                layer,
+                x0,
+                y0,
+                mw,
+                mh,
+                samp.address_u,
+                samp.address_v,
+            );
+            let y10 = fetch_raw_luma(
+                img,
+                abs_mip_idx,
+                layer,
+                x1,
+                y0,
+                mw,
+                mh,
+                samp.address_u,
+                samp.address_v,
+            );
+            let y01 = fetch_raw_luma(
+                img,
+                abs_mip_idx,
+                layer,
+                x0,
+                y1,
+                mw,
+                mh,
+                samp.address_u,
+                samp.address_v,
+            );
+            let y11 = fetch_raw_luma(
+                img,
+                abs_mip_idx,
+                layer,
+                x1,
+                y1,
+                mw,
+                mh,
+                samp.address_u,
+                samp.address_v,
+            );
             let top = y00 * (1.0 - fx) + y10 * fx;
             let bot = y01 * (1.0 - fx) + y11 * fx;
             top * (1.0 - fy) + bot * fy
         };
-        let (cr, cb) = sample_chroma_implicit(img, samp, layer, fu, fv, cw, ch, sub_x, sub_y);
+        let (cr, cb) =
+            sample_chroma_implicit(img, samp, abs_mip_idx, layer, fu, fv, cw, ch, sub_x, sub_y);
         let raw = [cr, y, cb, 1.0];
         let swz = apply_ycbcr_swizzle(raw, samp.ycbcr_components);
         convert_ycbcr_color(swz, samp.ycbcr_model, samp.ycbcr_range, bits)
@@ -784,7 +874,11 @@ mod tests {
             1,
             [8, 8, 8, 8],
         );
-        assert!((white[0] - 1.0).abs() < 1e-5 && (white[1] - 1.0).abs() < 1e-5 && (white[2] - 1.0).abs() < 1e-5);
+        assert!(
+            (white[0] - 1.0).abs() < 1e-5
+                && (white[1] - 1.0).abs() < 1e-5
+                && (white[2] - 1.0).abs() < 1e-5
+        );
     }
 
     #[test]
@@ -803,10 +897,9 @@ mod tests {
         img_nv12.chroma_flags = 1 | 2 | (3 << 2); // 4:2:0, 3 AHB lockPlanes
         img_nv12.mip_strides[0] = 4;
         img_nv12.layer_stride = 8;
-        img_nv12.plane_ptrs = [
-            uv_interleaved.as_mut_ptr(),
-            unsafe { uv_interleaved.as_mut_ptr().add(1) },
-        ];
+        img_nv12.plane_ptrs = [uv_interleaved.as_mut_ptr(), unsafe {
+            uv_interleaved.as_mut_ptr().add(1)
+        }];
         img_nv12.plane_sizes = [4, 3];
         img_nv12.plane_strides = [4, 4];
         img_nv12.plane_layer_strides = [4, 4];
@@ -817,14 +910,40 @@ mod tests {
         samp.ycbcr_model = VK_SAMPLER_YCBCR_MODEL_RGB_IDENTITY; // return raw [Cr, Y, Cb, 1]
         samp.ycbcr_range = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
 
-        let p0 = unsafe { sample_ycbcr_2d(&img_nv12, &samp, 0, 0, 0.5, 0.5, 0, 0, false, |_, _| [0.0; 4]) };
-        let p1 = unsafe { sample_ycbcr_2d(&img_nv12, &samp, 0, 0, 2.5, 0.5, 0, 0, false, |_, _| [0.0; 4]) };
-        assert!((p0[0] - 210.0 / 255.0).abs() < 1e-5, "chroma 0 Cr mismatch: {p0:?}");
-        assert!((p0[1] - 100.0 / 255.0).abs() < 1e-5, "chroma 0 Y mismatch: {p0:?}");
-        assert!((p0[2] - 30.0 / 255.0).abs() < 1e-5, "chroma 0 Cb mismatch: {p0:?}");
-        assert!((p1[0] - 240.0 / 255.0).abs() < 1e-5, "chroma 1 Cr mismatch (must not alternate/stretch): {p1:?}");
-        assert!((p1[1] - 200.0 / 255.0).abs() < 1e-5, "chroma 1 Y mismatch: {p1:?}");
-        assert!((p1[2] - 60.0 / 255.0).abs() < 1e-5, "chroma 1 Cb mismatch (must not alternate/stretch): {p1:?}");
+        let p0 = unsafe {
+            sample_ycbcr_2d(&img_nv12, &samp, 0, 0, 0.5, 0.5, 0, 0, false, |_, _| {
+                [0.0; 4]
+            })
+        };
+        let p1 = unsafe {
+            sample_ycbcr_2d(&img_nv12, &samp, 0, 0, 2.5, 0.5, 0, 0, false, |_, _| {
+                [0.0; 4]
+            })
+        };
+        assert!(
+            (p0[0] - 210.0 / 255.0).abs() < 1e-5,
+            "chroma 0 Cr mismatch: {p0:?}"
+        );
+        assert!(
+            (p0[1] - 100.0 / 255.0).abs() < 1e-5,
+            "chroma 0 Y mismatch: {p0:?}"
+        );
+        assert!(
+            (p0[2] - 30.0 / 255.0).abs() < 1e-5,
+            "chroma 0 Cb mismatch: {p0:?}"
+        );
+        assert!(
+            (p1[0] - 240.0 / 255.0).abs() < 1e-5,
+            "chroma 1 Cr mismatch (must not alternate/stretch): {p1:?}"
+        );
+        assert!(
+            (p1[1] - 200.0 / 255.0).abs() < 1e-5,
+            "chroma 1 Y mismatch: {p1:?}"
+        );
+        assert!(
+            (p1[2] - 60.0 / 255.0).abs() < 1e-5,
+            "chroma 1 Cb mismatch (must not alternate/stretch): {p1:?}"
+        );
 
         // 2. 16-bit LE P010 (upper 10 bits = val10 << 6): test both 2-plane and 3-plane AHB layouts.
         let mut y_p010 = Vec::new();
@@ -855,23 +974,99 @@ mod tests {
             img_p010.plane_sizes = if planes == 2 { [8, 0] } else { [8, 6] };
             img_p010.plane_strides = [8, 8];
             img_p010.plane_layer_strides = [8, 8];
-            img_p010.plane_pixel_strides = if planes == 2 { [2, 4, 0, 0] } else { [2, 4, 4, 0] };
+            img_p010.plane_pixel_strides = if planes == 2 {
+                [2, 4, 0, 0]
+            } else {
+                [2, 4, 4, 0]
+            };
 
             // Raw identity check on chroma 1 (Y=940, Cb=256, Cr=768 in 10-bit).
             samp.ycbcr_model = VK_SAMPLER_YCBCR_MODEL_RGB_IDENTITY;
-            let raw1 = unsafe { sample_ycbcr_2d(&img_p010, &samp, 0, 0, 2.5, 0.5, 0, 0, false, |_, _| [0.0; 4]) };
-            assert!((raw1[0] - 768.0 / 1023.0).abs() < 1e-4, "P010 planes={planes} Cr: {raw1:?}");
-            assert!((raw1[1] - 940.0 / 1023.0).abs() < 1e-4, "P010 planes={planes} Y: {raw1:?}");
-            assert!((raw1[2] - 256.0 / 1023.0).abs() < 1e-4, "P010 planes={planes} Cb: {raw1:?}");
+            let raw1 = unsafe {
+                sample_ycbcr_2d(&img_p010, &samp, 0, 0, 2.5, 0.5, 0, 0, false, |_, _| {
+                    [0.0; 4]
+                })
+            };
+            assert!(
+                (raw1[0] - 768.0 / 1023.0).abs() < 1e-4,
+                "P010 planes={planes} Cr: {raw1:?}"
+            );
+            assert!(
+                (raw1[1] - 940.0 / 1023.0).abs() < 1e-4,
+                "P010 planes={planes} Y: {raw1:?}"
+            );
+            assert!(
+                (raw1[2] - 256.0 / 1023.0).abs() < 1e-4,
+                "P010 planes={planes} Cb: {raw1:?}"
+            );
 
             // ITU_NARROW BT.709 black (Y=64, Cb=512, Cr=512 in 10-bit -> RGB=(0,0,0)).
             samp.ycbcr_model = VK_SAMPLER_YCBCR_MODEL_YCBCR_709;
             samp.ycbcr_range = 1; // ITU_NARROW
-            let blk = unsafe { sample_ycbcr_2d(&img_p010, &samp, 0, 0, 0.5, 0.5, 0, 0, false, |_, _| [0.0; 4]) };
+            let blk = unsafe {
+                sample_ycbcr_2d(&img_p010, &samp, 0, 0, 0.5, 0.5, 0, 0, false, |_, _| {
+                    [0.0; 4]
+                })
+            };
             assert!(
                 blk[0].abs() < 1e-4 && blk[1].abs() < 1e-4 && blk[2].abs() < 1e-4,
                 "P010 planes={planes} ITU_NARROW black mismatch: {blk:?}"
             );
         }
+    }
+
+    #[test]
+    fn packed_422_ycbcr_samples_mip1_offset_and_stride() {
+        // 4x2 mip0 (stride 64, size 128) + 2x1 mip1 at offset 128 (stride 64).
+        let mut buf = vec![0u8; 192];
+        // Fill mip0 with G=20, B=30, G1=20, R=40.
+        for row in 0..2 {
+            for bx in 0..2 {
+                let o = row * 64 + bx * 4;
+                buf[o..o + 4].copy_from_slice(&[20, 30, 20, 40]);
+            }
+        }
+        // Fill mip1 (2x1 = 1 block at offset 128) with G0=200, B=100, G1=220, R=150.
+        buf[128..132].copy_from_slice(&[200, 100, 220, 150]);
+
+        let mut img = DescriptorImageBinding::default();
+        img.ptr = buf.as_mut_ptr();
+        img.size = buf.len() as u64;
+        img.width = 4;
+        img.height = 2;
+        img.format = VK_FORMAT_G8B8G8R8_422_UNORM;
+        img.layout_kind = IMG_LAYOUT_YCBCR_PACKED422;
+        img.chroma_flags = 1; // sub_x only
+        img.mip_offsets[0] = 0;
+        img.mip_offsets[1] = 128;
+        img.mip_strides[0] = 64;
+        img.mip_strides[1] = 64;
+        img.layer_stride = 192;
+
+        let mut samp = DescriptorSamplerBinding::default();
+        samp.unnormalized = 1;
+        samp.ycbcr_model = VK_SAMPLER_YCBCR_MODEL_RGB_IDENTITY;
+        samp.ycbcr_force_explicit = 1;
+
+        let m1_p0 =
+            unsafe { sample_ycbcr_2d(&img, &samp, 1, 0, 0.5, 0.5, 0, 0, false, |_, _| [0.0; 4]) };
+        let m1_p1 =
+            unsafe { sample_ycbcr_2d(&img, &samp, 1, 0, 1.5, 0.5, 0, 0, false, |_, _| [0.0; 4]) };
+        assert!(
+            (m1_p0[0] - 150.0 / 255.0).abs() < 1e-4,
+            "mip1 Cr: {m1_p0:?}"
+        );
+        assert!(
+            (m1_p0[1] - 200.0 / 255.0).abs() < 1e-4,
+            "mip1 Y0: {m1_p0:?}"
+        );
+        assert!(
+            (m1_p0[2] - 100.0 / 255.0).abs() < 1e-4,
+            "mip1 Cb: {m1_p0:?}"
+        );
+        assert!(
+            (m1_p1[1] - 220.0 / 255.0).abs() < 1e-4,
+            "mip1 Y1: {m1_p1:?}"
+        );
     }
 }

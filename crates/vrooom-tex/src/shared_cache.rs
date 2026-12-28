@@ -143,8 +143,7 @@ pub const fn tex_tile_shifts_for_bpp(bpp: u32) -> Option<(u32, u32)> {
 #[inline(always)]
 fn hash_tex_set(base_va: u64, tile_x: u32, tile_y: u32, set_mask: usize) -> usize {
     // Mix full VA (including sub-page offset bits for sub-allocated mip slices) with 2D tile coords.
-    let mut h = base_va
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let mut h = base_va.wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (base_va >> 12).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h ^= (tile_x as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h ^= (tile_y as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -178,7 +177,7 @@ pub struct SharedCachePool {
 unsafe impl Send for SharedCachePool {}
 unsafe impl Sync for SharedCachePool {}
 
-static GLOBAL_SHARED_CACHE: OnceLock<SharedCachePool> = OnceLock::new();
+static GLOBAL_SHARED_CACHE: OnceLock<Option<SharedCachePool>> = OnceLock::new();
 
 impl SharedCachePool {
     /// Configured texture cache size in MiB (`VROOOM_SHARED_CACHE_MB`, default `64`; `0` disables
@@ -187,12 +186,12 @@ impl SharedCachePool {
     /// avoid mid-frame set thrashing.
     pub fn configured_tex_cache_mb() -> usize {
         static MB: OnceLock<usize> = OnceLock::new();
-        *MB.get_or_init(|| {
-            match std::env::var("VROOOM_SHARED_CACHE_MB").ok().as_deref() {
+        *MB.get_or_init(
+            || match std::env::var("VROOOM_SHARED_CACHE_MB").ok().as_deref() {
                 Some(s) => s.trim().parse::<usize>().unwrap_or(64).min(256),
                 None => 64,
-            }
-        })
+            },
+        )
     }
 
     /// Runtime check whether the VA-tagged RO texture cache is enabled.
@@ -208,34 +207,45 @@ impl SharedCachePool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             matches!(
-                std::env::var("VROOOM_SHARED_CACHE_DISCARD_ON_END").ok().as_deref(),
+                std::env::var("VROOOM_SHARED_CACHE_DISCARD_ON_END")
+                    .ok()
+                    .as_deref(),
                 Some("1") | Some("true") | Some("on")
             )
         })
     }
 
-    /// Process-wide shared cache singleton (lazily mapped on first use; untouched pages = 0 RSS).
+    /// Fallible process-wide shared cache singleton (lazily mapped on first use; untouched pages
+    /// = 0 RSS). Returns `None` if anonymous `mmap` fails so JIT-invoked `extern "C"` texture
+    /// helpers never panic or unwind across the C ABI boundary.
+    #[inline]
+    pub fn try_global() -> Option<&'static Self> {
+        GLOBAL_SHARED_CACHE
+            .get_or_init(|| {
+                let mb = Self::configured_tex_cache_mb();
+                // Each set = 8 ways × 64 KiB = 512 KiB = 0.5 MiB.
+                let tex_sets = if mb == 0 {
+                    0
+                } else {
+                    let raw_sets = (mb * 2).max(16);
+                    raw_sets.next_power_of_two().min(512)
+                };
+                Self::new(RT_LEASE_CHUNKS, tex_sets)
+            })
+            .as_ref()
+    }
+
+    /// Process-wide shared cache singleton (convenience wrapper for tests).
     #[inline]
     pub fn global() -> &'static Self {
-        GLOBAL_SHARED_CACHE.get_or_init(|| {
-            let mb = Self::configured_tex_cache_mb();
-            // Each set = 8 ways × 64 KiB = 512 KiB = 0.5 MiB.
-            let tex_sets = if mb == 0 {
-                0
-            } else {
-                let raw_sets = (mb * 2).max(16);
-                raw_sets.next_power_of_two().min(512)
-            };
-            Self::new(RT_LEASE_CHUNKS, tex_sets)
-                .expect("SharedCachePool: failed to mmap anonymous 64 KiB chunk pool")
-        })
+        Self::try_global().expect("SharedCachePool: failed to mmap anonymous 64 KiB chunk pool")
     }
 
     /// O(1) invalidation of the process-wide RO texture cache, without eagerly mapping the pool
     /// in processes that have never touched uncached external textures or overflow MRTs.
     #[inline]
     pub fn invalidate_textures_if_init() {
-        if let Some(pool) = GLOBAL_SHARED_CACHE.get() {
+        if let Some(Some(pool)) = GLOBAL_SHARED_CACHE.get() {
             pool.invalidate_textures();
         }
     }
@@ -244,7 +254,7 @@ impl SharedCachePool {
     /// Caller must ensure no shader waves are executing.
     #[inline]
     pub fn discard_idle_textures_if_init() {
-        if let Some(pool) = GLOBAL_SHARED_CACHE.get() {
+        if let Some(Some(pool)) = GLOBAL_SHARED_CACHE.get() {
             pool.discard_idle_textures();
         }
     }
@@ -338,7 +348,11 @@ impl SharedCachePool {
         if (idx as usize) < self.rt_chunks {
             let bit = 1u64 << idx;
             let prev = self.rt_free_mask.0.fetch_or(bit, Ordering::Release);
-            debug_assert_eq!(prev & bit, 0, "double-free of SharedCachePool RT chunk {idx}");
+            debug_assert_eq!(
+                prev & bit,
+                0,
+                "double-free of SharedCachePool RT chunk {idx}"
+            );
         }
     }
 
@@ -525,8 +539,8 @@ impl SharedCachePool {
                     }
                     // Signed age clamp prevents concurrent `last_use > now_clk` from underflowing
                     // to u32::MAX and evicting the hottest MRU tile.
-                    let age = (now_clk.wrapping_sub(tag.last_use.load(Ordering::Relaxed)) as i32)
-                        .max(0);
+                    let age =
+                        (now_clk.wrapping_sub(tag.last_use.load(Ordering::Relaxed)) as i32).max(0);
                     if victim_way.is_none() || age >= best_age {
                         best_age = age;
                         victim_way = Some((w, TAG_READY));
@@ -550,7 +564,12 @@ impl SharedCachePool {
             let tag = &self.tags[slot];
             if tag
                 .state
-                .compare_exchange(expected_st, TAG_EVICTING, Ordering::SeqCst, Ordering::Relaxed)
+                .compare_exchange(
+                    expected_st,
+                    TAG_EVICTING,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                )
                 .is_err()
             {
                 evict_retries += 1;
@@ -572,7 +591,11 @@ impl SharedCachePool {
 
             // Publish full metadata and transition to TAG_FILLING so concurrent waves on the same
             // tile wait on us instead of issuing duplicate uncached reads.
-            let clk = self.lru_clock.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            let clk = self
+                .lru_clock
+                .0
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
             tag.base_va.store(va_u64, Ordering::Relaxed);
             tag.tile_xy.store(tile_xy, Ordering::Relaxed);
             tag.bpp.store(bpp, Ordering::Relaxed);
@@ -617,7 +640,11 @@ impl SharedCachePool {
                 for r in 0..copy_h {
                     let s_off = ((py0 as usize) + r) * src_stride + x_byte_off;
                     let d_off = r * dst_stride;
-                    core::ptr::copy_nonoverlapping(base_va.add(s_off), dst.add(d_off), copy_row_bytes);
+                    core::ptr::copy_nonoverlapping(
+                        base_va.add(s_off),
+                        dst.add(d_off),
+                        copy_row_bytes,
+                    );
                 }
             }
 
@@ -662,7 +689,10 @@ mod tests {
         for _ in 0..4 {
             leased.push(pool.alloc_rt_chunk().expect("chunk"));
         }
-        assert!(pool.alloc_rt_chunk().is_none(), "5th lease must return None");
+        assert!(
+            pool.alloc_rt_chunk().is_none(),
+            "5th lease must return None"
+        );
         // Verify distinct non-overlapping 64 KiB chunks.
         for (i, &(_, p)) in leased.iter().enumerate() {
             unsafe {
@@ -707,15 +737,7 @@ mod tests {
                     for ty in 0..3u32 {
                         for tx in 0..3u32 {
                             let pin = unsafe {
-                                p.lookup_or_fill_tile(
-                                    img_ptr as *const u8,
-                                    w,
-                                    h,
-                                    stride,
-                                    4,
-                                    tx,
-                                    ty,
-                                )
+                                p.lookup_or_fill_tile(img_ptr as *const u8, w, h, stride, 4, tx, ty)
                             }
                             .expect("tile pin");
                             let px = (tx * 128 + (iter % 40)).min(w - 1);
@@ -768,17 +790,23 @@ mod tests {
             *b = ((i * 13 + 7) & 0xFF) as u8;
         }
         // Lookup same base VA with bpp=4, stride=64 vs bpp=2, stride=32: must NOT alias!
-        let pin4 = unsafe { pool.lookup_or_fill_tile(buf.as_ptr(), 16, 16, 64, 4, 0, 0) }
-            .expect("pin4");
-        let pin2 = unsafe { pool.lookup_or_fill_tile(buf.as_ptr(), 16, 16, 32, 2, 0, 0) }
-            .expect("pin2");
-        assert_ne!(pin4.ptr, pin2.ptr, "different layouts at same VA must not alias cache slots");
+        let pin4 =
+            unsafe { pool.lookup_or_fill_tile(buf.as_ptr(), 16, 16, 64, 4, 0, 0) }.expect("pin4");
+        let pin2 =
+            unsafe { pool.lookup_or_fill_tile(buf.as_ptr(), 16, 16, 32, 2, 0, 0) }.expect("pin2");
+        assert_ne!(
+            pin4.ptr, pin2.ptr,
+            "different layouts at same VA must not alias cache slots"
+        );
         // Calling discard_idle_textures() while pin4 is still live must NOT zero pin4's backing page!
         let before = unsafe { *pin4.ptr };
         assert_ne!(before, 0);
         pool.discard_idle_textures();
         let after = unsafe { *pin4.ptr };
-        assert_eq!(after, before, "discard_idle_textures zeroed an actively pinned texture tile!");
+        assert_eq!(
+            after, before,
+            "discard_idle_textures zeroed an actively pinned texture tile!"
+        );
         drop(pin4);
         drop(pin2);
     }

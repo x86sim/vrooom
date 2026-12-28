@@ -104,8 +104,7 @@ fn alpha_64_zero_rgb_finite_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
     // Verify contiguous RGB planes [0..192] are all finite (abs bits < 0x7F80_0000).
     let mut j = 0usize;
     while j < 192 {
-        let v_abs =
-            S::f32s::from_slice(simd, &soa[j..j + w]).bitcast::<S::i32s>() & abs_mask;
+        let v_abs = S::f32s::from_slice(simd, &soa[j..j + w]).bitcast::<S::i32s>() & abs_mask;
         if !v_abs.simd_lt(inf_bits).all_true() {
             return false;
         }
@@ -132,8 +131,7 @@ fn all_256_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
     // Check contiguous RGB planes [0..192] for exact +/-0.0.
     let mut j = 0usize;
     while j < 192 {
-        let v_abs =
-            S::f32s::from_slice(simd, &soa[j..j + w]).bitcast::<S::i32s>() & abs_mask;
+        let v_abs = S::f32s::from_slice(simd, &soa[j..j + w]).bitcast::<S::i32s>() & abs_mask;
         if !v_abs.simd_eq(zero_i).all_true() {
             return false;
         }
@@ -385,10 +383,26 @@ unsafe fn apply_rt_pixel_const<const FMT: u32, const MODE: u8>(
         MODE_OPAQUE_MASKED => {
             let dst = read_rt_const::<FMT>(dst_ptr);
             let out = [
-                if (write_mask & 1) != 0 { src[0] } else { dst[0] },
-                if (write_mask & 2) != 0 { src[1] } else { dst[1] },
-                if (write_mask & 4) != 0 { src[2] } else { dst[2] },
-                if (write_mask & 8) != 0 { src[3] } else { dst[3] },
+                if (write_mask & 1) != 0 {
+                    src[0]
+                } else {
+                    dst[0]
+                },
+                if (write_mask & 2) != 0 {
+                    src[1]
+                } else {
+                    dst[1]
+                },
+                if (write_mask & 4) != 0 {
+                    src[2]
+                } else {
+                    dst[2]
+                },
+                if (write_mask & 8) != 0 {
+                    src[3]
+                } else {
+                    dst[3]
+                },
             ];
             write_rt_const::<FMT>(dst_ptr, out);
         }
@@ -892,9 +906,18 @@ fn rt_tile_opaque_simd<S: Simd, const IS_BGRA: bool, const FULL: bool, const MAS
         };
         if FULL || mc != 0 {
             let r = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
-            let g = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
-            let b = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
-            let a = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
+            let g = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+            );
+            let b = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+            );
+            let a = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+            );
             let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
             let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
             let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
@@ -907,14 +930,16 @@ fn rt_tile_opaque_simd<S: Simd, const IS_BGRA: bool, const FULL: bool, const MAS
                     merged.store_slice(&mut tile.0[lane..lane + w]);
                 } else {
                     let lm = S::mask32s::from_bitmask(simd, mc);
-                    lm.select(merged, d).store_slice(&mut tile.0[lane..lane + w]);
+                    lm.select(merged, d)
+                        .store_slice(&mut tile.0[lane..lane + w]);
                 }
             } else if FULL || mc == chunk_bits {
                 packed.store_slice(&mut tile.0[lane..lane + w]);
             } else {
                 let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
                 let lm = S::mask32s::from_bitmask(simd, mc);
-                lm.select(packed, d).store_slice(&mut tile.0[lane..lane + w]);
+                lm.select(packed, d)
+                    .store_slice(&mut tile.0[lane..lane + w]);
             }
         }
         lane += w;
@@ -923,7 +948,12 @@ fn rt_tile_opaque_simd<S: Simd, const IS_BGRA: bool, const FULL: bool, const MAS
 
 /// Native-width portable SIMD f32-FMA alpha-over blend operating directly on quad-linear `TileU32`.
 #[inline(always)]
-fn rt_tile_alpha_over_simd<S: Simd, const IS_BGRA: bool, const SAME_ALPHA: bool, const FULL: bool>(
+fn rt_tile_alpha_over_simd<
+    S: Simd,
+    const IS_BGRA: bool,
+    const SAME_ALPHA: bool,
+    const FULL: bool,
+>(
     simd: S,
     tile: &mut TileU32,
     surviving_mask: u64,
@@ -945,9 +975,18 @@ fn rt_tile_alpha_over_simd<S: Simd, const IS_BGRA: bool, const SAME_ALPHA: bool,
         };
         if FULL || mc != 0 {
             let sr = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
-            let sg = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
-            let sb = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
-            let sa = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
+            let sg = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+            );
+            let sb = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+            );
+            let sa = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+            );
             let inv_a = one - sa;
             let sa255 = sa * c255;
 
@@ -976,7 +1015,8 @@ fn rt_tile_alpha_over_simd<S: Simd, const IS_BGRA: bool, const SAME_ALPHA: bool,
                 packed.store_slice(&mut tile.0[lane..lane + w]);
             } else {
                 let lm = S::mask32s::from_bitmask(simd, mc);
-                lm.select(packed, d).store_slice(&mut tile.0[lane..lane + w]);
+                lm.select(packed, d)
+                    .store_slice(&mut tile.0[lane..lane + w]);
             }
         }
         lane += w;
@@ -1006,9 +1046,18 @@ fn rt_tile_premul_over_simd<S: Simd, const IS_BGRA: bool, const FULL: bool>(
         };
         if FULL || mc != 0 {
             let sr = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
-            let sg = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
-            let sb = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
-            let sa = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
+            let sg = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+            );
+            let sb = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+            );
+            let sa = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+            );
             let inv_a = one - sa;
 
             let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
@@ -1032,7 +1081,8 @@ fn rt_tile_premul_over_simd<S: Simd, const IS_BGRA: bool, const FULL: bool>(
                 packed.store_slice(&mut tile.0[lane..lane + w]);
             } else {
                 let lm = S::mask32s::from_bitmask(simd, mc);
-                lm.select(packed, d).store_slice(&mut tile.0[lane..lane + w]);
+                lm.select(packed, d)
+                    .store_slice(&mut tile.0[lane..lane + w]);
             }
         }
         lane += w;
@@ -1059,9 +1109,18 @@ fn rt_tile_additive_simd<S: Simd, const IS_BGRA: bool, const FULL: bool>(
         };
         if FULL || mc != 0 {
             let r = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
-            let g = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
-            let b = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
-            let a = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
+            let g = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+            );
+            let b = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+            );
+            let a = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+            );
             let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
             let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
             let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
@@ -1105,9 +1164,18 @@ fn rt_tile_modulate_simd<S: Simd, const IS_BGRA: bool, const DOUBLE: bool, const
         };
         if FULL || mc != 0 {
             let sr = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w])) * scale;
-            let sg = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w])) * scale;
-            let sb = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w])) * scale;
-            let sa = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w])) * scale;
+            let sg = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+            ) * scale;
+            let sb = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+            ) * scale;
+            let sa = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+            ) * scale;
 
             let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
             let dc0 = S::f32s::float_from((d & ff).bitcast::<S::i32s>());
@@ -1125,7 +1193,8 @@ fn rt_tile_modulate_simd<S: Simd, const IS_BGRA: bool, const DOUBLE: bool, const
                 packed.store_slice(&mut tile.0[lane..lane + w]);
             } else {
                 let lm = S::mask32s::from_bitmask(simd, mc);
-                lm.select(packed, d).store_slice(&mut tile.0[lane..lane + w]);
+                lm.select(packed, d)
+                    .store_slice(&mut tile.0[lane..lane + w]);
             }
         }
         lane += w;
@@ -1157,9 +1226,18 @@ fn rt_tile_extra_blend_simd<S: Simd, const IS_BGRA: bool, const KIND: u8, const 
         };
         if FULL || mc != 0 {
             let sr = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
-            let sg = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
-            let sb = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
-            let sa = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
+            let sg = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+            );
+            let sb = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+            );
+            let sa = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+            );
 
             let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
             let dc0 = S::f32s::float_from((d & ff).bitcast::<S::i32s>());
@@ -1201,7 +1279,8 @@ fn rt_tile_extra_blend_simd<S: Simd, const IS_BGRA: bool, const KIND: u8, const 
                 packed.store_slice(&mut tile.0[lane..lane + w]);
             } else {
                 let lm = S::mask32s::from_bitmask(simd, mc);
-                lm.select(packed, d).store_slice(&mut tile.0[lane..lane + w]);
+                lm.select(packed, d)
+                    .store_slice(&mut tile.0[lane..lane + w]);
             }
         }
         lane += w;
@@ -1329,7 +1408,11 @@ unsafe fn write_rt_tile_unorm8_scalar<const IS_BGRA: bool>(
                 if IS_BGRA {
                     let dst = read_rt_const::<{ sys::VK_FORMAT_B8G8R8A8_UNORM }>(dst_ptr);
                     let mut out = blend_rgba_full::<{ sys::VK_FORMAT_B8G8R8A8_UNORM }>(
-                        src, src1, dst, blend, blend_constants,
+                        src,
+                        src1,
+                        dst,
+                        blend,
+                        blend_constants,
                     );
                     for c in 0..4 {
                         if (write_mask & (1 << c)) == 0 {
@@ -1340,7 +1423,11 @@ unsafe fn write_rt_tile_unorm8_scalar<const IS_BGRA: bool>(
                 } else {
                     let dst = read_rt_const::<{ sys::VK_FORMAT_R8G8B8A8_UNORM }>(dst_ptr);
                     let mut out = blend_rgba_full::<{ sys::VK_FORMAT_R8G8B8A8_UNORM }>(
-                        src, src1, dst, blend, blend_constants,
+                        src,
+                        src1,
+                        dst,
+                        blend,
+                        blend_constants,
                     );
                     for c in 0..4 {
                         if (write_mask & (1 << c)) == 0 {
@@ -1573,10 +1660,26 @@ unsafe fn write_rt_tile_srgb<const FMT: u32>(
             MODE_OPAQUE_MASKED => {
                 let dst = read_rt_const::<FMT>(dst_ptr);
                 let out = [
-                    if (write_mask & 1) != 0 { src[0] } else { dst[0] },
-                    if (write_mask & 2) != 0 { src[1] } else { dst[1] },
-                    if (write_mask & 4) != 0 { src[2] } else { dst[2] },
-                    if (write_mask & 8) != 0 { src[3] } else { dst[3] },
+                    if (write_mask & 1) != 0 {
+                        src[0]
+                    } else {
+                        dst[0]
+                    },
+                    if (write_mask & 2) != 0 {
+                        src[1]
+                    } else {
+                        dst[1]
+                    },
+                    if (write_mask & 4) != 0 {
+                        src[2]
+                    } else {
+                        dst[2]
+                    },
+                    if (write_mask & 8) != 0 {
+                        src[3]
+                    } else {
+                        dst[3]
+                    },
                 ];
                 write_rt_const::<FMT>(dst_ptr, out);
             }
@@ -1620,9 +1723,18 @@ fn rt_tile_a2b10g10r10_opaque_simd<S: Simd>(simd: S, tile: &mut TileU32, soa: &[
     let mut lane = 0usize;
     while lane < 64 {
         let r = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
-        let g = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
-        let b = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
-        let a = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
+        let g = clamp_unit_f32(
+            simd,
+            S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+        );
+        let b = clamp_unit_f32(
+            simd,
+            S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+        );
+        let a = clamp_unit_f32(
+            simd,
+            S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+        );
         let ri = S::i32s::truncate_from(r.mul_add(c1023, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c1023, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c1023, half)).bitcast::<S::u32s>();
@@ -1650,9 +1762,18 @@ fn rt_tile_a2b10g10r10_blend_simd<S: Simd, const MODE: u8>(
     let mut lane = 0usize;
     while lane < 64 {
         let sr = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
-        let sg = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
-        let sb = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
-        let sa = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
+        let sg = clamp_unit_f32(
+            simd,
+            S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+        );
+        let sb = clamp_unit_f32(
+            simd,
+            S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+        );
+        let sa = clamp_unit_f32(
+            simd,
+            S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+        );
         let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
         let dr = S::f32s::float_from((d & m3ff).bitcast::<S::i32s>()) * inv1023;
         let dg = S::f32s::float_from(((d >> 10) & m3ff).bitcast::<S::i32s>()) * inv1023;
@@ -1698,10 +1819,14 @@ fn rt_tile_a2b10g10r10_blend_simd<S: Simd, const MODE: u8>(
             }
             _ => (sr + dr, sg + dg, sb + db, sa + da),
         };
-        let ri = S::i32s::truncate_from(clamp_unit_f32(simd, or_).mul_add(c1023, half)).bitcast::<S::u32s>();
-        let gi = S::i32s::truncate_from(clamp_unit_f32(simd, og).mul_add(c1023, half)).bitcast::<S::u32s>();
-        let bi = S::i32s::truncate_from(clamp_unit_f32(simd, ob).mul_add(c1023, half)).bitcast::<S::u32s>();
-        let ai = S::i32s::truncate_from(clamp_unit_f32(simd, oa).mul_add(c3, half)).bitcast::<S::u32s>();
+        let ri = S::i32s::truncate_from(clamp_unit_f32(simd, or_).mul_add(c1023, half))
+            .bitcast::<S::u32s>();
+        let gi = S::i32s::truncate_from(clamp_unit_f32(simd, og).mul_add(c1023, half))
+            .bitcast::<S::u32s>();
+        let bi = S::i32s::truncate_from(clamp_unit_f32(simd, ob).mul_add(c1023, half))
+            .bitcast::<S::u32s>();
+        let ai =
+            S::i32s::truncate_from(clamp_unit_f32(simd, oa).mul_add(c3, half)).bitcast::<S::u32s>();
         let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));
         packed.store_slice(&mut tile.0[lane..lane + w]);
         lane += w;
@@ -1789,10 +1914,26 @@ unsafe fn write_rt_tile_a2b10g10r10(
             MODE_OPAQUE_MASKED => {
                 let dst = read_rt_const::<FMT>(dst_ptr);
                 let out = [
-                    if (write_mask & 1) != 0 { src[0] } else { dst[0] },
-                    if (write_mask & 2) != 0 { src[1] } else { dst[1] },
-                    if (write_mask & 4) != 0 { src[2] } else { dst[2] },
-                    if (write_mask & 8) != 0 { src[3] } else { dst[3] },
+                    if (write_mask & 1) != 0 {
+                        src[0]
+                    } else {
+                        dst[0]
+                    },
+                    if (write_mask & 2) != 0 {
+                        src[1]
+                    } else {
+                        dst[1]
+                    },
+                    if (write_mask & 4) != 0 {
+                        src[2]
+                    } else {
+                        dst[2]
+                    },
+                    if (write_mask & 8) != 0 {
+                        src[3]
+                    } else {
+                        dst[3]
+                    },
                 ];
                 write_rt_const::<FMT>(dst_ptr, out);
             }
@@ -2019,11 +2160,7 @@ pub type RtTileFn = unsafe fn(
 );
 
 #[inline(always)]
-unsafe fn rt_tile_rgba32f_opaque_full_simd<S: Simd>(
-    simd: S,
-    tile_ptr: *mut u8,
-    soa: &[f32; 256],
-) {
+unsafe fn rt_tile_rgba32f_opaque_full_simd<S: Simd>(simd: S, tile_ptr: *mut u8, soa: &[f32; 256]) {
     let dst = core::slice::from_raw_parts_mut(tile_ptr as *mut f32, 256);
     let mut lane = 0usize;
     while lane < 64 {

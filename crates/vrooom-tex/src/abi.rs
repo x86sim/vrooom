@@ -178,8 +178,11 @@ pub struct DescriptorSamplerBinding {
     pub ycbcr_y_chroma_offset: u8,
     pub ycbcr_chroma_filter: u8,
     pub ycbcr_force_explicit: u8,
-    pub _ycbcr_pad: u8,
+    /// Non-zero when `VkSamplerBorderColorComponentMappingCreateInfoEXT` was provided.
+    pub border_swizzle_enable: u8,
     pub ycbcr_components: [u8; 4],
+    /// Component mapping from `VkSamplerBorderColorComponentMappingCreateInfoEXT`.
+    pub border_swizzle: [u8; 4],
     /// Raw 32-bit components from `VkSamplerCustomBorderColorCreateInfoEXT::customBorderColor`.
     pub custom_border: [u32; 4],
 }
@@ -209,8 +212,9 @@ impl Default for DescriptorSamplerBinding {
             ycbcr_y_chroma_offset: 0,
             ycbcr_chroma_filter: 0,
             ycbcr_force_explicit: 0,
-            _ycbcr_pad: 0,
+            border_swizzle_enable: 0,
             ycbcr_components: [0; 4],
+            border_swizzle: [0; 4],
             custom_border: [0; 4],
         }
     }

@@ -192,7 +192,10 @@ impl<'a> WaveLowerer<'a> {
 
         // Saturate |x| >= 9.011 (including +-inf) to 1.0, then select small vs mid/hi.
         let sat_lim = self.splat_f32(9.011);
-        let is_sat = self.fb.ins().fcmp(FloatCC::GreaterThanOrEqual, abs_x, sat_lim);
+        let is_sat = self
+            .fb
+            .ins()
+            .fcmp(FloatCC::GreaterThanOrEqual, abs_x, sat_lim);
         let mid_hi_mag = self.masked_select(is_sat, one, exp_mag);
 
         let small_lim = self.splat_f32(0.35);
@@ -203,7 +206,10 @@ impl<'a> WaveLowerer<'a> {
         let sign_mask = self.splat_i32(0x8000_0000u32 as i32);
         let xi = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
         let sign = self.fb.ins().band(xi, sign_mask);
-        let mag_i = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), mag);
+        let mag_i = self
+            .fb
+            .ins()
+            .bitcast(types::I32X4, MemFlagsData::new(), mag);
         let signed_i = self.fb.ins().bor(mag_i, sign);
         let res = self
             .fb
@@ -266,10 +272,7 @@ impl<'a> WaveLowerer<'a> {
 
     /// Inline 4-lane SIMD `log2(x)` in Cranelift IR (zero FFI calls, < 1e-7 accuracy for x > 0).
     pub(super) fn emit_simd_log2(&mut self, x: Value) -> Value {
-        let bits = self
-            .fb
-            .ins()
-            .bitcast(types::I32X4, MemFlagsData::new(), x);
+        let bits = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
         let sh23 = self.fb.ins().iconst(types::I32, 23);
         let exp_raw = self.fb.ins().ushr(bits, sh23);
         let bias = self.splat_i32(127);
@@ -379,7 +382,12 @@ impl<'a> WaveLowerer<'a> {
         res
     }
 
-    pub(super) fn emit_lane_binary_f32(&mut self, helper_name: &'static str, x: Value, y: Value) -> Value {
+    pub(super) fn emit_lane_binary_f32(
+        &mut self,
+        helper_name: &'static str,
+        x: Value,
+        y: Value,
+    ) -> Value {
         let fref = self.math.binary[helper_name];
         let mut res = self.zero_vec(types::F32X4);
         for lane in 0..4u8 {
@@ -490,7 +498,13 @@ impl<'a> WaveLowerer<'a> {
         res
     }
 
-    pub(super) fn emit_safe_idiv(&mut self, x: Value, y: Value, signed: bool, is_rem: bool) -> Value {
+    pub(super) fn emit_safe_idiv(
+        &mut self,
+        x: Value,
+        y: Value,
+        signed: bool,
+        is_rem: bool,
+    ) -> Value {
         if self.fb.func.dfg.value_type(x) == types::I64 {
             let is_zero = self.fb.ins().icmp_imm_u(IntCC::Equal, y, 0);
             let bad = if signed {
@@ -543,6 +557,7 @@ impl<'a> WaveLowerer<'a> {
         match self.spv.types.get(&ty_id) {
             Some(SpirvType::Float { width }) => Some(*width),
             Some(SpirvType::Vector { elem_ty, .. }) => self.float_scalar_width(*elem_ty),
+            Some(SpirvType::Matrix { col_ty, .. }) => self.float_scalar_width(*col_ty),
             _ => None,
         }
     }
@@ -576,6 +591,20 @@ impl<'a> WaveLowerer<'a> {
             }
         }
         val
+    }
+
+    /// Operand of an op whose opcode, not the operand type, fixes how 8/16-bit values are read.
+    fn eval_int_operand(
+        &mut self,
+        id: u32,
+        res_ty: u32,
+        signed: bool,
+    ) -> Result<SimdVal, CompileError> {
+        let val = self.eval_val(id)?;
+        let Some((w, _)) = self.int_scalar_info(res_ty) else {
+            return Ok(val);
+        };
+        Ok(self.map_unary(&val, |s, v| s.normalize_small_int_vec(v, w, signed)))
     }
 
     pub(super) fn emit_shift(&mut self, inst: &SpirvInst, kind: u8) -> Result<(), CompileError> {
@@ -644,7 +673,10 @@ impl<'a> WaveLowerer<'a> {
                         let base = (c * 4).min(b_comps.len().saturating_sub(4));
                         let mut v = self.splat_i32(0);
                         for lane in 0..4u8 {
-                            let s = self.fb.ins().ireduce(types::I32, b_comps[base + lane as usize]);
+                            let s = self
+                                .fb
+                                .ins()
+                                .ireduce(types::I32, b_comps[base + lane as usize]);
                             v = self.fb.ins().insertlane(v, s, lane);
                         }
                         v
@@ -775,8 +807,9 @@ impl<'a> WaveLowerer<'a> {
                 self.map_unary(&a, |s, v| s.fb.ins().fabs(v))
             }
             GlslStd450Op::SAbs => {
-                let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| s.fb.ins().iabs(v))
+                let a = self.eval_int_operand(args[0], res_ty, true)?;
+                let r = self.map_unary(&a, |s, v| s.fb.ins().iabs(v));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::Sqrt => {
                 let a = self.eval_val(args[0])?;
@@ -823,8 +856,8 @@ impl<'a> WaveLowerer<'a> {
                 })
             }
             GlslStd450Op::SSign => {
-                let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| {
+                let a = self.eval_int_operand(args[0], res_ty, true)?;
+                let r = self.map_unary(&a, |s, v| {
                     if s.fb.func.dfg.value_type(v) == types::I64 {
                         let z = s.fb.ins().iconst(types::I64, 0);
                         let p1 = s.fb.ins().iconst(types::I64, 1);
@@ -842,7 +875,8 @@ impl<'a> WaveLowerer<'a> {
                         let r1 = s.masked_select(gt, p1, z);
                         s.masked_select(lt, m1, r1)
                     }
-                })
+                });
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::Radians => {
                 let a = self.eval_val(args[0])?;
@@ -896,20 +930,28 @@ impl<'a> WaveLowerer<'a> {
                 self.map_binary(&a, &b, |s, x, y| s.emit_number_min_max(x, y, true))
             }
             GlslStd450Op::SMin => {
-                let (a, b) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
-                self.map_binary(&a, &b, |s, x, y| s.fb.ins().smin(x, y))
+                let a = self.eval_int_operand(args[0], res_ty, true)?;
+                let b = self.eval_int_operand(args[1], res_ty, true)?;
+                let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().smin(x, y));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::SMax => {
-                let (a, b) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
-                self.map_binary(&a, &b, |s, x, y| s.fb.ins().smax(x, y))
+                let a = self.eval_int_operand(args[0], res_ty, true)?;
+                let b = self.eval_int_operand(args[1], res_ty, true)?;
+                let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().smax(x, y));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::UMin => {
-                let (a, b) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
-                self.map_binary(&a, &b, |s, x, y| s.fb.ins().umin(x, y))
+                let a = self.eval_int_operand(args[0], res_ty, false)?;
+                let b = self.eval_int_operand(args[1], res_ty, false)?;
+                let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().umin(x, y));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::UMax => {
-                let (a, b) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
-                self.map_binary(&a, &b, |s, x, y| s.fb.ins().umax(x, y))
+                let a = self.eval_int_operand(args[0], res_ty, false)?;
+                let b = self.eval_int_operand(args[1], res_ty, false)?;
+                let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().umax(x, y));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::FClamp => {
                 let (x, lo, hi) = (
@@ -931,21 +973,23 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::SClamp => {
                 let (x, lo, hi) = (
-                    self.eval_val(args[0])?,
-                    self.eval_val(args[1])?,
-                    self.eval_val(args[2])?,
+                    self.eval_int_operand(args[0], res_ty, true)?,
+                    self.eval_int_operand(args[1], res_ty, true)?,
+                    self.eval_int_operand(args[2], res_ty, true)?,
                 );
                 let t = self.map_binary(&x, &lo, |s, a, b| s.fb.ins().smax(a, b));
-                self.map_binary(&t, &hi, |s, a, b| s.fb.ins().smin(a, b))
+                let r = self.map_binary(&t, &hi, |s, a, b| s.fb.ins().smin(a, b));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::UClamp => {
                 let (x, lo, hi) = (
-                    self.eval_val(args[0])?,
-                    self.eval_val(args[1])?,
-                    self.eval_val(args[2])?,
+                    self.eval_int_operand(args[0], res_ty, false)?,
+                    self.eval_int_operand(args[1], res_ty, false)?,
+                    self.eval_int_operand(args[2], res_ty, false)?,
                 );
                 let t = self.map_binary(&x, &lo, |s, a, b| s.fb.ins().umax(a, b));
-                self.map_binary(&t, &hi, |s, a, b| s.fb.ins().umin(a, b))
+                let r = self.map_binary(&t, &hi, |s, a, b| s.fb.ins().umin(a, b));
+                self.normalize_int_result(r, res_ty)
             }
             GlslStd450Op::Step => {
                 let (edge, x) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
@@ -1148,7 +1192,9 @@ impl<'a> WaveLowerer<'a> {
             GlslStd450Op::Length => {
                 let a = self.eval_val(args[0])?.as_components();
                 if a.is_empty() {
-                    return Err(CompileError::Unsupported("GLSL Length requires >=1 component".into()));
+                    return Err(CompileError::Unsupported(
+                        "GLSL Length requires >=1 component".into(),
+                    ));
                 }
                 let mut sum = self.fb.ins().fmul(a[0], a[0]);
                 for &v in &a[1..] {
@@ -1160,7 +1206,9 @@ impl<'a> WaveLowerer<'a> {
                 let a = self.eval_val(args[0])?.as_components();
                 let b = self.eval_val(args[1])?.as_components();
                 if a.is_empty() || a.len() != b.len() {
-                    return Err(CompileError::Unsupported("GLSL Distance component mismatch".into()));
+                    return Err(CompileError::Unsupported(
+                        "GLSL Distance component mismatch".into(),
+                    ));
                 }
                 let d0 = self.fb.ins().fsub(a[0], b[0]);
                 let mut sum = self.fb.ins().fmul(d0, d0);
@@ -1174,7 +1222,9 @@ impl<'a> WaveLowerer<'a> {
                 let a = self.eval_val(args[0])?.as_components();
                 let b = self.eval_val(args[1])?.as_components();
                 if a.len() < 3 || b.len() < 3 {
-                    return Err(CompileError::Unsupported("GLSL Cross requires vec3 operands".into()));
+                    return Err(CompileError::Unsupported(
+                        "GLSL Cross requires vec3 operands".into(),
+                    ));
                 }
                 let cx0 = self.fb.ins().fmul(a[1], b[2]);
                 let cx1 = self.fb.ins().fmul(a[2], b[1]);
@@ -1190,7 +1240,9 @@ impl<'a> WaveLowerer<'a> {
             GlslStd450Op::Normalize => {
                 let a = self.eval_val(args[0])?.as_components();
                 if a.is_empty() {
-                    return Err(CompileError::Unsupported("GLSL Normalize requires >=1 component".into()));
+                    return Err(CompileError::Unsupported(
+                        "GLSL Normalize requires >=1 component".into(),
+                    ));
                 }
                 let mut sum = self.fb.ins().fmul(a[0], a[0]);
                 for &v in &a[1..] {
@@ -1529,7 +1581,7 @@ impl<'a> WaveLowerer<'a> {
                     let lo64 = self.fb.ins().iconst(types::I64, -512);
                     let hi64 = self.fb.ins().iconst(types::I64, 512);
                     let mut packed = Vec::with_capacity(exp_raw.len() / 4);
-                    for chunk in exp_raw.chunks_exact(4) {
+                    for chunk in exp_raw.as_chunks::<4>().0 {
                         let mut v = self.zero_vec(types::I32X4);
                         for (lane, &e64) in chunk.iter().enumerate() {
                             let c0 = self.fb.ins().smax(e64, lo64);
@@ -1816,6 +1868,16 @@ impl<'a> WaveLowerer<'a> {
                     GlslStd450Op::InterpolateAtCentroid => self.emit_fs_load_centroid_delta(),
                     GlslStd450Op::InterpolateAtOffset => {
                         let off_comps = self.eval_val(args[1])?.as_components();
+                        if off_comps.len() != 2
+                            || off_comps
+                                .iter()
+                                .any(|&v| self.fb.func.dfg.value_type(v) != types::F32X4)
+                        {
+                            return Err(CompileError::Unsupported(format!(
+                                "InterpolateAtOffset offset operand must be a 2-component float vector (got {} component(s))",
+                                off_comps.len()
+                            )));
+                        }
                         let lo = self.splat_f32(-0.5);
                         let hi = self.splat_f32(0.5);
                         let ox0 = self.fb.ins().fmax(off_comps[0], lo);
@@ -1874,7 +1936,9 @@ impl<'a> WaveLowerer<'a> {
                         self.emit_fs_pull_varying_with_bary(cslot, flat, w1, w2)
                     };
                     let typed_v = if vty == types::I32X4 {
-                        self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), raw_f)
+                        self.fb
+                            .ins()
+                            .bitcast(types::I32X4, MemFlagsData::new(), raw_f)
                     } else {
                         raw_f
                     };
@@ -2031,13 +2095,13 @@ impl<'a> WaveLowerer<'a> {
                     .and_then(|t| self.int_scalar_info(t))
                     .unwrap_or((if is_c64 { 64 } else { 32 }, true));
                 let n_logical = if is_b64 { base.len() / 4 } else { base.len() };
-                let o_logical = if is_o64 { offset.len() / 4 } else { offset.len() };
+                let o_logical = if is_o64 {
+                    offset.len() / 4
+                } else {
+                    offset.len()
+                };
                 let c_logical = if is_c64 { count.len() / 4 } else { count.len() };
-                if n_logical == 0
-                    || insert.len() < base.len()
-                    || o_logical == 0
-                    || c_logical == 0
-                {
+                if n_logical == 0 || insert.len() < base.len() || o_logical == 0 || c_logical == 0 {
                     return Err(CompileError::Unsupported(
                         "OpBitFieldInsert operand component count mismatch".into(),
                     ));
@@ -2101,8 +2165,15 @@ impl<'a> WaveLowerer<'a> {
                         let bw64 = self.fb.ins().iconst(types::I64, bw as i64);
                         let c64_const = self.fb.ins().iconst(types::I64, 64);
                         let is_noop = {
-                            let c_le_0 = self.fb.ins().icmp(IntCC::SignedLessThanOrEqual, c64_raw, zero64);
-                            let o_ge_w = self.fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, o64_raw, bw64);
+                            let c_le_0 =
+                                self.fb
+                                    .ins()
+                                    .icmp(IntCC::SignedLessThanOrEqual, c64_raw, zero64);
+                            let o_ge_w = self.fb.ins().icmp(
+                                IntCC::UnsignedGreaterThanOrEqual,
+                                o64_raw,
+                                bw64,
+                            );
                             self.fb.ins().bor(c_le_0, o_ge_w)
                         };
                         let o_safe = self.fb.ins().band_imm_u(o64_raw, 63);
@@ -2190,7 +2261,7 @@ impl<'a> WaveLowerer<'a> {
                                     _ => c_raw as i64,
                                 }
                             };
-                            if c_i64 <= 0 || o_i64 < 0 || o_i64 >= 32 {
+                            if c_i64 <= 0 || !(0..32).contains(&o_i64) {
                                 let z = self.splat_i32(0);
                                 let out = if base.len() == 1 {
                                     SimdVal::Scalar(z)
@@ -2260,7 +2331,11 @@ impl<'a> WaveLowerer<'a> {
                     .and_then(|t| self.int_scalar_info(t))
                     .unwrap_or((if is_c64 { 64 } else { 32 }, true));
                 let n_logical = if is_b64 { base.len() / 4 } else { base.len() };
-                let o_logical = if is_o64 { offset.len() / 4 } else { offset.len() };
+                let o_logical = if is_o64 {
+                    offset.len() / 4
+                } else {
+                    offset.len()
+                };
                 let c_logical = if is_c64 { count.len() / 4 } else { count.len() };
                 if n_logical == 0 || o_logical == 0 || c_logical == 0 {
                     return Err(CompileError::Unsupported(
@@ -2327,8 +2402,15 @@ impl<'a> WaveLowerer<'a> {
                         let bw64 = self.fb.ins().iconst(types::I64, bw as i64);
                         let c64_const = self.fb.ins().iconst(types::I64, 64);
                         let is_zero = {
-                            let c_le_0 = self.fb.ins().icmp(IntCC::SignedLessThanOrEqual, c64_raw, zero64);
-                            let o_ge_w = self.fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, o64_raw, bw64);
+                            let c_le_0 =
+                                self.fb
+                                    .ins()
+                                    .icmp(IntCC::SignedLessThanOrEqual, c64_raw, zero64);
+                            let o_ge_w = self.fb.ins().icmp(
+                                IntCC::UnsignedGreaterThanOrEqual,
+                                o64_raw,
+                                bw64,
+                            );
                             self.fb.ins().bor(c_le_0, o_ge_w)
                         };
                         let o_safe = self.fb.ins().band_imm_u(o64_raw, 63);
@@ -2469,35 +2551,59 @@ impl<'a> WaveLowerer<'a> {
                         "OpIAddCarry/OpISubBorrow requires non-empty equal-length operands".into(),
                     ));
                 }
+                let (int_w, is_signed) = self
+                    .value_type_id(ops[2])
+                    .and_then(|t| self.int_scalar_info(t))
+                    .unwrap_or((32, false));
                 let mut res_v = Vec::with_capacity(a.len());
                 let mut cb_v = Vec::with_capacity(a.len());
-                for i in 0..a.len() {
-                    let mut r = self.zero_vec(types::I32X4);
-                    let mut cb = self.zero_vec(types::I32X4);
-                    for lane in 0..4u8 {
-                        let sa = self.fb.ins().extractlane(a[i], lane);
-                        let sb = self.fb.ins().extractlane(b[i], lane);
-                        if is_sub {
-                            let diff = self.fb.ins().isub(sa, sb);
-                            let lt = self.fb.ins().icmp(IntCC::UnsignedLessThan, sa, sb);
-                            let one = self.fb.ins().iconst(types::I32, 1);
-                            let zero = self.fb.ins().iconst(types::I32, 0);
-                            let brw = self.fb.ins().select(lt, one, zero);
-                            r = self.fb.ins().insertlane(r, diff, lane);
-                            cb = self.fb.ins().insertlane(cb, brw, lane);
+                if int_w == 64 || self.fb.func.dfg.value_type(a[0]) == types::I64 {
+                    for i in 0..a.len() {
+                        let (r, flag) = if is_sub {
+                            let diff = self.fb.ins().isub(a[i], b[i]);
+                            let lt = self.fb.ins().icmp(IntCC::UnsignedLessThan, a[i], b[i]);
+                            (diff, lt)
                         } else {
-                            let a64 = self.fb.ins().uextend(types::I64, sa);
-                            let b64 = self.fb.ins().uextend(types::I64, sb);
-                            let sum64 = self.fb.ins().iadd(a64, b64);
-                            let s32 = self.fb.ins().ireduce(types::I32, sum64);
-                            let c64 = self.fb.ins().ushr_imm_u(sum64, 32);
-                            let c32 = self.fb.ins().ireduce(types::I32, c64);
-                            r = self.fb.ins().insertlane(r, s32, lane);
-                            cb = self.fb.ins().insertlane(cb, c32, lane);
-                        }
+                            // The sum wrapped iff it is below either operand.
+                            let sum = self.fb.ins().iadd(a[i], b[i]);
+                            let lt = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, a[i]);
+                            (sum, lt)
+                        };
+                        res_v.push(r);
+                        cb_v.push(self.fb.ins().uextend(types::I64, flag));
                     }
-                    res_v.push(r);
-                    cb_v.push(cb);
+                } else {
+                    for i in 0..a.len() {
+                        // Carry and borrow are unsigned, whatever the operand type.
+                        let na = self.normalize_small_int_vec(a[i], int_w, false);
+                        let nb = self.normalize_small_int_vec(b[i], int_w, false);
+                        let mut r = self.zero_vec(types::I32X4);
+                        let mut cb = self.zero_vec(types::I32X4);
+                        for lane in 0..4u8 {
+                            let sa = self.fb.ins().extractlane(na, lane);
+                            let sb = self.fb.ins().extractlane(nb, lane);
+                            if is_sub {
+                                let diff = self.fb.ins().isub(sa, sb);
+                                let lt = self.fb.ins().icmp(IntCC::UnsignedLessThan, sa, sb);
+                                let one = self.fb.ins().iconst(types::I32, 1);
+                                let zero = self.fb.ins().iconst(types::I32, 0);
+                                let brw = self.fb.ins().select(lt, one, zero);
+                                r = self.fb.ins().insertlane(r, diff, lane);
+                                cb = self.fb.ins().insertlane(cb, brw, lane);
+                            } else {
+                                let a64 = self.fb.ins().uextend(types::I64, sa);
+                                let b64 = self.fb.ins().uextend(types::I64, sb);
+                                let sum64 = self.fb.ins().iadd(a64, b64);
+                                let s32 = self.fb.ins().ireduce(types::I32, sum64);
+                                let c64 = self.fb.ins().ushr_imm_u(sum64, int_w as i64);
+                                let c32 = self.fb.ins().ireduce(types::I32, c64);
+                                r = self.fb.ins().insertlane(r, s32, lane);
+                                cb = self.fb.ins().insertlane(cb, c32, lane);
+                            }
+                        }
+                        res_v.push(self.normalize_small_int_vec(r, int_w, is_signed));
+                        cb_v.push(cb);
+                    }
                 }
                 res_v.extend_from_slice(&cb_v);
                 self.define_ssa(rid, rt, SimdVal::Vector(res_v));
@@ -2525,16 +2631,21 @@ impl<'a> WaveLowerer<'a> {
                         "OpConvertUToPtr requires non-empty integer operand".into(),
                     ));
                 }
-                let addrs = if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
-                    [comps[0], comps[1], comps[2], comps[3]]
-                } else {
-                    let mut out = [Value::from_u32(0); 4];
-                    for lane in 0..4u8 {
-                        let s = self.fb.ins().extractlane(comps[0], lane);
-                        out[lane as usize] = self.fb.ins().uextend(types::I64, s);
-                    }
-                    out
-                };
+                let addrs =
+                    if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
+                        [comps[0], comps[1], comps[2], comps[3]]
+                    } else if self.fb.func.dfg.value_type(comps[0]) == types::I32X4 {
+                        let mut out = [Value::from_u32(0); 4];
+                        for lane in 0..4u8 {
+                            let s = self.fb.ins().extractlane(comps[0], lane);
+                            out[lane as usize] = self.fb.ins().uextend(types::I64, s);
+                        }
+                        out
+                    } else {
+                        return Err(CompileError::Unsupported(
+                            "OpConvertUToPtr requires 32- or 64-bit integer operand".into(),
+                        ));
+                    };
                 self.define_raw_addr_ptr(rid, rt, addrs, None, pointee_ty, false, false);
                 self.define_ssa(rid, rt, SimdVal::Vector(addrs.to_vec()));
                 Ok(())
@@ -2555,7 +2666,12 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     self.eval_val(ops[2])?.as_components()
                 };
-                if addrs.len() < 4 {
+                if addrs.len() < 4
+                    || !addrs
+                        .iter()
+                        .take(4)
+                        .all(|&a| self.fb.func.dfg.value_type(a) == types::I64)
+                {
                     return Err(CompileError::Unsupported(
                         "OpConvertPtrToU requires 64-bit pointer operand".into(),
                     ));
@@ -2582,29 +2698,37 @@ impl<'a> WaveLowerer<'a> {
                             .into(),
                     ));
                 }
-                let ptrs =
-                    if comps.len() >= 4 && self.fb.func.dfg.value_type(comps[0]) == types::I64 {
-                        vec![comps[0], comps[1], comps[2], comps[3]]
-                    } else if comps.len() >= 2 {
-                        // uvec2(lo, hi) -> u64 per lane
-                        let mut out = Vec::with_capacity(4);
-                        for lane in 0..4u8 {
-                            let lo = self.fb.ins().extractlane(comps[0], lane);
-                            let hi = self.fb.ins().extractlane(comps[1], lane);
-                            let lo64 = self.fb.ins().uextend(types::I64, lo);
-                            let hi64 = self.fb.ins().uextend(types::I64, hi);
-                            let hi_sh = self.fb.ins().ishl_imm_u(hi64, 32);
-                            out.push(self.fb.ins().bor(lo64, hi_sh));
-                        }
-                        out
-                    } else {
-                        let mut out = Vec::with_capacity(4);
-                        for lane in 0..4u8 {
-                            let lo = self.fb.ins().extractlane(comps[0], lane);
-                            out.push(self.fb.ins().uextend(types::I64, lo));
-                        }
-                        out
-                    };
+                let ptrs = if comps.len() >= 4
+                    && self.fb.func.dfg.value_type(comps[0]) == types::I64
+                {
+                    vec![comps[0], comps[1], comps[2], comps[3]]
+                } else if comps.len() >= 2
+                    && self.fb.func.dfg.value_type(comps[0]) == types::I32X4
+                    && self.fb.func.dfg.value_type(comps[1]) == types::I32X4
+                {
+                    // uvec2(lo, hi) -> u64 per lane
+                    let mut out = Vec::with_capacity(4);
+                    for lane in 0..4u8 {
+                        let lo = self.fb.ins().extractlane(comps[0], lane);
+                        let hi = self.fb.ins().extractlane(comps[1], lane);
+                        let lo64 = self.fb.ins().uextend(types::I64, lo);
+                        let hi64 = self.fb.ins().uextend(types::I64, hi);
+                        let hi_sh = self.fb.ins().ishl_imm_u(hi64, 32);
+                        out.push(self.fb.ins().bor(lo64, hi_sh));
+                    }
+                    out
+                } else if self.fb.func.dfg.value_type(comps[0]) == types::I32X4 {
+                    let mut out = Vec::with_capacity(4);
+                    for lane in 0..4u8 {
+                        let lo = self.fb.ins().extractlane(comps[0], lane);
+                        out.push(self.fb.ins().uextend(types::I64, lo));
+                    }
+                    out
+                } else {
+                    return Err(CompileError::Unsupported(
+                        "OpConvertUToAccelerationStructureKHR requires u64 or uvec2 operand".into(),
+                    ));
+                };
                 #[cfg(feature = "hardened")]
                 let ptrs: Vec<Value> = ptrs
                     .into_iter()
@@ -2618,9 +2742,19 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::RayQueryInitializeKHR => self.emit_ray_query_init(ops),
             Op::RayQueryProceedKHR => self.emit_ray_query_proceed(inst),
-            Op::RayQueryTerminateKHR => self.emit_ray_query_simple(ops[0], self.math.rq_terminate),
+            Op::RayQueryTerminateKHR => {
+                let &rq = ops.first().ok_or_else(|| {
+                    CompileError::Unsupported("OpRayQueryTerminateKHR requires 1 operand".into())
+                })?;
+                self.emit_ray_query_simple(rq, self.math.rq_terminate)
+            }
             Op::RayQueryConfirmIntersectionKHR => {
-                self.emit_ray_query_simple(ops[0], self.math.rq_confirm)
+                let &rq = ops.first().ok_or_else(|| {
+                    CompileError::Unsupported(
+                        "OpRayQueryConfirmIntersectionKHR requires 1 operand".into(),
+                    )
+                })?;
+                self.emit_ray_query_simple(rq, self.math.rq_confirm)
             }
             Op::RayQueryGenerateIntersectionKHR => self.emit_ray_query_generate(ops),
             Op::RayQueryGetRayTMinKHR => {
@@ -2787,7 +2921,8 @@ impl<'a> WaveLowerer<'a> {
                     }
                     out.push(acc);
                 }
-                self.define_ssa(rid, rt, SimdVal::Vector(out));
+                let r = self.maybe_round_f16(SimdVal::Vector(out), rt);
+                self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::VectorTimesMatrix => {
@@ -2809,7 +2944,8 @@ impl<'a> WaveLowerer<'a> {
                     }
                     out.push(acc);
                 }
-                self.define_ssa(rid, rt, SimdVal::Vector(out));
+                let r = self.maybe_round_f16(SimdVal::Vector(out), rt);
+                self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::MatrixTimesMatrix => {
@@ -2817,9 +2953,10 @@ impl<'a> WaveLowerer<'a> {
                 let a = self.eval_val(ops[2])?.as_components();
                 let b = self.eval_val(ops[3])?.as_components();
                 let (rows_a, cols_b) = match self.spv.types.get(&rt) {
-                    Some(SpirvType::Matrix { col_ty, col_count }) => {
-                        (self.type_component_types(*col_ty).len(), *col_count as usize)
-                    }
+                    Some(SpirvType::Matrix { col_ty, col_count }) => (
+                        self.type_component_types(*col_ty).len(),
+                        *col_count as usize,
+                    ),
                     _ => (4, 4),
                 };
                 let k_dim = a.len() / rows_a.max(1);
@@ -2838,21 +2975,26 @@ impl<'a> WaveLowerer<'a> {
                     for ra in 0..rows_a {
                         let mut acc = self.fb.ins().fmul(a[ra], b[cb * k_dim]);
                         for k in 1..k_dim {
-                            acc = self.fb.ins().fma(a[k * rows_a + ra], b[cb * k_dim + k], acc);
+                            acc = self
+                                .fb
+                                .ins()
+                                .fma(a[k * rows_a + ra], b[cb * k_dim + k], acc);
                         }
                         out.push(acc);
                     }
                 }
-                self.define_ssa(rid, rt, SimdVal::Vector(out));
+                let r = self.maybe_round_f16(SimdVal::Vector(out), rt);
+                self.define_ssa(rid, rt, r);
                 Ok(())
             }
             Op::Transpose => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let m = self.eval_val(ops[2])?.as_components();
                 let (out_rows, out_cols) = match self.spv.types.get(&rt) {
-                    Some(SpirvType::Matrix { col_ty, col_count }) => {
-                        (self.type_component_types(*col_ty).len(), *col_count as usize)
-                    }
+                    Some(SpirvType::Matrix { col_ty, col_count }) => (
+                        self.type_component_types(*col_ty).len(),
+                        *col_count as usize,
+                    ),
                     _ => (4, 4),
                 };
                 // Input has `in_rows = out_cols`, `in_cols = out_rows`.
@@ -2944,7 +3086,8 @@ impl<'a> WaveLowerer<'a> {
                 for (&x, &y) in a[1..].iter().zip(b[1..].iter()) {
                     acc = self.fb.ins().fma(x, y, acc);
                 }
-                self.define_ssa(rid, rt, SimdVal::Scalar(acc));
+                let r = self.maybe_round_f16(SimdVal::Scalar(acc), rt);
+                self.define_ssa(rid, rt, r);
                 Ok(())
             }
 
@@ -3383,7 +3526,11 @@ impl<'a> WaveLowerer<'a> {
                                 // V5-9: Only keep static bounds when BOTH arms are bounded; for
                                 // non-PhysicalStorageBuffer pointers fail closed if either arm
                                 // lacks bounds so provenance can never be stripped to unbounded.
-                                let bounds_vals = if let (Some((bt_lo, bt_hi)), Some((bf_lo, bf_hi))) = (bt, bf) {
+                                let bounds_vals = if let (
+                                    Some((bt_lo, bt_hi)),
+                                    Some((bf_lo, bf_hi)),
+                                ) = (bt, bf)
+                                {
                                     let blo = self.masked_select_slice(c, &bt_lo, &bf_lo);
                                     let bhi = self.masked_select_slice(c, &bt_hi, &bf_hi);
                                     Some((
@@ -3397,8 +3544,9 @@ impl<'a> WaveLowerer<'a> {
                                 } else {
                                     None
                                 };
-                                let either_image = matches!(pt, PtrVal::RawAddr { is_image: true, .. })
-                                    || matches!(pf, PtrVal::RawAddr { is_image: true, .. });
+                                let either_image =
+                                    matches!(pt, PtrVal::RawAddr { is_image: true, .. })
+                                        || matches!(pf, PtrVal::RawAddr { is_image: true, .. });
                                 let either_ro =
                                     self.ptr_is_readonly(&pt) || self.ptr_is_readonly(&pf);
                                 self.define_raw_addr_ptr(
@@ -3439,7 +3587,8 @@ impl<'a> WaveLowerer<'a> {
                 while pos < t.len() {
                     let c = cond.get(ci).copied().unwrap_or(cond[0]);
                     if self.fb.func.dfg.value_type(t[pos]) == types::I64 && pos + 4 <= t.len() {
-                        let blended = self.masked_select_slice(c, &t[pos..pos + 4], &f[pos..pos + 4]);
+                        let blended =
+                            self.masked_select_slice(c, &t[pos..pos + 4], &f[pos..pos + 4]);
                         vs.extend(blended);
                         pos += 4;
                     } else {
@@ -3461,8 +3610,8 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let signed = inst.op == Op::SConvert;
                 let src_comps = self.eval_val(ops[2])?.as_components();
-                let src_is_64 =
-                    !src_comps.is_empty() && self.fb.func.dfg.value_type(src_comps[0]) == types::I64;
+                let src_is_64 = !src_comps.is_empty()
+                    && self.fb.func.dfg.value_type(src_comps[0]) == types::I64;
                 let src_w = self
                     .value_type_id(ops[2])
                     .and_then(|t| self.int_scalar_info(t))
@@ -3501,7 +3650,10 @@ impl<'a> WaveLowerer<'a> {
                         for c in 0..n_logical {
                             let mut v = self.splat_i32(0);
                             for lane in 0..4u8 {
-                                let s = self.fb.ins().ireduce(types::I32, src_comps[c * 4 + lane as usize]);
+                                let s = self
+                                    .fb
+                                    .ins()
+                                    .ireduce(types::I32, src_comps[c * 4 + lane as usize]);
                                 v = self.fb.ins().insertlane(v, s, lane);
                             }
                             let v = self.normalize_small_int_vec(v, dst_w, dst_signed);
@@ -3587,6 +3739,11 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let signed = inst.op == Op::ConvertSToF;
                 let a = self.eval_val(ops[2])?.as_components();
+                let src_w = self
+                    .value_type_id(ops[2])
+                    .and_then(|t| self.int_scalar_info(t))
+                    .map(|(w, _)| w)
+                    .unwrap_or(32);
                 let is_64 = !a.is_empty() && self.fb.func.dfg.value_type(a[0]) == types::I64;
                 let r = if is_64 {
                     let n = a.len() / 4;
@@ -3616,13 +3773,19 @@ impl<'a> WaveLowerer<'a> {
                         SimdVal::Vector(a)
                     };
                     self.map_unary(&av, |s, x| {
-                        if signed {
-                            s.fb.ins().fcvt_from_sint(types::F32X4, x)
+                        let norm = if src_w == 8 || src_w == 16 {
+                            s.normalize_small_int_vec(x, src_w, signed)
                         } else {
-                            s.fb.ins().fcvt_from_uint(types::F32X4, x)
+                            x
+                        };
+                        if signed {
+                            s.fb.ins().fcvt_from_sint(types::F32X4, norm)
+                        } else {
+                            s.fb.ins().fcvt_from_uint(types::F32X4, norm)
                         }
                     })
                 };
+                let r = self.maybe_round_f16(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -3673,10 +3836,11 @@ impl<'a> WaveLowerer<'a> {
                     pointee_ty: dst_pt,
                 }) = self.spv.types.get(&rt).cloned()
                 {
-                    if dst_sc != StorageClass::PhysicalStorageBuffer {
-                        // Pointer-to-pointer cast within the same logical storage class:
-                        // preserve pointer provenance, bounds, and `is_image`, and forbid
-                        // re-typing locals containing non-BDA logical pointers (V5-9).
+                    if dst_sc != StorageClass::PhysicalStorageBuffer || src_sc.is_some() {
+                        // Pointer-to-pointer cast within the same storage class: preserve pointer
+                        // provenance, bounds, `is_image`, `is_readonly` and the matrix layout, and
+                        // forbid re-typing locals containing non-BDA logical pointers (V5-9).
+                        // Only an integer cast to `PhysicalStorageBuffer` falls through.
                         self.verify_ptr_storage_class(rt, ops[2], "OpBitcast")?;
                         let p = self.resolve_ptr(ops[2])?;
                         if let PtrVal::Local {
@@ -3695,12 +3859,17 @@ impl<'a> WaveLowerer<'a> {
                                 )));
                             }
                         }
+                        // An array of descriptors is not memory that can be read as another type.
+                        if matches!(&p, PtrVal::Buffer { is_desc_array: true, pointee_ty, .. }
+                            if *pointee_ty != dst_pt)
+                        {
+                            return Err(CompileError::Unsupported(
+                                "OpBitcast cannot re-type an array of descriptors".into(),
+                            ));
+                        }
                         let cloned = self.clone_ptr_fresh(p).with_pointee_ty(dst_pt);
                         self.define_ptr(rid, rt, cloned);
                         return Ok(());
-                    } else if src_sc.is_some() {
-                        // Casting any pointer to `PhysicalStorageBuffer` requires matching BDA class.
-                        self.verify_ptr_storage_class(rt, ops[2], "OpBitcast")?;
                     }
                 } else if src_sc.is_some_and(|sc| sc != StorageClass::PhysicalStorageBuffer) {
                     return Err(CompileError::Unsupported(
@@ -3712,14 +3881,11 @@ impl<'a> WaveLowerer<'a> {
                 let dst_tys = self.type_component_types(rt);
                 let bitcast_layout = |ty: u32| -> Option<(u32, usize)> {
                     match self.spv.types.get(&ty) {
-                        Some(SpirvType::Int { width, .. })
-                            if matches!(width, 8 | 16 | 32 | 64) =>
-                        {
-                            Some((ty, 1))
-                        }
-                        Some(SpirvType::Float { width }) if matches!(width, 16 | 32) => {
-                            Some((ty, 1))
-                        }
+                        Some(SpirvType::Int {
+                            width: 8 | 16 | 32 | 64,
+                            ..
+                        }) => Some((ty, 1)),
+                        Some(SpirvType::Float { width: 16 | 32 }) => Some((ty, 1)),
                         Some(SpirvType::Pointer {
                             storage_class: StorageClass::PhysicalStorageBuffer,
                             ..
@@ -3728,12 +3894,11 @@ impl<'a> WaveLowerer<'a> {
                             if *count >= 2 && *count <= 16 =>
                         {
                             match self.spv.types.get(elem_ty) {
-                                Some(SpirvType::Int { width, .. })
-                                    if matches!(width, 8 | 16 | 32 | 64) =>
-                                {
-                                    Some((*elem_ty, *count as usize))
-                                }
-                                Some(SpirvType::Float { width }) if matches!(width, 16 | 32) => {
+                                Some(SpirvType::Int {
+                                    width: 8 | 16 | 32 | 64,
+                                    ..
+                                }) => Some((*elem_ty, *count as usize)),
+                                Some(SpirvType::Float { width: 16 | 32 }) => {
                                     Some((*elem_ty, *count as usize))
                                 }
                                 _ => None,
@@ -3783,12 +3948,16 @@ impl<'a> WaveLowerer<'a> {
                 let r = if !src_is_64 && dst_is_64 && src.len() == 2 && src_ebytes == 4 {
                     // uvec2 -> u64 / PhysicalStorageBuffer ptr
                     let lo_v = if self.fb.func.dfg.value_type(src[0]) == types::F32X4 {
-                        self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), src[0])
+                        self.fb
+                            .ins()
+                            .bitcast(types::I32X4, MemFlagsData::new(), src[0])
                     } else {
                         src[0]
                     };
                     let hi_v = if self.fb.func.dfg.value_type(src[1]) == types::F32X4 {
-                        self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), src[1])
+                        self.fb
+                            .ins()
+                            .bitcast(types::I32X4, MemFlagsData::new(), src[1])
                     } else {
                         src[1]
                     };
@@ -3814,12 +3983,16 @@ impl<'a> WaveLowerer<'a> {
                         hi_v = self.fb.ins().insertlane(hi_v, hi32, lane);
                     }
                     let lo_out = if dst_tys[0] == types::F32X4 {
-                        self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), lo_v)
+                        self.fb
+                            .ins()
+                            .bitcast(types::F32X4, MemFlagsData::new(), lo_v)
                     } else {
                         lo_v
                     };
                     let hi_out = if dst_tys[1] == types::F32X4 {
-                        self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), hi_v)
+                        self.fb
+                            .ins()
+                            .bitcast(types::F32X4, MemFlagsData::new(), hi_v)
                     } else {
                         hi_v
                     };
@@ -3855,7 +4028,9 @@ impl<'a> WaveLowerer<'a> {
                         let hi = self.fb.ins().ishl_imm_u(s1, 16);
                         let packed = self.fb.ins().bor(lo, hi);
                         let out = if dst_kind == MemElemKind::F32 {
-                            self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), packed)
+                            self.fb
+                                .ins()
+                                .bitcast(types::F32X4, MemFlagsData::new(), packed)
                         } else {
                             packed
                         };
@@ -3879,7 +4054,9 @@ impl<'a> WaveLowerer<'a> {
                         let p23 = self.fb.ins().bor(b2, b3);
                         let packed = self.fb.ins().bor(p01, p23);
                         let out = if dst_kind == MemElemKind::F32 {
-                            self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), packed)
+                            self.fb
+                                .ins()
+                                .bitcast(types::F32X4, MemFlagsData::new(), packed)
                         } else {
                             packed
                         };
@@ -3893,7 +4070,9 @@ impl<'a> WaveLowerer<'a> {
                     {
                         // u32 / i32 / f32 -> u16vec2 / i16vec2 / f16vec2 (`unpack16`)
                         let v = if self.fb.func.dfg.value_type(src[0]) == types::F32X4 {
-                            self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), src[0])
+                            self.fb
+                                .ins()
+                                .bitcast(types::I32X4, MemFlagsData::new(), src[0])
                         } else {
                             src[0]
                         };
@@ -3930,7 +4109,9 @@ impl<'a> WaveLowerer<'a> {
                     {
                         // u32 / i32 / f32 -> u8vec4 / i8vec4 (`unpack8`)
                         let v = if self.fb.func.dfg.value_type(src[0]) == types::F32X4 {
-                            self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), src[0])
+                            self.fb
+                                .ins()
+                                .bitcast(types::I32X4, MemFlagsData::new(), src[0])
                         } else {
                             src[0]
                         };
@@ -3972,7 +4153,8 @@ impl<'a> WaveLowerer<'a> {
                         let mut out = Vec::with_capacity(dst_cnt);
                         for i in 0..dst_cnt {
                             let sv = src.get(i).copied().unwrap_or_else(|| self.splat_i32(0));
-                            let dv = if src_kind == MemElemKind::F16 && dst_kind == MemElemKind::F16 {
+                            let dv = if src_kind == MemElemKind::F16 && dst_kind == MemElemKind::F16
+                            {
                                 sv
                             } else if src_kind == MemElemKind::F16 {
                                 let h = self.emit_f32x4_to_f16x4_preserve_nan(sv);
@@ -3994,16 +4176,20 @@ impl<'a> WaveLowerer<'a> {
                         }
                     } else {
                         // General packed/narrow/f16 bitcast via per-lane scratch memory roundtrip!
-                        let base_ptr = self
-                            .fb
-                            .ins()
-                            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
+                        let base_ptr =
+                            self.fb
+                                .ins()
+                                .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
                         let dst_is_f32 = matches!(dst_kind, MemElemKind::F16 | MemElemKind::F32);
                         let dst_is_i64 = dst_kind == MemElemKind::I64;
                         let mut out_vecs: Vec<Value> = if dst_is_i64 {
                             vec![self.fb.ins().iconst(types::I64, 0); dst_cnt * 4]
                         } else {
-                            let vty = if dst_is_f32 { types::F32X4 } else { types::I32X4 };
+                            let vty = if dst_is_f32 {
+                                types::F32X4
+                            } else {
+                                types::I32X4
+                            };
                             (0..dst_cnt).map(|_| self.zero_vec(vty)).collect()
                         };
                         for lane in 0..4u8 {
@@ -4126,15 +4312,15 @@ impl<'a> WaveLowerer<'a> {
                         for lane in 0..4u8 {
                             let li = lane as usize;
                             let eq_addr = self.fb.ins().icmp(IntCC::Equal, a[li], b[li]);
-                            let eq_all = if let (Some((ba, ea)), Some((bb, eb))) = (&ba_opt, &bb_opt)
-                            {
-                                let same_b = self.fb.ins().icmp(IntCC::Equal, ba[li], bb[li]);
-                                let same_e = self.fb.ins().icmp(IntCC::Equal, ea[li], eb[li]);
-                                let same_alloc = self.fb.ins().band(same_b, same_e);
-                                self.fb.ins().band(same_alloc, eq_addr)
-                            } else {
-                                eq_addr
-                            };
+                            let eq_all =
+                                if let (Some((ba, ea)), Some((bb, eb))) = (&ba_opt, &bb_opt) {
+                                    let same_b = self.fb.ins().icmp(IntCC::Equal, ba[li], bb[li]);
+                                    let same_e = self.fb.ins().icmp(IntCC::Equal, ea[li], eb[li]);
+                                    let same_alloc = self.fb.ins().band(same_b, same_e);
+                                    self.fb.ins().band(same_alloc, eq_addr)
+                                } else {
+                                    eq_addr
+                                };
                             let m = if is_eq {
                                 self.fb.ins().select(eq_all, neg1, zero)
                             } else {
@@ -4228,15 +4414,15 @@ impl<'a> WaveLowerer<'a> {
                     };
                     #[cfg(feature = "hardened")]
                     {
-                        diffs[lane] = if let Some((ref ba, ref ea, ref bb, ref eb)) = hardened_bounds
-                        {
-                            let same_b = self.fb.ins().icmp(IntCC::Equal, ba[lane], bb[lane]);
-                            let same_e = self.fb.ins().icmp(IntCC::Equal, ea[lane], eb[lane]);
-                            let same_alloc = self.fb.ins().band(same_b, same_e);
-                            self.fb.ins().select(same_alloc, q, zero64)
-                        } else {
-                            q
-                        };
+                        diffs[lane] =
+                            if let Some((ref ba, ref ea, ref bb, ref eb)) = hardened_bounds {
+                                let same_b = self.fb.ins().icmp(IntCC::Equal, ba[lane], bb[lane]);
+                                let same_e = self.fb.ins().icmp(IntCC::Equal, ea[lane], eb[lane]);
+                                let same_alloc = self.fb.ins().band(same_b, same_e);
+                                self.fb.ins().select(same_alloc, q, zero64)
+                            } else {
+                                q
+                            };
                     }
                     #[cfg(not(feature = "hardened"))]
                     {
@@ -4257,73 +4443,19 @@ impl<'a> WaveLowerer<'a> {
                 self.define_ssa(rid, rt, out);
                 Ok(())
             }
-            Op::SDot
-            | Op::UDot
-            | Op::SUDot
-            | Op::SDotAccSat
-            | Op::UDotAccSat
-            | Op::SUDotAccSat => self.emit_integer_dot_product(inst),
+            Op::SDot | Op::UDot | Op::SUDot | Op::SDotAccSat | Op::UDotAccSat | Op::SUDotAccSat => {
+                self.emit_integer_dot_product(inst)
+            }
             Op::CopyMemory => {
                 let dst_ptr = self.resolve_ptr(ops[0])?;
                 let src_ptr = self.resolve_ptr(ops[1])?;
-                let pointee_ty = match &src_ptr {
-                    PtrVal::Local { pointee_ty, .. }
-                    | PtrVal::Buffer { pointee_ty, .. }
-                    | PtrVal::PushConstant { pointee_ty, .. }
-                    | PtrVal::Workgroup { pointee_ty, .. }
-                    | PtrVal::RawAddr { pointee_ty, .. }
-                    | PtrVal::VsInput { pointee_ty, .. }
-                    | PtrVal::VsOutput { pointee_ty, .. }
-                    | PtrVal::FsInput { pointee_ty, .. }
-                    | PtrVal::FsOutput { pointee_ty, .. }
-                    | PtrVal::GsInputBuiltin { pointee_ty, .. }
-                    | PtrVal::GsInputVarying { pointee_ty, .. }
-                    | PtrVal::GsOutput { pointee_ty, .. }
-                    | PtrVal::GsInputArray {
-                        array_ty: pointee_ty,
-                        ..
-                    }
-                    | PtrVal::GsInputBlock {
-                        struct_ty: pointee_ty,
-                        ..
-                    }
-                    | PtrVal::Builtin { pointee_ty, .. }
-                    | PtrVal::StageBlock {
-                        struct_ty: pointee_ty,
-                        ..
-                    }
-                    | PtrVal::UniformConstant { pointee_ty, .. }
-                    | PtrVal::RayQuery { pointee_ty, .. } => *pointee_ty,
-                };
-                let dst_pointee_ty = match &dst_ptr {
-                    PtrVal::Local { pointee_ty, .. }
-                    | PtrVal::Buffer { pointee_ty, .. }
-                    | PtrVal::PushConstant { pointee_ty, .. }
-                    | PtrVal::Workgroup { pointee_ty, .. }
-                    | PtrVal::RawAddr { pointee_ty, .. }
-                    | PtrVal::VsInput { pointee_ty, .. }
-                    | PtrVal::VsOutput { pointee_ty, .. }
-                    | PtrVal::FsInput { pointee_ty, .. }
-                    | PtrVal::FsOutput { pointee_ty, .. }
-                    | PtrVal::GsInputBuiltin { pointee_ty, .. }
-                    | PtrVal::GsInputVarying { pointee_ty, .. }
-                    | PtrVal::GsOutput { pointee_ty, .. }
-                    | PtrVal::GsInputArray {
-                        array_ty: pointee_ty,
-                        ..
-                    }
-                    | PtrVal::GsInputBlock {
-                        struct_ty: pointee_ty,
-                        ..
-                    }
-                    | PtrVal::Builtin { pointee_ty, .. }
-                    | PtrVal::StageBlock {
-                        struct_ty: pointee_ty,
-                        ..
-                    }
-                    | PtrVal::UniformConstant { pointee_ty, .. }
-                    | PtrVal::RayQuery { pointee_ty, .. } => *pointee_ty,
-                };
+                let pointee_ty = Self::ptr_pointee_ty(&src_ptr);
+                let dst_pointee_ty = Self::ptr_pointee_ty(&dst_ptr);
+                if pointee_ty == 0 || dst_pointee_ty == 0 || pointee_ty != dst_pointee_ty {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpCopyMemory requires matching valid pointee types (dst=%{dst_pointee_ty}, src=%{pointee_ty})"
+                    )));
+                }
                 if self.type_contains_non_bda_ptr(pointee_ty)
                     || self.type_contains_non_bda_ptr(dst_pointee_ty)
                 {
@@ -4343,13 +4475,17 @@ impl<'a> WaveLowerer<'a> {
                 Ok(())
             }
 
+            Op::CopyMemorySized => self.emit_copy_memory_sized(inst),
+
             Op::CompositeConstruct => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let mut comps = Vec::new();
                 for &cid in &ops[2..] {
                     comps.extend(self.eval_val(cid)?.as_components());
                 }
-                if !ops[2..].is_empty() && ops[2..].iter().all(|cid| self.exact_f16_ssa.contains(cid)) {
+                if !ops[2..].is_empty()
+                    && ops[2..].iter().all(|cid| self.exact_f16_ssa.contains(cid))
+                {
                     self.exact_f16_ssa.insert(rid);
                 }
                 self.define_ssa(rid, rt, SimdVal::Vector(comps));
@@ -4519,11 +4655,7 @@ impl<'a> WaveLowerer<'a> {
                 for k in 1..n {
                     let kv = self.splat_i32(k as i32);
                     let eq = self.fb.ins().icmp(IntCC::Equal, idx_v, kv);
-                    acc = self.masked_select_slice(
-                        eq,
-                        &vec_comps[k * step..(k + 1) * step],
-                        &acc,
-                    );
+                    acc = self.masked_select_slice(eq, &vec_comps[k * step..(k + 1) * step], &acc);
                 }
                 let r = if acc.len() == 1 {
                     SimdVal::Scalar(acc[0])
@@ -4539,6 +4671,16 @@ impl<'a> WaveLowerer<'a> {
                 let ins_comps = self.eval_val(ops[3])?.as_components();
                 let idx_v = self.eval_index_i32x4(ops[4])?;
                 let step = ins_comps.len().max(1);
+                if vec_comps.len() < step
+                    || vec_comps.len() % step != 0
+                    || ins_comps.is_empty()
+                    || self.fb.func.dfg.value_type(vec_comps[0])
+                        != self.fb.func.dfg.value_type(ins_comps[0])
+                {
+                    return Err(CompileError::Unsupported(
+                        "OpVectorInsertDynamic operand type/width mismatch".into(),
+                    ));
+                }
                 let n = vec_comps.len() / step;
                 let mut out = Vec::with_capacity(vec_comps.len());
                 for k in 0..n {
@@ -4565,6 +4707,11 @@ impl<'a> WaveLowerer<'a> {
                 }
                 let stream_v = if inst.op == Op::EmitStreamVertex && !ops.is_empty() {
                     let sv = self.eval_val(ops[0])?.as_scalar()?;
+                    if self.fb.func.dfg.value_type(sv) != types::I32X4 {
+                        return Err(CompileError::Unsupported(
+                            "OpEmitStreamVertex stream operand must be 32-bit int".into(),
+                        ));
+                    }
                     self.fb.ins().extractlane(sv, 0)
                 } else {
                     self.fb.ins().iconst(types::I32, 0)
@@ -4584,6 +4731,11 @@ impl<'a> WaveLowerer<'a> {
                 }
                 let stream_v = if inst.op == Op::EndStreamPrimitive && !ops.is_empty() {
                     let sv = self.eval_val(ops[0])?.as_scalar()?;
+                    if self.fb.func.dfg.value_type(sv) != types::I32X4 {
+                        return Err(CompileError::Unsupported(
+                            "OpEndStreamPrimitive stream operand must be 32-bit int".into(),
+                        ));
+                    }
                     self.fb.ins().extractlane(sv, 0)
                 } else {
                     self.fb.ins().iconst(types::I32, 0)
@@ -4788,5 +4940,4 @@ impl<'a> WaveLowerer<'a> {
             ))),
         }
     }
-
 }

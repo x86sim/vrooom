@@ -138,6 +138,15 @@ impl SubpassDirtyTracker {
     }
 
     #[inline]
+    pub fn invalidate_all(&self) {
+        unsafe {
+            for s in &mut *self.tracked.get() {
+                s.key = AttachmentTrackKey::default();
+            }
+        }
+    }
+
+    #[inline]
     pub fn invalidate_ptr(&self, ptr: *const u8) {
         if ptr.is_null() {
             return;
@@ -902,12 +911,8 @@ impl ScreenTileQuarterPool {
                 }
                 let bit = avail.trailing_zeros();
                 let mask = mask_base << bit;
-                match atom.compare_exchange_weak(
-                    w,
-                    w & !mask,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
+                match atom.compare_exchange_weak(w, w & !mask, Ordering::AcqRel, Ordering::Relaxed)
+                {
                     Ok(_) => {
                         self.free_quarters
                             .0
@@ -943,7 +948,11 @@ impl ScreenTileQuarterPool {
             .0
             .fetch_add(q_units as i32, Ordering::Release);
         let prev = self.free_words[wi].0.fetch_or(mask, Ordering::Release);
-        debug_assert_eq!(prev & mask, 0, "double-free of ScreenTileQuarterPool quarter");
+        debug_assert_eq!(
+            prev & mask,
+            0,
+            "double-free of ScreenTileQuarterPool quarter"
+        );
     }
 }
 
@@ -1164,7 +1173,10 @@ pub(super) fn att_matches(a: &ActiveAttachment, b: &ActiveAttachment) -> bool {
 
 #[inline(always)]
 pub(super) fn is_tile_interior(tile_px_x: i32, tile_px_y: i32, w: u32, h: u32) -> bool {
-    tile_px_x >= 0 && tile_px_y >= 0 && (tile_px_x + 8) <= (w as i32) && (tile_px_y + 8) <= (h as i32)
+    tile_px_x >= 0
+        && tile_px_y >= 0
+        && (tile_px_x + 8) <= (w as i32)
+        && (tile_px_y + 8) <= (h as i32)
 }
 
 #[inline(always)]
@@ -1195,7 +1207,10 @@ impl SuperTileCache {
         })
     }
 
-    pub(super) fn new_screen_boxed(pool: *const ScreenTileQuarterPool, st_size: SuperTileSize) -> Box<Self> {
+    pub(super) fn new_screen_boxed(
+        pool: *const ScreenTileQuarterPool,
+        st_size: SuperTileSize,
+    ) -> Box<Self> {
         Box::new(Self {
             backing: CacheBacking::Screen(pool),
             msaa_aux: None,
@@ -1208,7 +1223,8 @@ impl SuperTileCache {
 
     #[inline(always)]
     pub(super) fn ensure_msaa_aux(&mut self) -> &mut ScreenTileMsaaAux {
-        self.msaa_aux.get_or_insert_with(ScreenTileMsaaAux::new_boxed)
+        self.msaa_aux
+            .get_or_insert_with(ScreenTileMsaaAux::new_boxed)
     }
 
     #[inline(always)]
@@ -1235,7 +1251,11 @@ impl SuperTileCache {
     }
 
     #[inline(always)]
-    pub(super) fn slot_tile_ptr_mut(s: &CachedColorSlot, st_size: SuperTileSize, sub_idx: usize) -> *mut u8 {
+    pub(super) fn slot_tile_ptr_mut(
+        s: &CachedColorSlot,
+        st_size: SuperTileSize,
+        sub_idx: usize,
+    ) -> *mut u8 {
         let mask = st_size.sub_tiles() - 1;
         match s.q_units {
             1 => {
@@ -1253,7 +1273,11 @@ impl SuperTileCache {
     }
 
     #[inline(always)]
-    pub(super) fn slot_tile_ptr(s: &CachedColorSlot, st_size: SuperTileSize, sub_idx: usize) -> *const u8 {
+    pub(super) fn slot_tile_ptr(
+        s: &CachedColorSlot,
+        st_size: SuperTileSize,
+        sub_idx: usize,
+    ) -> *const u8 {
         Self::slot_tile_ptr_mut(s, st_size, sub_idx) as *const u8
     }
 
@@ -1294,9 +1318,7 @@ impl SuperTileCache {
     ) -> bool {
         let is_msaa = att.samples > 1;
         let is_screen = matches!(self.backing, CacheBacking::Screen(_));
-        if !is_screen
-            && !use_shared_pool
-            && (q_start as usize).saturating_add(q_units as usize) > 4
+        if !is_screen && !use_shared_pool && (q_start as usize).saturating_add(q_units as usize) > 4
         {
             return false;
         }
@@ -1349,7 +1371,7 @@ impl SuperTileCache {
             },
             CacheBacking::Local(ref mut pools) => {
                 if use_shared_pool {
-                    match SharedCachePool::global().alloc_rt_chunk() {
+                    match SharedCachePool::try_global().and_then(|p| p.alloc_rt_chunk()) {
                         Some((chunk_idx, ptr)) => (ptr, chunk_idx + 1, 0),
                         None => return false,
                     }
@@ -1446,7 +1468,11 @@ impl SuperTileCache {
             }
             return true;
         }
-        if !cur.base_ptr.is_null() || cur.loaded != 0 || cur.dirty != 0 || cur.screen_q_start_plus1 != 0 {
+        if !cur.base_ptr.is_null()
+            || cur.loaded != 0
+            || cur.dirty != 0
+            || cur.screen_q_start_plus1 != 0
+        {
             self.flush_depth();
         }
         if is_msaa && self.msaa_aux.is_none() {
@@ -1674,13 +1700,7 @@ impl SuperTileCache {
                     };
                     *packed = p;
                     fetch_tile_msaa4_d32s8(
-                        &s.att,
-                        tile_px_x,
-                        tile_px_y,
-                        interior,
-                        p,
-                        tile,
-                        s8_tile,
+                        &s.att, tile_px_x, tile_px_y, interior, p, tile, s8_tile,
                     );
                 }
             }
@@ -1804,10 +1824,7 @@ impl SuperTileCache {
                         && st_y >= bounds.min_y
                         && (st_x + st_px) <= bounds.max_x
                         && (st_y + st_px) <= bounds.max_y;
-                    let packed_arr = self
-                        .msaa_aux
-                        .as_deref()
-                        .map(|a| &a.color_packed[slot_idx]);
+                    let packed_arr = self.msaa_aux.as_deref().map(|a| &a.color_packed[slot_idx]);
                     for row in 0..tps {
                         let row_mask = ((flushed >> (row * tps)) as u8) & full_row;
                         if row_mask == 0 {
@@ -1888,10 +1905,7 @@ impl SuperTileCache {
                 if s.is_msaa {
                     let replicate = s.replicate_packed;
                     let pt = s.packed_table;
-                    let packed_arr = self
-                        .msaa_aux
-                        .as_deref()
-                        .map(|a| &a.color_packed[slot_idx]);
+                    let packed_arr = self.msaa_aux.as_deref().map(|a| &a.color_packed[slot_idx]);
                     if s.tile_bpp == 1 {
                         while dirty != 0 {
                             let sub = dirty.trailing_zeros() as usize;
@@ -1917,7 +1931,10 @@ impl SuperTileCache {
                                 let tile = &*(s.base_ptr.cast::<TileMsaa4>().add(sub));
                                 flush_tile_msaa4(&att, tx, ty, interior, p, replicate, tile);
                                 if !pt.is_null() && tx >= 0 && ty >= 0 {
-                                    (*pt).set(morton_tile_idx((tx >> 3) as u32, (ty >> 3) as u32), p);
+                                    (*pt).set(
+                                        morton_tile_idx((tx >> 3) as u32, (ty >> 3) as u32),
+                                        p,
+                                    );
                                 }
                             }
                         }
@@ -1942,8 +1959,8 @@ impl SuperTileCache {
                                     continue;
                                 }
                                 let tx = st_x + (col as i32) * 8;
-                                let col_interior = st_interior
-                                    || (row_y_ok && tx >= 0 && (tx + 8) <= (w as i32));
+                                let col_interior =
+                                    st_interior || (row_y_ok && tx >= 0 && (tx + 8) <= (w as i32));
                                 if col_interior {
                                     let start = col;
                                     let mut tile_ptrs = [core::ptr::null::<u8>(); 8];
@@ -2011,7 +2028,9 @@ impl SuperTileCache {
             self.color_slots[slot_idx].dirty = 0;
         }
         if s.shared_chunk_plus1 != 0 {
-            SharedCachePool::global().free_rt_chunk(s.shared_chunk_plus1 - 1);
+            if let Some(pool) = SharedCachePool::try_global() {
+                pool.free_rt_chunk(s.shared_chunk_plus1 - 1);
+            }
             self.color_slots[slot_idx].shared_chunk_plus1 = 0;
         }
         if s.screen_q_start_plus1 != 0 {
@@ -2043,7 +2062,8 @@ impl SuperTileCache {
         let tps = self.st_size.tiles_per_side() as usize;
         let tshift = self.st_size.tiles_shift();
         let tmask = tps - 1;
-        let discard = opts.discard_depth && !opts.depth_ptr.is_null() && s.att.ptr == opts.depth_ptr;
+        let discard =
+            opts.discard_depth && !opts.depth_ptr.is_null() && s.att.ptr == opts.depth_ptr;
         if flushed != 0 && !s.base_ptr.is_null() && !discard {
             let mut dirty = flushed;
             let att = s.att;
@@ -2172,7 +2192,9 @@ impl Drop for SuperTileCache {
         for i in 0..MAX_CACHED_COLOR_SLOTS {
             let s = &mut self.color_slots[i];
             if s.shared_chunk_plus1 != 0 {
-                SharedCachePool::global().free_rt_chunk(s.shared_chunk_plus1 - 1);
+                if let Some(pool) = SharedCachePool::try_global() {
+                    pool.free_rt_chunk(s.shared_chunk_plus1 - 1);
+                }
                 s.shared_chunk_plus1 = 0;
             }
             if s.screen_q_start_plus1 != 0 {
@@ -2249,7 +2271,11 @@ impl ScreenTileCacheManager {
         Self::new_with_pool_mode(pool, mode, st_size)
     }
 
-    pub(super) fn new_with_pool_mode(pool: ScreenTileQuarterPool, mode: u8, st_size: SuperTileSize) -> Self {
+    pub(super) fn new_with_pool_mode(
+        pool: ScreenTileQuarterPool,
+        mode: u8,
+        st_size: SuperTileSize,
+    ) -> Self {
         let mut slots_v: Vec<UnsafeCell<Option<Box<SuperTileCache>>>> =
             Vec::with_capacity(MAX_SUPER_TILES);
         for _ in 0..MAX_SUPER_TILES {
@@ -2314,7 +2340,10 @@ impl ScreenTileCacheManager {
 
     #[inline(always)]
     pub(super) fn new_cache(&self) -> Box<SuperTileCache> {
-        SuperTileCache::new_screen_boxed(&*self.quarters as *const ScreenTileQuarterPool, self.st_size)
+        SuperTileCache::new_screen_boxed(
+            &*self.quarters as *const ScreenTileQuarterPool,
+            self.st_size,
+        )
     }
 
     #[inline(always)]
@@ -2413,4 +2442,3 @@ thread_local! {
     pub(super) static GEOM_CLIP_POLY: UnsafeCell<Option<Box<[ClipVertex; vrooom_rast::MAX_CLIP_POLY_VERTS]>>> =
         const { UnsafeCell::new(None) };
 }
-

@@ -53,11 +53,16 @@ jobs:
               echo "Missing Apache 2.0 license header: $f" >&2
               missing=$((missing + 1))
             fi
-          done < <(git ls-files 'crates/*.rs' 'crates/*.c' 'crates/*.h' 'fuzz/fuzz_targets/*.rs' 'tests/*.c' 'tools/*.c' 'scripts/*.sh' 'scripts/*.py' 'android/*.c')
+          done < <(git ls-files 'crates/*.rs' 'crates/*.c' 'crates/*.h' 'fuzz/fuzz_targets/*.rs' 'tests/*.c' 'tests/shaders/*.vert' 'tests/shaders/*.geom' 'tests/shaders/*.frag' 'tests/shaders/*.comp' 'tools/*.c' 'scripts/*.sh' 'scripts/*.py' 'scripts/*.h' 'android/*.c' 'android/*.h' 'Android.bp')
           if [[ "$missing" -ne 0 ]]; then
             echo "ERROR: $missing source file(s) missing Apache 2.0 license headers." >&2
             exit 1
           fi
+
+      - name: Check Rust formatting (cargo fmt --all -- --check)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 
   build-and-test:
     name: Build & Test (${{ matrix.label }})
@@ -105,18 +110,24 @@ jobs:
           cargo --version
           glslangValidator --version | head -n 2
 
-      - name: Check workspace (--all-features, -D warnings)
+      - name: Check workspace (default, --all-features, headless WSI, -D warnings)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo check --workspace --all-targets --all-features
+        run: |
+          cargo check --locked --workspace --all-targets
+          cargo check --locked --workspace --all-targets --all-features
+          cargo check --locked -p vrooom-icd --all-targets --no-default-features
 
-      - name: Check fuzz targets (compile-check)
+      - name: Run Clippy (--locked --workspace --all-targets --all-features -- -D warnings)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Check fuzz targets (compile-check, --locked)
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo check --manifest-path fuzz/Cargo.toml
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml
 
       - name: Run Rust debug unit tests (fast crates, checks alignment/overflow asserts)
-        run: cargo test -p vrooom-vk -p vrooom-spirv -p vrooom-sched -p vrooom-cmd -p vrooom-rast -p vrooom-rop -p vrooom-tex
+        run: cargo test --locked -p vrooom-vk -p vrooom-spirv -p vrooom-sched -p vrooom-cmd -p vrooom-rast -p vrooom-rop -p vrooom-tex
 
       - name: Compile compatibility layer with -Werror
         run: |
@@ -130,12 +141,22 @@ jobs:
         env:
           VROOOM_VERIFY_IR: "1"
         run: |
-          cargo test --release --workspace
-          cargo test --release --workspace --all-features
+          cargo test --locked --release --workspace
+          cargo test --locked --release --workspace --all-features
 
-      - name: Build release ICD & generate manifest
+      - name: Build release ICD, check ELF .dynsym exports & generate manifest
         run: |
-          cargo build --release -p vrooom-icd
+          cargo build --locked --release -p vrooom-icd
+          actual="$(nm -D --defined-only target/release/libvulkan_vrooom.so | awk '{print $3}' | sort)"
+          expected="$(printf '%s\n' \
+            vk_icdGetInstanceProcAddr \
+            vk_icdGetPhysicalDeviceProcAddr \
+            vk_icdNegotiateLoaderICDInterfaceVersion)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "ERROR: unexpected exported symbols in libvulkan_vrooom.so:" >&2
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
+            exit 1
+          fi
           sed -e "s|@LIBRARY_PATH@|$PWD/target/release/libvulkan_vrooom.so|g" \
               -e "s|@API_VERSION@|1.4.369|g" \
               vrooom_icd.json.in > vrooom_icd_release.json
@@ -161,8 +182,8 @@ jobs:
 
       - name: Build & smoke-test hardened + perfetto ICD
         run: |
-          cargo build --release -p vrooom-icd --features hardened,perfetto
+          cargo build --locked --release -p vrooom-icd --features hardened,perfetto
           rm -f /tmp/vrooom_ci.pftrace
-          VROOOM_TRACE_FILE=/tmp/vrooom_ci.pftrace ./scripts/run_vk_tests.sh --driver vrooom --suite local
+          VROOOM_TEST_HARDENED=1 VROOOM_TRACE_FILE=/tmp/vrooom_ci.pftrace ./scripts/run_vk_tests.sh --driver vrooom --suite local
           test -s /tmp/vrooom_ci.pftrace
           rm -f /tmp/vrooom_ci.pftrace

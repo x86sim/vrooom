@@ -181,7 +181,7 @@ pub unsafe fn walk_pnext(
     let align = core::mem::align_of::<sys::VkBaseInStructure>();
     let mut hops = 0usize;
     while !p_next.is_null() && hops < MAX_PNEXT_CHAIN_DEPTH {
-        if (p_next as usize) % align != 0 {
+        if !(p_next as usize).is_multiple_of(align) {
             break;
         }
         let node = p_next as *const sys::VkBaseInStructure;
@@ -206,7 +206,7 @@ pub unsafe fn walk_pnext_mut(
     let align = core::mem::align_of::<sys::VkBaseOutStructure>();
     let mut hops = 0usize;
     while !p_next.is_null() && hops < MAX_PNEXT_CHAIN_DEPTH {
-        if (p_next as usize) % align != 0 {
+        if !(p_next as usize).is_multiple_of(align) {
             break;
         }
         let node = p_next as *mut sys::VkBaseOutStructure;
@@ -227,7 +227,7 @@ pub unsafe fn checked_raw_slice<'a, T>(ptr: *const T, len: usize) -> Option<&'a 
     if len == 0 {
         return Some(&[]);
     }
-    if ptr.is_null() || (ptr as usize) % core::mem::align_of::<T>() != 0 {
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(core::mem::align_of::<T>()) {
         return None;
     }
     let byte_len = len.checked_mul(core::mem::size_of::<T>())?;
@@ -247,7 +247,7 @@ pub unsafe fn checked_raw_slice_mut<'a, T>(ptr: *mut T, len: usize) -> Option<&'
     if len == 0 {
         return Some(&mut []);
     }
-    if ptr.is_null() || (ptr as usize) % core::mem::align_of::<T>() != 0 {
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(core::mem::align_of::<T>()) {
         return None;
     }
     let byte_len = len.checked_mul(core::mem::size_of::<T>())?;

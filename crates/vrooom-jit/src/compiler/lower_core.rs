@@ -211,6 +211,38 @@ impl PtrVal {
     /// Return a copy of this pointer with its `pointee_ty` updated while preserving
     /// storage class, buffer/workgroup identity, and bounds provenance (for pointer `OpBitcast`).
     pub(super) fn with_pointee_ty(mut self, new_pointee: u32) -> Self {
+        // The matrix layout describes the old pointee, e.g. the stride between the components of
+        // a row-major column. Any other type at the same address is laid out on its own terms.
+        match &mut self {
+            PtrVal::Buffer {
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                ..
+            }
+            | PtrVal::PushConstant {
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                ..
+            }
+            | PtrVal::Workgroup {
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                ..
+            }
+            | PtrVal::RawAddr {
+                pointee_ty,
+                matrix_stride,
+                row_major,
+                ..
+            } if *pointee_ty != new_pointee => {
+                *matrix_stride = 0;
+                *row_major = false;
+            }
+            _ => {}
+        }
         match &mut self {
             PtrVal::Local { pointee_ty, .. }
             | PtrVal::Builtin { pointee_ty, .. }
@@ -643,7 +675,7 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) local_var_tys: HashMap<u32, u32>,
     pub(super) local_ptr_bounds: HashMap<u32, (Vec<Variable>, Vec<Variable>)>,
     pub(super) ray_query_vars: HashMap<u32, (RayQueryStorage, usize, u32)>,
-    pub(super) ray_query_spill_bytes: u32,
+    pub(super) ray_query_storage_bytes: u32,
     pub(super) rq_scratch_slot: Option<StackSlot>,
     pub(super) strip_var_opt: Option<Variable>,
     pub(super) phi_vars: HashMap<u32, Vec<Variable>>,
@@ -794,7 +826,11 @@ pub(super) fn func_has_cross_strip_subgroup_ops(
 /// Count total workgroup-scoped `OpControlBarrier` instructions statically reachable in `func`
 /// (including inlined `OpFunctionCall` callees up to depth 16).
 /// Memoized by `(func_id, depth)` so dense call DAGs cannot trigger exponential $k^{16}$ recursion.
-pub(super) fn count_barriers_in_func(spv: &SpirvModule, func: &SpirvFunction, depth: usize) -> usize {
+pub(super) fn count_barriers_in_func(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    depth: usize,
+) -> usize {
     fn go(
         spv: &SpirvModule,
         func: &SpirvFunction,
@@ -814,7 +850,9 @@ pub(super) fn count_barriers_in_func(spv: &SpirvModule, func: &SpirvFunction, de
         let mut n = 0usize;
         for blk in &func.blocks {
             for inst in &blk.instructions {
-                if inst.op == Op::ControlBarrier && is_workgroup_control_barrier(spv, &inst.operands) {
+                if inst.op == Op::ControlBarrier
+                    && is_workgroup_control_barrier(spv, &inst.operands)
+                {
                     n = n.saturating_add(1);
                 } else if inst.op == Op::FunctionCall && inst.operands.len() >= 3 {
                     if let Some(callee) = spv.functions.get(&inst.operands[2]) {
@@ -843,6 +881,39 @@ pub(super) struct InlineImg2DHeader {
     pub(super) samples_i32: Value,
     pub(super) sample_stride_u64: Value,
     pub(super) common_ok_i8: Value,
+}
+
+// Stack slots and coroutine spills share the same per-shader limit, including inlined calls.
+fn reserve_ray_query_storage(used: &mut u32, count: usize) -> Result<(u32, u32), CompileError> {
+    const LIMIT: u32 = 1024 * 1024;
+    let overflow = || CompileError::OutOfMemory("rayQueryEXT storage exceeds shader limit".into());
+    let bytes = count
+        .max(1)
+        .checked_mul(crate::rt::RAY_QUERY_QUAD_BYTES)
+        .and_then(|size| u32::try_from(size).ok())
+        .ok_or_else(overflow)?;
+    let offset = used.checked_add(15).ok_or_else(overflow)? & !15;
+    *used = offset
+        .checked_add(bytes)
+        .filter(|&end| end <= LIMIT)
+        .ok_or_else(overflow)?;
+    Ok((offset, bytes))
+}
+
+#[test]
+fn ray_query_reservations_share_one_budget() {
+    let mut used = 0;
+    let capacity = 1024 * 1024 / crate::rt::RAY_QUERY_QUAD_BYTES;
+    let (_, first) = reserve_ray_query_storage(&mut used, 1).unwrap();
+    assert_eq!(
+        reserve_ray_query_storage(&mut used, capacity - 1)
+            .unwrap()
+            .0,
+        first
+    );
+    let full = used;
+    assert!(reserve_ray_query_storage(&mut used, 1).is_err());
+    assert_eq!(used, full);
 }
 
 impl<'a> WaveLowerer<'a> {
@@ -900,33 +971,30 @@ impl<'a> WaveLowerer<'a> {
         }
 
         // Lay out all StorageClass::Workgroup (shared / LDS) variables deterministically.
-        // Per VK_KHR_workgroup_memory_explicit_layout: all Block-decorated Workgroup globals
+        // Per VK_KHR_workgroup_memory_explicit_layout: aliasing Block-decorated Workgroup globals
         // share the same workgroup storage starting at byte offset 0.
-        let mut wg_globals: Vec<(u32, u32)> = spv
+        let mut wg_globals: Vec<(u32, u32, bool)> = spv
             .global_vars
             .values()
             .filter(|gv| gv.storage_class == StorageClass::Workgroup)
-            .map(|gv| (gv.id, gv.pointee_ty))
+            .map(|gv| (gv.id, gv.pointee_ty, spv.workgroup_var_aliases(gv)))
             .collect();
-        wg_globals.sort_unstable_by_key(|&(id, _)| id);
+        wg_globals.sort_unstable_by_key(|&(id, ..)| id);
         let mut lds_var_offsets = HashMap::new();
         let mut block_max = 0u32;
-        for &(gv_id, pointee_ty) in &wg_globals {
-            if matches!(
-                spv.types.get(&pointee_ty),
-                Some(SpirvType::Struct { is_block: true, .. })
-            ) {
+        for &(gv_id, pointee_ty, aliases) in &wg_globals {
+            if aliases {
                 lds_var_offsets.insert(gv_id, 0);
                 let sz = spv.type_byte_size(pointee_ty).max(4);
                 block_max = block_max.max(sz);
             }
         }
-        // Non-Block variables are aligned to their type base alignment, not a
+        // The other variables are aligned to their type base alignment, not a
         // blanket 16 bytes: padding beyond base alignment counts against
         // maxComputeSharedMemorySize (VUID-RuntimeSpirv-Workgroup-06530), so
         // blanket padding can push a valid shader past the 64 KiB LDS backing.
         let mut lds_cur = block_max;
-        for (gv_id, pointee_ty) in wg_globals {
+        for (gv_id, pointee_ty, _) in wg_globals {
             if lds_var_offsets.contains_key(&gv_id) {
                 continue;
             }
@@ -1119,7 +1187,7 @@ impl<'a> WaveLowerer<'a> {
             local_var_tys: HashMap::new(),
             local_ptr_bounds: HashMap::new(),
             ray_query_vars: HashMap::new(),
-            ray_query_spill_bytes: 0,
+            ray_query_storage_bytes: 0,
             rq_scratch_slot: None,
             strip_var_opt: None,
             phi_vars: HashMap::new(),
@@ -1286,9 +1354,15 @@ impl<'a> WaveLowerer<'a> {
         let is_inf_nan = self.fb.ins().icmp(IntCC::Equal, exp, exp_m);
 
         let sub_or = self.fb.ins().bor(shifted, magic_i);
-        let sub_f_raw = self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), sub_or);
+        let sub_f_raw = self
+            .fb
+            .ins()
+            .bitcast(types::F32X4, MemFlagsData::new(), sub_or);
         let sub_f = self.fb.ins().fsub(sub_f_raw, magic_f);
-        let sub_bits = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), sub_f);
+        let sub_bits = self
+            .fb
+            .ins()
+            .bitcast(types::I32X4, MemFlagsData::new(), sub_f);
 
         let norm_bits = self.fb.ins().iadd(shifted, bias_i);
         let inf_nan_bits = self.fb.ins().bor(shifted, inf_i);
@@ -1335,7 +1409,10 @@ impl<'a> WaveLowerer<'a> {
             .fb
             .ins()
             .icmp(IntCC::SignedGreaterThanOrEqual, abs_b, max_norm_ovf);
-        let is_nan = self.fb.ins().icmp(IntCC::SignedGreaterThan, abs_b, inf_bits);
+        let is_nan = self
+            .fb
+            .ins()
+            .icmp(IntCC::SignedGreaterThan, abs_b, inf_bits);
 
         // Subnormal / underflow: add 0.5f (ULP = 2^-24 = exact f16 subnormal step, hardware RTE!).
         let abs_f = self
@@ -1440,7 +1517,10 @@ impl<'a> WaveLowerer<'a> {
         let inf_bits = self.splat_i32(0x7F80_0000u32 as i32);
         let zero_i = self.splat_i32(0);
         let is_sub = self.fb.ins().icmp(IntCC::SignedLessThan, abs_b, min_norm);
-        let is_nan = self.fb.ins().icmp(IntCC::SignedGreaterThan, abs_b, inf_bits);
+        let is_nan = self
+            .fb
+            .ins()
+            .icmp(IntCC::SignedGreaterThan, abs_b, inf_bits);
 
         let r_base = self.splat_i32(0x0FFFu32 as i32);
         let one_i = self.splat_i32(1);
@@ -1529,29 +1609,12 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
-    pub(super) fn alloc_ray_query_storage(&mut self, count: usize) -> Result<RayQueryStorage, CompileError> {
-        const MAX_RQ_STORAGE_BYTES: usize = 64 * 1024 * 1024;
-        let total = count
-            .max(1)
-            .checked_mul(crate::rt::RAY_QUERY_QUAD_BYTES)
-            .filter(|&b| b <= MAX_RQ_STORAGE_BYTES)
-            .ok_or_else(|| {
-                CompileError::OutOfMemory(format!(
-                    "rayQueryEXT array storage ({count} elements) exceeds limit"
-                ))
-            })?;
-        let bytes = total as u32;
+    pub(super) fn alloc_ray_query_storage(
+        &mut self,
+        count: usize,
+    ) -> Result<RayQueryStorage, CompileError> {
+        let (aligned, bytes) = reserve_ray_query_storage(&mut self.ray_query_storage_bytes, count)?;
         if self.has_barrier_coroutine {
-            let aligned = self
-                .ray_query_spill_bytes
-                .checked_add(15)
-                .map(|v| v & !15)
-                .ok_or_else(|| CompileError::OutOfMemory("rayQueryEXT spill overflow".into()))?;
-            let end = aligned
-                .checked_add(bytes)
-                .filter(|&b| (b as usize) <= MAX_RQ_STORAGE_BYTES)
-                .ok_or_else(|| CompileError::OutOfMemory("rayQueryEXT spill overflow".into()))?;
-            self.ray_query_spill_bytes = end;
             Ok(RayQueryStorage::Spill(aligned))
         } else {
             let slot = self.fb.create_sized_stack_slot(StackSlotData::new(
@@ -1675,6 +1738,11 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_ray_query_init(&mut self, ops: &[u32]) -> Result<(), CompileError> {
+        if ops.len() < 8 {
+            return Err(CompileError::Unsupported(
+                "OpRayQueryInitializeKHR requires 8 operands".into(),
+            ));
+        }
         let (storage, elem_offset, dyn_elem_offset, total_elems) =
             self.resolve_ray_query_ptr(ops[0])?;
         let accel_comps = self.eval_val(ops[1])?.as_components();
@@ -1701,6 +1769,11 @@ impl<'a> WaveLowerer<'a> {
             } else {
                 zero64
             };
+            if self.fb.func.dfg.value_type(tlas_l) != types::I64 {
+                return Err(CompileError::Unsupported(
+                    "OpRayQueryInitializeKHR acceleration structure must be i64".into(),
+                ));
+            }
             self.fb
                 .ins()
                 .store(flags, tlas_l, args_ptr, (lane * 8) as i32);
@@ -1740,6 +1813,11 @@ impl<'a> WaveLowerer<'a> {
 
     pub(super) fn emit_ray_query_proceed(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;
+        if inst.operands.len() < 3 {
+            return Err(CompileError::Unsupported(
+                "OpRayQueryProceedKHR requires a ray query pointer operand".into(),
+            ));
+        }
         let (storage, elem_offset, dyn_elem_offset, total_elems) =
             self.resolve_ray_query_ptr(inst.operands[2])?;
         let exec_mask = self.emit_active_exec_mask_u32();
@@ -1800,6 +1878,11 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn emit_ray_query_generate(&mut self, ops: &[u32]) -> Result<(), CompileError> {
+        if ops.len() < 2 {
+            return Err(CompileError::Unsupported(
+                "OpRayQueryGenerateIntersectionKHR requires 2 operands".into(),
+            ));
+        }
         let (storage, elem_offset, dyn_elem_offset, total_elems) =
             self.resolve_ray_query_ptr(ops[0])?;
         let hit_t = self.eval_val(ops[1])?.as_scalar()?;
@@ -1835,6 +1918,13 @@ impl<'a> WaveLowerer<'a> {
         has_intersection_op: bool,
     ) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;
+        let min_ops = if has_intersection_op { 4 } else { 3 };
+        if inst.operands.len() < min_ops {
+            return Err(CompileError::Unsupported(format!(
+                "{:?} requires at least {min_ops} operands",
+                inst.op
+            )));
+        }
         let (storage, elem_offset, dyn_elem_offset, total_elems) =
             self.resolve_ray_query_ptr(inst.operands[2])?;
         let comm_v = if has_intersection_op {
@@ -1852,9 +1942,13 @@ impl<'a> WaveLowerer<'a> {
         let base_ptr = self.emit_rq_base_ptr(storage);
 
         // `rq_scratch_slot` holds 16 B (`comm_ptr`) + 240 B (`out_ptr`, 15 × 16-byte SIMD slots).
-        if comp_tys.len() > 15 {
+        if comp_tys.len() > 15
+            || comp_tys
+                .iter()
+                .any(|&vty| vty != types::F32X4 && vty != types::I32X4)
+        {
             return Err(CompileError::Unsupported(format!(
-                "OpRayQueryGet* return type has {} components (> 15 scratch limit)",
+                "OpRayQueryGet* return type has invalid/unsupported component layout ({} components)",
                 comp_tys.len()
             )));
         }
@@ -1866,9 +1960,10 @@ impl<'a> WaveLowerer<'a> {
                     self.emit_rq_elem_ptr_lane(base_ptr, elem_offset, dyn_v, lane, total_elems);
                 let lbit = self.fb.ins().iconst(types::I32, 1i64 << lane);
                 let lmask = self.fb.ins().band(exec_mask, lbit);
-                self.fb
-                    .ins()
-                    .call(self.math.rq_get, &[rq_ptr, prop_v, comm_ptr, out_ptr, lmask]);
+                self.fb.ins().call(
+                    self.math.rq_get,
+                    &[rq_ptr, prop_v, comm_ptr, out_ptr, lmask],
+                );
                 for (i, &vty) in comp_tys.iter().enumerate() {
                     let scalar_ty = if vty == types::F32X4 {
                         types::F32
@@ -1887,9 +1982,10 @@ impl<'a> WaveLowerer<'a> {
             acc
         } else {
             let rq_ptr = self.emit_rq_elem_ptr_const(base_ptr, elem_offset, total_elems);
-            self.fb
-                .ins()
-                .call(self.math.rq_get, &[rq_ptr, prop_v, comm_ptr, out_ptr, exec_mask]);
+            self.fb.ins().call(
+                self.math.rq_get,
+                &[rq_ptr, prop_v, comm_ptr, out_ptr, exec_mask],
+            );
             let mut out = Vec::with_capacity(comp_tys.len());
             for (i, &vty) in comp_tys.iter().enumerate() {
                 let v = self.fb.ins().load(vty, flags, out_ptr, (i * 16) as i32);
@@ -2251,17 +2347,18 @@ impl<'a> WaveLowerer<'a> {
                 ..
             })
         );
-        let update_opt_var = |s: &mut Self, prev: Option<Variable>, cur: Option<Variable>| -> bool {
-            match (prev, cur) {
-                (Some(pv), Some(cv)) => {
-                    let v = s.fb.use_var(cv);
-                    s.def_hdr_var_i32x4(pv, v);
-                    true
+        let update_opt_var =
+            |s: &mut Self, prev: Option<Variable>, cur: Option<Variable>| -> bool {
+                match (prev, cur) {
+                    (Some(pv), Some(cv)) => {
+                        let v = s.fb.use_var(cv);
+                        s.def_hdr_var_i32x4(pv, v);
+                        true
+                    }
+                    (None, None) => true,
+                    _ => false,
                 }
-                (None, None) => true,
-                _ => false,
-            }
-        };
+            };
         match ptr {
             PtrVal::RawAddr {
                 addrs,
@@ -2984,12 +3081,7 @@ impl<'a> WaveLowerer<'a> {
     /// type (`StorageBuffer`/`Workgroup`/`Uniform`), requiring companion `(base, end)` bounds
     /// tracking in `local_ptr_bounds`.
     pub(super) fn type_contains_non_bda_ptr(&self, ty_id: u32) -> bool {
-        fn go(
-            spv: &SpirvModule,
-            ty_id: u32,
-            depth: usize,
-            memo: &mut HashMap<u32, bool>,
-        ) -> bool {
+        fn go(spv: &SpirvModule, ty_id: u32, depth: usize, memo: &mut HashMap<u32, bool>) -> bool {
             if depth > 64 {
                 return false;
             }
@@ -3003,9 +3095,9 @@ impl<'a> WaveLowerer<'a> {
                     *storage_class != StorageClass::PhysicalStorageBuffer
                         && is_first_class_ptr_sc(*storage_class)
                 }
-                Some(SpirvType::Array { elem_ty, .. } | SpirvType::RuntimeArray { elem_ty, .. }) => {
-                    go(spv, *elem_ty, depth + 1, memo)
-                }
+                Some(
+                    SpirvType::Array { elem_ty, .. } | SpirvType::RuntimeArray { elem_ty, .. },
+                ) => go(spv, *elem_ty, depth + 1, memo),
                 Some(SpirvType::Struct { member_tys, .. }) => {
                     member_tys.iter().any(|&m| go(spv, m, depth + 1, memo))
                 }
@@ -3059,7 +3151,10 @@ impl<'a> WaveLowerer<'a> {
         Ok(())
     }
 
-    pub(super) fn emit_ptr_to_raw_addrs(&mut self, ptr: &PtrVal) -> Result<[Value; 4], CompileError> {
+    pub(super) fn emit_ptr_to_raw_addrs(
+        &mut self,
+        ptr: &PtrVal,
+    ) -> Result<[Value; 4], CompileError> {
         self.emit_ptr_to_raw_addrs_and_bounds(ptr).map(|(a, _)| a)
     }
 
@@ -3093,6 +3188,12 @@ impl<'a> WaveLowerer<'a> {
                 });
                 Ok((a, b))
             }
+            PtrVal::Buffer {
+                is_desc_array: true,
+                ..
+            } => Err(CompileError::Unsupported(
+                "an array of descriptors has no address".into(),
+            )),
             PtrVal::Buffer {
                 set,
                 binding,
@@ -3211,8 +3312,7 @@ impl<'a> WaveLowerer<'a> {
                     let valid = self.fb.ins().band(valid0, not_sentinel);
                     let addr = self.fb.ins().iadd(self.push_const_ptr, off64);
                     out[lane as usize] = self.fb.ins().select(valid, addr, zero64);
-                    bases[lane as usize] =
-                        self.fb.ins().select(valid, self.push_const_ptr, zero64);
+                    bases[lane as usize] = self.fb.ins().select(valid, self.push_const_ptr, zero64);
                     ends[lane as usize] = self.fb.ins().select(valid, end_ptr, zero64);
                 }
                 Ok((out, Some((bases, ends))))
@@ -3260,7 +3360,10 @@ impl<'a> WaveLowerer<'a> {
                 }) => Ok(SimdVal::Scalar(self.splat_i32((*bits as u16) as i32))),
                 _ => Ok(SimdVal::Scalar(self.splat_i32(*bits as i32))),
             },
-            SpirvConst::Composite { ty_id, constituents } => {
+            SpirvConst::Composite {
+                ty_id,
+                constituents,
+            } => {
                 let declared_len = match self.spv.types.get(ty_id) {
                     Some(SpirvType::Vector { count, .. }) => Some(*count as usize),
                     Some(SpirvType::Matrix { col_count, .. }) => Some(*col_count as usize),
@@ -3280,7 +3383,9 @@ impl<'a> WaveLowerer<'a> {
                             Some(SpirvType::Vector { elem_ty, .. })
                             | Some(SpirvType::Array { elem_ty, .. }) => Some(*elem_ty),
                             Some(SpirvType::Matrix { col_ty, .. }) => Some(*col_ty),
-                            Some(SpirvType::Struct { member_tys, .. }) => member_tys.get(i).copied(),
+                            Some(SpirvType::Struct { member_tys, .. }) => {
+                                member_tys.get(i).copied()
+                            }
                             _ => None,
                         };
                         if let Some(slot_ty) = slot_ty {
@@ -3412,5 +3517,4 @@ impl<'a> WaveLowerer<'a> {
             ),
         }
     }
-
 }

@@ -97,9 +97,9 @@ use crate::depth_stencil::{
     ds_wave_attachment_msaa4_generic, ds_wave_tile_1x, ds_wave_tile_msaa4, ds_wave_tile_msaa4_s8,
     early_ds_tile_1x, early_z_tile_1x, early_z_tile_msaa4, format_has_depth, format_has_stencil,
     is_cached_depth_32_format, mask_stencil_write, quantize_d16, quantize_d24,
-    resolve_depth_stencil_attachment_msaa4, stencil_compare,
-    stencil_face_allows_early_z_reject, AttachmentTrackKey, DepthBounds, DepthTileSummary,
-    DsWaveFn, EarlyZWaveFn, HiZResult, HiZTable, StencilFaceState,
+    resolve_depth_stencil_attachment_msaa4, stencil_compare, stencil_face_allows_early_z_reject,
+    AttachmentTrackKey, DepthBounds, DepthTileSummary, DsWaveFn, EarlyZWaveFn, HiZResult, HiZTable,
+    StencilFaceState,
 };
 use crate::device::BufferState;
 use crate::rop::{
@@ -129,5 +129,6 @@ pub const MAX_GEOM_SHARDS: usize = 64;
 pub const GEOM_MACRO_CHUNK_TRIS: u32 = 8_192;
 pub const NUM_BIN_BUCKETS: usize = 32;
 
-pub use vrooom_rop::{ActiveAttachment, ColorBlendState, FastClearPlane, FastClearTable, MsaaPackedTable};
-
+pub use vrooom_rop::{
+    ActiveAttachment, ColorBlendState, FastClearPlane, FastClearTable, MsaaPackedTable,
+};

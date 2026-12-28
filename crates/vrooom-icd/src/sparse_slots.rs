@@ -71,6 +71,20 @@ impl<T: ZeroSlot> SparseSlots<T> {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        let p = self.as_ptr();
+        if p.is_null() {
+            &[]
+        } else {
+            // SAFETY: non-null base was allocated for `self.cap` elements of `T` (Copy, zero-valid).
+            unsafe { core::slice::from_raw_parts(p, self.cap) }
+        }
+    }
+
     pub fn get(&self, slot: usize) -> Option<T> {
         // SAFETY: in bounds of the allocation, which starts zeroed.
         (slot < self.len()).then(|| unsafe { self.as_ptr().add(slot).read() })
@@ -97,6 +111,7 @@ impl<T: ZeroSlot> SparseSlots<T> {
     }
 
     /// A copy of the first `n` slots, for a snapshot to change.
+    #[cfg(test)]
     pub fn copy_prefix(&self, n: usize) -> Self {
         let copy = Self::new(self.cap);
         for slot in 0..n.min(self.len()) {

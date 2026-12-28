@@ -1010,6 +1010,24 @@ const DYNAMIC_STATE_VALUES: &[(VkDynamicState, &str, Edit)] = &[
     (VK_DYNAMIC_STATE_POLYGON_MODE_EXT, "POLYGON_MODE_EXT", |d| {
         d.rs.polygonMode = VK_POLYGON_MODE_LINE
     }),
+    (
+        VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
+        "COLOR_WRITE_MASK_EXT",
+        |d| d.blends[0].colorWriteMask = 0x7,
+    ),
+    (VK_DYNAMIC_STATE_SAMPLE_MASK_EXT, "SAMPLE_MASK_EXT", |d| {
+        d.sample_mask = Some(0x5)
+    }),
+    (
+        VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT,
+        "ALPHA_TO_COVERAGE_ENABLE_EXT",
+        |d| d.ms.alphaToCoverageEnable = VK_TRUE,
+    ),
+    (
+        VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT,
+        "ALPHA_TO_ONE_ENABLE_EXT",
+        |d| d.ms.alphaToOneEnable = VK_TRUE,
+    ),
 ];
 
 #[test]
@@ -1980,7 +1998,7 @@ fn pipeline_key_ignores_dynamic_state_order() {
                 d.dyn_states.push(VK_DYNAMIC_STATE_VIEWPORT)
             }),
             ("untracked state", |d| {
-                d.dyn_states.push(VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT)
+                d.dyn_states.push(VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT)
             }),
         ],
     );

@@ -19,7 +19,6 @@ use fearless_simd::{i32x8, Simd, SimdBase, SimdMask};
 
 use crate::{define_simd_dispatch, Fixed24_8, PixelRect, SampleLocations, Z_ORDER_QUAD_OFFSETS};
 
-
 /// Half-space edge equation `E(x, y) = a * x + b * y + c + bias` in 24.8 subpixel space.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
@@ -377,9 +376,9 @@ pub(crate) fn eval_rows_8x8_simd<S: Simd>(
     for row in &mut rows {
         let inside = r0 | r1 | r2;
         *row = (!inside.simd_lt(zero).to_bitmask()) as u8;
-        r0 = r0 + dy0_v;
-        r1 = r1 + dy1_v;
-        r2 = r2 + dy2_v;
+        r0 += dy0_v;
+        r1 += dy1_v;
+        r2 += dy2_v;
     }
     rows
 }
@@ -435,9 +434,9 @@ pub(crate) fn eval_rows_8x8_msaa4_simd<S: Simd>(
         for row in &mut rows[s] {
             let inside = r0 | r1 | r2;
             *row = (!inside.simd_lt(zero).to_bitmask()) as u8;
-            r0 = r0 + dy0_v;
-            r1 = r1 + dy1_v;
-            r2 = r2 + dy2_v;
+            r0 += dy0_v;
+            r1 += dy1_v;
+            r2 += dy2_v;
         }
     }
     rows
@@ -597,9 +596,15 @@ pub fn evaluate_tile_8x8_subpixel(
         } else {
             unsafe {
                 eval_rows_8x8_fast(
-                    se0 as i32, sdx0 as i32, sdy0 as i32,
-                    se1 as i32, sdx1 as i32, sdy1 as i32,
-                    se2 as i32, sdx2 as i32, sdy2 as i32,
+                    se0 as i32,
+                    sdx0 as i32,
+                    sdy0 as i32,
+                    se1 as i32,
+                    sdx1 as i32,
+                    sdy1 as i32,
+                    se2 as i32,
+                    sdx2 as i32,
+                    sdy2 as i32,
                 )
             }
         };
@@ -610,7 +615,19 @@ pub fn evaluate_tile_8x8_subpixel(
     }
 
     evaluate_tile_8x8_i64_scalar(
-        e0, dx0, dy0, e1, dx1, dy1, e2, dx2, dy2, clip_rect, tile_px_x, tile_px_y, fully_in_clip,
+        e0,
+        dx0,
+        dy0,
+        e1,
+        dx1,
+        dy1,
+        e2,
+        dx2,
+        dy2,
+        clip_rect,
+        tile_px_x,
+        tile_px_y,
+        fully_in_clip,
     )
 }
 
@@ -817,9 +834,18 @@ pub fn evaluate_tile_8x8_msaa4(
     if fits_i32 {
         let mut rows_s = unsafe {
             eval_rows_8x8_msaa4_fast(
-                se[0] as i32, sdx[0] as i32, sdy[0] as i32, ss_off[0],
-                se[1] as i32, sdx[1] as i32, sdy[1] as i32, ss_off[1],
-                se[2] as i32, sdx[2] as i32, sdy[2] as i32, ss_off[2],
+                se[0] as i32,
+                sdx[0] as i32,
+                sdy[0] as i32,
+                ss_off[0],
+                se[1] as i32,
+                sdx[1] as i32,
+                sdy[1] as i32,
+                ss_off[1],
+                se[2] as i32,
+                sdx[2] as i32,
+                sdy[2] as i32,
+                ss_off[2],
             )
         };
         if !fully_in_clip {
@@ -986,14 +1012,10 @@ pub(crate) fn evaluate_tile_8x8_i64_scalar(
             if clip_rect.contains_pixel(px, py) && (q0 | q1 | q2) >= 0 {
                 m4 |= 1;
             }
-            if clip_rect.contains_pixel(px + 1, py)
-                && ((q0 + dx0) | (q1 + dx1) | (q2 + dx2)) >= 0
-            {
+            if clip_rect.contains_pixel(px + 1, py) && ((q0 + dx0) | (q1 + dx1) | (q2 + dx2)) >= 0 {
                 m4 |= 2;
             }
-            if clip_rect.contains_pixel(px, py + 1)
-                && ((q0 + dy0) | (q1 + dy1) | (q2 + dy2)) >= 0
-            {
+            if clip_rect.contains_pixel(px, py + 1) && ((q0 + dy0) | (q1 + dy1) | (q2 + dy2)) >= 0 {
                 m4 |= 4;
             }
             if clip_rect.contains_pixel(px + 1, py + 1)
@@ -1010,4 +1032,3 @@ pub(crate) fn evaluate_tile_8x8_i64_scalar(
     }
     (exec_mask, live_mask)
 }
-

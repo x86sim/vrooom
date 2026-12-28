@@ -49,7 +49,9 @@ pub const BIN_BLOCK_TRIS: usize = 63;
 pub unsafe fn try_box_zeroed_array<T, const N: usize>() -> Option<Box<[T; N]>> {
     let layout = std::alloc::Layout::new::<[T; N]>();
     if layout.size() == 0 {
-        return Some(Box::from_raw(core::ptr::NonNull::<[T; N]>::dangling().as_ptr()));
+        return Some(Box::from_raw(
+            core::ptr::NonNull::<[T; N]>::dangling().as_ptr(),
+        ));
     }
     let ptr = std::alloc::alloc_zeroed(layout) as *mut [T; N];
     if ptr.is_null() {
@@ -70,9 +72,10 @@ pub unsafe fn box_zeroed_array<T, const N: usize>() -> Box<[T; N]> {
 
 /// Tunable super-tile size for rasterizer sharding & refcount amortization.
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum SuperTileSize {
     /// 32×32 px = 4×4 grid of 8×8 tiles (16-bit slice inside a Morton L0 word).
+    #[default]
     S32 = 32,
     /// 64×64 px = 8×8 grid of 8×8 tiles (1 exact L0 `u64` word).
     S64 = 64,
@@ -151,7 +154,11 @@ impl SuperTileSize {
         match self {
             Self::S32 => {
                 let q = (q_units + 3) >> 2;
-                if q == 0 { 1 } else { q }
+                if q == 0 {
+                    1
+                } else {
+                    q
+                }
             }
             Self::S64 => q_units,
         }
@@ -163,12 +170,6 @@ impl SuperTileSize {
             Some("32") => Self::S32,
             _ => Self::S32,
         }
-    }
-}
-
-impl Default for SuperTileSize {
-    fn default() -> Self {
-        Self::S32
     }
 }
 
@@ -522,6 +523,7 @@ impl<const CAP: usize> WaveStatePool<CAP> {
     ///
     /// # Safety
     /// Caller must hold exclusive ownership of `idx`.
+    #[allow(clippy::mut_from_ref)]
     #[inline]
     pub unsafe fn get_mut(&self, idx: u32) -> &mut WaveState {
         &mut *self.slots[idx as usize].get()
@@ -613,10 +615,7 @@ impl<const WAVE_CAP: usize> TileRunScheduler<WAVE_CAP> {
             tile.head.store(wave_idx, Ordering::Release);
         } else {
             unsafe {
-                self.waves
-                    .get(prev)
-                    .next
-                    .store(wave_idx, Ordering::Release);
+                self.waves.get(prev).next.store(wave_idx, Ordering::Release);
             }
         }
         let new_depth = tile.depth.fetch_add(1, Ordering::SeqCst) + 1;
@@ -678,12 +677,7 @@ impl<const WAVE_CAP: usize> TileRunScheduler<WAVE_CAP> {
             let tile = &self.tiles[tile_idx];
             if tile
                 .state
-                .compare_exchange(
-                    TILE_QUEUED,
-                    TILE_OWNED,
-                    Ordering::SeqCst,
-                    Ordering::Acquire,
-                )
+                .compare_exchange(TILE_QUEUED, TILE_OWNED, Ordering::SeqCst, Ordering::Acquire)
                 .is_ok()
             {
                 return Some(tile_idx);
@@ -745,29 +739,24 @@ impl<const WAVE_CAP: usize> TileRunScheduler<WAVE_CAP> {
     /// Automatically re-queues the tile if more waves remain or arrived concurrently.
     pub fn release_tile(&self, tile_idx: usize) {
         let tile = &self.tiles[tile_idx];
-        loop {
-            let rem = tile.depth.load(Ordering::SeqCst);
-            if rem > 0 {
+        let rem = tile.depth.load(Ordering::SeqCst);
+        if rem > 0 {
+            tile.state.store(TILE_QUEUED, Ordering::SeqCst);
+            self.publish_ready(tile_idx, rem);
+            return;
+        }
+        match tile
+            .state
+            .compare_exchange(TILE_OWNED, TILE_IDLE, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => {}
+            Err(TILE_OWNED_DIRTY) => {
+                // Producer appended concurrently; re-arm as QUEUED so no wave is stranded.
+                let cur_depth = tile.depth.load(Ordering::SeqCst).max(1);
                 tile.state.store(TILE_QUEUED, Ordering::SeqCst);
-                self.publish_ready(tile_idx, rem);
-                return;
+                self.publish_ready(tile_idx, cur_depth);
             }
-            match tile.state.compare_exchange(
-                TILE_OWNED,
-                TILE_IDLE,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return,
-                Err(TILE_OWNED_DIRTY) => {
-                    // Producer appended concurrently; re-arm as QUEUED so no wave is stranded.
-                    let cur_depth = tile.depth.load(Ordering::SeqCst).max(1);
-                    tile.state.store(TILE_QUEUED, Ordering::SeqCst);
-                    self.publish_ready(tile_idx, cur_depth);
-                    return;
-                }
-                Err(_) => return,
-            }
+            Err(_) => {}
         }
     }
 
@@ -877,6 +866,7 @@ impl<const CAP: usize> BinBlockPool<CAP> {
 
     /// # Safety
     /// Caller must hold exclusive ownership of `idx`.
+    #[allow(clippy::mut_from_ref)]
     #[inline]
     pub unsafe fn get_mut(&self, idx: u32) -> &mut BinBlock {
         &mut *self.slots[idx as usize].get()
@@ -899,11 +889,15 @@ pub struct SuperTileBitmaskTree {
 
 impl SuperTileBitmaskTree {
     pub fn new_boxed() -> Self {
-        Self {
-            l0: unsafe { box_zeroed_array::<CachePadded<AtomicU64>, ST_L0_WORDS>() },
-            l1: unsafe { box_zeroed_array::<CachePadded<AtomicU64>, ST_L1_WORDS>() },
+        Self::try_new_boxed().expect("SuperTileBitmaskTree allocation failed")
+    }
+
+    pub fn try_new_boxed() -> Option<Self> {
+        Some(Self {
+            l0: unsafe { try_box_zeroed_array::<CachePadded<AtomicU64>, ST_L0_WORDS>()? },
+            l1: unsafe { try_box_zeroed_array::<CachePadded<AtomicU64>, ST_L1_WORDS>()? },
             l2: CachePadded(AtomicU64::new(0)),
-        }
+        })
     }
 
     #[inline]
@@ -1018,12 +1012,16 @@ pub struct SuperTileScheduler<const BLOCK_CAP: usize> {
 
 impl<const BLOCK_CAP: usize> SuperTileScheduler<BLOCK_CAP> {
     pub fn new_boxed(block_quantum: u32) -> Self {
-        Self {
-            blocks: BinBlockPool::new_boxed(),
+        Self::try_new_boxed(block_quantum).expect("SuperTileScheduler allocation failed")
+    }
+
+    pub fn try_new_boxed(block_quantum: u32) -> Option<Self> {
+        Some(Self {
+            blocks: BinBlockPool::try_new_boxed()?,
             block_quantum: block_quantum.max(1),
-            bins: unsafe { box_zeroed_array::<SuperTileQueueHeader, MAX_SUPER_TILES>() },
-            ready_tree: SuperTileBitmaskTree::new_boxed(),
-        }
+            bins: unsafe { try_box_zeroed_array::<SuperTileQueueHeader, MAX_SUPER_TILES>()? },
+            ready_tree: SuperTileBitmaskTree::try_new_boxed()?,
+        })
     }
 
     /// Wait-free append of a populated `BinBlock` to super-tile `st_idx`'s FIFO queue.
@@ -1032,10 +1030,7 @@ impl<const BLOCK_CAP: usize> SuperTileScheduler<BLOCK_CAP> {
         let bin = &self.bins[st_idx];
         let blk_p1 = blk_idx + 1;
         unsafe {
-            self.blocks
-                .get(blk_idx)
-                .next_p1
-                .store(0, Ordering::Relaxed);
+            self.blocks.get(blk_idx).next_p1.store(0, Ordering::Relaxed);
         }
         let prev_p1 = bin.tail_p1.swap(blk_p1, Ordering::AcqRel);
         if prev_p1 == 0 {
@@ -1090,12 +1085,7 @@ impl<const BLOCK_CAP: usize> SuperTileScheduler<BLOCK_CAP> {
             let bin = &self.bins[st_idx];
             if bin
                 .state
-                .compare_exchange(
-                    TILE_QUEUED,
-                    TILE_OWNED,
-                    Ordering::SeqCst,
-                    Ordering::Acquire,
-                )
+                .compare_exchange(TILE_QUEUED, TILE_OWNED, Ordering::SeqCst, Ordering::Acquire)
                 .is_ok()
             {
                 return Some(st_idx);
@@ -1404,7 +1394,11 @@ mod tests {
 
         assert_eq!(total_executed.load(Ordering::SeqCst), TOTAL_WAVES);
         for (i, s) in last_seq.iter().enumerate() {
-            assert_eq!(s.load(Ordering::SeqCst), WAVES_PER_TILE, "tile {i} incomplete");
+            assert_eq!(
+                s.load(Ordering::SeqCst),
+                WAVES_PER_TILE,
+                "tile {i} incomplete"
+            );
         }
         assert_eq!(sched.waves.free_count(), 4096, "wave slot leak detected");
         assert!(sched.trees_empty(), "bitmask trees not cleanly drained");
