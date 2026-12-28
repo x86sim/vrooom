@@ -14,9 +14,17 @@
 
 [package]
 name = "vrooom-cmd"
+description = "Lock-free arena command stream encoding and decoding for VROOOM"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish = false
 
 [dependencies]
 vrooom-vk = { path = "../vrooom-vk" }
+
+[lints]
+workspace = true

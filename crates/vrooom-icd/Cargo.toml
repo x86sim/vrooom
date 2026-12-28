@@ -14,16 +14,22 @@
 
 [package]
 name = "vrooom-icd"
+description = "VROOOM Vulkan 1.4 software ICD (libvulkan_vrooom.so)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+publish = false
 
 [lib]
 name = "vulkan_vrooom"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = []
+default = ["wsi"]
+wsi = []
 workload-hist = ["vrooom-jit/workload-hist"]
 perfetto = []
 hardened = ["vrooom-jit/hardened"]
@@ -37,3 +43,6 @@ vrooom-rop = { path = "../vrooom-rop" }
 vrooom-sched = { path = "../vrooom-sched" }
 vrooom-spirv = { path = "../vrooom-spirv" }
 vrooom-vk = { path = "../vrooom-vk" }
+
+[lints]
+workspace = true

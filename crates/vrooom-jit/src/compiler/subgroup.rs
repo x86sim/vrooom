@@ -66,7 +66,10 @@ impl<'a> WaveLowerer<'a> {
     /// Store all logical components (up to 4) of `comps` for the current strip into
     /// `sg_scratch.data32[c][strip*4..]` or `sg_scratch.data64[c][strip*4..]`.
     /// Returns `(scalar_ty, logical_comp_idx)` for each stored component.
-    fn emit_sg_store_comps_lanes(&mut self, comps: &[Value]) -> Result<Vec<(types::Type, usize)>, CompileError> {
+    fn emit_sg_store_comps_lanes(
+        &mut self,
+        comps: &[Value],
+    ) -> Result<Vec<(types::Type, usize)>, CompileError> {
         let cur_strip = self
             .strip_var_opt
             .map(|sv| self.fb.use_var(sv))
@@ -89,9 +92,12 @@ impl<'a> WaveLowerer<'a> {
                 let base_off = (offset_of!(SubgroupScratch, data64) + comp_idx * 512) as i32;
                 let base_ptr = self.fb.ins().iadd(self.sg_scratch_write_ptr, off32);
                 for lane in 0..4usize {
-                    self.fb
-                        .ins()
-                        .store(mf, comps[pos + lane], base_ptr, base_off + (lane * 8) as i32);
+                    self.fb.ins().store(
+                        mf,
+                        comps[pos + lane],
+                        base_ptr,
+                        base_off + (lane * 8) as i32,
+                    );
                 }
                 meta.push((vty, comp_idx));
                 pos += 4;
@@ -183,7 +189,12 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
-    fn emit_subgroup_combine(fb: &mut FunctionBuilder<'a>, op_kind: Op, a: Value, b: Value) -> Value {
+    fn emit_subgroup_combine(
+        fb: &mut FunctionBuilder<'a>,
+        op_kind: Op,
+        a: Value,
+        b: Value,
+    ) -> Value {
         match op_kind {
             Op::GroupNonUniformIAdd => fb.ins().iadd(a, b),
             Op::GroupNonUniformFAdd => fb.ins().fadd(a, b),
@@ -235,12 +246,28 @@ impl<'a> WaveLowerer<'a> {
         let wide = wide_sg && self.has_cross_strip_subgroup_ops;
         let g_mask_u64: u64 = if sg >= 64 { u64::MAX } else { (1u64 << sg) - 1 };
 
+        // Validate ballot vector components are I32X4 before extractlane/uextend in wide/narrow paths.
+        let check_ballot_vec =
+            |fb: &FunctionBuilder<'a>, bv: &[Value]| -> Result<(), CompileError> {
+                if bv.is_empty()
+                    || !bv
+                        .iter()
+                        .all(|&x| fb.func.dfg.value_type(x) == types::I32X4)
+                {
+                    return Err(CompileError::Unsupported(
+                        "GroupNonUniformBallot* requires I32X4 ballot vector".into(),
+                    ));
+                }
+                Ok(())
+            };
+        let _ = &check_ballot_vec;
         let out = match inst.op {
             Op::GroupNonUniformElect => {
                 if wide {
                     self.emit_sg_store_active_mask();
                     self.emit_subgroup_yield();
-                    let act = self.emit_sg_or_scratch_u64(offset_of!(SubgroupScratch, strip_active));
+                    let act =
+                        self.emit_sg_or_scratch_u64(offset_of!(SubgroupScratch, strip_active));
                     let first64 = self.fb.ins().ctz(act);
                     let first32 = self.fb.ins().ireduce(types::I32, first64);
                     let first_v = self.fb.ins().splat(types::I32X4, first32);
@@ -280,7 +307,8 @@ impl<'a> WaveLowerer<'a> {
                     self.emit_sg_store_active_mask();
                     self.emit_sg_store_pred_mask(pred);
                     self.emit_subgroup_yield();
-                    let act = self.emit_sg_or_scratch_u64(offset_of!(SubgroupScratch, strip_active));
+                    let act =
+                        self.emit_sg_or_scratch_u64(offset_of!(SubgroupScratch, strip_active));
                     let prd = self.emit_sg_or_scratch_u64(offset_of!(SubgroupScratch, strip_pred));
                     let res_b = if is_all {
                         self.fb.ins().icmp(IntCC::Equal, prd, act)
@@ -318,7 +346,8 @@ impl<'a> WaveLowerer<'a> {
                 if let Some(op_ty) = self.value_type_id(ops[3]) {
                     if let Some((w, _)) = self.int_scalar_info(op_ty) {
                         if w == 8 || w == 16 {
-                            val = self.map_unary(&val, |s, v| s.normalize_small_int_vec(v, w, false));
+                            val =
+                                self.map_unary(&val, |s, v| s.normalize_small_int_vec(v, w, false));
                         }
                     }
                 }
@@ -327,7 +356,8 @@ impl<'a> WaveLowerer<'a> {
                     self.emit_sg_store_active_mask();
                     let meta = self.emit_sg_store_comps_lanes(&comps)?;
                     self.emit_subgroup_yield();
-                    let act = self.emit_sg_or_scratch_u64(offset_of!(SubgroupScratch, strip_active));
+                    let act =
+                        self.emit_sg_or_scratch_u64(offset_of!(SubgroupScratch, strip_active));
                     let first64 = self.fb.ins().ctz(act);
                     let first32 = self.fb.ins().ireduce(types::I32, first64);
                     let mut refs = Vec::with_capacity(meta.len());
@@ -420,7 +450,11 @@ impl<'a> WaveLowerer<'a> {
                         let first32 = self.fb.ins().ireduce(types::I32, first64);
                         for &(sty, cidx) in &meta {
                             let chosen = self.emit_sg_load_comp_elem(sty, cidx, first32);
-                            self.pack_4_lanes([chosen, chosen, chosen, chosen], sty, &mut out_comps);
+                            self.pack_4_lanes(
+                                [chosen, chosen, chosen, chosen],
+                                sty,
+                                &mut out_comps,
+                            );
                         }
                     } else {
                         let bar_start = self.barriers.len();
@@ -530,7 +564,11 @@ impl<'a> WaveLowerer<'a> {
                         let w0 = self.fb.ins().extractlane(bv[0], lane);
                         let word = if bv.len() > 1 {
                             let w1 = self.fb.ins().extractlane(bv[1], lane);
-                            let hi = self.fb.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, lid, 32);
+                            let hi = self.fb.ins().icmp_imm_u(
+                                IntCC::UnsignedGreaterThanOrEqual,
+                                lid,
+                                32,
+                            );
                             self.fb.ins().select(hi, w1, w0)
                         } else {
                             w0
@@ -560,7 +598,13 @@ impl<'a> WaveLowerer<'a> {
                         "GroupNonUniformBallotBitExtract requires uvec4 ballot".into(),
                     ));
                 }
+                check_ballot_vec(&self.fb, &bv)?;
                 let idx_v = self.eval_val(ops[4])?.as_scalar()?;
+                if self.fb.func.dfg.value_type(idx_v) != types::I32X4 {
+                    return Err(CompileError::Unsupported(
+                        "GroupNonUniformBallotBitExtract index must be I32X4".into(),
+                    ));
+                }
                 let neg1 = self.fb.ins().iconst(types::I32, -1);
                 let zero = self.fb.ins().iconst(types::I32, 0);
                 let mut v = self.splat_i32(0);
@@ -584,11 +628,7 @@ impl<'a> WaveLowerer<'a> {
             Op::GroupNonUniformBallotBitCount => {
                 let group_op = ops[3];
                 let bv = self.eval_val(ops[4])?.as_components();
-                if bv.is_empty() {
-                    return Err(CompileError::Unsupported(
-                        "GroupNonUniformBallotBitCount requires non-empty ballot vector".into(),
-                    ));
-                }
+                check_ballot_vec(&self.fb, &bv)?;
                 let mut v = self.splat_i32(0);
                 if wide_sg {
                     let gm_v = self.fb.ins().iconst(types::I64, g_mask_u64 as i64);
@@ -647,11 +687,7 @@ impl<'a> WaveLowerer<'a> {
             Op::GroupNonUniformBallotFindLSB | Op::GroupNonUniformBallotFindMSB => {
                 let is_lsb = inst.op == Op::GroupNonUniformBallotFindLSB;
                 let bv = self.eval_val(ops[3])?.as_components();
-                if bv.is_empty() {
-                    return Err(CompileError::Unsupported(
-                        "GroupNonUniformBallotFind* requires non-empty ballot vector".into(),
-                    ));
-                }
+                check_ballot_vec(&self.fb, &bv)?;
                 let mut v = self.splat_i32(0);
                 if wide_sg {
                     let gm_v = self.fb.ins().iconst(types::I64, g_mask_u64 as i64);
@@ -826,7 +862,8 @@ impl<'a> WaveLowerer<'a> {
                     ) {
                         let signed =
                             matches!(op_kind, Op::GroupNonUniformSMin | Op::GroupNonUniformSMax);
-                        val = self.map_unary(&val, |s, v| s.normalize_small_int_vec(v, int_bits, signed));
+                        val = self
+                            .map_unary(&val, |s, v| s.normalize_small_int_vec(v, int_bits, signed));
                     }
                 }
                 let comps = val.as_components();
@@ -883,17 +920,20 @@ impl<'a> WaveLowerer<'a> {
                         let mut has_acc = self.fb.ins().iconst(types::I8, 0);
                         let mut acc = id_val;
                         for lane in 0..4 {
-                            let comb = Self::emit_subgroup_combine(&mut self.fb, op_kind, acc, raw[lane]);
+                            let comb =
+                                Self::emit_subgroup_combine(&mut self.fb, op_kind, acc, raw[lane]);
                             let next = self.fb.ins().select(has_acc, comb, raw[lane]);
                             acc = self.fb.ins().select(active_b[lane], next, acc);
                             has_acc = self.fb.ins().bor(has_acc, active_b[lane]);
                         }
                         if sty == types::I64 || sty == types::F64 {
-                            let base_off = (offset_of!(SubgroupScratch, data64) + cidx * 512) as i32;
+                            let base_off =
+                                (offset_of!(SubgroupScratch, data64) + cidx * 512) as i32;
                             let addr = self.fb.ins().iadd(self.sg_scratch_write_ptr, off8);
                             self.fb.ins().store(mf, acc, addr, base_off);
                         } else {
-                            let base_off = (offset_of!(SubgroupScratch, data32) + cidx * 256) as i32;
+                            let base_off =
+                                (offset_of!(SubgroupScratch, data32) + cidx * 256) as i32;
                             let addr = self.fb.ins().iadd(self.sg_scratch_write_ptr, off4);
                             self.fb.ins().store(mf, acc, addr, base_off);
                         }
@@ -929,7 +969,10 @@ impl<'a> WaveLowerer<'a> {
                     };
 
                     let resumed_comps: Vec<Value> = if is_scan {
-                        saved_comp_vars.iter().map(|&v| self.fb.use_var(v)).collect()
+                        saved_comp_vars
+                            .iter()
+                            .map(|&v| self.fb.use_var(v))
+                            .collect()
                     } else {
                         Vec::new()
                     };

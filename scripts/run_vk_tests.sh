@@ -220,6 +220,7 @@ run_local_suite() {
 
     local tests=(
         loader_smoke
+        feature_coherence_smoke
         compute_smoke
         triangle_smoke
         depth_bounds_smoke
@@ -233,6 +234,11 @@ run_local_suite() {
         geometry_smoke
         shader_output_layer_smoke
         msaa_smoke
+        untyped_pointers_smoke
+        headless_swapchain_smoke
+        multi_queue_sync_smoke
+        dlclose_lifecycle_smoke
+        hardened_negative_smoke
     )
 
     echo "[setup] Compiling ${#tests[@]} local C E2E tests ..."
@@ -245,7 +251,7 @@ run_local_suite() {
     declare -A BUILD_OK
     local t
     for t in "${tests[@]}"; do
-        if cc -O2 -Wall -Wextra "${cc_inc[@]}" "$ROOT/tests/${t}.c" -lvulkan -lm -o "$bin_dir/$t" >"$WORKDIR/cc_${t}.log" 2>&1; then
+        if cc -O2 -Wall -Wextra "${cc_inc[@]}" "$ROOT/tests/${t}.c" -lvulkan -lm -ldl -lpthread -o "$bin_dir/$t" >"$WORKDIR/cc_${t}.log" 2>&1; then
             BUILD_OK["$t"]=1
         else
             BUILD_OK["$t"]=0
@@ -281,6 +287,8 @@ run_local_suite() {
             case "$t" in
                 loader_smoke)
                     cmd=("$bin_dir/loader_smoke") ;;
+                feature_coherence_smoke)
+                    cmd=("$bin_dir/feature_coherence_smoke") ;;
                 compute_smoke)
                     cmd=("$bin_dir/compute_smoke" "$spv_dir/pass1.comp.spv" "$spv_dir/pass2.comp.spv") ;;
                 triangle_smoke)
@@ -288,7 +296,7 @@ run_local_suite() {
                 depth_bounds_smoke)
                     cmd=("$bin_dir/depth_bounds_smoke" "$spv_dir/tri.vert.spv" "$spv_dir/tri.frag.spv") ;;
                 eds3_smoke)
-                    cmd=("$bin_dir/eds3_smoke" "$spv_dir/tri.vert.spv" "$spv_dir/tri.frag.spv") ;;
+                    cmd=("$bin_dir/eds3_smoke" "$spv_dir/tri.vert.spv" "$spv_dir/tri.frag.spv" "$spv_dir/eds3_mrt.frag.spv" "$spv_dir/eds3_layer.geom.spv" "$spv_dir/pre_deqp_clip_cull.vert.spv" "$spv_dir/pre_deqp_color.frag.spv" "$spv_dir/eds3_alpha.frag.spv") ;;
                 texture_ssbo_smoke)
                     cmd=("$bin_dir/texture_ssbo_smoke" "$spv_dir/tex_storage.comp.spv" "$spv_dir/tex_quad.vert.spv" "$spv_dir/tex_quad.frag.spv") ;;
                 tex_buf_gaps_smoke)
@@ -307,6 +315,16 @@ run_local_suite() {
                     cmd=("$bin_dir/shader_output_layer_smoke" "$spv_dir/layer_output.vert.spv" "$spv_dir/layer_output.frag.spv") ;;
                 msaa_smoke)
                     cmd=("$bin_dir/msaa_smoke" "$spv_dir/msaa_quad.vert.spv" "$spv_dir/msaa_solid.frag.spv" "$spv_dir/msaa_sample_rate.frag.spv" "$spv_dir/msaa_fetch.frag.spv") ;;
+                untyped_pointers_smoke)
+                    cmd=("$bin_dir/untyped_pointers_smoke") ;;
+                headless_swapchain_smoke)
+                    cmd=("$bin_dir/headless_swapchain_smoke") ;;
+                multi_queue_sync_smoke)
+                    cmd=("$bin_dir/multi_queue_sync_smoke") ;;
+                dlclose_lifecycle_smoke)
+                    cmd=("$bin_dir/dlclose_lifecycle_smoke") ;;
+                hardened_negative_smoke)
+                    cmd=("$bin_dir/hardened_negative_smoke" "$spv_dir/hardened_bda_fuel.comp.spv") ;;
             esac
 
             local logfile="$WORKDIR/${d}_${t}.log"

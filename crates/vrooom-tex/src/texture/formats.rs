@@ -50,7 +50,11 @@ pub(super) fn decode_ufloat_11(v: u32) -> f32 {
     if exp == 0 {
         (mant as f32) * (1.0 / ((1u32 << 20) as f32))
     } else if exp == 31 {
-        if mant == 0 { f32::INFINITY } else { f32::NAN }
+        if mant == 0 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        }
     } else {
         f32::from_bits(((exp + 112) << 23) | (mant << 17))
     }
@@ -63,7 +67,11 @@ pub(super) fn decode_ufloat_10(v: u32) -> f32 {
     if exp == 0 {
         (mant as f32) * (1.0 / ((1u32 << 19) as f32))
     } else if exp == 31 {
-        if mant == 0 { f32::INFINITY } else { f32::NAN }
+        if mant == 0 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        }
     } else {
         f32::from_bits(((exp + 112) << 23) | (mant << 18))
     }
@@ -100,9 +108,21 @@ pub(super) fn encode_ufloat_n(v: f32, mant_bits: u32) -> u32 {
 #[inline]
 pub(super) fn encode_e5b9g9r9(r: f32, g: f32, b: f32) -> u32 {
     const MAX_VAL: f32 = 65408.0; // ((2^9 - 1) / 2^9) * 2^(31 - 15)
-    let rc = if r.is_nan() || r <= 0.0 { 0.0 } else { r.min(MAX_VAL) };
-    let gc = if g.is_nan() || g <= 0.0 { 0.0 } else { g.min(MAX_VAL) };
-    let bc = if b.is_nan() || b <= 0.0 { 0.0 } else { b.min(MAX_VAL) };
+    let rc = if r.is_nan() || r <= 0.0 {
+        0.0
+    } else {
+        r.min(MAX_VAL)
+    };
+    let gc = if g.is_nan() || g <= 0.0 {
+        0.0
+    } else {
+        g.min(MAX_VAL)
+    };
+    let bc = if b.is_nan() || b <= 0.0 {
+        0.0
+    } else {
+        b.min(MAX_VAL)
+    };
     let max_c = rc.max(gc).max(bc);
     if max_c == 0.0 {
         return 0;
@@ -123,7 +143,6 @@ pub(super) fn encode_e5b9g9r9(r: f32, g: f32, b: f32) -> u32 {
     let bm = ((bc / denom + 0.5).floor() as u32).min(511);
     ((exp_s as u32) << 27) | (bm << 18) | (gm << 9) | rm
 }
-
 
 #[inline]
 pub(super) fn f32_to_u8(v: f32) -> u8 {
@@ -213,6 +232,36 @@ pub(super) fn is_identity_swizzle(s: [u8; 4]) -> bool {
         && (s[3] == 0 || s[3] == 6)
 }
 
+/// Where one component of a sampled color comes from under a view's `VkComponentSwizzle`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SwizzleSource {
+    Zero,
+    One,
+    Channel(usize),
+}
+
+/// Resolve the `VkComponentSwizzle` of `component`. Shared by the scalar, SIMD quad, and
+/// JIT samplers so that all of them agree on the component mapping.
+#[inline(always)]
+pub const fn swizzle_source(swizzle: u8, component: usize) -> SwizzleSource {
+    match swizzle {
+        1 => SwizzleSource::Zero,
+        2 => SwizzleSource::One,
+        3..=6 => SwizzleSource::Channel(swizzle as usize - 3), // R, G, B, A
+        _ => SwizzleSource::Channel(component),                // IDENTITY
+    }
+}
+
+/// Apply a view swizzle to a filtered SoA quad (`[R4, G4, B4, A4]`) of a non-integer format.
+#[inline(always)]
+pub(super) fn apply_swizzle_soa(soa: &[[f32; 4]; 4], swiz: [u8; 4]) -> [[f32; 4]; 4] {
+    core::array::from_fn(|i| match swizzle_source(swiz[i], i) {
+        SwizzleSource::Zero => [0.0; 4],
+        SwizzleSource::One => [1.0; 4],
+        SwizzleSource::Channel(c) => soa[c],
+    })
+}
+
 #[inline]
 pub(super) fn apply_swizzle(c: [f32; 4], swiz: [u8; 4], int_fmt: bool) -> [f32; 4] {
     if is_identity_swizzle(swiz) {
@@ -222,15 +271,10 @@ pub(super) fn apply_swizzle(c: [f32; 4], swiz: [u8; 4], int_fmt: bool) -> [f32; 
     let one = if int_fmt { f32::from_bits(1) } else { 1.0 };
     let mut out = c;
     for i in 0..4 {
-        out[i] = match swiz[i] {
-            0 => c[i], // IDENTITY
-            1 => zero, // ZERO
-            2 => one,  // ONE
-            3 => c[0], // R
-            4 => c[1], // G
-            5 => c[2], // B
-            6 => c[3], // A
-            _ => c[i],
+        out[i] = match swizzle_source(swiz[i], i) {
+            SwizzleSource::Zero => zero,
+            SwizzleSource::One => one,
+            SwizzleSource::Channel(ch) => c[ch],
         };
     }
     out
@@ -312,6 +356,16 @@ const fn format_channel_count(fmt: u32) -> usize {
 /// RGBA (or A8) format returns alpha 0. The view swizzle still applies.
 #[inline]
 pub(super) fn robust_oob_texel(img: &DescriptorImageBinding, is_int: bool) -> [f32; 4] {
+    apply_swizzle(
+        robust_oob_texel_unswizzled(img, is_int),
+        img.swizzle,
+        is_int,
+    )
+}
+
+/// `robust_oob_texel` before the view swizzle, for samplers that map components after filtering.
+#[inline]
+pub(super) fn robust_oob_texel_unswizzled(img: &DescriptorImageBinding, is_int: bool) -> [f32; 4] {
     let has_alpha = img.format == VK_FORMAT_A8_UNORM || format_channel_count(img.format) == 4;
     let alpha = if has_alpha {
         0.0
@@ -320,12 +374,12 @@ pub(super) fn robust_oob_texel(img: &DescriptorImageBinding, is_int: bool) -> [f
     } else {
         1.0
     };
-    apply_swizzle([0.0, 0.0, 0.0, alpha], img.swizzle, is_int)
+    [0.0, 0.0, 0.0, alpha]
 }
 
 #[cold]
 #[inline(never)]
-pub(super) fn border_color_for_image(
+pub fn border_color_for_image(
     img: &DescriptorImageBinding,
     samp: &DescriptorSamplerBinding,
 ) -> [f32; 4] {
@@ -362,11 +416,14 @@ pub(super) fn border_color_for_image(
         expanded[3] = raw[3];
     } else {
         let n = format_channel_count(img.format);
-        for i in 0..n {
-            expanded[i] = raw[i];
-        }
+        expanded[..n].copy_from_slice(&raw[..n]);
     }
-    apply_swizzle(expanded, img.swizzle, is_int)
+    let swz = if samp.border_swizzle_enable != 0 {
+        samp.border_swizzle
+    } else {
+        img.swizzle
+    };
+    apply_swizzle(expanded, swz, is_int)
 }
 
 #[inline]
@@ -395,7 +452,11 @@ pub(super) fn compare_f32(op: u32, reference: f32, texel: f32) -> f32 {
         7 => true,               // ALWAYS
         _ => reference <= texel,
     };
-    if pass { 1.0 } else { 0.0 }
+    if pass {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 #[inline]
@@ -470,7 +531,12 @@ pub(super) fn cube_dir_to_face_uv(rx: f32, ry: f32, rz: f32) -> (u32, f32, f32) 
 /// - `None` when BOTH axes are out of bounds (a cube corner: per spec, the 4th bilinear tap
 ///   is synthesized as the average of the 3 valid corner-adjacent texels).
 #[inline(always)]
-pub(super) fn remap_cube_edge_coords(face: u32, x: i32, y: i32, size: i32) -> Option<(u32, i32, i32)> {
+pub(super) fn remap_cube_edge_coords(
+    face: u32,
+    x: i32,
+    y: i32,
+    size: i32,
+) -> Option<(u32, i32, i32)> {
     let u_in = x >= 0 && x < size;
     let v_in = y >= 0 && y < size;
     if u_in && v_in {
@@ -675,7 +741,12 @@ unsafe fn read_texel_fmt<const FMT: u32>(p: *const u8) -> [f32; 4] {
             0.0,
             f32::from_bits(1),
         ],
-        VK_FORMAT_R8G8_SRGB => [srgb_u8_to_linear(*p), srgb_u8_to_linear(*p.add(1)), 0.0, 1.0],
+        VK_FORMAT_R8G8_SRGB => [
+            srgb_u8_to_linear(*p),
+            srgb_u8_to_linear(*p.add(1)),
+            0.0,
+            1.0,
+        ],
         VK_FORMAT_R8G8B8A8_UNORM => [
             (*p) as f32 * (1.0 / 255.0),
             (*p.add(1)) as f32 * (1.0 / 255.0),
@@ -918,7 +989,12 @@ unsafe fn read_texel_fmt<const FMT: u32>(p: *const u8) -> [f32; 4] {
             let q = p as *const u16;
             let r = core::ptr::read_unaligned(q) >> 6;
             let g = core::ptr::read_unaligned(q.add(1)) >> 6;
-            [r as f32 * (1.0 / 1023.0), g as f32 * (1.0 / 1023.0), 0.0, 1.0]
+            [
+                r as f32 * (1.0 / 1023.0),
+                g as f32 * (1.0 / 1023.0),
+                0.0,
+                1.0,
+            ]
         }
         VK_FORMAT_R16G16_SNORM => {
             let q = p as *const u16;
@@ -1077,7 +1153,12 @@ unsafe fn read_texel_stencil_d24s8(p: *const u8) -> [f32; 4] {
 }
 
 unsafe fn read_texel_stencil_d32s8(p: *const u8) -> [f32; 4] {
-    [f32::from_bits((*p.add(4)) as u32), 0.0, 0.0, f32::from_bits(1)]
+    [
+        f32::from_bits((*p.add(4)) as u32),
+        0.0,
+        0.0,
+        f32::from_bits(1),
+    ]
 }
 
 /// Resolve the monomorphized const-generic texel decode function for `(fmt, aspect_mask)`.
@@ -1167,7 +1248,9 @@ pub fn resolve_texel_read_fn(fmt: u32) -> TexelReadFn {
         VK_FORMAT_R32G32B32A32_UINT | VK_FORMAT_R32G32B32A32_SINT => {
             read_texel_fmt::<VK_FORMAT_R32G32B32A32_UINT>
         }
-        VK_FORMAT_D32_SFLOAT | VK_FORMAT_D32_SFLOAT_S8_UINT => read_texel_fmt::<VK_FORMAT_D32_SFLOAT>,
+        VK_FORMAT_D32_SFLOAT | VK_FORMAT_D32_SFLOAT_S8_UINT => {
+            read_texel_fmt::<VK_FORMAT_D32_SFLOAT>
+        }
         VK_FORMAT_D24_UNORM_S8_UINT | VK_FORMAT_X8_D24_UNORM_PACK32 => {
             read_texel_fmt::<VK_FORMAT_D24_UNORM_S8_UINT>
         }
@@ -1352,9 +1435,7 @@ unsafe fn write_texel_fmt<const FMT: u32>(p: *mut u8, rgba: [f32; 4]) {
         VK_FORMAT_R16_UNORM => core::ptr::write_unaligned(p as *mut u16, f32_to_u16(rgba[0])),
         VK_FORMAT_R16_SNORM => core::ptr::write_unaligned(p as *mut u16, f32_to_snorm16(rgba[0])),
         VK_FORMAT_R16_UINT => core::ptr::write_unaligned(p as *mut u16, rgba[0].to_bits() as u16),
-        VK_FORMAT_R16_SFLOAT => {
-            core::ptr::write_unaligned(p as *mut u16, f32_to_f16_bits(rgba[0]))
-        }
+        VK_FORMAT_R16_SFLOAT => core::ptr::write_unaligned(p as *mut u16, f32_to_f16_bits(rgba[0])),
         VK_FORMAT_R16G16_UNORM => {
             let q = p as *mut u16;
             core::ptr::write_unaligned(q, f32_to_u16(rgba[0]));
@@ -1478,18 +1559,10 @@ pub fn resolve_texel_write_fn(fmt: u32) -> TexelWriteFn {
         VK_FORMAT_A1R5G5B5_UNORM_PACK16 => write_texel_fmt::<VK_FORMAT_A1R5G5B5_UNORM_PACK16>,
         VK_FORMAT_A1B5G5R5_UNORM_PACK16 => write_texel_fmt::<VK_FORMAT_A1B5G5R5_UNORM_PACK16>,
         VK_FORMAT_A8_UNORM => write_texel_fmt::<VK_FORMAT_A8_UNORM>,
-        VK_FORMAT_A2B10G10R10_UNORM_PACK32 => {
-            write_texel_fmt::<VK_FORMAT_A2B10G10R10_UNORM_PACK32>
-        }
-        VK_FORMAT_A2B10G10R10_UINT_PACK32 => {
-            write_texel_fmt::<VK_FORMAT_A2B10G10R10_UINT_PACK32>
-        }
-        VK_FORMAT_A2R10G10B10_UNORM_PACK32 => {
-            write_texel_fmt::<VK_FORMAT_A2R10G10B10_UNORM_PACK32>
-        }
-        VK_FORMAT_A2R10G10B10_UINT_PACK32 => {
-            write_texel_fmt::<VK_FORMAT_A2R10G10B10_UINT_PACK32>
-        }
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32 => write_texel_fmt::<VK_FORMAT_A2B10G10R10_UNORM_PACK32>,
+        VK_FORMAT_A2B10G10R10_UINT_PACK32 => write_texel_fmt::<VK_FORMAT_A2B10G10R10_UINT_PACK32>,
+        VK_FORMAT_A2R10G10B10_UNORM_PACK32 => write_texel_fmt::<VK_FORMAT_A2R10G10B10_UNORM_PACK32>,
+        VK_FORMAT_A2R10G10B10_UINT_PACK32 => write_texel_fmt::<VK_FORMAT_A2R10G10B10_UINT_PACK32>,
         VK_FORMAT_B10G11R11_UFLOAT_PACK32 => write_texel_fmt::<VK_FORMAT_B10G11R11_UFLOAT_PACK32>,
         VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 => write_texel_fmt::<VK_FORMAT_E5B9G9R9_UFLOAT_PACK32>,
         VK_FORMAT_R16_UNORM => write_texel_fmt::<VK_FORMAT_R16_UNORM>,
@@ -1606,7 +1679,7 @@ pub(super) unsafe fn read_uncached_texel_cached(
     let slice_base = img.ptr.add(slice_off as usize) as *const u8;
     let tx = (x as u32) >> w_shift;
     let ty = (y as u32) >> h_shift;
-    let pin = SharedCachePool::global()
+    let pin = SharedCachePool::try_global()?
         .lookup_or_fill_tile(slice_base, mw, mh, stride, img.bpp, tx, ty)?;
     let lx = (x as u32) & ((1u32 << w_shift) - 1);
     let ly = (y as u32) & ((1u32 << h_shift) - 1);
@@ -1688,10 +1761,20 @@ pub(super) unsafe fn read_special_layout_texel(
         IMG_LAYOUT_YCBCR_PACKED422 => {
             if img.format == crate::ycbcr::VK_FORMAT_G8B8G8R8_422_UNORM {
                 let g = if lx == 0 { *ptr } else { *ptr.add(2) };
-                [(*ptr.add(3)) as f32 / 255.0, g as f32 / 255.0, (*ptr.add(1)) as f32 / 255.0, 1.0]
+                [
+                    (*ptr.add(3)) as f32 / 255.0,
+                    g as f32 / 255.0,
+                    (*ptr.add(1)) as f32 / 255.0,
+                    1.0,
+                ]
             } else {
                 let g = if lx == 0 { *ptr.add(1) } else { *ptr.add(3) };
-                [(*ptr.add(2)) as f32 / 255.0, g as f32 / 255.0, (*ptr) as f32 / 255.0, 1.0]
+                [
+                    (*ptr.add(2)) as f32 / 255.0,
+                    g as f32 / 255.0,
+                    (*ptr) as f32 / 255.0,
+                    1.0,
+                ]
             }
         }
         _ => [0.0, 0.0, 0.0, 1.0],
@@ -1762,6 +1845,20 @@ pub(super) fn footprint_log2(rho: f32) -> f32 {
     }
 }
 
+/// Ratio of anisotropy `eta` for a footprint with major axis `p_max` and minor axis `p_min`.
+#[inline(always)]
+pub(super) fn aniso_ratio(p_max: f32, p_min: f32, max_aniso: f32) -> f32 {
+    if p_min <= 1e-20 {
+        if p_max <= 1e-20 {
+            1.0
+        } else {
+            max_aniso
+        }
+    } else {
+        (p_max / p_min).min(max_aniso)
+    }
+}
+
 /// Fast IEEE-754 `log2(x)` for positive `x` (max error < 1e-4, ~6 cycles, zero libm FFI).
 #[inline(always)]
 pub(super) fn fast_log2_f32(x: f32) -> f32 {
@@ -1811,7 +1908,7 @@ pub(super) unsafe fn sample_rgba8_prepared<const BGRA: bool>(
         let x = wrap_fast_2d(fast_floor_i32(fu), mw, pow2_w, addr_u);
         let y = wrap_fast_2d(fast_floor_i32(fv), mh, pow2_h, addr_v);
         let p = core::ptr::read_unaligned(
-            base_ptr.add((y as usize) * stride + (x as usize) * 4) as *const u32,
+            base_ptr.add((y as usize) * stride + (x as usize) * 4) as *const u32
         );
         return if BGRA {
             [
@@ -1908,16 +2005,26 @@ pub(super) unsafe fn sample_rgba8_srgb_prepared<const BGRA: bool>(
         let b2 = ((p >> 16) & 0xFF) as usize;
         let a = (p >> 24) as f32 * INV255;
         if BGRA {
-            [SRGB_TO_LINEAR_TABLE[b2], SRGB_TO_LINEAR_TABLE[b1], SRGB_TO_LINEAR_TABLE[b0], a]
+            [
+                SRGB_TO_LINEAR_TABLE[b2],
+                SRGB_TO_LINEAR_TABLE[b1],
+                SRGB_TO_LINEAR_TABLE[b0],
+                a,
+            ]
         } else {
-            [SRGB_TO_LINEAR_TABLE[b0], SRGB_TO_LINEAR_TABLE[b1], SRGB_TO_LINEAR_TABLE[b2], a]
+            [
+                SRGB_TO_LINEAR_TABLE[b0],
+                SRGB_TO_LINEAR_TABLE[b1],
+                SRGB_TO_LINEAR_TABLE[b2],
+                a,
+            ]
         }
     };
     if !linear {
         let x = wrap_fast_2d(fast_floor_i32(fu), mw, pow2_w, addr_u);
         let y = wrap_fast_2d(fast_floor_i32(fv), mh, pow2_h, addr_v);
         let p = core::ptr::read_unaligned(
-            base_ptr.add((y as usize) * stride + (x as usize) * 4) as *const u32,
+            base_ptr.add((y as usize) * stride + (x as usize) * 4) as *const u32
         );
         return decode(p);
     }
@@ -1935,10 +2042,18 @@ pub(super) unsafe fn sample_rgba8_srgb_prepared<const BGRA: bool>(
     let y1 = wrap_fast_2d(y0_raw.saturating_add(1), mh, pow2_h, addr_v);
     let row0 = base_ptr.add((y0 as usize) * stride);
     let row1 = base_ptr.add((y1 as usize) * stride);
-    let c00 = decode(core::ptr::read_unaligned(row0.add((x0 as usize) * 4) as *const u32));
-    let c10 = decode(core::ptr::read_unaligned(row0.add((x1 as usize) * 4) as *const u32));
-    let c01 = decode(core::ptr::read_unaligned(row1.add((x0 as usize) * 4) as *const u32));
-    let c11 = decode(core::ptr::read_unaligned(row1.add((x1 as usize) * 4) as *const u32));
+    let c00 = decode(core::ptr::read_unaligned(
+        row0.add((x0 as usize) * 4) as *const u32
+    ));
+    let c10 = decode(core::ptr::read_unaligned(
+        row0.add((x1 as usize) * 4) as *const u32
+    ));
+    let c01 = decode(core::ptr::read_unaligned(
+        row1.add((x0 as usize) * 4) as *const u32
+    ));
+    let c11 = decode(core::ptr::read_unaligned(
+        row1.add((x1 as usize) * 4) as *const u32
+    ));
     let w00 = (1.0 - fx) * (1.0 - fy);
     let w10 = fx * (1.0 - fy);
     let w01 = (1.0 - fx) * fy;
@@ -1954,6 +2069,102 @@ pub(super) unsafe fn sample_rgba8_srgb_prepared<const BGRA: bool>(
 #[cfg(test)]
 mod tests {
     use super::encode_ufloat_n;
+
+    #[test]
+    fn border_color_4444_opaque_black_custom_and_swizzle() {
+        use super::border_color_for_image;
+        use crate::abi::{DescriptorImageBinding, DescriptorSamplerBinding};
+
+        // (format, packed bits for RGBA nibbles r=15, g=8, b=4, a=2)
+        let cases = [
+            (super::super::VK_FORMAT_R4G4B4A4_UNORM_PACK16, 0xF842u16),
+            (super::super::VK_FORMAT_B4G4R4A4_UNORM_PACK16, 0x48F2u16),
+            (super::super::VK_FORMAT_A4R4G4B4_UNORM_PACK16, 0x2F84u16),
+            (super::super::VK_FORMAT_A4B4G4R4_UNORM_PACK16, 0x248Fu16),
+        ];
+        for (format, packed) in cases {
+            // Round-trip: write then read returns the same RGBA nibbles and
+            // the exact packed layout for this channel order.
+            let mut texel = [0u8; 2];
+            let write = super::resolve_texel_write_fn(format);
+            let read = super::resolve_texel_read_fn(format);
+            unsafe {
+                write(
+                    texel.as_mut_ptr(),
+                    [1.0, 8.0 / 15.0, 4.0 / 15.0, 2.0 / 15.0],
+                );
+            }
+            assert_eq!(u16::from_le_bytes(texel), packed, "format {format}");
+            let got = unsafe { read(texel.as_ptr()) };
+            for (got, want) in got.iter().zip([1.0, 8.0 / 15.0, 4.0 / 15.0, 2.0 / 15.0]) {
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "format {format}: {got} != {want}"
+                );
+            }
+
+            // Opaque black border: alpha stays in alpha, first channel stays
+            // zero, for every 4444 channel order (no first/alpha swap).
+            let img = DescriptorImageBinding {
+                format,
+                ..Default::default()
+            };
+            let samp = DescriptorSamplerBinding {
+                border_color: 2, // VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK
+                ..Default::default()
+            };
+            assert_eq!(
+                border_color_for_image(&img, &samp),
+                [0.0, 0.0, 0.0, 1.0],
+                "format {format}"
+            );
+
+            // Custom float border with an identity view returns the color as
+            // given; a BGRA view swizzle (5, 4, 3, 6) then remaps it once.
+            let samp = DescriptorSamplerBinding {
+                border_color: 1_000_287_003, // VK_BORDER_COLOR_FLOAT_CUSTOM_EXT
+                custom_border: [
+                    1.0f32.to_bits(),
+                    0.5f32.to_bits(),
+                    0.25f32.to_bits(),
+                    0.75f32.to_bits(),
+                ],
+                ..Default::default()
+            };
+            assert_eq!(
+                border_color_for_image(&img, &samp),
+                [1.0, 0.5, 0.25, 0.75],
+                "format {format}"
+            );
+            let img = DescriptorImageBinding {
+                format,
+                swizzle: [5, 4, 3, 6],
+                ..Default::default()
+            };
+            assert_eq!(
+                border_color_for_image(&img, &samp),
+                [0.25, 0.5, 1.0, 0.75],
+                "format {format}"
+            );
+
+            // Opaque black under an AAAA view swizzle replicates alpha; this
+            // only holds if alpha was in the alpha channel before swizzling.
+            let img = DescriptorImageBinding {
+                format,
+                swizzle: [6, 6, 6, 6],
+                ..Default::default()
+            };
+            let samp = DescriptorSamplerBinding {
+                border_color: 2,
+                ..Default::default()
+            };
+            assert_eq!(
+                border_color_for_image(&img, &samp),
+                [1.0, 1.0, 1.0, 1.0],
+                "format {format}"
+            );
+        }
+    }
 
     #[test]
     fn encode_ufloat_n_saturates_finite_overflow() {

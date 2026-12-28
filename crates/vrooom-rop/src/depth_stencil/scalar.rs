@@ -236,8 +236,13 @@ pub unsafe fn read_depth_stencil_sample(
             (d24_to_f32(v), 0)
         }
         sys::VK_FORMAT_D32_SFLOAT => (core::ptr::read_unaligned(p as *const f32), 0),
-        sys::VK_FORMAT_D32_SFLOAT_S8_UINT => (core::ptr::read_unaligned(p as *const f32), *p.add(4)),
-        sys::VK_FORMAT_D16_UNORM => ((core::ptr::read_unaligned(p as *const u16) as f32) * D16_INV, 0),
+        sys::VK_FORMAT_D32_SFLOAT_S8_UINT => {
+            (core::ptr::read_unaligned(p as *const f32), *p.add(4))
+        }
+        sys::VK_FORMAT_D16_UNORM => (
+            (core::ptr::read_unaligned(p as *const u16) as f32) * D16_INV,
+            0,
+        ),
         sys::VK_FORMAT_D16_UNORM_S8_UINT => {
             let v = core::ptr::read_unaligned(p as *const u32);
             (((v & 0xFFFF) as f32) * D16_INV, ((v >> 16) & 0xFF) as u8)
@@ -687,14 +692,7 @@ pub fn clear_depth_stencil_attachment(
                     for py in bounds.min_y..bounds.max_y {
                         for px in bounds.min_x..bounds.max_x {
                             write_depth_stencil_sample(
-                                att,
-                                px as u32,
-                                py as u32,
-                                sample,
-                                do_d,
-                                depth,
-                                do_s,
-                                s8,
+                                att, px as u32, py as u32, sample, do_d, depth, do_s, s8,
                             );
                         }
                     }
@@ -898,7 +896,9 @@ pub(super) unsafe fn read_ds_const<const FMT: u32>(p: *const u8) -> (f32, u8) {
             let v = core::ptr::read_unaligned(p as *const u32);
             (d24_to_f32(v), (v >> 24) as u8)
         }
-        sys::VK_FORMAT_D32_SFLOAT_S8_UINT => (core::ptr::read_unaligned(p as *const f32), *p.add(4)),
+        sys::VK_FORMAT_D32_SFLOAT_S8_UINT => {
+            (core::ptr::read_unaligned(p as *const f32), *p.add(4))
+        }
         sys::VK_FORMAT_D16_UNORM_S8_UINT => {
             let v = core::ptr::read_unaligned(p as *const u32);
             (((v & 0xFFFF) as f32) * D16_INV, ((v >> 16) & 0xFF) as u8)
@@ -924,8 +924,16 @@ pub(super) unsafe fn write_ds_const<const FMT: u32>(
             } else {
                 core::ptr::read_unaligned(ptr32)
             };
-            let d = if write_depth { quantize_d24(depth) } else { cur & 0x00FF_FFFF };
-            let s = if write_stencil { (stencil as u32) << 24 } else { cur & 0xFF00_0000 };
+            let d = if write_depth {
+                quantize_d24(depth)
+            } else {
+                cur & 0x00FF_FFFF
+            };
+            let s = if write_stencil {
+                (stencil as u32) << 24
+            } else {
+                cur & 0xFF00_0000
+            };
             core::ptr::write_unaligned(ptr32, d | s);
         }
         sys::VK_FORMAT_D32_SFLOAT_S8_UINT => {
@@ -943,8 +951,16 @@ pub(super) unsafe fn write_ds_const<const FMT: u32>(
             } else {
                 core::ptr::read_unaligned(ptr32)
             };
-            let d = if write_depth { quantize_d16(depth) as u32 } else { cur & 0xFFFF };
-            let s = if write_stencil { (stencil as u32) << 16 } else { cur & 0x00FF_0000 };
+            let d = if write_depth {
+                quantize_d16(depth) as u32
+            } else {
+                cur & 0xFFFF
+            };
+            let s = if write_stencil {
+                (stencil as u32) << 16
+            } else {
+                cur & 0x00FF_0000
+            };
             core::ptr::write_unaligned(ptr32, d | s);
         }
         sys::VK_FORMAT_S8_UINT => {
@@ -1011,7 +1027,8 @@ unsafe fn early_z_wave_impl<const FMT: u32, const CMP: u32>(
         }
         let (ux, uy) = (px as u32, py as u32);
         if ux < w && uy < h {
-            let src_z = quantize_depth_const::<FMT>(tri.eval_depth_at(px as f32 + 0.5, py as f32 + 0.5));
+            let src_z =
+                quantize_depth_const::<FMT>(tri.eval_depth_at(px as f32 + 0.5, py as f32 + 0.5));
             let p = base_ptr.add((uy as usize) * row_stride + (ux as usize) * bpp);
             let dst_z = read_depth_const::<FMT>(p);
             if depth_cmp_const::<CMP>(src_z, dst_z) {
@@ -1266,9 +1283,7 @@ macro_rules! dispatch_early_z_cmp {
             sys::VK_COMPARE_OP_LESS_OR_EQUAL => {
                 early_z_wave_impl::<$fmt, { sys::VK_COMPARE_OP_LESS_OR_EQUAL }>
             }
-            sys::VK_COMPARE_OP_GREATER => {
-                early_z_wave_impl::<$fmt, { sys::VK_COMPARE_OP_GREATER }>
-            }
+            sys::VK_COMPARE_OP_GREATER => early_z_wave_impl::<$fmt, { sys::VK_COMPARE_OP_GREATER }>,
             sys::VK_COMPARE_OP_NOT_EQUAL => {
                 early_z_wave_impl::<$fmt, { sys::VK_COMPARE_OP_NOT_EQUAL }>
             }
@@ -1419,4 +1434,3 @@ pub fn resolve_ds_wave_fn(
         _ => dispatch_ds_depth_cmp!({ sys::VK_FORMAT_D32_SFLOAT }, eff_cmp, eff_write),
     })
 }
-

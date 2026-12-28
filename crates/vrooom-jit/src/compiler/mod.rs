@@ -117,12 +117,12 @@ use crate::sampler_jit::{
     CompiledSamplerHelper, SampleSiteDesc, SamplerCacheKey, SamplerHelperCache,
 };
 use crate::texture::{
-    f16_to_f32_bits, ATOMIC_OP_AND, ATOMIC_OP_COMPARE_EXCHANGE, ATOMIC_OP_EXCHANGE,
-    ATOMIC_OP_IADD, ATOMIC_OP_ISUB, ATOMIC_OP_LOAD, ATOMIC_OP_OR, ATOMIC_OP_SMAX, ATOMIC_OP_SMIN,
-    ATOMIC_OP_STORE, ATOMIC_OP_UMAX, ATOMIC_OP_UMIN, ATOMIC_OP_XOR, SAMPLE_FLAG_ARRAYED,
-    SAMPLE_FLAG_BIAS, SAMPLE_FLAG_CONST_OFFSET, SAMPLE_FLAG_CONST_OFFSETS, SAMPLE_FLAG_DIM_1D,
-    SAMPLE_FLAG_DIM_3D, SAMPLE_FLAG_DIM_BUFFER, SAMPLE_FLAG_DIM_CUBE, SAMPLE_FLAG_DREF,
-    SAMPLE_FLAG_DYN_COMP, SAMPLE_FLAG_DYN_OFFSET, SAMPLE_FLAG_EXPLICIT_LOD, SAMPLE_FLAG_HAS_GRAD,
+    f16_to_f32_bits, ATOMIC_OP_AND, ATOMIC_OP_COMPARE_EXCHANGE, ATOMIC_OP_EXCHANGE, ATOMIC_OP_IADD,
+    ATOMIC_OP_ISUB, ATOMIC_OP_LOAD, ATOMIC_OP_OR, ATOMIC_OP_SMAX, ATOMIC_OP_SMIN, ATOMIC_OP_STORE,
+    ATOMIC_OP_UMAX, ATOMIC_OP_UMIN, ATOMIC_OP_XOR, SAMPLE_FLAG_ARRAYED, SAMPLE_FLAG_BIAS,
+    SAMPLE_FLAG_CONST_OFFSET, SAMPLE_FLAG_CONST_OFFSETS, SAMPLE_FLAG_DIM_1D, SAMPLE_FLAG_DIM_3D,
+    SAMPLE_FLAG_DIM_BUFFER, SAMPLE_FLAG_DIM_CUBE, SAMPLE_FLAG_DREF, SAMPLE_FLAG_DYN_COMP,
+    SAMPLE_FLAG_DYN_OFFSET, SAMPLE_FLAG_EXPLICIT_LOD, SAMPLE_FLAG_HAS_GRAD,
     SAMPLE_FLAG_HAS_MIN_LOD, SAMPLE_FLAG_HAS_SAMPLE, SAMPLE_FLAG_TEXEL_64BIT,
     SAMPLE_FLAG_UNIFORM_LOD_OFFSET,
 };
@@ -152,6 +152,10 @@ impl From<SpirvValidationError> for CompileError {
         Self::Validation(e)
     }
 }
+
+/// Maximum per-CU compute coroutine overflow spill buffer (bytes), enforced at both
+/// pipeline compile time and compute dispatch time so compiled shaders never drop workgroups.
+pub const MAX_CU_OVERFLOW_SPILL: usize = 8 * 1024 * 1024;
 
 /// Owned JIT-compiled compute shader holding its shared-arena `JitCodeLease` alive
 /// and refcounting every Cranelift-specialized texture sampler helper it binds.
@@ -241,6 +245,8 @@ pub struct CompiledVertexShader {
     pub writes_viewport_index: bool,
     /// True if this vertex shader writes `BuiltIn::Layer` (`gl_Layer`; `shaderOutputLayer`).
     pub writes_layer: bool,
+    /// True if this vertex shader executes storage buffer, BDA, storage image, or atomic writes.
+    pub has_mem_writes: bool,
     /// Bitmask of declared vertex input attribute locations (`0..32`).
     pub input_loc_mask: u32,
     /// Subset of `input_loc_mask` whose scalar element type is integer (default W = `1u32`, not `1.0f32`).
@@ -722,7 +728,15 @@ fn emit_xfb_varying(
         Some(SpirvType::Vector { elem_ty, count }) => {
             let mut cur = 0u32;
             for i in 0..(*count as usize) {
-                cur += emit_xfb_varying(spv, *elem_ty, base_slot + i, buf, stream, byte_off + cur, out);
+                cur += emit_xfb_varying(
+                    spv,
+                    *elem_ty,
+                    base_slot + i,
+                    buf,
+                    stream,
+                    byte_off + cur,
+                    out,
+                );
             }
             cur
         }
@@ -1122,7 +1136,10 @@ fn demote_loop_hoisted_vconsts(
             if !vec_ty.is_vector() || vec_ty.bytes() != 16 {
                 continue;
             }
-            let src_scalar = ctx.func.dfg.resolve_aliases(ctx.func.dfg.inst_args(inst)[0]);
+            let src_scalar = ctx
+                .func
+                .dfg
+                .resolve_aliases(ctx.func.dfg.inst_args(inst)[0]);
             let ValueDef::Result(load_inst, 0) = ctx.func.dfg.value_def(src_scalar) else {
                 continue;
             };
@@ -1186,7 +1203,7 @@ fn demote_loop_hoisted_vconsts(
                     }
                 }
             }
-            for (&res, _) in &vconst_bytes {
+            for &res in vconst_bytes.keys() {
                 if !live_vals.contains(&res) {
                     if let ValueDef::Result(def_inst, _) = ctx.func.dfg.value_def(res) {
                         if ctx.func.layout.inst_block(def_inst).is_some() {
@@ -1224,7 +1241,9 @@ fn demote_loop_hoisted_vconsts(
                 ValueDef::Result(bc_inst, 0)
                     if ctx.func.dfg.insts[bc_inst].opcode() == Opcode::Bitcast =>
                 {
-                    ctx.func.dfg.resolve_aliases(ctx.func.dfg.inst_args(bc_inst)[0])
+                    ctx.func
+                        .dfg
+                        .resolve_aliases(ctx.func.dfg.inst_args(bc_inst)[0])
                 }
                 _ => continue,
             };
@@ -1382,7 +1401,9 @@ fn demote_loop_hoisted_vconsts(
         for (_, inst, arg_idx, rv, hs) in splat_sites {
             let reloaded = *per_inst_cache.entry((inst, rv)).or_insert_with(|| {
                 let mut pos = FuncCursor::new(&mut ctx.func).at_inst(inst);
-                let s = pos.ins().load(hs.scalar_ty, reload_flags, hs.base_ptr, hs.offset);
+                let s = pos
+                    .ins()
+                    .load(hs.scalar_ty, reload_flags, hs.base_ptr, hs.offset);
                 pos.ins().splat(hs.vec_ty, s)
             });
             ctx.func.dfg.inst_args_mut(inst)[arg_idx] = reloaded;
@@ -1404,7 +1425,7 @@ fn demote_loop_hoisted_vconsts(
                 }
             }
         }
-        for (&res, _) in &vconst_bytes {
+        for &res in vconst_bytes.keys() {
             if !live_vals.contains(&res) {
                 if let ValueDef::Result(def_inst, _) = ctx.func.dfg.value_def(res) {
                     if ctx.func.layout.inst_block(def_inst).is_some() {
@@ -1433,7 +1454,8 @@ fn demote_loop_hoisted_vconsts(
                 }
             }
             for (load_inst, load_res) in candidate_dead_loads {
-                if !live_vals.contains(&load_res) && ctx.func.layout.inst_block(load_inst).is_some() {
+                if !live_vals.contains(&load_res) && ctx.func.layout.inst_block(load_inst).is_some()
+                {
                     ctx.func.layout.remove_inst(load_inst);
                 }
             }
@@ -1660,7 +1682,11 @@ fn compile_stage_once(
     // implicitly enables per-sample shading even when only referenced in dead/const-folded branches.
     let pre_opt_sr = if stage == CompileStage::Fragment {
         let pre = analyze_fragment_shader(&spv, func_id_spv);
-        (pre.uses_sample_id, pre.uses_sample_pos, pre.uses_sample_interp)
+        (
+            pre.uses_sample_id,
+            pre.uses_sample_pos,
+            pre.uses_sample_interp,
+        )
     } else {
         (false, false, false)
     };
@@ -1718,7 +1744,7 @@ fn compile_stage_once(
         }
         fs_static.can_compile_fast_variant = false;
     }
-    let has_mem_writes = if matches!(stage, CompileStage::Geometry | CompileStage::Vertex) {
+    let has_mem_writes = if matches!(stage, CompileStage::Vertex | CompileStage::Geometry) {
         analyze_fragment_shader(&spv, func_id_spv).has_mem_writes
     } else {
         fs_static.has_mem_writes
@@ -1784,6 +1810,24 @@ fn compile_stage_once(
         } else {
             0
         };
+        if stage == CompileStage::Compute && spill_bytes > 0 {
+            let wg_inv = (local_size[0].max(1) as usize)
+                .saturating_mul(local_size[1].max(1) as usize)
+                .saturating_mul(local_size[2].max(1) as usize);
+            let needed_strips = if lowerer.total_barriers_in_func > 0 {
+                wg_inv.div_ceil(4)
+            } else if lowerer.has_cross_strip_subgroup_ops {
+                (subgroup_size.clamp(4, 64) as usize).div_ceil(4)
+            } else {
+                0
+            };
+            if needed_strips.saturating_mul(spill_bytes) > MAX_CU_OVERFLOW_SPILL {
+                return Err(CompileError::Unsupported(format!(
+                    "compute workgroup coroutine spill ({} strips * {} B) exceeds {} B per-CU cap",
+                    needed_strips, spill_bytes, MAX_CU_OVERFLOW_SPILL
+                )));
+            }
+        }
         let mut full_color_mask = 0u8;
         for loc in 0..8usize {
             if lowerer.fs_uncond_color_comp_mask[loc] == 0xF {
@@ -1981,7 +2025,9 @@ fn compile_stage_once(
             match spv.types.get(&ty_id) {
                 Some(SpirvType::Int { .. }) => true,
                 Some(SpirvType::Vector { elem_ty, .. })
-                | Some(SpirvType::Matrix { col_ty: elem_ty, .. })
+                | Some(SpirvType::Matrix {
+                    col_ty: elem_ty, ..
+                })
                 | Some(SpirvType::Array { elem_ty, .. }) => scalar_is_int(spv, *elem_ty),
                 _ => false,
             }
@@ -1989,7 +2035,11 @@ fn compile_stage_once(
         fn count_locs(spv: &SpirvModule, ty_id: u32) -> u32 {
             match spv.types.get(&ty_id) {
                 Some(SpirvType::Matrix { col_count, .. }) => *col_count,
-                Some(SpirvType::Array { elem_ty, len_const_id, .. }) => {
+                Some(SpirvType::Array {
+                    elem_ty,
+                    len_const_id,
+                    ..
+                }) => {
                     let len = match spv.consts.get(len_const_id) {
                         Some(SpirvConst::Scalar { bits, .. }) => (*bits as u32).min(32),
                         _ => 1,
@@ -2336,6 +2386,7 @@ fn compile_vertex_shader_uncached(
         uses_instance_index: out.vs_uses_instance_index,
         writes_viewport_index: out.gs_writes_viewport_index,
         writes_layer: out.gs_writes_layer,
+        has_mem_writes: out.has_mem_writes,
         input_loc_mask: out.vs_input_loc_mask,
         input_int_loc_mask: out.vs_input_int_loc_mask,
         xfb: out.xfb,
@@ -2352,7 +2403,13 @@ pub fn compile_vertex_shader_in_arena(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
 ) -> Result<Arc<CompiledVertexShader>, CompileError> {
-    let hash = hash_shader_content(1, spirv_words, entry_point_name, spec_overrides, binding_remap);
+    let hash = hash_shader_content(
+        1,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+    );
     arena.get_or_compile_vertex(hash, || {
         compile_vertex_shader_uncached(
             arena,
@@ -2450,7 +2507,13 @@ pub fn compile_geometry_shader_in_arena(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
 ) -> Result<Arc<CompiledGeometryShader>, CompileError> {
-    let hash = hash_shader_content(2, spirv_words, entry_point_name, spec_overrides, binding_remap);
+    let hash = hash_shader_content(
+        2,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+    );
     arena.get_or_compile_geometry(hash, || {
         compile_geometry_shader_uncached(
             arena,
@@ -2517,8 +2580,9 @@ fn compile_fragment_shader_uncached(
         4,
     )?;
     let entry_fn: FragmentWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
-    let fast_affine_nodepth_fn: Option<FragmentWaveFn> =
-        out.fast_code_ptr.map(|p| unsafe { core::mem::transmute(p) });
+    let fast_affine_nodepth_fn: Option<FragmentWaveFn> = out
+        .fast_code_ptr
+        .map(|p| unsafe { core::mem::transmute(p) });
     let fast_persp_nodepth_fn: Option<FragmentWaveFn> = out
         .fast_persp_code_ptr
         .map(|p| unsafe { core::mem::transmute(p) });
@@ -2667,7 +2731,13 @@ pub fn compile_fragment_shader_in_arena(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
 ) -> Result<Arc<CompiledFragmentShader>, CompileError> {
-    let hash = hash_shader_content(3, spirv_words, entry_point_name, spec_overrides, binding_remap);
+    let hash = hash_shader_content(
+        3,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+    );
     arena.get_or_compile_fragment(hash, || {
         compile_fragment_shader_uncached(
             arena,
@@ -2679,4 +2749,3 @@ pub fn compile_fragment_shader_in_arena(
         )
     })
 }
-

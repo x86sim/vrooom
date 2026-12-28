@@ -145,8 +145,6 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_pipeline_library",
     "VK_EXT_graphics_pipeline_library",
     "VK_KHR_pipeline_binary",
-    "VK_KHR_device_fault",
-    "VK_EXT_device_fault",
     "VK_EXT_device_memory_report",
     "VK_EXT_memory_budget",
     "VK_EXT_device_address_binding_report",
@@ -157,16 +155,15 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_EXT_swapchain_maintenance1",
     "VK_KHR_swapchain_maintenance1",
     "VK_KHR_swapchain_mutable_format",
-    "VK_EXT_hdr_metadata",
     "VK_EXT_present_mode_fifo_latest_ready",
     "VK_KHR_present_mode_fifo_latest_ready",
     "VK_KHR_present_id",
     "VK_KHR_present_id2",
     "VK_KHR_present_wait",
     "VK_KHR_present_wait2",
-    "VK_EXT_present_timing",
     "VK_GOOGLE_display_timing",
     "VK_KHR_workgroup_memory_explicit_layout",
+    "VK_KHR_shader_untyped_pointers",
     "VK_KHR_variable_pointers",
     "VK_KHR_multiview",
     "VK_KHR_device_address_commands",
@@ -258,7 +255,6 @@ static void clamp_features_10(VkPhysicalDeviceFeatures* f) {
     f->sparseResidency16Samples = VK_FALSE;
     f->sparseResidencyAliased = VK_FALSE;
     f->variableMultisampleRate = VK_FALSE;
-    f->inheritedQueries = VK_FALSE;
 }
 
 static void clamp_features_pnext(void* pNext) {
@@ -318,9 +314,14 @@ static void clamp_features_pnext(void* pNext) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT: {
                 VkPhysicalDeviceExtendedDynamicState3FeaturesEXT* f =
                     (VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*)s;
-                /* VROOOM wires only depthClampEnable + polygonMode. */
+                /* VROOOM wires only depthClampEnable, polygonMode, colorWriteMask,
+                 * sampleMask, alphaToCoverageEnable and alphaToOneEnable. */
                 VkBool32 keep_clamp = f->extendedDynamicState3DepthClampEnable;
                 VkBool32 keep_poly = f->extendedDynamicState3PolygonMode;
+                VkBool32 keep_write_mask = f->extendedDynamicState3ColorWriteMask;
+                VkBool32 keep_sample_mask = f->extendedDynamicState3SampleMask;
+                VkBool32 keep_a2c = f->extendedDynamicState3AlphaToCoverageEnable;
+                VkBool32 keep_a2o = f->extendedDynamicState3AlphaToOneEnable;
                 VkBool32* bits = (VkBool32*)((char*)f + offsetof(
                     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
                     extendedDynamicState3TessellationDomainOrigin));
@@ -333,11 +334,16 @@ static void clamp_features_pnext(void* pNext) {
                 for (size_t i = 0; i < nbits; i++) bits[i] = VK_FALSE;
                 f->extendedDynamicState3DepthClampEnable = keep_clamp;
                 f->extendedDynamicState3PolygonMode = keep_poly;
+                f->extendedDynamicState3ColorWriteMask = keep_write_mask;
+                f->extendedDynamicState3SampleMask = keep_sample_mask;
+                f->extendedDynamicState3AlphaToCoverageEnable = keep_a2c;
+                f->extendedDynamicState3AlphaToOneEnable = keep_a2o;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT: {
                 VkPhysicalDeviceFaultFeaturesEXT* f =
                     (VkPhysicalDeviceFaultFeaturesEXT*)s;
+                f->deviceFault = VK_FALSE;
                 f->deviceFaultVendorBinary = VK_FALSE;
                 break;
             }
@@ -345,9 +351,20 @@ static void clamp_features_pnext(void* pNext) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_KHR: {
                 VkPhysicalDeviceFaultFeaturesKHR* f =
                     (VkPhysicalDeviceFaultFeaturesKHR*)s;
+                f->deviceFault = VK_FALSE;
                 f->deviceFaultVendorBinary = VK_FALSE;
                 f->deviceFaultReportMasked = VK_FALSE;
                 f->deviceFaultDeviceLostOnMasked = VK_FALSE;
+                break;
+            }
+#endif
+#ifdef VK_EXT_present_timing
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT: {
+                VkPhysicalDevicePresentTimingFeaturesEXT* f =
+                    (VkPhysicalDevicePresentTimingFeaturesEXT*)s;
+                f->presentTiming = VK_FALSE;
+                f->presentAtAbsoluteTime = VK_FALSE;
+                f->presentAtRelativeTime = VK_FALSE;
                 break;
             }
 #endif
@@ -398,16 +415,47 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
     l->sampledImageStencilSampleCounts &= kSupportedSamples;
     l->storageImageSampleCounts &= kSupportedSamples;
 
+    if (l->maxImageDimension1D > 16384) l->maxImageDimension1D = 16384;
+    if (l->maxImageDimension2D > 16384) l->maxImageDimension2D = 16384;
+    if (l->maxImageDimension3D > 2048) l->maxImageDimension3D = 2048;
+    if (l->maxImageDimensionCube > 16384) l->maxImageDimensionCube = 16384;
+    if (l->maxImageArrayLayers > 2048) l->maxImageArrayLayers = 2048;
+    if (l->maxTexelBufferElements > (128u * 1024u * 1024u)) {
+        l->maxTexelBufferElements = 128u * 1024u * 1024u;
+    }
+    if (l->maxUniformBufferRange > 65536) l->maxUniformBufferRange = 65536;
+    if (l->maxPushConstantsSize > 256) l->maxPushConstantsSize = 256;
+    if (l->maxSamplerAllocationCount > 4096) l->maxSamplerAllocationCount = 4096;
+    if (l->maxSamplerLodBias > 16.0f) l->maxSamplerLodBias = 16.0f;
     if (l->maxSamplerAnisotropy > 16.0f) l->maxSamplerAnisotropy = 16.0f;
     if (l->maxViewports > 16) l->maxViewports = 16;
     if (l->maxViewportDimensions[0] > 8192) l->maxViewportDimensions[0] = 8192;
     if (l->maxViewportDimensions[1] > 8192) l->maxViewportDimensions[1] = 8192;
     if (l->maxFramebufferWidth > 8192) l->maxFramebufferWidth = 8192;
     if (l->maxFramebufferHeight > 8192) l->maxFramebufferHeight = 8192;
+    if (l->maxFramebufferLayers > 2048) l->maxFramebufferLayers = 2048;
+    if (l->maxColorAttachments > 8) l->maxColorAttachments = 8;
+    if (l->maxSampleMaskWords > 1) l->maxSampleMaskWords = 1;
+    if (l->maxClipDistances > 8) l->maxClipDistances = 8;
+    if (l->maxCullDistances > 8) l->maxCullDistances = 8;
+    if (l->maxCombinedClipAndCullDistances > 8) l->maxCombinedClipAndCullDistances = 8;
+    if (l->maxDrawIndirectCount > (1u << 20)) l->maxDrawIndirectCount = 1u << 20;
     l->maxTessellationGenerationLevel = 0;
     l->maxTessellationPatchSize = 0;
     if (l->maxVertexInputAttributes > 16) l->maxVertexInputAttributes = 16;
     if (l->maxVertexInputBindings > 16) l->maxVertexInputBindings = 16;
+    if (l->maxVertexInputAttributeOffset > 2047) l->maxVertexInputAttributeOffset = 2047;
+    if (l->maxVertexInputBindingStride > 2048) l->maxVertexInputBindingStride = 2048;
+    if (l->maxVertexOutputComponents > 128) l->maxVertexOutputComponents = 128;
+    if (l->maxGeometryShaderInvocations > 128) l->maxGeometryShaderInvocations = 128;
+    if (l->maxGeometryInputComponents > 128) l->maxGeometryInputComponents = 128;
+    if (l->maxGeometryOutputComponents > 128) l->maxGeometryOutputComponents = 128;
+    if (l->maxGeometryOutputVertices > 256) l->maxGeometryOutputVertices = 256;
+    if (l->maxGeometryTotalOutputComponents > 1024) l->maxGeometryTotalOutputComponents = 1024;
+    if (l->maxFragmentInputComponents > 128) l->maxFragmentInputComponents = 128;
+    if (l->maxFragmentOutputAttachments > 8) l->maxFragmentOutputAttachments = 8;
+    if (l->maxFragmentDualSrcAttachments > 1) l->maxFragmentDualSrcAttachments = 1;
+    if (l->maxFragmentCombinedOutputResources > 16) l->maxFragmentCombinedOutputResources = 16;
     if (l->maxBoundDescriptorSets > 8) l->maxBoundDescriptorSets = 8;
     if (l->maxPerStageDescriptorSamplers > 128) l->maxPerStageDescriptorSamplers = 128;
     if (l->maxPerStageDescriptorUniformBuffers > 64) l->maxPerStageDescriptorUniformBuffers = 64;
@@ -415,6 +463,20 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
     if (l->maxPerStageDescriptorSampledImages > 128) l->maxPerStageDescriptorSampledImages = 128;
     if (l->maxPerStageDescriptorStorageImages > 64) l->maxPerStageDescriptorStorageImages = 64;
     if (l->maxPerStageDescriptorInputAttachments > 8) l->maxPerStageDescriptorInputAttachments = 8;
+    if (l->maxPerStageResources > 512) l->maxPerStageResources = 512;
+    if (l->maxDescriptorSetSamplers > 512) l->maxDescriptorSetSamplers = 512;
+    if (l->maxDescriptorSetUniformBuffers > 256) l->maxDescriptorSetUniformBuffers = 256;
+    if (l->maxDescriptorSetUniformBuffersDynamic > 16) {
+        l->maxDescriptorSetUniformBuffersDynamic = 16;
+    }
+    if (l->maxDescriptorSetStorageBuffers > 256) l->maxDescriptorSetStorageBuffers = 256;
+    if (l->maxDescriptorSetStorageBuffersDynamic > 16) {
+        l->maxDescriptorSetStorageBuffersDynamic = 16;
+    }
+    if (l->maxDescriptorSetSampledImages > 512) l->maxDescriptorSetSampledImages = 512;
+    if (l->maxDescriptorSetStorageImages > 256) l->maxDescriptorSetStorageImages = 256;
+    if (l->maxDescriptorSetInputAttachments > 8) l->maxDescriptorSetInputAttachments = 8;
+    if (l->maxComputeSharedMemorySize > 65536) l->maxComputeSharedMemorySize = 65536;
     if (l->maxComputeWorkGroupSize[0] > 1024) l->maxComputeWorkGroupSize[0] = 1024;
     if (l->maxComputeWorkGroupSize[1] > 1024) l->maxComputeWorkGroupSize[1] = 1024;
     if (l->maxComputeWorkGroupSize[2] > 64) l->maxComputeWorkGroupSize[2] = 64;
@@ -448,6 +510,11 @@ static void clamp_properties_pnext(void* pNext) {
             if (p11->subgroupSize > 64) p11->subgroupSize = 64;
             p11->subgroupSupportedStages &= kSupportedSubgroupStages;
             if (p11->maxMultiviewViewCount > 6) p11->maxMultiviewViewCount = 6;
+            if (p11->maxPerSetDescriptors > 1024) p11->maxPerSetDescriptors = 1024;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES) {
+            VkPhysicalDeviceMaintenance3Properties* m3 =
+                (VkPhysicalDeviceMaintenance3Properties*)s;
+            if (m3->maxPerSetDescriptors > 1024) m3->maxPerSetDescriptors = 1024;
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES) {
             VkPhysicalDeviceMultiviewProperties* mv = (VkPhysicalDeviceMultiviewProperties*)s;
             if (mv->maxMultiviewViewCount > 6) mv->maxMultiviewViewCount = 6;
@@ -468,6 +535,105 @@ static void clamp_properties_pnext(void* pNext) {
             p12->shaderRoundingModeRTZFloat32 = VK_FALSE;
             p12->shaderRoundingModeRTZFloat64 = VK_FALSE;
             p12->shaderSignedZeroInfNanPreserveFloat64 = VK_FALSE;
+            if (p12->maxUpdateAfterBindDescriptorsInAllPools > 500000) {
+                p12->maxUpdateAfterBindDescriptorsInAllPools = 500000;
+            }
+            if (p12->maxPerStageDescriptorUpdateAfterBindSamplers > 500000) {
+                p12->maxPerStageDescriptorUpdateAfterBindSamplers = 500000;
+            }
+            if (p12->maxPerStageDescriptorUpdateAfterBindUniformBuffers > 64) {
+                p12->maxPerStageDescriptorUpdateAfterBindUniformBuffers = 64;
+            }
+            if (p12->maxPerStageDescriptorUpdateAfterBindStorageBuffers > 500000) {
+                p12->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 500000;
+            }
+            if (p12->maxPerStageDescriptorUpdateAfterBindSampledImages > 500000) {
+                p12->maxPerStageDescriptorUpdateAfterBindSampledImages = 500000;
+            }
+            if (p12->maxPerStageDescriptorUpdateAfterBindStorageImages > 500000) {
+                p12->maxPerStageDescriptorUpdateAfterBindStorageImages = 500000;
+            }
+            if (p12->maxPerStageDescriptorUpdateAfterBindInputAttachments > 8) {
+                p12->maxPerStageDescriptorUpdateAfterBindInputAttachments = 8;
+            }
+            if (p12->maxPerStageUpdateAfterBindResources > 500000) {
+                p12->maxPerStageUpdateAfterBindResources = 500000;
+            }
+            if (p12->maxDescriptorSetUpdateAfterBindSamplers > 500000) {
+                p12->maxDescriptorSetUpdateAfterBindSamplers = 500000;
+            }
+            if (p12->maxDescriptorSetUpdateAfterBindUniformBuffers > 256) {
+                p12->maxDescriptorSetUpdateAfterBindUniformBuffers = 256;
+            }
+            if (p12->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic > 16) {
+                p12->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic = 16;
+            }
+            if (p12->maxDescriptorSetUpdateAfterBindStorageBuffers > 500000) {
+                p12->maxDescriptorSetUpdateAfterBindStorageBuffers = 500000;
+            }
+            if (p12->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic > 16) {
+                p12->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = 16;
+            }
+            if (p12->maxDescriptorSetUpdateAfterBindSampledImages > 500000) {
+                p12->maxDescriptorSetUpdateAfterBindSampledImages = 500000;
+            }
+            if (p12->maxDescriptorSetUpdateAfterBindStorageImages > 500000) {
+                p12->maxDescriptorSetUpdateAfterBindStorageImages = 500000;
+            }
+            if (p12->maxDescriptorSetUpdateAfterBindInputAttachments > 8) {
+                p12->maxDescriptorSetUpdateAfterBindInputAttachments = 8;
+            }
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES) {
+            VkPhysicalDeviceDescriptorIndexingProperties* di =
+                (VkPhysicalDeviceDescriptorIndexingProperties*)s;
+            if (di->maxUpdateAfterBindDescriptorsInAllPools > 500000) {
+                di->maxUpdateAfterBindDescriptorsInAllPools = 500000;
+            }
+            if (di->maxPerStageDescriptorUpdateAfterBindSamplers > 500000) {
+                di->maxPerStageDescriptorUpdateAfterBindSamplers = 500000;
+            }
+            if (di->maxPerStageDescriptorUpdateAfterBindUniformBuffers > 64) {
+                di->maxPerStageDescriptorUpdateAfterBindUniformBuffers = 64;
+            }
+            if (di->maxPerStageDescriptorUpdateAfterBindStorageBuffers > 500000) {
+                di->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 500000;
+            }
+            if (di->maxPerStageDescriptorUpdateAfterBindSampledImages > 500000) {
+                di->maxPerStageDescriptorUpdateAfterBindSampledImages = 500000;
+            }
+            if (di->maxPerStageDescriptorUpdateAfterBindStorageImages > 500000) {
+                di->maxPerStageDescriptorUpdateAfterBindStorageImages = 500000;
+            }
+            if (di->maxPerStageDescriptorUpdateAfterBindInputAttachments > 8) {
+                di->maxPerStageDescriptorUpdateAfterBindInputAttachments = 8;
+            }
+            if (di->maxPerStageUpdateAfterBindResources > 500000) {
+                di->maxPerStageUpdateAfterBindResources = 500000;
+            }
+            if (di->maxDescriptorSetUpdateAfterBindSamplers > 500000) {
+                di->maxDescriptorSetUpdateAfterBindSamplers = 500000;
+            }
+            if (di->maxDescriptorSetUpdateAfterBindUniformBuffers > 256) {
+                di->maxDescriptorSetUpdateAfterBindUniformBuffers = 256;
+            }
+            if (di->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic > 16) {
+                di->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic = 16;
+            }
+            if (di->maxDescriptorSetUpdateAfterBindStorageBuffers > 500000) {
+                di->maxDescriptorSetUpdateAfterBindStorageBuffers = 500000;
+            }
+            if (di->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic > 16) {
+                di->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = 16;
+            }
+            if (di->maxDescriptorSetUpdateAfterBindSampledImages > 500000) {
+                di->maxDescriptorSetUpdateAfterBindSampledImages = 500000;
+            }
+            if (di->maxDescriptorSetUpdateAfterBindStorageImages > 500000) {
+                di->maxDescriptorSetUpdateAfterBindStorageImages = 500000;
+            }
+            if (di->maxDescriptorSetUpdateAfterBindInputAttachments > 8) {
+                di->maxDescriptorSetUpdateAfterBindInputAttachments = 8;
+            }
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES) {
             VkPhysicalDeviceFloatControlsProperties* fc =
                 (VkPhysicalDeviceFloatControlsProperties*)s;
@@ -504,6 +670,15 @@ static void clamp_properties_pnext(void* pNext) {
             if (p13->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks > 4) {
                 p13->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4;
             }
+            if (p13->maxDescriptorSetInlineUniformBlocks > 4) {
+                p13->maxDescriptorSetInlineUniformBlocks = 4;
+            }
+            if (p13->maxDescriptorSetUpdateAfterBindInlineUniformBlocks > 4) {
+                p13->maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4;
+            }
+            if (p13->maxInlineUniformTotalSize > 1024) {
+                p13->maxInlineUniformTotalSize = 1024;
+            }
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES) {
             VkPhysicalDeviceInlineUniformBlockProperties* iu =
                 (VkPhysicalDeviceInlineUniformBlockProperties*)s;
@@ -514,11 +689,71 @@ static void clamp_properties_pnext(void* pNext) {
             if (iu->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks > 4) {
                 iu->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4;
             }
+            if (iu->maxDescriptorSetInlineUniformBlocks > 4) {
+                iu->maxDescriptorSetInlineUniformBlocks = 4;
+            }
+            if (iu->maxDescriptorSetUpdateAfterBindInlineUniformBlocks > 4) {
+                iu->maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4;
+            }
 #ifdef VK_VERSION_1_4
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES) {
             VkPhysicalDeviceVulkan14Properties* p14 = (VkPhysicalDeviceVulkan14Properties*)s;
             if (p14->maxPushDescriptors > 32) p14->maxPushDescriptors = 32;
+            p14->earlyFragmentSampleMaskTestBeforeSampleCounting = VK_FALSE;
+            p14->fragmentShadingRateClampCombinerInputs = VK_FALSE;
+            if (p14->maxCombinedImageSamplerDescriptorCount > 1) {
+                p14->maxCombinedImageSamplerDescriptorCount = 1;
+            }
 #endif
+#ifdef VK_KHR_maintenance5
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES_KHR) {
+            VkPhysicalDeviceMaintenance5PropertiesKHR* m5 =
+                (VkPhysicalDeviceMaintenance5PropertiesKHR*)s;
+            m5->earlyFragmentSampleMaskTestBeforeSampleCounting = VK_FALSE;
+#endif
+#ifdef VK_KHR_maintenance6
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR) {
+            VkPhysicalDeviceMaintenance6PropertiesKHR* m6 =
+                (VkPhysicalDeviceMaintenance6PropertiesKHR*)s;
+            m6->fragmentShadingRateClampCombinerInputs = VK_FALSE;
+            if (m6->maxCombinedImageSamplerDescriptorCount > 1) {
+                m6->maxCombinedImageSamplerDescriptorCount = 1;
+            }
+#endif
+#ifdef VK_KHR_maintenance7
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_7_PROPERTIES_KHR) {
+            VkPhysicalDeviceMaintenance7PropertiesKHR* m7 =
+                (VkPhysicalDeviceMaintenance7PropertiesKHR*)s;
+            m7->robustFragmentShadingRateAttachmentAccess = VK_FALSE;
+            if (m7->maxDescriptorSetTotalUniformBuffersDynamic > 16) {
+                m7->maxDescriptorSetTotalUniformBuffersDynamic = 16;
+            }
+            if (m7->maxDescriptorSetTotalStorageBuffersDynamic > 16) {
+                m7->maxDescriptorSetTotalStorageBuffersDynamic = 16;
+            }
+            if (m7->maxDescriptorSetTotalBuffersDynamic > 32) {
+                m7->maxDescriptorSetTotalBuffersDynamic = 32;
+            }
+            if (m7->maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic > 16) {
+                m7->maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic = 16;
+            }
+            if (m7->maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic > 16) {
+                m7->maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = 16;
+            }
+            if (m7->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic > 32) {
+                m7->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = 32;
+            }
+#endif
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT) {
+            VkPhysicalDeviceSampleLocationsPropertiesEXT* sl =
+                (VkPhysicalDeviceSampleLocationsPropertiesEXT*)s;
+            sl->sampleLocationSampleCounts &= kSupportedSamples;
+            if (sl->maxSampleLocationGridSize.width > 1) {
+                sl->maxSampleLocationGridSize.width = 1;
+            }
+            if (sl->maxSampleLocationGridSize.height > 1) {
+                sl->maxSampleLocationGridSize.height = 1;
+            }
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR) {
             VkPhysicalDevicePushDescriptorPropertiesKHR* pd =
                 (VkPhysicalDevicePushDescriptorPropertiesKHR*)s;

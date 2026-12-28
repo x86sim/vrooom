@@ -17,12 +17,12 @@
 //!   automatic `wl_shm` fallback, or forced `wl_shm` via `VROOOM_WSI_SHM=1`).
 //! - Priority 2: Headless (`VK_EXT_headless_surface`) backed by page-aligned `mmap`.
 
-use vrooom_sched::PoisonExt;
 use core::ffi::c_void;
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex};
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), feature = "wsi"))]
 use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex};
+use vrooom_sched::PoisonExt;
 
 use vrooom_vk::{sys, GenHandle};
 
@@ -39,6 +39,7 @@ pub(crate) struct VkIcdSurfaceXlib {
 }
 
 /// Bit-exact `VkXlibSurfaceCreateInfoKHR` layout from Khronos `vulkan_xlib.h` (64-bit LP64).
+#[allow(dead_code)]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub(crate) struct VkXlibSurfaceCreateInfoKHR {
@@ -51,7 +52,7 @@ pub(crate) struct VkXlibSurfaceCreateInfoKHR {
 
 /// Resolve an Xlib `Display*` to its underlying `xcb_connection_t*` via `XGetXCBConnection`
 /// from `libX11-xcb.so.1` (loaded dynamically so no extra link-time Xlib dependency is required).
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), feature = "wsi"))]
 pub unsafe fn xlib_display_to_xcb(dpy: *mut c_void) -> *mut sys::xcb_connection_t {
     if dpy.is_null() {
         return core::ptr::null_mut();
@@ -84,19 +85,19 @@ pub unsafe fn xlib_display_to_xcb(dpy: *mut c_void) -> *mut sys::xcb_connection_
 pub const MAX_SWAPCHAINS: usize = 32;
 pub const MAX_SWAPCHAIN_IMAGES: usize = 8;
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), feature = "wsi"))]
 #[repr(C)]
 struct VrooomWlSwapchain {
     _opaque: [u8; 0],
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), feature = "wsi"))]
 #[repr(C)]
 struct VrooomXcbSwapchain {
     _opaque: [u8; 0],
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), feature = "wsi"))]
 extern "C" {
     fn vrooom_xcb_get_window_size(
         conn: *mut sys::xcb_connection_t,
@@ -136,7 +137,7 @@ extern "C" {
     fn vrooom_xcb_swapchain_present(sc: *mut VrooomXcbSwapchain, index: u32) -> i32;
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), feature = "wsi"))]
 pub unsafe fn xcb_get_window_size(
     conn: *mut sys::xcb_connection_t,
     window: sys::xcb_window_t,
@@ -150,7 +151,7 @@ pub unsafe fn xcb_get_window_size(
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), feature = "wsi"))]
 extern "C" {
     fn vrooom_wl_swapchain_create(
         dpy: *mut sys::wl_display,
@@ -185,6 +186,21 @@ extern "C" {
     fn vrooom_wl_swapchain_release(sc: *mut VrooomWlSwapchain, index: u32);
 
     fn vrooom_wl_swapchain_present(sc: *mut VrooomWlSwapchain, index: u32) -> i32;
+
+    fn vrooom_wl_query_surface_formats(dpy: *mut sys::wl_display, force_shm: i32) -> u32;
+}
+
+/// Query supported Wayland surface format family bitmask:
+/// bit 0 = BGRA8, bit 1 = RGBA8, bit 2 = A2B10G10R10, bit 3 = R16G16B16A16_SFLOAT.
+#[cfg(all(not(target_os = "android"), feature = "wsi"))]
+pub unsafe fn wl_query_surface_formats(dpy: *mut sys::wl_display) -> u32 {
+    if dpy.is_null() {
+        return 0xFu32;
+    }
+    let force_shm = std::env::var("VROOOM_WSI_SHM")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    vrooom_wl_query_surface_formats(dpy, i32::from(force_shm))
 }
 
 pub struct SwapchainImageMemory {
@@ -243,9 +259,9 @@ impl Drop for AndroidWindowSwapchain {
 }
 
 enum SwapchainBackend {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(not(target_os = "android"), feature = "wsi"))]
     Wayland(*mut VrooomWlSwapchain),
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(not(target_os = "android"), feature = "wsi"))]
     Xcb(*mut VrooomXcbSwapchain),
     #[cfg(target_os = "android")]
     Android(AndroidWindowSwapchain),
@@ -255,7 +271,7 @@ enum SwapchainBackend {
 impl Drop for SwapchainBackend {
     fn drop(&mut self) {
         match *self {
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             Self::Wayland(ptr) => {
                 if !ptr.is_null() {
                     unsafe {
@@ -263,7 +279,7 @@ impl Drop for SwapchainBackend {
                     }
                 }
             }
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             Self::Xcb(ptr) => {
                 if !ptr.is_null() {
                     unsafe {
@@ -345,7 +361,7 @@ unsafe impl Send for SwapchainState {}
 unsafe impl Sync for SwapchainState {}
 
 impl SwapchainState {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(not(target_os = "android"), feature = "wsi"))]
     pub unsafe fn create_wayland(
         dpy: *mut sys::wl_display,
         surface: *mut sys::wl_surface,
@@ -418,7 +434,7 @@ impl SwapchainState {
         Some((sc, mems))
     }
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(all(not(target_os = "android"), feature = "wsi"))]
     pub unsafe fn create_xcb(
         conn: *mut sys::xcb_connection_t,
         window: sys::xcb_window_t,
@@ -619,7 +635,7 @@ impl SwapchainState {
         let mut guard = self.backend.lock().unpoisoned();
         let _ = timeout_ns;
         match &mut *guard {
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             SwapchainBackend::Wayland(raw) => {
                 let mut idx = 0u32;
                 let rc = unsafe { vrooom_wl_swapchain_acquire(*raw, timeout_ns, &mut idx) };
@@ -629,7 +645,7 @@ impl SwapchainState {
                     _ => Err(sys::VK_ERROR_OUT_OF_DATE_KHR),
                 }
             }
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             SwapchainBackend::Xcb(raw) => {
                 let mut idx = 0u32;
                 let rc = unsafe { vrooom_xcb_swapchain_acquire(*raw, timeout_ns, &mut idx) };
@@ -658,7 +674,7 @@ impl SwapchainState {
         }
         let mut guard = self.backend.lock().unpoisoned();
         match &mut *guard {
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             SwapchainBackend::Wayland(raw) => {
                 let rc = unsafe { vrooom_wl_swapchain_present(*raw, image_index) };
                 if rc == 0 {
@@ -667,7 +683,7 @@ impl SwapchainState {
                     sys::VK_ERROR_OUT_OF_DATE_KHR
                 }
             }
-            #[cfg(not(target_os = "android"))]
+            #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             SwapchainBackend::Xcb(raw) => {
                 let rc = unsafe { vrooom_xcb_swapchain_present(*raw, image_index) };
                 if rc == 0 {
@@ -699,11 +715,12 @@ impl SwapchainState {
                                     .map(|f| f.block_size as usize)
                                     .unwrap_or(0);
                                 if buf_bpp == bpp {
-                                    let dst_stride =
-                                        (buf.stride.max(buf.width) as usize).saturating_mul(buf_bpp);
+                                    let dst_stride = (buf.stride.max(buf.width) as usize)
+                                        .saturating_mul(buf_bpp);
                                     let src_stride = aw.stride as usize;
-                                    let row_bytes =
-                                        (copy_w.saturating_mul(bpp)).min(src_stride).min(dst_stride);
+                                    let row_bytes = (copy_w.saturating_mul(bpp))
+                                        .min(src_stride)
+                                        .min(dst_stride);
                                     let dst_base = buf.bits as *mut u8;
                                     for y in 0..copy_h {
                                         core::ptr::copy_nonoverlapping(
@@ -755,23 +772,22 @@ impl SwapchainState {
             }
             let actual = actual_present.max(desired);
             actual_present = actual;
-            t.past_google.push_back(sys::VkPastPresentationTimingGOOGLE {
-                presentID: gid,
-                desiredPresentTime: desired,
-                actualPresentTime: actual,
-                earliestPresentTime: actual,
-                presentMargin: 1_000_000,
-            });
+            t.past_google
+                .push_back(sys::VkPastPresentationTimingGOOGLE {
+                    presentID: gid,
+                    desiredPresentTime: desired,
+                    actualPresentTime: actual,
+                    earliestPresentTime: actual,
+                    presentMargin: 1_000_000,
+                });
         }
         if let Some((flags, target_time, time_domain_id, stage_mask)) = ext_timing {
-            let eff_target = if (flags
-                & sys::VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT)
-                != 0
-            {
-                t.last_present_time_ns.saturating_add(target_time)
-            } else {
-                target_time
-            };
+            let eff_target =
+                if (flags & sys::VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT) != 0 {
+                    t.last_present_time_ns.saturating_add(target_time)
+                } else {
+                    target_time
+                };
             let actual = actual_present.max(eff_target);
             actual_present = actual;
             if t.timing_queue_size > 0 && stage_mask != 0 {
@@ -789,7 +805,11 @@ impl SwapchainState {
                     stage_mask,
                     time_ns: actual,
                     time_domain: domain,
-                    time_domain_id: if time_domain_id == 0 { 1 } else { time_domain_id },
+                    time_domain_id: if time_domain_id == 0 {
+                        1
+                    } else {
+                        time_domain_id
+                    },
                 });
             }
         }
@@ -826,7 +846,9 @@ impl SwapchainState {
         let dur = std::time::Duration::from_nanos(timeout_ns);
         let (guard, _) = self
             .present_cv
-            .wait_timeout_while(g, dur, |st| st.last_present_id < present_id && !st.destroyed)
+            .wait_timeout_while(g, dur, |st| {
+                st.last_present_id < present_id && !st.destroyed
+            })
             .unpoisoned();
         if guard.last_present_id >= present_id {
             sys::VK_SUCCESS
@@ -838,7 +860,7 @@ impl SwapchainState {
     }
 
     pub fn release_images(&self, indices: &[u32]) {
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(not(target_os = "android"), feature = "wsi"))]
         if let Ok(mut guard) = self.backend.lock() {
             if let SwapchainBackend::Wayland(raw) = &mut *guard {
                 for &idx in indices {
@@ -871,7 +893,7 @@ mod tests {
         assert_eq!(offset_of!(VkXlibSurfaceCreateInfoKHR, window), 32);
         assert_eq!(size_of::<VkXlibSurfaceCreateInfoKHR>(), 40);
 
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(not(target_os = "android"), feature = "wsi"))]
         unsafe {
             assert!(xlib_display_to_xcb(core::ptr::null_mut()).is_null());
         }

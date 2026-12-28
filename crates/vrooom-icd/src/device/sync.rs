@@ -72,8 +72,8 @@ pub(super) fn create_fence_memfd(signaled: bool) -> Option<(i32, *mut AtomicU32)
     let ps = os_page_size();
     unsafe {
         let fd = libc::memfd_create(
-            b"vrooom-fence\0".as_ptr() as *const libc::c_char,
-            libc::MFD_CLOEXEC,
+            c"vrooom-fence".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
         );
         if fd < 0 {
             return None;
@@ -81,6 +81,14 @@ pub(super) fn create_fence_memfd(signaled: bool) -> Option<(i32, *mut AtomicU32)
         if libc::ftruncate(fd, ps as libc::off_t) != 0 {
             libc::close(fd);
             return None;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let _ = libc::fcntl(
+                fd,
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
+            );
         }
         let ptr = libc::mmap(
             core::ptr::null_mut(),
@@ -106,6 +114,22 @@ pub(super) fn map_fence_memfd(fd: i32) -> Option<*mut AtomicU32> {
     }
     let ps = os_page_size();
     unsafe {
+        // Confirm/apply `F_SEAL_SHRINK` BEFORE `fstat` so a peer cannot race `ftruncate(fd, 0)`
+        // between the size check and sealing (eliminating shrink-TOCTOU `SIGBUS`).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let seals = libc::fcntl(fd, libc::F_GET_SEALS);
+            if seals < 0 {
+                return None;
+            }
+            if (seals & libc::F_SEAL_SHRINK) == 0 {
+                let _ = libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK);
+                let seals2 = libc::fcntl(fd, libc::F_GET_SEALS);
+                if seals2 < 0 || (seals2 & libc::F_SEAL_SHRINK) == 0 {
+                    return None;
+                }
+            }
+        }
         let mut st: libc::stat = core::mem::zeroed();
         if libc::fstat(fd, &mut st) != 0 || st.st_size < (ps as libc::off_t) {
             return None;
@@ -322,7 +346,11 @@ impl FenceState {
                     sync_poll_fd = match g.temp_fd {
                         Some(fd) if fd >= 0 => {
                             let d = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-                            if d >= 0 { Some(d) } else { return false }
+                            if d >= 0 {
+                                Some(d)
+                            } else {
+                                return false;
+                            }
                         }
                         other => other,
                     };
@@ -367,7 +395,7 @@ impl FenceState {
                             return false;
                         }
                         let rem = dl - now;
-                        let ceil_ms = (rem.as_nanos() + 999_999) / 1_000_000;
+                        let ceil_ms = rem.as_nanos().div_ceil(1_000_000);
                         ceil_ms.clamp(1, i32::MAX as u128) as i32
                     }
                 };
@@ -401,7 +429,10 @@ impl FenceState {
                     if Self::is_signaled_locked(&g) {
                         return true;
                     }
-                    let _ = self.cv.wait_timeout(g, Duration::from_millis(1)).unpoisoned();
+                    let _ = self
+                        .cv
+                        .wait_timeout(g, Duration::from_millis(1))
+                        .unpoisoned();
                 }
             }
         }
@@ -485,10 +516,7 @@ impl FenceState {
         }
     }
 
-    pub fn export_fd(
-        &self,
-        handle_type: sys::VkExternalFenceHandleTypeFlagBits,
-    ) -> Option<i32> {
+    pub fn export_fd(&self, handle_type: sys::VkExternalFenceHandleTypeFlagBits) -> Option<i32> {
         let mut g = self.inner.lock().unpoisoned();
         if handle_type == sys::VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT {
             #[cfg(target_os = "android")]
@@ -533,50 +561,51 @@ impl FenceState {
             }
             #[cfg(not(target_os = "android"))]
             {
-            let already_sig = Self::is_signaled_locked(&g);
-            if already_sig {
-                // Copy transference resets the source fence payload.
-                if g.temp_fd.is_some() {
-                    if !g.temp_shared.is_null() {
-                        unsafe { libc::munmap(g.temp_shared as *mut c_void, os_page_size()) };
-                        g.temp_shared = core::ptr::null_mut();
-                    }
-                    if let Some(fd) = g.temp_fd.take() {
-                        if fd >= 0 {
-                            unsafe { libc::close(fd) };
+                let already_sig = Self::is_signaled_locked(&g);
+                if already_sig {
+                    // Copy transference resets the source fence payload.
+                    if g.temp_fd.is_some() {
+                        if !g.temp_shared.is_null() {
+                            unsafe { libc::munmap(g.temp_shared as *mut c_void, os_page_size()) };
+                            g.temp_shared = core::ptr::null_mut();
                         }
+                        if let Some(fd) = g.temp_fd.take() {
+                            if fd >= 0 {
+                                unsafe { libc::close(fd) };
+                            }
+                        }
+                        g.temp_is_sync_fd = false;
                     }
-                    g.temp_is_sync_fd = false;
-                }
-                if !g.perm_shared.is_null() {
-                    unsafe { (*g.perm_shared).store(0, Ordering::Release) };
-                }
-                g.signaled = false;
-                let efd = unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-                return (efd >= 0).then_some(efd);
-            }
-            if g.temp_is_sync_fd {
-                if let Some(tfd) = g.temp_fd.take() {
-                    g.temp_is_sync_fd = false;
-                    if tfd >= 0 {
-                        return Some(tfd);
+                    if !g.perm_shared.is_null() {
+                        unsafe { (*g.perm_shared).store(0, Ordering::Release) };
                     }
+                    g.signaled = false;
                     let efd = unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
                     return (efd >= 0).then_some(efd);
                 }
-            }
-            // Pending signal: transfer completion to a fresh eventfd so future signal() wakes it.
-            let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-            if efd < 0 {
-                return None;
-            }
-            let dup = unsafe { libc::fcntl(efd, libc::F_DUPFD_CLOEXEC, 0) };
-            if dup < 0 {
-                unsafe { libc::close(efd) };
-                return None;
-            }
-            g.transferred_sync_efds.push(efd);
-            Some(dup)
+                if g.temp_is_sync_fd {
+                    if let Some(tfd) = g.temp_fd.take() {
+                        g.temp_is_sync_fd = false;
+                        if tfd >= 0 {
+                            return Some(tfd);
+                        }
+                        let efd =
+                            unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                        return (efd >= 0).then_some(efd);
+                    }
+                }
+                // Pending signal: transfer completion to a fresh eventfd so future signal() wakes it.
+                let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                if efd < 0 {
+                    return None;
+                }
+                let dup = unsafe { libc::fcntl(efd, libc::F_DUPFD_CLOEXEC, 0) };
+                if dup < 0 {
+                    unsafe { libc::close(efd) };
+                    return None;
+                }
+                g.transferred_sync_efds.push(efd);
+                Some(dup)
             }
         } else {
             // OPAQUE_FD_BIT: reference transference via shared memfd page.
@@ -612,6 +641,10 @@ impl FenceState {
             g.temp_fd = Some(fd);
             g.temp_is_sync_fd = true;
             self.cv.notify_all();
+            drop(g);
+            if let Some(ref wn) = self.wake_notify {
+                wn.notify_all();
+            }
             true
         } else {
             // OPAQUE_FD_BIT
@@ -643,6 +676,10 @@ impl FenceState {
                 g.perm_shared = ptr;
             }
             self.cv.notify_all();
+            drop(g);
+            if let Some(ref wn) = self.wake_notify {
+                wn.notify_all();
+            }
             true
         }
     }
@@ -687,13 +724,24 @@ unsafe impl Send for SemaphoreInner {}
 pub(super) fn create_timeline_memfd(initial_value: u64) -> Option<(i32, *mut AtomicU64)> {
     let ps = os_page_size();
     unsafe {
-        let fd = libc::memfd_create(b"vrooom-tl-sem\0".as_ptr() as *const libc::c_char, libc::MFD_CLOEXEC);
+        let fd = libc::memfd_create(
+            c"vrooom-tl-sem".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        );
         if fd < 0 {
             return None;
         }
         if libc::ftruncate(fd, ps as libc::off_t) != 0 {
             libc::close(fd);
             return None;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let _ = libc::fcntl(
+                fd,
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL,
+            );
         }
         let ptr = libc::mmap(
             core::ptr::null_mut(),
@@ -719,6 +767,22 @@ pub(super) fn map_timeline_memfd(fd: i32) -> Option<*mut AtomicU64> {
     }
     let ps = os_page_size();
     unsafe {
+        // Confirm/apply `F_SEAL_SHRINK` BEFORE `fstat` so a peer cannot race `ftruncate(fd, 0)`
+        // between the size check and sealing (eliminating shrink-TOCTOU `SIGBUS`).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let seals = libc::fcntl(fd, libc::F_GET_SEALS);
+            if seals < 0 {
+                return None;
+            }
+            if (seals & libc::F_SEAL_SHRINK) == 0 {
+                let _ = libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK);
+                let seals2 = libc::fcntl(fd, libc::F_GET_SEALS);
+                if seals2 < 0 || (seals2 & libc::F_SEAL_SHRINK) == 0 {
+                    return None;
+                }
+            }
+        }
         let mut st: libc::stat = core::mem::zeroed();
         if libc::fstat(fd, &mut st) != 0 || st.st_size < (ps as libc::off_t) {
             return None;
@@ -780,7 +844,10 @@ impl SemaphoreState {
     ) -> Self {
         let perm_fd = if exportable {
             let efd = unsafe {
-                libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE)
+                libc::eventfd(
+                    0,
+                    libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE,
+                )
             };
             if efd >= 0 {
                 Some(efd)
@@ -893,10 +960,18 @@ impl SemaphoreState {
         {
             let mut g = self.inner.lock().unpoisoned();
             if let Some(tfd) = g.temp_fd {
-                if tfd >= 0 && !crate::sync_file::is_sync_file(tfd) {
-                    let one: u64 = 1;
-                    unsafe {
-                        let _ = libc::write(tfd, (&one as *const u64) as *const c_void, 8);
+                if tfd >= 0 {
+                    if crate::sync_file::is_sync_file(tfd) {
+                        // Kernel sync_file FDs cannot be signaled from userspace; per Vulkan
+                        // SYNC_FD temporary-payload semantics, replace the stale unsignaled
+                        // sync_file with `-1` (already-signaled sync_file sentinel).
+                        unsafe { libc::close(tfd) };
+                        g.temp_fd = Some(-1);
+                    } else {
+                        let one: u64 = 1;
+                        unsafe {
+                            let _ = libc::write(tfd, (&one as *const u64) as *const c_void, 8);
+                        }
                     }
                 }
             } else {
@@ -966,7 +1041,9 @@ impl SemaphoreState {
                 }
             }
             if let Some(t0) = t0 {
-                crate::stats::STATS.sem_waits.fetch_add(1, Ordering::Relaxed);
+                crate::stats::STATS
+                    .sem_waits
+                    .fetch_add(1, Ordering::Relaxed);
                 crate::stats::STATS
                     .cp_sem_wait_ns
                     .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1018,33 +1095,34 @@ impl SemaphoreState {
             }
             #[cfg(not(target_os = "android"))]
             {
-            // Check whether already signaled (locally or via eventfd).
-            let mut is_sig = g.signaled;
-            if let Some(efd) = g.perm_fd {
-                let mut val: u64 = 0;
-                let n = unsafe { libc::read(efd, (&mut val as *mut u64) as *mut c_void, 8) };
-                if n == 8 && val > 0 {
-                    is_sig = true;
-                }
-            }
-            if is_sig {
-                g.signaled = false;
-                let efd = unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-                return (efd >= 0).then_some(efd);
-            }
-            let efd = match g.perm_fd {
-                Some(fd) => fd,
-                None => {
-                    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-                    if fd < 0 {
-                        return None;
+                // Check whether already signaled (locally or via eventfd).
+                let mut is_sig = g.signaled;
+                if let Some(efd) = g.perm_fd {
+                    let mut val: u64 = 0;
+                    let n = unsafe { libc::read(efd, (&mut val as *mut u64) as *mut c_void, 8) };
+                    if n == 8 && val > 0 {
+                        is_sig = true;
                     }
-                    g.perm_fd = Some(fd);
-                    fd
                 }
-            };
-            let dup = unsafe { libc::fcntl(efd, libc::F_DUPFD_CLOEXEC, 0) };
-            (dup >= 0).then_some(dup)
+                if is_sig {
+                    g.signaled = false;
+                    let efd = unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                    return (efd >= 0).then_some(efd);
+                }
+                let efd = match g.perm_fd {
+                    Some(fd) => fd,
+                    None => {
+                        let fd =
+                            unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                        if fd < 0 {
+                            return None;
+                        }
+                        g.perm_fd = Some(fd);
+                        fd
+                    }
+                };
+                let dup = unsafe { libc::fcntl(efd, libc::F_DUPFD_CLOEXEC, 0) };
+                (dup >= 0).then_some(dup)
             }
         } else {
             // OPAQUE_FD_BIT: export temporary payload if active, else share permanent eventfd.
@@ -1058,8 +1136,7 @@ impl SemaphoreState {
                 Some(fd) => fd,
                 None => {
                     let init = if g.signaled { 1 } else { 0 };
-                    let fd =
-                        unsafe { libc::eventfd(init, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                    let fd = unsafe { libc::eventfd(init, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
                     if fd < 0 {
                         return None;
                     }
@@ -1077,35 +1154,41 @@ impl SemaphoreState {
         fd: i32,
         handle_type: sys::VkExternalSemaphoreHandleTypeFlagBits,
         temporary: bool,
-    ) {
+    ) -> bool {
         let mut g = self.inner.lock().unpoisoned();
         if g.is_timeline {
+            if handle_type != sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT || fd < 0 {
+                return false;
+            }
+            // Validate & mmap before transferring ownership or touching existing payload;
+            // per Vulkan spec, caller retains `fd` on VK_ERROR_INVALID_EXTERNAL_HANDLE.
+            let Some(ptr) = map_timeline_memfd(fd) else {
+                return false;
+            };
             if !g.shared_counter.is_null() {
                 unsafe {
                     libc::munmap(g.shared_counter as *mut c_void, os_page_size());
                 }
-                g.shared_counter = core::ptr::null_mut();
             }
             if let Some(old) = g.perm_fd.take() {
                 if old >= 0 {
                     unsafe { libc::close(old) };
                 }
             }
-            if fd >= 0 {
-                if let Some(ptr) = map_timeline_memfd(fd) {
-                    g.shared_counter = ptr;
-                    g.perm_fd = Some(fd);
-                } else {
-                    unsafe { libc::close(fd) };
-                }
-            }
+            g.shared_counter = ptr;
+            g.perm_fd = Some(fd);
+            self.cv.notify_all();
             drop(g);
             if let Some(ref wn) = self.wake_notify {
                 wn.notify_all();
             }
-            return;
+            return true;
         }
-        if temporary || handle_type == sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT {
+        let is_sync_fd = handle_type == sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        if !is_sync_fd && fd < 0 {
+            return false;
+        }
+        if temporary || is_sync_fd {
             if let Some(old) = g.temp_fd.take() {
                 if old >= 0 {
                     unsafe { libc::close(old) };
@@ -1118,9 +1201,15 @@ impl SemaphoreState {
                     unsafe { libc::close(old) };
                 }
             }
-            g.perm_fd = (fd >= 0).then_some(fd);
+            g.perm_fd = Some(fd);
             g.signaled = false;
         }
+        self.cv.notify_all();
+        drop(g);
+        if let Some(ref wn) = self.wake_notify {
+            wn.notify_all();
+        }
+        true
     }
 }
 
@@ -1152,12 +1241,14 @@ impl EventState {
         *self.signaled.lock().unpoisoned()
     }
 
-    pub fn wait_until_set(&self, shutdown: &AtomicBool) {
-        let mut g = self.signaled.lock().unpoisoned();
-        while !*g && !shutdown.load(Ordering::Acquire) {
-            let (ng, _) = self.cv.wait_timeout(g, Duration::from_millis(2)).unpoisoned();
-            g = ng;
+    /// Wait up to `timeout` for the event to become signaled; returns `true` if set.
+    pub fn wait_timeout_until_set(&self, shutdown: &AtomicBool, timeout: Duration) -> bool {
+        let g = self.signaled.lock().unpoisoned();
+        if *g || shutdown.load(Ordering::Acquire) {
+            return *g;
         }
+        let (ng, _) = self.cv.wait_timeout(g, timeout).unpoisoned();
+        *ng
     }
 }
 
@@ -1227,7 +1318,12 @@ impl QueryPoolState {
     }
 
     #[inline]
-    pub fn add_stat(&self, query: u32, stat_bit: sys::VkQueryPipelineStatisticFlagBits, delta: u64) {
+    pub fn add_stat(
+        &self,
+        query: u32,
+        stat_bit: sys::VkQueryPipelineStatisticFlagBits,
+        delta: u64,
+    ) {
         if delta != 0 {
             if let Some(c) = self.stat_counter(query, stat_bit) {
                 c.fetch_add(delta, Ordering::Relaxed);
@@ -1330,4 +1426,3 @@ impl QueryPoolState {
         }
     }
 }
-

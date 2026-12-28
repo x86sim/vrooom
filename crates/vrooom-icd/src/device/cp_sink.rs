@@ -291,8 +291,12 @@ pub(super) struct VsScratch {
     /// Retained extended descriptor storages referenced by `vs_descriptors`/`gs_descriptors`
     /// so multi-layer state-ring wraps cannot free them mid-draw.
     pub(super) vs_ext_desc_refs: [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
+    /// Independent per-set dynamic-offset buffer copies for `vs_descriptors`/`gs_descriptors`
+    /// so multi-layer state-ring wraps cannot overwrite `set_ext[s].buffers_ptr` mid-draw.
+    pub(super) vs_ext_dyn_buffers: [Vec<vrooom_jit::DescriptorBufferBinding>; MAX_DESCRIPTOR_SETS],
     /// Retained inline UBO slabs referenced by `vs_descriptors`/`gs_descriptors`.
-    pub(super) vs_inline_ubo_refs: [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
+    pub(super) vs_inline_ubo_refs:
+        [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
     /// Reusable vertex buffer accumulating one contiguous VS output run before GS assembly.
     pub(super) gs_run_verts: Vec<GsInVertex>,
     /// Reusable output buffer populated by `OpEmitVertex` / `OpEndPrimitive` per GS invocation.
@@ -319,6 +323,7 @@ impl VsScratch {
             vs_descriptors: Box::new(DescriptorTable::default()),
             gs_descriptors: Box::new(DescriptorTable::default()),
             vs_ext_desc_refs: Default::default(),
+            vs_ext_dyn_buffers: core::array::from_fn(|_| Vec::new()),
             vs_inline_ubo_refs: Default::default(),
             gs_run_verts: Vec::new(),
             gs_out_verts: Vec::new(),
@@ -330,7 +335,29 @@ impl VsScratch {
     #[inline]
     pub(super) fn clear_desc_refs(&mut self) {
         self.vs_ext_desc_refs = Default::default();
+        for v in &mut self.vs_ext_dyn_buffers {
+            v.clear();
+        }
         self.vs_inline_ubo_refs = Default::default();
+    }
+
+    #[inline]
+    pub(super) fn snapshot_descriptors_from(
+        &mut self,
+        dst_state: &crate::graphics::GraphicsDrawState,
+    ) {
+        *self.vs_descriptors = dst_state.descriptors;
+        self.vs_ext_desc_refs = dst_state.ext_desc_refs.clone();
+        self.vs_inline_ubo_refs = dst_state.inline_ubo_refs.clone();
+        for s in 0..MAX_DESCRIPTOR_SETS {
+            self.vs_ext_dyn_buffers[s].clear();
+            if !dst_state.ext_dyn_buffers[s].is_empty() {
+                self.vs_ext_dyn_buffers[s].extend_from_slice(&dst_state.ext_dyn_buffers[s]);
+                self.vs_descriptors.set_ext[s].buffers_ptr = self.vs_ext_dyn_buffers[s].as_ptr();
+                self.vs_descriptors.set_ext[s].buffers_len =
+                    self.vs_ext_dyn_buffers[s].len() as u32;
+            }
+        }
     }
 }
 
@@ -353,6 +380,9 @@ pub(super) struct CpState {
     pub(super) async_mem_write_dirty: bool,
     /// Where `FsVersions` may read.
     pub(super) device_memory: crate::fs_versions::DeviceMemory,
+    /// True whenever a synchronous pre-rasterization shader (VS/GS) executed a storage/memory
+    /// write whose results may alias cached external textures in `SharedCachePool`.
+    pub(super) sync_tex_write_dirty: bool,
     pub(super) active_color0_discard_on_end: bool,
     pub(super) active_depth_discard_on_end: bool,
     pub(super) active_color0_direct_resolve_ok: bool,
@@ -432,11 +462,26 @@ pub(super) struct CpState {
     pub(super) dynamic_stencil_write_mask_back: Option<u32>,
     pub(super) dynamic_stencil_ref_front: Option<u32>,
     pub(super) dynamic_stencil_ref_back: Option<u32>,
-    pub(super) dynamic_stencil_op_front: Option<(sys::VkStencilOp, sys::VkStencilOp, sys::VkStencilOp, sys::VkCompareOp)>,
-    pub(super) dynamic_stencil_op_back: Option<(sys::VkStencilOp, sys::VkStencilOp, sys::VkStencilOp, sys::VkCompareOp)>,
+    pub(super) dynamic_stencil_op_front: Option<(
+        sys::VkStencilOp,
+        sys::VkStencilOp,
+        sys::VkStencilOp,
+        sys::VkCompareOp,
+    )>,
+    pub(super) dynamic_stencil_op_back: Option<(
+        sys::VkStencilOp,
+        sys::VkStencilOp,
+        sys::VkStencilOp,
+        sys::VkCompareOp,
+    )>,
     pub(super) dynamic_rasterizer_discard_enable: Option<bool>,
     pub(super) dynamic_depth_clamp_enable: Option<bool>,
     pub(super) dynamic_polygon_mode: Option<sys::VkPolygonMode>,
+    /// Indexed by color attachment; `None` falls back to the pipeline value.
+    pub(super) dynamic_color_write_masks: [Option<u8>; MAX_COLOR_ATTACHMENTS],
+    pub(super) dynamic_sample_mask: Option<u32>,
+    pub(super) dynamic_alpha_to_coverage_enable: Option<bool>,
+    pub(super) dynamic_alpha_to_one_enable: Option<bool>,
     pub(super) dynamic_depth_bias_enable: Option<bool>,
     pub(super) dynamic_primitive_restart_enable: Option<bool>,
     pub(super) dynamic_logic_op: Option<sys::VkLogicOp>,
@@ -520,6 +565,19 @@ impl CpState {
         if self.dynamic_polygon_mode.take().is_some() {
             self.gfx_state_dirty = true;
         }
+        if self.dynamic_color_write_masks.iter().any(Option::is_some) {
+            self.dynamic_color_write_masks = [None; MAX_COLOR_ATTACHMENTS];
+            self.gfx_state_dirty = true;
+        }
+        if self.dynamic_sample_mask.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        if self.dynamic_alpha_to_coverage_enable.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        if self.dynamic_alpha_to_one_enable.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
         self.xfb_active = false;
         self.xfb_ptrs = [core::ptr::null_mut(); 4];
         self.xfb_sizes = [0; 4];
@@ -561,6 +619,7 @@ impl CpState {
 pub(super) struct CpTokenSink<'a> {
     pub(super) shared: &'a CpShared,
     pub(super) state: &'a mut CpState,
+    pub(super) pump_other_queues: Option<&'a mut dyn FnMut() -> bool>,
 }
 
 impl CpTokenSink<'_> {
@@ -592,6 +651,49 @@ impl CpTokenSink<'_> {
             min,
             max,
         }
+    }
+
+    /// Pipeline blend state with the dynamic color write masks applied. Indexed
+    /// by color attachment, before any attachment location remapping.
+    #[inline]
+    pub(super) fn effective_color_blends(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> [crate::graphics::ColorBlendState; MAX_COLOR_ATTACHMENTS] {
+        let mut blends = pipe.blends;
+        if (pipe.dynamic_state_mask & DYN_COLOR_WRITE_MASK_EXT) != 0 {
+            for (blend, mask) in blends.iter_mut().zip(self.state.dynamic_color_write_masks) {
+                if let Some(mask) = mask {
+                    blend.write_mask = u32::from(mask);
+                }
+            }
+        }
+        blends
+    }
+
+    /// Sample mask, alpha-to-coverage and alpha-to-one of the next draw: the
+    /// pipeline values with the dynamic ones applied.
+    #[inline]
+    pub(super) fn effective_multisample(
+        &self,
+        pipe: &crate::graphics::GraphicsPipelineState,
+    ) -> (u32, bool, bool) {
+        let dynamic = |bit| (pipe.dynamic_state_mask & bit) != 0;
+        let state = &self.state;
+        let mask = state
+            .dynamic_sample_mask
+            .filter(|_| dynamic(DYN_SAMPLE_MASK_EXT));
+        let a2c = state
+            .dynamic_alpha_to_coverage_enable
+            .filter(|_| dynamic(DYN_ALPHA_TO_COVERAGE_ENABLE_EXT));
+        let a2o = state
+            .dynamic_alpha_to_one_enable
+            .filter(|_| dynamic(DYN_ALPHA_TO_ONE_ENABLE_EXT));
+        (
+            mask.unwrap_or(pipe.sample_mask),
+            a2c.unwrap_or(pipe.alpha_to_coverage_enable),
+            a2o.unwrap_or(pipe.alpha_to_one_enable),
+        )
     }
 
     #[inline(always)]
@@ -760,10 +862,8 @@ impl CpTokenSink<'_> {
         let off = (p.offset as usize).min(MAX_PUSH_CONSTANT_BYTES);
         let len = (p.size as usize).min(MAX_PUSH_CONSTANT_BYTES - off);
         let end = (off + len) as u32;
-        let is_gfx = p.stage_flags == 0
-            || (p.stage_flags & !sys::VK_SHADER_STAGE_COMPUTE_BIT) != 0;
-        let is_comp = p.stage_flags == 0
-            || (p.stage_flags & sys::VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+        let is_gfx = p.stage_flags == 0 || (p.stage_flags & !sys::VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+        let is_comp = p.stage_flags == 0 || (p.stage_flags & sys::VK_SHADER_STAGE_COMPUTE_BIT) != 0;
         if is_gfx
             && (self.state.push_constants[off..off + len] != p.data[..len]
                 || end > self.state.push_constants_size)
@@ -786,7 +886,12 @@ impl CpTokenSink<'_> {
     }
 
     #[inline]
-    pub(super) fn exec_pipeline_barrier(&mut self, is_barrier2: bool, flags: u16, p: CmdPipelineBarrierPayload) {
+    pub(super) fn exec_pipeline_barrier(
+        &mut self,
+        _is_barrier2: bool,
+        flags: u16,
+        p: CmdPipelineBarrierPayload,
+    ) {
         crate::stats::STATS.barriers.fetch_add(1, Ordering::Relaxed);
         let ext_acquire = (flags & BARRIER_FLAG_EXTERNAL_ACQUIRE) != 0;
         const SYNC_ONLY_SRC_STAGES: u64 = (sys::VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT as u64)
@@ -795,11 +900,23 @@ impl CpTokenSink<'_> {
             | (sys::VK_PIPELINE_STAGE_VERTEX_SHADER_BIT as u64)
             | (sys::VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT as u64)
             | (sys::VK_PIPELINE_STAGE_TRANSFER_BIT as u64)
-            | (sys::VK_PIPELINE_STAGE_HOST_BIT as u64);
-        let need_drain = ext_acquire
-            || is_barrier2
-            || (p.src_stage_mask & !SYNC_ONLY_SRC_STAGES) != 0;
+            | (sys::VK_PIPELINE_STAGE_HOST_BIT as u64)
+            | sys::VK_PIPELINE_STAGE_2_COPY_BIT
+            | sys::VK_PIPELINE_STAGE_2_RESOLVE_BIT
+            | sys::VK_PIPELINE_STAGE_2_BLIT_BIT
+            | sys::VK_PIPELINE_STAGE_2_CLEAR_BIT
+            | sys::VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT
+            | sys::VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT
+            | sys::VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+        const PRE_RAST_SRC_STAGES: u64 = (sys::VK_PIPELINE_STAGE_VERTEX_SHADER_BIT as u64)
+            | (sys::VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT as u64)
+            | (sys::VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT as u64)
+            | (sys::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT as u64)
+            | sys::VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+        let need_drain = ext_acquire || (p.src_stage_mask & !SYNC_ONLY_SRC_STAGES) != 0;
         let had_async_writes = self.state.async_mem_write_dirty;
+        let had_sync_tex_writes =
+            self.state.sync_tex_write_dirty && (p.src_stage_mask & PRE_RAST_SRC_STAGES) != 0;
         if need_drain {
             self.flush_and_wait_idle();
             let cur_ep = self.shared.graphics_arena.current_track_epoch();
@@ -838,8 +955,9 @@ impl CpTokenSink<'_> {
                     );
                 }
             }
-            if ext_acquire || had_async_writes {
+            if ext_acquire || had_async_writes || had_sync_tex_writes {
                 vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+                self.state.sync_tex_write_dirty = false;
                 if ext_acquire && vrooom_jit::SharedCachePool::discard_on_invalidate_enabled() {
                     vrooom_jit::SharedCachePool::discard_idle_textures_if_init();
                 }
@@ -847,6 +965,9 @@ impl CpTokenSink<'_> {
             if ext_acquire {
                 self.invalidate_gfx_state_slot();
             }
+        } else if had_sync_tex_writes {
+            vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+            self.state.sync_tex_write_dirty = false;
         }
     }
 
@@ -1022,6 +1143,45 @@ impl CpTokenSink<'_> {
     }
 
     #[inline]
+    pub(super) fn exec_set_color_write_mask_ext(&mut self, p: CmdSetColorWriteMaskPayload) {
+        let first = (p.first_attachment as usize).min(MAX_COLOR_ATTACHMENTS);
+        let slots = &mut self.state.dynamic_color_write_masks[first..];
+        let count = p.attachment_count as usize;
+        for (slot, &mask) in slots.iter_mut().zip(&p.masks).take(count) {
+            if *slot != Some(mask) {
+                *slot = Some(mask);
+                self.state.gfx_state_dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_sample_mask_ext(&mut self, mask: u32) {
+        if self.state.dynamic_sample_mask != Some(mask) {
+            self.state.dynamic_sample_mask = Some(mask);
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_alpha_to_coverage_enable_ext(&mut self, raw: u32) {
+        let nv = Some(raw != 0);
+        if self.state.dynamic_alpha_to_coverage_enable != nv {
+            self.state.dynamic_alpha_to_coverage_enable = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_alpha_to_one_enable_ext(&mut self, raw: u32) {
+        let nv = Some(raw != 0);
+        if self.state.dynamic_alpha_to_one_enable != nv {
+            self.state.dynamic_alpha_to_one_enable = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
     pub(super) fn exec_set_depth_test_enable(&mut self, raw: u32) {
         let nv = Some(raw != 0);
         if self.state.dynamic_depth_test_enable != nv {
@@ -1192,7 +1352,11 @@ impl CpTokenSink<'_> {
             let slot = first + i;
             let new_h = GenHandle(p.buffers[i]);
             let new_off = p.offsets[i];
-            let new_sz = if p.has_sizes != 0 { p.sizes[i] } else { u64::MAX };
+            let new_sz = if p.has_sizes != 0 {
+                p.sizes[i]
+            } else {
+                u64::MAX
+            };
             if self.state.bound_vb_handles[slot] != new_h
                 || self.state.bound_vb_addrs[slot] != 0
                 || self.state.bound_vb_offsets[slot] != new_off
@@ -1326,7 +1490,11 @@ impl TokenSink for CpTokenSink<'_> {
                 }
             }
             CmdOpcode::CopyBuffer | CmdOpcode::CopyBuffer2 => {
-                let prof_t0 = if crate::stats::profile_enabled() { Some(Instant::now()) } else { None };
+                let prof_t0 = if crate::stats::profile_enabled() {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 if let Some(p) = unsafe { packet.read_pod::<CmdCopyBufferPayload>() } {
                     self.flush_and_wait_idle();
                     let src_h = GenHandle(p.src_buffer);
@@ -1355,8 +1523,12 @@ impl TokenSink for CpTokenSink<'_> {
                     }
                 }
                 if let Some(t0) = prof_t0 {
-                    crate::stats::PROF.cp_copy_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    crate::stats::PROF.cp_copy_calls.fetch_add(1, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_copy_ns
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_copy_calls
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
             CmdOpcode::FillBuffer => {
@@ -1404,7 +1576,11 @@ impl TokenSink for CpTokenSink<'_> {
                 }
             }
             CmdOpcode::CopyBufferToImage | CmdOpcode::CopyBufferToImage2 => {
-                let prof_t0 = if crate::stats::profile_enabled() { Some(Instant::now()) } else { None };
+                let prof_t0 = if crate::stats::profile_enabled() {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 if let Some(p) = unsafe { packet.read_pod::<CmdCopyBufferToImagePayload>() } {
                     self.flush_and_wait_idle();
                     let buf_h = GenHandle(p.src_buffer);
@@ -1418,7 +1594,11 @@ impl TokenSink for CpTokenSink<'_> {
                         imgs.get(img_h.slot(), img_h.generation()).copied()
                     };
                     if let (Some(src), Some(dst)) = (buf_opt, img_opt) {
-                        let t0 = if crate::stats::enabled() { Some(Instant::now()) } else { None };
+                        let t0 = if crate::stats::enabled() {
+                            Some(Instant::now())
+                        } else {
+                            None
+                        };
                         copy_buffer_to_image(&src, &dst, &p);
                         self.shared
                             .graphics_arena
@@ -1428,17 +1608,27 @@ impl TokenSink for CpTokenSink<'_> {
                         }
                         if let Some(t0) = t0 {
                             crate::stats::STATS.copy_b2i.fetch_add(1, Ordering::Relaxed);
-                            crate::stats::STATS.cp_copy_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            crate::stats::STATS
+                                .cp_copy_ns
+                                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         }
                     }
                 }
                 if let Some(t0) = prof_t0 {
-                    crate::stats::PROF.cp_copy_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    crate::stats::PROF.cp_copy_calls.fetch_add(1, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_copy_ns
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_copy_calls
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
             CmdOpcode::CopyImage | CmdOpcode::CopyImage2 => {
-                let prof_t0 = if crate::stats::profile_enabled() { Some(Instant::now()) } else { None };
+                let prof_t0 = if crate::stats::profile_enabled() {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 if let Some(p) = unsafe { packet.read_pod::<CmdCopyImagePayload>() } {
                     self.flush_and_wait_idle();
                     let src_h = GenHandle(p.src_image);
@@ -1461,8 +1651,12 @@ impl TokenSink for CpTokenSink<'_> {
                     }
                 }
                 if let Some(t0) = prof_t0 {
-                    crate::stats::PROF.cp_copy_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    crate::stats::PROF.cp_copy_calls.fetch_add(1, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_copy_ns
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_copy_calls
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
             CmdOpcode::BlitImage | CmdOpcode::BlitImage2 => {
@@ -1485,10 +1679,12 @@ impl TokenSink for CpTokenSink<'_> {
                         };
                         #[cfg(feature = "workload-hist")]
                         {
-                            let w = (p.dst_offsets[1][0] - p.dst_offsets[0][0]).unsigned_abs() as u64;
-                            let h = (p.dst_offsets[1][1] - p.dst_offsets[0][1]).unsigned_abs() as u64;
-                            let is_fast = src.format == dst.format
-                                && is_cached_color_32_format(src.format);
+                            let w =
+                                (p.dst_offsets[1][0] - p.dst_offsets[0][0]).unsigned_abs() as u64;
+                            let h =
+                                (p.dst_offsets[1][1] - p.dst_offsets[0][1]).unsigned_abs() as u64;
+                            let is_fast =
+                                src.format == dst.format && is_cached_color_32_format(src.format);
                             vrooom_jit::hist::record_fb_op(
                                 vrooom_jit::hist::FbOpKind::Blit,
                                 if is_fast {
@@ -1516,7 +1712,9 @@ impl TokenSink for CpTokenSink<'_> {
                             let elapsed = t0.elapsed().as_nanos() as u64;
                             if crate::stats::enabled() {
                                 crate::stats::STATS.blits.fetch_add(1, Ordering::Relaxed);
-                                crate::stats::STATS.cp_blit_ns.fetch_add(elapsed, Ordering::Relaxed);
+                                crate::stats::STATS
+                                    .cp_blit_ns
+                                    .fetch_add(elapsed, Ordering::Relaxed);
                             }
                             if crate::stats::profile_enabled() {
                                 crate::stats::record_blit_ns(
@@ -1535,7 +1733,11 @@ impl TokenSink for CpTokenSink<'_> {
                 }
             }
             CmdOpcode::ResolveImage | CmdOpcode::ResolveImage2 => {
-                let prof_t0 = if crate::stats::profile_enabled() { Some(Instant::now()) } else { None };
+                let prof_t0 = if crate::stats::profile_enabled() {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 if let Some(p) = unsafe { packet.read_pod::<CmdResolveImagePayload>() } {
                     self.flush_and_wait_idle();
                     let src_h = GenHandle(p.src_image);
@@ -1557,8 +1759,12 @@ impl TokenSink for CpTokenSink<'_> {
                         }
                         if let Some(t0) = prof_t0 {
                             let el = t0.elapsed().as_nanos() as u64;
-                            crate::stats::PROF.cp_resolve_img_ns.fetch_add(el, Ordering::Relaxed);
-                            crate::stats::PROF.cp_resolve_img_calls.fetch_add(1, Ordering::Relaxed);
+                            crate::stats::PROF
+                                .cp_resolve_img_ns
+                                .fetch_add(el, Ordering::Relaxed);
+                            crate::stats::PROF
+                                .cp_resolve_img_calls
+                                .fetch_add(1, Ordering::Relaxed);
                             crate::stats::record_resolve_img_ns(
                                 src.format as u32,
                                 dst.format as u32,
@@ -1575,8 +1781,8 @@ impl TokenSink for CpTokenSink<'_> {
                 if let Some(hdr) = unsafe { packet.read_pod::<CmdUpdateBufferHeader>() } {
                     self.flush_and_wait_idle();
                     let hdr_len = core::mem::size_of::<CmdUpdateBufferHeader>();
-                    let data_len = (hdr.data_size as usize)
-                        .min(packet.payload.len().saturating_sub(hdr_len));
+                    let data_len =
+                        (hdr.data_size as usize).min(packet.payload.len().saturating_sub(hdr_len));
                     let dst_h = GenHandle(hdr.dst_buffer);
                     let guard = self.shared.pools.buffers.lock().unpoisoned();
                     if let Some(dst) = guard.get(dst_h.slot(), dst_h.generation()) {
@@ -1774,18 +1980,30 @@ impl TokenSink for CpTokenSink<'_> {
                 }
             }
             CmdOpcode::ClearAttachments => {
-                let prof_t0 = if crate::stats::profile_enabled() { Some(Instant::now()) } else { None };
+                let prof_t0 = if crate::stats::profile_enabled() {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 if let Some(p) = unsafe { packet.read_pod::<CmdClearAttachmentsPayload>() } {
                     self.clear_attachments(p);
                     self.invalidate_gfx_state_slot();
                 }
                 if let Some(t0) = prof_t0 {
-                    crate::stats::PROF.cp_clear_att_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    crate::stats::PROF.cp_clear_att_calls.fetch_add(1, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_clear_att_ns
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_clear_att_calls
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
             CmdOpcode::BeginRenderPass | CmdOpcode::BeginRenderPass2 => {
-                let prof_t0 = if crate::stats::profile_enabled() { Some(Instant::now()) } else { None };
+                let prof_t0 = if crate::stats::profile_enabled() {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 if let Some(p) = unsafe { packet.read_pod::<CmdBeginRenderPassPayload>() } {
                     let pod_sz = core::mem::size_of::<CmdBeginRenderPassPayload>();
                     let extra = if packet.payload.len() > pod_sz {
@@ -1796,21 +2014,33 @@ impl TokenSink for CpTokenSink<'_> {
                     self.begin_render_pass(p, extra);
                 }
                 if let Some(t0) = prof_t0 {
-                    crate::stats::PROF.cp_begin_rp_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    crate::stats::PROF.cp_begin_rp_calls.fetch_add(1, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_begin_rp_ns
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_begin_rp_calls
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
             CmdOpcode::NextSubpass | CmdOpcode::NextSubpass2 => {
                 self.advance_subpass();
             }
             CmdOpcode::BeginRendering => {
-                let prof_t0 = if crate::stats::profile_enabled() { Some(Instant::now()) } else { None };
+                let prof_t0 = if crate::stats::profile_enabled() {
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 if let Some(p) = unsafe { packet.read_pod::<CmdBeginRenderingPayload>() } {
                     self.begin_rendering(p);
                 }
                 if let Some(t0) = prof_t0 {
-                    crate::stats::PROF.cp_begin_rp_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    crate::stats::PROF.cp_begin_rp_calls.fetch_add(1, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_begin_rp_ns
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    crate::stats::PROF
+                        .cp_begin_rp_calls
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
             CmdOpcode::EndRenderPass | CmdOpcode::EndRenderPass2 | CmdOpcode::EndRendering => {
@@ -1950,6 +2180,26 @@ impl TokenSink for CpTokenSink<'_> {
                     self.exec_set_polygon_mode_ext(raw);
                 }
             }
+            CmdOpcode::SetSampleMaskEXT => {
+                if let Some(mask) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_sample_mask_ext(mask);
+                }
+            }
+            CmdOpcode::SetAlphaToCoverageEnableEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_alpha_to_coverage_enable_ext(raw);
+                }
+            }
+            CmdOpcode::SetAlphaToOneEnableEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_alpha_to_one_enable_ext(raw);
+                }
+            }
+            CmdOpcode::SetColorWriteMaskEXT => {
+                if let Some(p) = unsafe { packet.read_pod::<CmdSetColorWriteMaskPayload>() } {
+                    self.exec_set_color_write_mask_ext(p);
+                }
+            }
             CmdOpcode::SetPrimitiveRestartEnable => {
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
                     self.state.dynamic_primitive_restart_enable = Some(raw != 0);
@@ -2027,14 +2277,11 @@ impl TokenSink for CpTokenSink<'_> {
                     let cmd_opt = {
                         let bufs = self.shared.pools.buffers.lock().unpoisoned();
                         bufs.get(buf_h.slot(), buf_h.generation()).and_then(|b| {
-                            if !b.bound_ptr.is_null()
-                                && p.offset.saturating_add(12) <= b.bound_size
+                            if !b.bound_ptr.is_null() && p.offset.saturating_add(12) <= b.bound_size
                             {
                                 let cmd = unsafe {
-                                    core::ptr::read_unaligned(
-                                        b.bound_ptr.add(p.offset as usize)
-                                            as *const sys::VkDispatchIndirectCommand,
-                                    )
+                                    core::ptr::read_unaligned(b.bound_ptr.add(p.offset as usize)
+                                        as *const sys::VkDispatchIndirectCommand)
                                 };
                                 Some(cmd)
                             } else {
@@ -2211,9 +2458,7 @@ impl TokenSink for CpTokenSink<'_> {
                         if p.is_addr != 0 {
                             let addr = p.buffers_or_addrs[i];
                             let req_sz = p.sizes[i];
-                            if addr != 0
-                                && vrooom_jit::validate_device_addr_range(addr, req_sz)
-                            {
+                            if addr != 0 && vrooom_jit::validate_device_addr_range(addr, req_sz) {
                                 ptr = addr as *mut u8;
                                 sz = req_sz;
                             }
@@ -2226,7 +2471,11 @@ impl TokenSink for CpTokenSink<'_> {
                                         let avail = b.bound_size - off;
                                         let req = p.sizes[i];
                                         ptr = unsafe { b.bound_ptr.add(off as usize) };
-                                        sz = if req == u64::MAX { avail } else { avail.min(req) };
+                                        sz = if req == u64::MAX {
+                                            avail
+                                        } else {
+                                            avail.min(req)
+                                        };
                                     }
                                 }
                             }
@@ -2256,9 +2505,7 @@ impl TokenSink for CpTokenSink<'_> {
                             let slot = first + i;
                             let val = if p.is_addr != 0 {
                                 let addr = p.buffers_or_addrs[i];
-                                if addr != 0
-                                    && vrooom_jit::validate_device_addr_range(addr, 4)
-                                {
+                                if addr != 0 && vrooom_jit::validate_device_addr_range(addr, 4) {
                                     unsafe { core::ptr::read_unaligned(addr as *const u32) }
                                 } else {
                                     0
@@ -2312,9 +2559,7 @@ impl TokenSink for CpTokenSink<'_> {
                             let val = self.state.xfb_cursors[slot] as u32;
                             if p.is_addr != 0 {
                                 let addr = p.buffers_or_addrs[i];
-                                if addr != 0
-                                    && vrooom_jit::validate_device_addr_range(addr, 4)
-                                {
+                                if addr != 0 && vrooom_jit::validate_device_addr_range(addr, 4) {
                                     unsafe {
                                         core::ptr::write_unaligned(addr as *mut u32, val);
                                     }
@@ -2521,9 +2766,10 @@ impl TokenSink for CpTokenSink<'_> {
                             let view_cnt = self.state.active_view_mask.count_ones().max(1) as usize;
                             let ns = self.shared.clock_origin.elapsed().as_nanos() as u64;
                             for k in 0..view_cnt {
-                                if idx + k < qp.values.len() {
-                                    qp.values[idx + k].store(ns, Ordering::Release);
-                                    qp.available[idx + k].store(true, Ordering::Release);
+                                let q = idx + k;
+                                if q < qp.available.len() && q < qp.values.len() {
+                                    qp.values[q].store(ns, Ordering::Release);
+                                    qp.available[q].store(true, Ordering::Release);
                                 }
                             }
                         }
@@ -2638,7 +2884,50 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::WaitEvents | CmdOpcode::WaitEvents2 => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdWaitEventsPayload>() } {
                     self.flush_and_wait_idle();
+                    let in_pass =
+                        self.state.active_color_count > 0 || !self.state.active_depth.ptr.is_null();
+                    if in_pass {
+                        // Replicate packed MSAA tiles BEFORE pumping another queue, since a
+                        // pumped graphics pass on another queue overwrites shared arena trackers.
+                        let cur_ep = self.shared.graphics_arena.current_track_epoch();
+                        if self.state.active_color_count > 0
+                            && self.state.active_colors[0].samples > 1
+                            && self.state.active_color0_discard_on_end
+                            && is_cached_color_32_format(self.state.active_colors[0].format)
+                            && self.shared.graphics_arena.color_packed.matches_owner(
+                                &self.state.active_colors[0],
+                                self.state.render_area,
+                                cur_ep,
+                            )
+                        {
+                            unsafe {
+                                replicate_packed_tiles_msaa4(
+                                    &self.state.active_colors[0],
+                                    self.state.render_area,
+                                    &self.shared.graphics_arena.color_packed,
+                                );
+                            }
+                        }
+                        if !self.state.active_depth.ptr.is_null()
+                            && self.state.active_depth.samples > 1
+                            && self.state.active_depth_discard_on_end
+                            && self.shared.graphics_arena.depth_packed.matches_owner(
+                                &self.state.active_depth,
+                                self.state.render_area,
+                                cur_ep,
+                            )
+                        {
+                            unsafe {
+                                replicate_packed_tiles_msaa4(
+                                    &self.state.active_depth,
+                                    self.state.render_area,
+                                    &self.shared.graphics_arena.depth_packed,
+                                );
+                            }
+                        }
+                    }
                     let count = (p.event_count as usize).min(16);
+                    let mut pumped_any = false;
                     for i in 0..count {
                         let h = GenHandle(p.events[i]);
                         if h.matches_kind(HandleKind::Event) {
@@ -2647,8 +2936,99 @@ impl TokenSink for CpTokenSink<'_> {
                                 guard.get(h.slot(), h.generation()).cloned()
                             };
                             if let Some(ev) = ev_opt {
-                                ev.wait_until_set(&self.shared.shutdown);
+                                while !ev.is_set() && !self.shared.shutdown.load(Ordering::Acquire)
+                                {
+                                    let progressed = self
+                                        .pump_other_queues
+                                        .as_deref_mut()
+                                        .is_some_and(|pump| pump());
+                                    if progressed {
+                                        pumped_any = true;
+                                        continue;
+                                    }
+                                    let _ = ev.wait_timeout_until_set(
+                                        &self.shared.shutdown,
+                                        Duration::from_micros(250),
+                                    );
+                                }
                             }
+                        }
+                    }
+                    if pumped_any {
+                        // Another queue executed while we waited; re-sync cached CP ring slots,
+                        // epochs, and active render-pass arena trackers before resuming.
+                        self.invalidate_gfx_state_slot();
+                        self.state.next_state_slot = 0;
+                        self.state.next_gfx_state_slot = 0;
+                        self.state.cached_desc_epoch = 0;
+                        self.state.cached_buf_epoch = 0;
+                        let cur_mfe = self.shared.mem_free_epoch.load(Ordering::Acquire);
+                        if cur_mfe != self.state.cached_mem_free_epoch {
+                            self.state.invalidate_cached_raw_ptrs(cur_mfe);
+                        }
+                        if in_pass {
+                            let cur_ep = self.shared.graphics_arena.current_track_epoch();
+                            let area = self.state.render_area;
+                            let single_layer = self.state.active_fb_layers == 1
+                                && self.state.active_view_mask == 0;
+                            let (c0_aliased, ds_aliased) = self.packed_attachment_aliasing();
+                            self.state.active_subpass_inputs_use_dirty_mask = false;
+                            self.shared.graphics_arena.subpass_dirty.invalidate_all();
+                            self.shared.graphics_arena.stencil_dirty.invalidate_all();
+                            if !self.state.active_depth.ptr.is_null() {
+                                self.shared.graphics_arena.hiz.reset_area(
+                                    area,
+                                    f32::NEG_INFINITY,
+                                    f32::INFINITY,
+                                );
+                                if single_layer && !ds_aliased {
+                                    self.shared.graphics_arena.hiz.set_owner(
+                                        &self.state.active_depth,
+                                        area,
+                                        cur_ep,
+                                    );
+                                } else {
+                                    self.shared.graphics_arena.hiz.invalidate_all();
+                                }
+                                if self.state.active_depth.samples > 1 {
+                                    let ds = &self.state.active_depth;
+                                    self.shared
+                                        .graphics_arena
+                                        .depth_packed
+                                        .reset_area(area, ds.width, ds.height, 0);
+                                    if single_layer && !ds_aliased {
+                                        self.shared
+                                            .graphics_arena
+                                            .depth_packed
+                                            .set_owner(ds, area, cur_ep);
+                                    } else {
+                                        self.shared.graphics_arena.depth_packed.invalidate_all();
+                                    }
+                                }
+                            }
+                            if self.state.active_color_count > 0
+                                && self.state.active_colors[0].samples > 1
+                                && is_cached_color_32_format(self.state.active_colors[0].format)
+                            {
+                                let c0 = &self.state.active_colors[0];
+                                self.shared
+                                    .graphics_arena
+                                    .color_packed
+                                    .reset_area(area, c0.width, c0.height, 0);
+                                if single_layer && !c0_aliased {
+                                    self.shared
+                                        .graphics_arena
+                                        .color_packed
+                                        .set_owner(c0, area, cur_ep);
+                                } else {
+                                    self.shared.graphics_arena.color_packed.invalidate_all();
+                                }
+                            }
+                            self.shared.graphics_arena.screen_cache.clear_overflow();
+                            self.shared
+                                .graphics_arena
+                                .screen_cache
+                                .set_pass_active(self.state.active_has_uncached_rt);
                         }
                     }
                     vrooom_jit::SharedCachePool::invalidate_textures_if_init();
@@ -2673,11 +3053,13 @@ impl TokenSink for CpTokenSink<'_> {
             }
             CmdOpcode::InsertDebugUtilsLabelEXT => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdDebugUtilsLabelPayload>() } {
-                    crate::perfetto::insert_debug_label(crate::perfetto::Category::Cp, p.name_str());
+                    crate::perfetto::insert_debug_label(
+                        crate::perfetto::Category::Cp,
+                        p.name_str(),
+                    );
                 }
             }
             _ => {}
         }
     }
 }
-

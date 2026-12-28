@@ -36,11 +36,21 @@ impl<T: Default, const N: usize> StateRing<T, N> {
         }
     }
 
+    /// Returns `true` if `slot` has already been initialized by [`Self::prepare`].
+    ///
+    /// # Safety
+    /// Must only be called from the CP thread (the sole accessor of `initialized_len`).
+    #[inline]
+    pub(crate) unsafe fn is_initialized(&self, slot: usize) -> bool {
+        slot < self.initialized_len.get()
+    }
+
     /// New slots must be prepared in order, starting at zero.
     ///
     /// # Safety
     /// Only the CP may initialize a slot. It must have exclusive access to
     /// the slot until it publishes the work that references the snapshot.
+    #[allow(clippy::mut_from_ref)]
     #[inline]
     pub(crate) unsafe fn prepare(&self, slot: usize) -> &mut T {
         if slot < self.initialized_len.get() {
@@ -52,6 +62,7 @@ impl<T: Default, const N: usize> StateRing<T, N> {
     /// Cold out-of-line first-time slot constructor so callers (`exec_draw`,
     /// `exec_dispatch`) do not reserve a `size_of::<T>()` stack frame on every
     /// hot-path call.
+    #[allow(clippy::mut_from_ref)]
     #[cold]
     #[inline(never)]
     unsafe fn init_next(&self, slot: usize) -> &mut T {
@@ -91,12 +102,19 @@ mod tests {
         let value = Arc::new(42);
         // SAFETY: single CP, no outstanding readers when preparing a slot.
         unsafe {
+            assert!(!ring.is_initialized(0));
+            assert!(!ring.is_initialized(1));
             *ring.prepare(0) = Some(value.clone());
+            assert!(ring.is_initialized(0));
+            assert!(!ring.is_initialized(1));
             *ring.prepare(1) = Some(value.clone());
+            assert!(ring.is_initialized(1));
             assert_eq!(ring.read(0).as_deref(), Some(&42));
             assert_eq!(ring.prepare(0).as_deref(), Some(&42));
             assert_eq!(ring.prepare(1).as_deref(), Some(&42));
             assert!(ring.prepare(2).is_none());
+            assert!(ring.is_initialized(2));
+            assert!(!ring.is_initialized(3));
         }
         assert_eq!(ring.initialized_len.get(), 3);
         assert_eq!(Arc::strong_count(&value), 3);

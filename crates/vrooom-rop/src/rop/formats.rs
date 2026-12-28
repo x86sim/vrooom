@@ -118,9 +118,21 @@ pub(super) fn encode_ufloat_n(v: f32, mant_bits: u32) -> u32 {
 #[inline(always)]
 pub(super) fn encode_e5b9g9r9(r: f32, g: f32, b: f32) -> u32 {
     const MAX_VAL: f32 = 65408.0; // ((2^9 - 1) / 2^9) * 2^(31 - 15)
-    let rc = if r.is_nan() || r <= 0.0 { 0.0 } else { r.min(MAX_VAL) };
-    let gc = if g.is_nan() || g <= 0.0 { 0.0 } else { g.min(MAX_VAL) };
-    let bc = if b.is_nan() || b <= 0.0 { 0.0 } else { b.min(MAX_VAL) };
+    let rc = if r.is_nan() || r <= 0.0 {
+        0.0
+    } else {
+        r.min(MAX_VAL)
+    };
+    let gc = if g.is_nan() || g <= 0.0 {
+        0.0
+    } else {
+        g.min(MAX_VAL)
+    };
+    let bc = if b.is_nan() || b <= 0.0 {
+        0.0
+    } else {
+        b.min(MAX_VAL)
+    };
     let max_c = rc.max(gc).max(bc);
     if max_c == 0.0 {
         return 0;
@@ -273,6 +285,95 @@ pub(super) const fn rt_fmt_is_integer<const FMT: u32>() -> bool {
             | sys::VK_FORMAT_R32G32B32A32_UINT
             | sys::VK_FORMAT_R32G32B32A32_SINT
     )
+}
+
+/// Returns `1` for signed-integer (`SINT`) formats, `2` for unsigned-integer (`UINT`) formats,
+/// and `0` for floating-point / normalized / sRGB formats.
+#[inline]
+pub const fn format_integer_kind(fmt: sys::VkFormat) -> u8 {
+    match fmt {
+        sys::VK_FORMAT_R8_SINT
+        | sys::VK_FORMAT_R8G8_SINT
+        | sys::VK_FORMAT_R8G8B8_SINT
+        | sys::VK_FORMAT_B8G8R8_SINT
+        | sys::VK_FORMAT_R8G8B8A8_SINT
+        | sys::VK_FORMAT_B8G8R8A8_SINT
+        | sys::VK_FORMAT_A8B8G8R8_SINT_PACK32
+        | sys::VK_FORMAT_A2R10G10B10_SINT_PACK32
+        | sys::VK_FORMAT_A2B10G10R10_SINT_PACK32
+        | sys::VK_FORMAT_R16_SINT
+        | sys::VK_FORMAT_R16G16_SINT
+        | sys::VK_FORMAT_R16G16B16_SINT
+        | sys::VK_FORMAT_R16G16B16A16_SINT
+        | sys::VK_FORMAT_R32_SINT
+        | sys::VK_FORMAT_R32G32_SINT
+        | sys::VK_FORMAT_R32G32B32_SINT
+        | sys::VK_FORMAT_R32G32B32A32_SINT => 1,
+        sys::VK_FORMAT_R8_UINT
+        | sys::VK_FORMAT_R8G8_UINT
+        | sys::VK_FORMAT_R8G8B8_UINT
+        | sys::VK_FORMAT_B8G8R8_UINT
+        | sys::VK_FORMAT_R8G8B8A8_UINT
+        | sys::VK_FORMAT_B8G8R8A8_UINT
+        | sys::VK_FORMAT_A8B8G8R8_UINT_PACK32
+        | sys::VK_FORMAT_A2R10G10B10_UINT_PACK32
+        | sys::VK_FORMAT_A2B10G10R10_UINT_PACK32
+        | sys::VK_FORMAT_R16_UINT
+        | sys::VK_FORMAT_R16G16_UINT
+        | sys::VK_FORMAT_R16G16B16_UINT
+        | sys::VK_FORMAT_R16G16B16A16_UINT
+        | sys::VK_FORMAT_R32_UINT
+        | sys::VK_FORMAT_R32G32_UINT
+        | sys::VK_FORMAT_R32G32B32_UINT
+        | sys::VK_FORMAT_R32G32B32A32_UINT => 2,
+        _ => 0,
+    }
+}
+
+/// Combine two MSAA color samples using `VK_RESOLVE_MODE_MIN_BIT` or `VK_RESOLVE_MODE_MAX_BIT`
+/// with exact integer comparison for `SINT`/`UINT` formats (which store raw 32-bit integer
+/// bit patterns in `[f32; 4]` lanes).
+#[inline]
+pub fn combine_resolve_min_max(
+    fmt: sys::VkFormat,
+    mode: sys::VkResolveModeFlagBits,
+    a: [f32; 4],
+    b: [f32; 4],
+) -> [f32; 4] {
+    let is_min = mode == sys::VK_RESOLVE_MODE_MIN_BIT;
+    let is_max = mode == sys::VK_RESOLVE_MODE_MAX_BIT;
+    if !is_min && !is_max {
+        return a;
+    }
+    let mut out = a;
+    match format_integer_kind(fmt) {
+        1 => {
+            for k in 0..4 {
+                let ia = a[k].to_bits() as i32;
+                let ib = b[k].to_bits() as i32;
+                let res = if is_min { ia.min(ib) } else { ia.max(ib) };
+                out[k] = f32::from_bits(res as u32);
+            }
+        }
+        2 => {
+            for k in 0..4 {
+                let ua = a[k].to_bits();
+                let ub = b[k].to_bits();
+                let res = if is_min { ua.min(ub) } else { ua.max(ub) };
+                out[k] = f32::from_bits(res);
+            }
+        }
+        _ => {
+            for k in 0..4 {
+                out[k] = if is_min {
+                    a[k].min(b[k])
+                } else {
+                    a[k].max(b[k])
+                };
+            }
+        }
+    }
+    out
 }
 
 #[inline(always)]
@@ -1138,10 +1239,26 @@ pub(super) unsafe fn apply_logic_op_pixel_const<const FMT: u32>(
         } else if write_mask != 0 {
             let dst = read_rt_const::<FMT>(ptr);
             let out = [
-                if (write_mask & 1) != 0 { src[0] } else { dst[0] },
-                if (write_mask & 2) != 0 { src[1] } else { dst[1] },
-                if (write_mask & 4) != 0 { src[2] } else { dst[2] },
-                if (write_mask & 8) != 0 { src[3] } else { dst[3] },
+                if (write_mask & 1) != 0 {
+                    src[0]
+                } else {
+                    dst[0]
+                },
+                if (write_mask & 2) != 0 {
+                    src[1]
+                } else {
+                    dst[1]
+                },
+                if (write_mask & 4) != 0 {
+                    src[2]
+                } else {
+                    dst[2]
+                },
+                if (write_mask & 8) != 0 {
+                    src[3]
+                } else {
+                    dst[3]
+                },
             ];
             write_rt_const::<FMT>(ptr, out);
         }
@@ -1179,40 +1296,92 @@ pub(super) unsafe fn apply_logic_op_pixel_const<const FMT: u32>(
             let d_raw = core::ptr::read_unaligned(ptr as *const u32);
             let s_raw = s[0] | (s[1] << 8) | (s[2] << 16) | (s[3] << 24);
             let res = apply_logic_op(op, s_raw, d_raw);
-            let bit_mask = (if (write_mask & 1) != 0 { 0x0000_00FF } else { 0 })
-                | (if (write_mask & 2) != 0 { 0x0000_FF00 } else { 0 })
-                | (if (write_mask & 4) != 0 { 0x00FF_0000 } else { 0 })
-                | (if (write_mask & 8) != 0 { 0xFF00_0000 } else { 0 });
+            let bit_mask = (if (write_mask & 1) != 0 {
+                0x0000_00FF
+            } else {
+                0
+            }) | (if (write_mask & 2) != 0 {
+                0x0000_FF00
+            } else {
+                0
+            }) | (if (write_mask & 4) != 0 {
+                0x00FF_0000
+            } else {
+                0
+            }) | (if (write_mask & 8) != 0 {
+                0xFF00_0000
+            } else {
+                0
+            });
             core::ptr::write_unaligned(ptr as *mut u32, (d_raw & !bit_mask) | (res & bit_mask));
         }
         sys::VK_FORMAT_B8G8R8A8_UNORM | sys::VK_FORMAT_B8G8R8A8_SNORM => {
             let d_raw = core::ptr::read_unaligned(ptr as *const u32);
             let s_raw = s[2] | (s[1] << 8) | (s[0] << 16) | (s[3] << 24);
             let res = apply_logic_op(op, s_raw, d_raw);
-            let bit_mask = (if (write_mask & 4) != 0 { 0x0000_00FF } else { 0 })
-                | (if (write_mask & 2) != 0 { 0x0000_FF00 } else { 0 })
-                | (if (write_mask & 1) != 0 { 0x00FF_0000 } else { 0 })
-                | (if (write_mask & 8) != 0 { 0xFF00_0000 } else { 0 });
+            let bit_mask = (if (write_mask & 4) != 0 {
+                0x0000_00FF
+            } else {
+                0
+            }) | (if (write_mask & 2) != 0 {
+                0x0000_FF00
+            } else {
+                0
+            }) | (if (write_mask & 1) != 0 {
+                0x00FF_0000
+            } else {
+                0
+            }) | (if (write_mask & 8) != 0 {
+                0xFF00_0000
+            } else {
+                0
+            });
             core::ptr::write_unaligned(ptr as *mut u32, (d_raw & !bit_mask) | (res & bit_mask));
         }
         sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 | sys::VK_FORMAT_A2B10G10R10_UINT_PACK32 => {
             let d_raw = core::ptr::read_unaligned(ptr as *const u32);
             let s_raw = s[0] | (s[1] << 10) | (s[2] << 20) | (s[3] << 30);
             let res = apply_logic_op(op, s_raw, d_raw);
-            let bit_mask = (if (write_mask & 1) != 0 { 0x0000_03FF } else { 0 })
-                | (if (write_mask & 2) != 0 { 0x000F_FC00 } else { 0 })
-                | (if (write_mask & 4) != 0 { 0x3FF0_0000 } else { 0 })
-                | (if (write_mask & 8) != 0 { 0xC000_0000 } else { 0 });
+            let bit_mask = (if (write_mask & 1) != 0 {
+                0x0000_03FF
+            } else {
+                0
+            }) | (if (write_mask & 2) != 0 {
+                0x000F_FC00
+            } else {
+                0
+            }) | (if (write_mask & 4) != 0 {
+                0x3FF0_0000
+            } else {
+                0
+            }) | (if (write_mask & 8) != 0 {
+                0xC000_0000
+            } else {
+                0
+            });
             core::ptr::write_unaligned(ptr as *mut u32, (d_raw & !bit_mask) | (res & bit_mask));
         }
         sys::VK_FORMAT_A2R10G10B10_UNORM_PACK32 | sys::VK_FORMAT_A2R10G10B10_UINT_PACK32 => {
             let d_raw = core::ptr::read_unaligned(ptr as *const u32);
             let s_raw = s[2] | (s[1] << 10) | (s[0] << 20) | (s[3] << 30);
             let res = apply_logic_op(op, s_raw, d_raw);
-            let bit_mask = (if (write_mask & 4) != 0 { 0x0000_03FF } else { 0 })
-                | (if (write_mask & 2) != 0 { 0x000F_FC00 } else { 0 })
-                | (if (write_mask & 1) != 0 { 0x3FF0_0000 } else { 0 })
-                | (if (write_mask & 8) != 0 { 0xC000_0000 } else { 0 });
+            let bit_mask = (if (write_mask & 4) != 0 {
+                0x0000_03FF
+            } else {
+                0
+            }) | (if (write_mask & 2) != 0 {
+                0x000F_FC00
+            } else {
+                0
+            }) | (if (write_mask & 1) != 0 {
+                0x3FF0_0000
+            } else {
+                0
+            }) | (if (write_mask & 8) != 0 {
+                0xC000_0000
+            } else {
+                0
+            });
             core::ptr::write_unaligned(ptr as *mut u32, (d_raw & !bit_mask) | (res & bit_mask));
         }
         sys::VK_FORMAT_R4G4B4A4_UNORM_PACK16 => {
@@ -1414,7 +1583,11 @@ pub const fn blend_uses_src1(b: &ColorBlendState) -> bool {
 }
 
 #[inline(always)]
-pub(super) unsafe fn load_src1_lane(src1_soa: *const f32, lane: usize, blend: &ColorBlendState) -> [f32; 4] {
+pub(super) unsafe fn load_src1_lane(
+    src1_soa: *const f32,
+    lane: usize,
+    blend: &ColorBlendState,
+) -> [f32; 4] {
     if !src1_soa.is_null() && blend_uses_src1(blend) {
         [
             *src1_soa.add(lane),
@@ -1482,8 +1655,9 @@ pub(super) fn eval_blend_factor_a(
         sys::VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR
         | sys::VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA => 1.0 - bc[3],
         sys::VK_BLEND_FACTOR_SRC1_COLOR | sys::VK_BLEND_FACTOR_SRC1_ALPHA => src1[3],
-        sys::VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR
-        | sys::VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA => 1.0 - src1[3],
+        sys::VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR | sys::VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA => {
+            1.0 - src1[3]
+        }
         _ => 1.0,
     }
 }
@@ -1553,7 +1727,11 @@ const fn rt_fmt_is_snorm<const FMT: u32>() -> bool {
 #[inline(always)]
 pub(super) fn clamp_unit_scalar(x: f32) -> f32 {
     if x > 0.0 {
-        if x < 1.0 { x } else { 1.0 }
+        if x < 1.0 {
+            x
+        } else {
+            1.0
+        }
     } else {
         0.0
     }
@@ -1572,10 +1750,26 @@ pub(super) fn clamp_blend_rgba<const FMT: u32>(c: [f32; 4]) -> [f32; 4] {
         ]
     } else if rt_fmt_is_snorm::<FMT>() {
         [
-            if c[0].is_nan() { 0.0 } else { c[0].clamp(-1.0, 1.0) },
-            if c[1].is_nan() { 0.0 } else { c[1].clamp(-1.0, 1.0) },
-            if c[2].is_nan() { 0.0 } else { c[2].clamp(-1.0, 1.0) },
-            if c[3].is_nan() { 0.0 } else { c[3].clamp(-1.0, 1.0) },
+            if c[0].is_nan() {
+                0.0
+            } else {
+                c[0].clamp(-1.0, 1.0)
+            },
+            if c[1].is_nan() {
+                0.0
+            } else {
+                c[1].clamp(-1.0, 1.0)
+            },
+            if c[2].is_nan() {
+                0.0
+            } else {
+                c[2].clamp(-1.0, 1.0)
+            },
+            if c[3].is_nan() {
+                0.0
+            } else {
+                c[3].clamp(-1.0, 1.0)
+            },
         ]
     } else {
         c
@@ -1596,10 +1790,8 @@ pub(super) fn blend_rgba_full<const FMT: u32>(
     let src1 = clamp_blend_rgba::<FMT>(src1);
     let dst = clamp_blend_rgba::<FMT>(dst);
     let bc = clamp_blend_rgba::<FMT>(bc);
-    let color_is_minmax =
-        b.color_op == sys::VK_BLEND_OP_MIN || b.color_op == sys::VK_BLEND_OP_MAX;
-    let alpha_is_minmax =
-        b.alpha_op == sys::VK_BLEND_OP_MIN || b.alpha_op == sys::VK_BLEND_OP_MAX;
+    let color_is_minmax = b.color_op == sys::VK_BLEND_OP_MIN || b.color_op == sys::VK_BLEND_OP_MAX;
+    let alpha_is_minmax = b.alpha_op == sys::VK_BLEND_OP_MIN || b.alpha_op == sys::VK_BLEND_OP_MAX;
     let (r, g, bl) = if color_is_minmax {
         (
             apply_blend_op(b.color_op, src[0], dst[0]),
@@ -1625,7 +1817,6 @@ pub(super) fn blend_rgba_full<const FMT: u32>(
     [r, g, bl, a]
 }
 
-
 /// Fast single-pixel write using the LUT-backed format encoders (used by image clear/blit).
 #[inline]
 pub fn write_color_pixel_fast(ptr: *mut u8, format: sys::VkFormat, rgba: [f32; 4]) {
@@ -1633,12 +1824,8 @@ pub fn write_color_pixel_fast(ptr: *mut u8, format: sys::VkFormat, rgba: [f32; 4
         match format {
             sys::VK_FORMAT_R8_UNORM => write_rt_const::<{ sys::VK_FORMAT_R8_UNORM }>(ptr, rgba),
             sys::VK_FORMAT_R8_SRGB => write_rt_const::<{ sys::VK_FORMAT_R8_SRGB }>(ptr, rgba),
-            sys::VK_FORMAT_R8G8_UNORM => {
-                write_rt_const::<{ sys::VK_FORMAT_R8G8_UNORM }>(ptr, rgba)
-            }
-            sys::VK_FORMAT_R8G8_SRGB => {
-                write_rt_const::<{ sys::VK_FORMAT_R8G8_SRGB }>(ptr, rgba)
-            }
+            sys::VK_FORMAT_R8G8_UNORM => write_rt_const::<{ sys::VK_FORMAT_R8G8_UNORM }>(ptr, rgba),
+            sys::VK_FORMAT_R8G8_SRGB => write_rt_const::<{ sys::VK_FORMAT_R8G8_SRGB }>(ptr, rgba),
             sys::VK_FORMAT_R8G8B8A8_UNORM | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32 => {
                 write_rt_const::<{ sys::VK_FORMAT_R8G8B8A8_UNORM }>(ptr, rgba)
             }
@@ -1652,9 +1839,7 @@ pub fn write_color_pixel_fast(ptr: *mut u8, format: sys::VkFormat, rgba: [f32; 4
                 write_rt_const::<{ sys::VK_FORMAT_B8G8R8A8_SRGB }>(ptr, rgba)
             }
             sys::VK_FORMAT_R8_SNORM => write_rt_const::<{ sys::VK_FORMAT_R8_SNORM }>(ptr, rgba),
-            sys::VK_FORMAT_R8G8_SNORM => {
-                write_rt_const::<{ sys::VK_FORMAT_R8G8_SNORM }>(ptr, rgba)
-            }
+            sys::VK_FORMAT_R8G8_SNORM => write_rt_const::<{ sys::VK_FORMAT_R8G8_SNORM }>(ptr, rgba),
             sys::VK_FORMAT_R8G8B8A8_SNORM | sys::VK_FORMAT_A8B8G8R8_SNORM_PACK32 => {
                 write_rt_const::<{ sys::VK_FORMAT_R8G8B8A8_SNORM }>(ptr, rgba)
             }
@@ -1679,9 +1864,7 @@ pub fn write_color_pixel_fast(ptr: *mut u8, format: sys::VkFormat, rgba: [f32; 4
             sys::VK_FORMAT_A1B5G5R5_UNORM_PACK16 => {
                 write_rt_const::<{ sys::VK_FORMAT_A1B5G5R5_UNORM_PACK16 }>(ptr, rgba)
             }
-            sys::VK_FORMAT_A8_UNORM => {
-                write_rt_const::<{ sys::VK_FORMAT_A8_UNORM }>(ptr, rgba)
-            }
+            sys::VK_FORMAT_A8_UNORM => write_rt_const::<{ sys::VK_FORMAT_A8_UNORM }>(ptr, rgba),
             sys::VK_FORMAT_R4G4B4A4_UNORM_PACK16 => {
                 write_rt_const::<{ sys::VK_FORMAT_R4G4B4A4_UNORM_PACK16 }>(ptr, rgba)
             }
@@ -1726,18 +1909,14 @@ pub fn write_color_pixel_fast(ptr: *mut u8, format: sys::VkFormat, rgba: [f32; 4
             sys::VK_FORMAT_R16G16B16A16_SNORM => {
                 write_rt_const::<{ sys::VK_FORMAT_R16G16B16A16_SNORM }>(ptr, rgba)
             }
-            sys::VK_FORMAT_R16_SFLOAT => {
-                write_rt_const::<{ sys::VK_FORMAT_R16_SFLOAT }>(ptr, rgba)
-            }
+            sys::VK_FORMAT_R16_SFLOAT => write_rt_const::<{ sys::VK_FORMAT_R16_SFLOAT }>(ptr, rgba),
             sys::VK_FORMAT_R16G16_SFLOAT => {
                 write_rt_const::<{ sys::VK_FORMAT_R16G16_SFLOAT }>(ptr, rgba)
             }
             sys::VK_FORMAT_R16G16B16A16_SFLOAT => {
                 write_rt_const::<{ sys::VK_FORMAT_R16G16B16A16_SFLOAT }>(ptr, rgba)
             }
-            sys::VK_FORMAT_R32_SFLOAT => {
-                write_rt_const::<{ sys::VK_FORMAT_R32_SFLOAT }>(ptr, rgba)
-            }
+            sys::VK_FORMAT_R32_SFLOAT => write_rt_const::<{ sys::VK_FORMAT_R32_SFLOAT }>(ptr, rgba),
             sys::VK_FORMAT_R32G32_SFLOAT => {
                 write_rt_const::<{ sys::VK_FORMAT_R32G32_SFLOAT }>(ptr, rgba)
             }
@@ -1832,9 +2011,7 @@ pub fn read_color_pixel_fast(ptr: *const u8, format: sys::VkFormat) -> [f32; 4] 
             sys::VK_FORMAT_A1B5G5R5_UNORM_PACK16 => {
                 read_rt_const::<{ sys::VK_FORMAT_A1B5G5R5_UNORM_PACK16 }>(ptr)
             }
-            sys::VK_FORMAT_A8_UNORM => {
-                read_rt_const::<{ sys::VK_FORMAT_A8_UNORM }>(ptr)
-            }
+            sys::VK_FORMAT_A8_UNORM => read_rt_const::<{ sys::VK_FORMAT_A8_UNORM }>(ptr),
             sys::VK_FORMAT_R4G4B4A4_UNORM_PACK16 => {
                 read_rt_const::<{ sys::VK_FORMAT_R4G4B4A4_UNORM_PACK16 }>(ptr)
             }

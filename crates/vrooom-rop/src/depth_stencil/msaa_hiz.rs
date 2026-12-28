@@ -95,8 +95,7 @@ pub unsafe fn early_z_tile_msaa4(
         return 0;
     }
 
-    let is_d32 =
-        format == sys::VK_FORMAT_D32_SFLOAT || format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
+    let is_d32 = format == sys::VK_FORMAT_D32_SFLOAT || format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
     let (dz_s, flat_z) = sample_depth_deltas(tri, samples);
     let (z_org, dz_dx, dz_dy) = tri.tile_z_plane(tile_px_x, tile_px_y);
     let base_lane = (quad_base as usize) * 4;
@@ -205,10 +204,9 @@ pub unsafe fn ds_wave_tile_msaa4(
     stencil_test: bool,
     stencil_face: &StencilFaceState,
 ) -> (DepthTileSummary, bool) {
-    let is_d32 =
-        format == sys::VK_FORMAT_D32_SFLOAT || format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
-    let has_s = format == sys::VK_FORMAT_D24_UNORM_S8_UINT
-        || format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
+    let is_d32 = format == sys::VK_FORMAT_D32_SFLOAT || format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
+    let has_s =
+        format == sys::VK_FORMAT_D24_UNORM_S8_UINT || format == sys::VK_FORMAT_D32_SFLOAT_S8_UINT;
     let base_lane = (quad_base as usize) * 4;
     let (dz_s, tri_flat_z) = if use_out_depth {
         ([0.0f32; 4], true)
@@ -291,7 +289,10 @@ pub unsafe fn ds_wave_tile_msaa4(
             };
 
             // Fast packed-Z path for full-coverage flat-Z (or FS-written depth) pixels!
-            if cov == 0xF && tri_flat_z && (is_packed || early_z_passed || eff_cmp == sys::VK_COMPARE_OP_ALWAYS) {
+            if cov == 0xF
+                && tri_flat_z
+                && (is_packed || early_z_passed || eff_cmp == sys::VK_COMPARE_OP_ALWAYS)
+            {
                 let pass = if early_z_passed || eff_cmp == sys::VK_COMPARE_OP_ALWAYS {
                     true
                 } else {
@@ -323,7 +324,8 @@ pub unsafe fn ds_wave_tile_msaa4(
                         }
                     } else if format == sys::VK_FORMAT_D24_UNORM_S8_UINT {
                         if is_packed {
-                            tile.0[s0_idx] = (tile.0[s0_idx] & 0xFF00_0000) | quantize_d24(z_center_clamped);
+                            tile.0[s0_idx] =
+                                (tile.0[s0_idx] & 0xFF00_0000) | quantize_d24(z_center_clamped);
                         } else {
                             let d24 = quantize_d24(z_center_clamped);
                             for s in 0..4usize {
@@ -1161,7 +1163,6 @@ pub unsafe fn ds_wave_attachment_msaa4_generic(
     }
 }
 
-
 #[inline(always)]
 unsafe fn load_u32_vec<S: Simd>(simd: S, p: *const u8, off: usize, wb: usize) -> S::u32s {
     S::u8s::from_slice(simd, core::slice::from_raw_parts(p.add(off), wb)).bitcast::<S::u32s>()
@@ -1350,11 +1351,19 @@ unsafe fn resolve_d32f_row_mode<S: Simd, const D_MODE: u32>(
             sys::VK_RESOLVE_MODE_AVERAGE_BIT => ((d0 + d1) + d2 + d3) * 0.25,
             sys::VK_RESOLVE_MODE_MIN_BIT => {
                 let r = f32_min_ignore_nan(f32_min_ignore_nan(f32_min_ignore_nan(d0, d1), d2), d3);
-                if r.is_nan() { f32::NAN } else { r }
+                if r.is_nan() {
+                    f32::NAN
+                } else {
+                    r
+                }
             }
             sys::VK_RESOLVE_MODE_MAX_BIT => {
                 let r = f32_max_ignore_nan(f32_max_ignore_nan(f32_max_ignore_nan(d0, d1), d2), d3);
-                if r.is_nan() { f32::NAN } else { r }
+                if r.is_nan() {
+                    f32::NAN
+                } else {
+                    r
+                }
             }
             _ => d0,
         };
@@ -2020,9 +2029,7 @@ pub unsafe fn resolve_depth_stencil_attachment_msaa4(
                     let (cd, cs) = match src.format {
                         sys::VK_FORMAT_D32_SFLOAT => (f32::from_bits(word), 0u8),
                         sys::VK_FORMAT_D32_SFLOAT_S8_UINT => (f32::from_bits(word), s8),
-                        sys::VK_FORMAT_D24_UNORM_S8_UINT => {
-                            (d24_to_f32(word), (word >> 24) as u8)
-                        }
+                        sys::VK_FORMAT_D24_UNORM_S8_UINT => (d24_to_f32(word), (word >> 24) as u8),
                         sys::VK_FORMAT_S8_UINT => (1.0, s8),
                         sys::VK_FORMAT_D16_UNORM => (((word & 0xFFFF) as f32) * D16_INV, 0u8),
                         sys::VK_FORMAT_D16_UNORM_S8_UINT => (
@@ -2051,8 +2058,20 @@ pub unsafe fn resolve_depth_stencil_attachment_msaa4(
                     }
                     out_d = match depth_mode {
                         sys::VK_RESOLVE_MODE_AVERAGE_BIT => sum / (n_samples as f32),
-                        sys::VK_RESOLVE_MODE_MIN_BIT => if mn.is_nan() { f32::NAN } else { mn },
-                        sys::VK_RESOLVE_MODE_MAX_BIT => if mx.is_nan() { f32::NAN } else { mx },
+                        sys::VK_RESOLVE_MODE_MIN_BIT => {
+                            if mn.is_nan() {
+                                f32::NAN
+                            } else {
+                                mn
+                            }
+                        }
+                        sys::VK_RESOLVE_MODE_MAX_BIT => {
+                            if mx.is_nan() {
+                                f32::NAN
+                            } else {
+                                mx
+                            }
+                        }
                         _ => d0,
                     };
                 }
@@ -2085,7 +2104,7 @@ pub unsafe fn resolve_depth_stencil_attachment_msaa4(
 /// all-zero OS demand-paged memory represents the truly conservative default `(-inf, +inf)`
 /// (safe for unrestricted depth ranges and NaN/unbounded shader depth writes).
 #[repr(C)]
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct HiZTile {
     z_lo_xor: u32,
     z_hi_xor: u32,
@@ -2121,15 +2140,6 @@ impl HiZTile {
     #[inline(always)]
     pub fn set_z_hi(&mut self, z_hi: f32) {
         self.z_hi_xor = z_hi.to_bits() ^ Self::POS_INF_BITS;
-    }
-}
-
-impl Default for HiZTile {
-    fn default() -> Self {
-        Self {
-            z_lo_xor: 0,
-            z_hi_xor: 0,
-        }
     }
 }
 
@@ -2215,7 +2225,12 @@ unsafe impl Send for HiZTable {}
 unsafe impl Sync for HiZTable {}
 
 #[inline(always)]
-pub(super) fn eval_hiz_bounds(t: HiZTile, op: sys::VkCompareOp, tri_z_min: f32, tri_z_max: f32) -> HiZResult {
+pub(super) fn eval_hiz_bounds(
+    t: HiZTile,
+    op: sys::VkCompareOp,
+    tri_z_min: f32,
+    tri_z_max: f32,
+) -> HiZResult {
     match op {
         sys::VK_COMPARE_OP_NEVER => return HiZResult::TrivialReject,
         sys::VK_COMPARE_OP_ALWAYS => return HiZResult::TrivialAccept,
@@ -2223,7 +2238,10 @@ pub(super) fn eval_hiz_bounds(t: HiZTile, op: sys::VkCompareOp, tri_z_min: f32, 
     }
     let t_z_lo = t.z_lo();
     let t_z_hi = t.z_hi();
-    if !t_z_lo.is_finite() || !t_z_hi.is_finite() || !tri_z_min.is_finite() || !tri_z_max.is_finite()
+    if !t_z_lo.is_finite()
+        || !t_z_hi.is_finite()
+        || !tri_z_min.is_finite()
+        || !tri_z_max.is_finite()
     {
         return HiZResult::Indeterminate;
     }
@@ -2343,7 +2361,11 @@ impl HiZTable {
         let ty0 = ty0.clamp(0, TILE_GRID_DIM as i32);
         let tx1 = tx1.clamp(0, TILE_GRID_DIM as i32);
         let ty1 = ty1.clamp(0, TILE_GRID_DIM as i32);
-        let val = HiZTile::new(z_lo, z_hi);
+        let val = if z_lo.is_finite() && z_hi.is_finite() {
+            HiZTile::new(z_lo, z_hi)
+        } else {
+            HiZTile::default()
+        };
         let conservative = HiZTile::default();
         for ty in ty0..ty1 {
             let py0 = ty * 8;
@@ -2432,8 +2454,14 @@ impl HiZTable {
             cell.set_z_lo(written_min);
             cell.set_z_hi(written_max);
         } else {
-            cell.set_z_lo(cell.z_lo().min(written_min));
-            cell.set_z_hi(cell.z_hi().max(written_max));
+            let cur_lo = cell.z_lo();
+            let cur_hi = cell.z_hi();
+            if cur_lo.is_nan() || cur_hi.is_nan() {
+                *cell = HiZTile::default();
+            } else {
+                cell.set_z_lo(cur_lo.min(written_min));
+                cell.set_z_hi(cur_hi.max(written_max));
+            }
         }
     }
 
@@ -2457,9 +2485,14 @@ impl HiZTable {
             cell.set_z_lo(written_min);
             cell.set_z_hi(written_max);
         } else {
-            cell.set_z_lo(cell.z_lo().min(written_min));
-            cell.set_z_hi(cell.z_hi().max(written_max));
+            let cur_lo = cell.z_lo();
+            let cur_hi = cell.z_hi();
+            if cur_lo.is_nan() || cur_hi.is_nan() {
+                *cell = HiZTile::default();
+            } else {
+                cell.set_z_lo(cur_lo.min(written_min));
+                cell.set_z_hi(cur_hi.max(written_max));
+            }
         }
     }
 }
-

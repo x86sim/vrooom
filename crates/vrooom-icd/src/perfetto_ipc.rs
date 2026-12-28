@@ -92,10 +92,15 @@ pub(super) fn default_producer_socket_path() -> String {
 // ----------------------------------------------------------------------------
 
 enum SmbBacking {
-    Mmap { ptr: *mut u8, len: usize },
+    Mmap {
+        ptr: *mut u8,
+        len: usize,
+    },
     /// 4-byte-aligned interior-mutable emulation buffer (`UnsafeCell<u32>`) so `&AtomicU32` /
     /// `&AtomicU16` headers and `*mut u8` payload writes have neither alignment nor aliasing UB.
-    Emulated { buf: Box<[core::cell::UnsafeCell<u32>]> },
+    Emulated {
+        buf: Box<[core::cell::UnsafeCell<u32>]>,
+    },
 }
 
 // SAFETY: SmbBacking is owned exclusively by the single VROOOM-Trace thread.
@@ -141,12 +146,27 @@ struct PendingMove {
 impl SmbPool {
     fn from_fd(fd: RawFd, page_size_kb: u32) -> Option<Self> {
         let page_size = (page_size_kb as usize).saturating_mul(1024);
-        if page_size < 4096 || page_size > 65536 || (page_size % 4096) != 0 {
+        if !(4096..=65536).contains(&page_size) || !page_size.is_multiple_of(4096) {
             unsafe {
                 libc::close(fd);
             }
             return None;
         }
+        // Verify `F_SEAL_SHRINK` BEFORE `fstat` so a peer cannot race `ftruncate(fd, 0)` between
+        // reading `st_size` and checking seals (`SIGBUS` on first access). Reject unsealed memfds
+        // AND unsealable regular files (`S_IFREG` where `F_GET_SEALS < 0`), while still allowing
+        // non-`S_IFREG` descriptors (e.g. Android ashmem `S_IFCHR`).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let seals = {
+            let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
+            if seals >= 0 && (seals & libc::F_SEAL_SHRINK) == 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+                return None;
+            }
+            seals
+        };
         let mut st: libc::stat = unsafe { core::mem::zeroed() };
         let rc = unsafe { libc::fstat(fd, &mut st) };
         if rc != 0 || st.st_size <= 0 {
@@ -155,12 +175,10 @@ impl SmbPool {
             }
             return None;
         }
-        // Reject unsealed memfds that could be ftruncate-shrunk by a peer (SIGBUS on access).
-        // Non-memfd descriptors (e.g. Android ashmem) return -1/EINVAL from F_GET_SEALS.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            let seals = unsafe { libc::fcntl(fd, libc::F_GET_SEALS) };
-            if seals >= 0 && (seals & libc::F_SEAL_SHRINK) == 0 {
+            let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+            if seals < 0 && is_reg {
                 unsafe {
                     libc::close(fd);
                 }
@@ -295,13 +313,8 @@ impl SmbPool {
                         )
                         .is_ok()
             } else if cur == div1_free {
-                bm.compare_exchange(
-                    div1_free,
-                    div1_writing,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
+                bm.compare_exchange(div1_free, div1_writing, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
             } else {
                 false
             };
@@ -675,11 +688,7 @@ impl TrackEventFilter {
             return false;
         }
         // 5. Pattern matches in enabled_categories
-        if self
-            .enabled_categories
-            .iter()
-            .any(|p| glob_match(p, name))
-        {
+        if self.enabled_categories.iter().any(|p| glob_match(p, name)) {
             return true;
         }
         // 6. Pattern matches in enabled_tags
@@ -690,11 +699,7 @@ impl TrackEventFilter {
             return true;
         }
         // 7. Pattern matches in disabled_categories
-        if self
-            .disabled_categories
-            .iter()
-            .any(|p| glob_match(p, name))
-        {
+        if self.disabled_categories.iter().any(|p| glob_match(p, name)) {
             return false;
         }
         // 8. Pattern matches in disabled_tags
@@ -1092,11 +1097,31 @@ impl TracedClient {
             dsd.write_msg(6, |ted| {
                 let cats: &[(&str, &str, &[&str])] = &[
                     ("vrooom.api", "Vulkan API calls", &["graphics", "vulkan"]),
-                    ("vrooom.cp", "VROOOM command processor", &["graphics", "vulkan"]),
-                    ("vrooom.worker", "VROOOM tile/compute workers", &["graphics", "vulkan"]),
-                    ("vrooom.gpu", "VROOOM GPU stage events", &["graphics", "vulkan"]),
-                    ("vrooom.jit", "VROOOM shader JIT compilation", &["graphics", "vulkan"]),
-                    ("vrooom.verbose", "VROOOM worker sleep/spin spans", &["slow", "debug"]),
+                    (
+                        "vrooom.cp",
+                        "VROOOM command processor",
+                        &["graphics", "vulkan"],
+                    ),
+                    (
+                        "vrooom.worker",
+                        "VROOOM tile/compute workers",
+                        &["graphics", "vulkan"],
+                    ),
+                    (
+                        "vrooom.gpu",
+                        "VROOOM GPU stage events",
+                        &["graphics", "vulkan"],
+                    ),
+                    (
+                        "vrooom.jit",
+                        "VROOOM shader JIT compilation",
+                        &["graphics", "vulkan"],
+                    ),
+                    (
+                        "vrooom.verbose",
+                        "VROOOM worker sleep/spin spans",
+                        &["slow", "debug"],
+                    ),
                 ];
                 for &(name, desc, tags) in cats {
                     ted.write_msg(1, |cat| {
@@ -1861,7 +1886,10 @@ mod tests {
         // Default config: all non-slow/debug categories enabled -> Tile level.
         let def = TrackEventFilter::default();
         assert_eq!(def.effective_level(None), TraceLevel::Tile);
-        assert_eq!(def.effective_level(Some(TraceLevel::Frame)), TraceLevel::Frame);
+        assert_eq!(
+            def.effective_level(Some(TraceLevel::Frame)),
+            TraceLevel::Frame
+        );
 
         // Explicitly disable all categories, enable only "vrooom.api" -> Frame level.
         let mut pb = PbBuf::with_capacity(64);
@@ -1922,8 +1950,9 @@ mod tests {
     fn smb_from_fd_rejects_unsealed_memfd_and_accepts_shrink_sealed() {
         // P4 regression: unsealed memfd could be shrunk by peer causing SIGBUS.
         let cname = CString::new("vrooom_test_smb").unwrap();
-        let fd_unsealed =
-            unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        let fd_unsealed = unsafe {
+            libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
         assert!(fd_unsealed >= 0);
         assert_eq!(unsafe { libc::ftruncate(fd_unsealed, 16384) }, 0);
         assert!(
@@ -1931,8 +1960,9 @@ mod tests {
             "unsealed memfd without F_SEAL_SHRINK must be rejected"
         );
 
-        let fd_sealed =
-            unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        let fd_sealed = unsafe {
+            libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+        };
         assert!(fd_sealed >= 0);
         assert_eq!(unsafe { libc::ftruncate(fd_sealed, 16384) }, 0);
         assert_eq!(

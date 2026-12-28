@@ -34,3 +34,4 @@ uint32_t vrooom_wl_swapchain_get_image(void) { return 0; }
 int32_t vrooom_wl_swapchain_acquire(void) { return -1; }
 void vrooom_wl_swapchain_release(void) {}
 int32_t vrooom_wl_swapchain_present(void) { return -1; }
+uint32_t vrooom_wl_query_surface_formats(void) { return 1u; }

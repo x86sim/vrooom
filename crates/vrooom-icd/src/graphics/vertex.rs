@@ -125,7 +125,6 @@ pub(super) fn fill_unbound_vertex_attrs(
 /// Gather vertex input attributes using explicit binding/attribute descriptor tables
 /// (supports static pipeline input, `VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`,
 /// `VK_EXT_vertex_input_dynamic_state`, and instanced `divisor` per Vulkan §22.2).
-#[allow(clippy::too_many_arguments)]
 /// Gather vertex inputs into 64-lane SOA layout for `batch_insts` consecutive instances,
 /// each with `vpi` vertices (`batch_insts * vpi <= 64`).
 ///
@@ -186,9 +185,7 @@ pub fn gather_vertex_inputs_soa_descs_multi_inst(
                 } else {
                     (first_instance as u64) + (inst_off / (b_desc.divisor as u64))
                 };
-                let byte_off = eff_inst
-                    .saturating_mul(stride)
-                    .saturating_add(attr_off);
+                let byte_off = eff_inst.saturating_mul(stride).saturating_add(attr_off);
                 let vals = decode_vertex_attr(vb, byte_off, attr.format);
                 let lane_base = bi * vpi;
                 let end = lane_base + vpi;
@@ -452,7 +449,9 @@ pub fn gather_vertex_inputs_soa_descs(
             let vals = if vidx < 0 {
                 decode_vertex_attr(ResolvedVertexBuffer::default(), 0, attr.format)
             } else {
-                let byte_off = (vidx as u64).saturating_mul(stride).saturating_add(attr_off);
+                let byte_off = (vidx as u64)
+                    .saturating_mul(stride)
+                    .saturating_add(attr_off);
                 decode_vertex_attr(vb, byte_off, attr.format)
             };
             in_attrs[s0 + lane] = vals[0];
@@ -503,7 +502,11 @@ pub(super) fn decode_snorm2(v: u32) -> f32 {
 }
 
 #[inline]
-pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::VkFormat) -> [f32; 4] {
+pub(super) fn decode_vertex_attr(
+    vb: ResolvedVertexBuffer,
+    off: u64,
+    fmt: sys::VkFormat,
+) -> [f32; 4] {
     let is_int = matches!(
         fmt,
         sys::VK_FORMAT_R8_UINT
@@ -902,4 +905,3 @@ pub(super) fn decode_vertex_attr(vb: ResolvedVertexBuffer, off: u64, fmt: sys::V
     }
     out
 }
-

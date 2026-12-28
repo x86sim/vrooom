@@ -122,7 +122,12 @@ pub fn vk_format_layout_and_block(fmt: sys::VkFormat) -> (u8, u8, u8, u32) {
     {
         (1, 1, IMG_LAYOUT_YCBCR_MULTIPLANE, 4)
     } else if etc2::is_etc2_eac_format(fmt_u32) {
-        (4, 4, IMG_LAYOUT_ETC2_EAC, etc2::etc2_eac_block_bytes(fmt_u32))
+        (
+            4,
+            4,
+            IMG_LAYOUT_ETC2_EAC,
+            etc2::etc2_eac_block_bytes(fmt_u32),
+        )
     } else if let Some((bw, bh, _)) = astc::astc_ldr_info(fmt_u32) {
         (bw as u8, bh as u8, IMG_LAYOUT_ASTC_LDR, 16)
     } else if bc::is_bc_format(fmt_u32) {
@@ -248,19 +253,21 @@ impl ImageState {
                     (width.div_ceil(div_x as u32), height.div_ceil(div_y as u32))
                 };
                 let pbpp: u32 = if is_p010 {
-                    if p == 0 { 2 } else { 4 }
+                    if p == 0 {
+                        2
+                    } else {
+                        4
+                    }
                 } else if p == 1 && plane_count == 2 {
                     2
                 } else {
                     1
                 };
-                let pstride64 = (((pw as u64)
-                    .saturating_mul(pbpp as u64)
-                    .saturating_add(63))
-                    & !63)
-                .max(64);
+                let pstride64 =
+                    (((pw as u64).saturating_mul(pbpp as u64).saturating_add(63)) & !63).max(64);
                 let pstride = pstride64.min(u32::MAX as u64) as u32;
-                let player_stride = ((pstride64.saturating_mul(ph as u64).saturating_add(63)) & !63).max(64);
+                let player_stride =
+                    ((pstride64.saturating_mul(ph as u64).saturating_add(63)) & !63).max(64);
                 let palloc = player_stride.saturating_mul(array_layers as u64);
                 plane_bpps[p] = pbpp as u8;
                 plane_strides[p] = pstride;
@@ -315,11 +322,25 @@ impl ImageState {
 
         let (block_w, block_h, layout_kind, bpp, chroma_div_x, chroma_div_y) =
             if etc2::is_etc2_eac_format(fmt_u32) {
-                (4u8, 4u8, IMG_LAYOUT_ETC2_EAC, etc2::etc2_eac_block_bytes(fmt_u32), 1u8, 1u8)
+                (
+                    4u8,
+                    4u8,
+                    IMG_LAYOUT_ETC2_EAC,
+                    etc2::etc2_eac_block_bytes(fmt_u32),
+                    1u8,
+                    1u8,
+                )
             } else if let Some((bw, bh, _)) = astc::astc_ldr_info(fmt_u32) {
                 (bw as u8, bh as u8, IMG_LAYOUT_ASTC_LDR, 16u32, 1u8, 1u8)
             } else if bc::is_bc_format(fmt_u32) {
-                (4u8, 4u8, IMG_LAYOUT_BC, bc::bc_block_bytes(fmt_u32), 1u8, 1u8)
+                (
+                    4u8,
+                    4u8,
+                    IMG_LAYOUT_BC,
+                    bc::bc_block_bytes(fmt_u32),
+                    1u8,
+                    1u8,
+                )
             } else if ycbcr::is_supported_ycbcr_format(fmt_u32) {
                 // Packed 422 (G8B8G8R8 / B8G8R8G8): 4 bytes per 2x1 texel block.
                 (2u8, 1u8, IMG_LAYOUT_YCBCR_PACKED422, 4u32, 2u8, 1u8)
@@ -341,9 +362,7 @@ impl ImageState {
             let stride = stride64.min(u32::MAX as u64) as u32;
             mip_offsets[m] = cur_off;
             mip_strides[m] = stride;
-            let level_bytes = stride64
-                .saturating_mul(by)
-                .saturating_mul(md as u64);
+            let level_bytes = stride64.saturating_mul(by).saturating_mul(md as u64);
             cur_off = (cur_off.saturating_add(level_bytes).saturating_add(63)) & !63;
         }
         let plane_bytes = cur_off.max(64);
@@ -523,6 +542,7 @@ impl ImageState {
             && !bc::is_bc_format(fmt)
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_descriptor_binding(&self, view: &ImageViewState) -> DescriptorImageBinding {
         let fmt = if view.format != sys::VK_FORMAT_UNDEFINED {
             view.format
@@ -563,7 +583,10 @@ impl ImageState {
                     layer_stride: self.plane_layer_strides[p],
                     mip_offsets: [0u64; MAX_MIP_LEVELS],
                     mip_strides,
-                    read_texel_fn: Some(resolve_texel_read_fn_with_aspect(fmt_u32, view.aspect_mask)),
+                    read_texel_fn: Some(resolve_texel_read_fn_with_aspect(
+                        fmt_u32,
+                        view.aspect_mask,
+                    )),
                     write_texel_fn: Some(resolve_texel_write_fn(fmt_u32)),
                     samples: 1,
                     block_w: 1,
@@ -603,7 +626,8 @@ impl ImageState {
             } else {
                 view.layer_count.min(rem_z)
             };
-            let slice_stride = (self.mip_strides[base_mip as usize] as u64).saturating_mul(by as u64);
+            let slice_stride =
+                (self.mip_strides[base_mip as usize] as u64).saturating_mul(by as u64);
             (base_z, cnt, slice_stride, 1)
         } else {
             let base_layer = view.base_layer.min(self.array_layers.saturating_sub(1));
@@ -676,7 +700,11 @@ impl ImageState {
         let chroma_flags = u8::from(self.chroma_div_x > 1)
             | (u8::from(self.chroma_div_y > 1) << 1)
             | ((self.plane_count & 3) << 2)
-            | if uncached_ro { IMG_CHROMA_UNCACHED_RO } else { 0 };
+            | if uncached_ro {
+                IMG_CHROMA_UNCACHED_RO
+            } else {
+                0
+            };
         DescriptorImageBinding {
             ptr,
             size,
@@ -746,6 +774,7 @@ pub struct BufferViewState {
 }
 
 impl BufferViewState {
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_descriptor_binding(&self, buf: &BufferState) -> DescriptorImageBinding {
         if buf.bound_ptr.is_null() || self.offset > buf.bound_size {
             return DescriptorImageBinding::default();
@@ -854,7 +883,10 @@ impl RenderPassState {
         for sp in &self.subpasses[..self.subpass_count.min(self.subpasses.len())] {
             for loc in 0..sp.color_count.min(MAX_COLOR_ATTACHMENTS) {
                 mark(&mut self.attachment_used, sp.color_attachment_indices[loc]);
-                mark(&mut self.attachment_used, sp.resolve_attachment_indices[loc]);
+                mark(
+                    &mut self.attachment_used,
+                    sp.resolve_attachment_indices[loc],
+                );
             }
             for loc in 0..sp.input_count.min(MAX_COLOR_ATTACHMENTS) {
                 mark(&mut self.attachment_used, sp.input_attachment_indices[loc]);
@@ -927,6 +959,10 @@ pub const DYN_VIEWPORT_WITH_COUNT: u64 = 1 << 28;
 pub const DYN_SCISSOR_WITH_COUNT: u64 = 1 << 29;
 pub const DYN_DEPTH_CLAMP_ENABLE_EXT: u64 = 1 << 30;
 pub const DYN_POLYGON_MODE_EXT: u64 = 1 << 31;
+pub const DYN_COLOR_WRITE_MASK_EXT: u64 = 1 << 32;
+pub const DYN_SAMPLE_MASK_EXT: u64 = 1 << 33;
+pub const DYN_ALPHA_TO_COVERAGE_ENABLE_EXT: u64 = 1 << 34;
+pub const DYN_ALPHA_TO_ONE_ENABLE_EXT: u64 = 1 << 35;
 
 #[derive(Clone)]
 pub struct RawStageDesc {
@@ -1283,18 +1319,6 @@ impl DescriptorSetExtStorage {
         }
     }
 
-    /// The same images and samplers with buffers of its own, for one draw's dynamic offsets.
-    pub fn with_own_buffers(&self) -> Self {
-        let n = self.buffers.len();
-        Self {
-            buffers: self.buffers.copy_prefix(n),
-            buffer_avail_sizes: self.buffer_avail_sizes.copy_prefix(n),
-            buffer_whole_size: self.buffer_whole_size.copy_prefix(n),
-            images: Arc::clone(&self.images),
-            samplers: Arc::clone(&self.samplers),
-            has_immutable_sampler: SparseSlots::new(0),
-        }
-    }
 }
 
 /// A triangle whose shader computes the same colors at every pixel (a solid fill): what its first
@@ -1407,8 +1431,10 @@ pub struct GraphicsDrawState {
     pub populated_img_masks: [u16; vrooom_jit::MAX_DESCRIPTOR_SETS],
     pub populated_samp_masks: [u16; vrooom_jit::MAX_DESCRIPTOR_SETS],
     pub ext_desc_refs: [Option<Arc<DescriptorSetExtStorage>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
-    pub inline_ubo_refs:
-        [Option<Arc<[u8; crate::device::MAX_INLINE_UBO_SLAB_BYTES]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
+    pub ext_dyn_buffers:
+        [Vec<vrooom_jit::DescriptorBufferBinding>; vrooom_jit::MAX_DESCRIPTOR_SETS],
+    pub inline_ubo_refs: [Option<Arc<[u8; crate::device::MAX_INLINE_UBO_SLAB_BYTES]>>;
+        vrooom_jit::MAX_DESCRIPTOR_SETS],
 }
 
 unsafe impl Send for GraphicsDrawState {}
@@ -1472,6 +1498,7 @@ impl Default for GraphicsDrawState {
             populated_img_masks: [0; vrooom_jit::MAX_DESCRIPTOR_SETS],
             populated_samp_masks: [0; vrooom_jit::MAX_DESCRIPTOR_SETS],
             ext_desc_refs: core::array::from_fn(|_| None),
+            ext_dyn_buffers: core::array::from_fn(|_| Vec::new()),
             inline_ubo_refs: core::array::from_fn(|_| None),
         }
     }
@@ -1621,7 +1648,9 @@ impl ParallelGeomBatch {
         let mut open_v: Vec<UnsafeCell<[u32; MAX_SUPER_TILES / NUM_BIN_BUCKETS]>> =
             Vec::with_capacity(NUM_BIN_BUCKETS);
         for _ in 0..NUM_BIN_BUCKETS {
-            open_v.push(UnsafeCell::new([NONE_IDX; MAX_SUPER_TILES / NUM_BIN_BUCKETS]));
+            open_v.push(UnsafeCell::new(
+                [NONE_IDX; MAX_SUPER_TILES / NUM_BIN_BUCKETS],
+            ));
         }
         let buckets_raw = Box::into_raw(buckets.into_boxed_slice())
             as *mut [UnsafeCell<[Vec<BinEmit>; NUM_BIN_BUCKETS]>; MAX_GEOM_SHARDS];
@@ -1846,4 +1875,3 @@ impl ParallelTransferBatch {
         }
     }
 }
-

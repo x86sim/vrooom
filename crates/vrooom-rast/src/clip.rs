@@ -16,8 +16,9 @@
 //! up to 8 user `ClipDistance` planes) and Vulkan point/line quad expanders.
 
 use crate::{
-    clip_outcode_opts, ClipVertex, Viewport, CLIP_DIST_VARYING_BASE, CULL_DIST_VARYING_BASE,
-    MAX_CLIP_DISTANCES, MAX_CULL_DISTANCES, MAX_VARYING_SCALARS,
+    clip_outcode_opts, compute_depth_bias_offset, ClipVertex, FrontFace, RasterOptions, Viewport,
+    CLIP_DIST_VARYING_BASE, CULL_DIST_VARYING_BASE, MAX_CLIP_DISTANCES, MAX_CULL_DISTANCES,
+    MAX_VARYING_SCALARS,
 };
 
 /// Maximum vertices produced when clipping a triangle against 6 frustum planes + 8 user
@@ -316,14 +317,14 @@ pub fn clip_triangle_vulkan_with_interp(
 
     let plane_dist = |v: &ClipVertex, plane: usize| -> f32 {
         match plane {
-            0 => v.pos[0] + v.pos[3], // x >= -w
-            1 => v.pos[3] - v.pos[0], // x <=  w
-            2 => v.pos[1] + v.pos[3], // y >= -w
-            3 => v.pos[3] - v.pos[1], // y <=  w
-            4 if depth_clamp => v.pos[3] - 1e-6, // w > 0 when depth clamping
+            0 => v.pos[0] + v.pos[3],                        // x >= -w
+            1 => v.pos[3] - v.pos[0],                        // x <=  w
+            2 => v.pos[1] + v.pos[3],                        // y >= -w
+            3 => v.pos[3] - v.pos[1],                        // y <=  w
+            4 if depth_clamp => v.pos[3] - 1e-6,             // w > 0 when depth clamping
             4 if negative_one_to_one => v.pos[2] + v.pos[3], // z >= -w
-            4 => v.pos[2],            // z >=  0
-            5 if !depth_clamp => v.pos[3] - v.pos[2], // z <=  w
+            4 => v.pos[2],                                   // z >=  0
+            5 if !depth_clamp => v.pos[3] - v.pos[2],        // z <=  w
             p => v.clip_dist[p - base_planes],
         }
     };
@@ -420,6 +421,161 @@ pub fn clip_triangle_vulkan_with_interp(
     out_cnt
 }
 
+/// Full clip for `VK_POLYGON_MODE_LINE` / `POINT`, which rasterize the edges and vertices of the
+/// clipped polygon, so the guard band does not apply. Every output vertex carries the provoking
+/// vertex bits of the `flat` varyings. When clipping was needed, coincident neighbours left by
+/// on-plane corners are merged, and the result may then have fewer than 3 vertices.
+#[allow(clippy::too_many_arguments)]
+pub fn clip_polygon_outline_vulkan(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    v2: &ClipVertex,
+    active_varyings: usize,
+    viewport: &Viewport,
+    depth_clamp: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+    flat_mask: u128,
+    nopersp_mask: u128,
+    out_poly: &mut [ClipVertex],
+) -> usize {
+    let neg1 = viewport.negative_one_to_one;
+    let n = clip_triangle_vulkan_with_interp(
+        v0,
+        v1,
+        v2,
+        active_varyings,
+        depth_clamp,
+        neg1,
+        clip_dist_count,
+        cull_dist_count,
+        flat_mask,
+        nopersp_mask,
+        out_poly,
+    );
+    let mut fm = flat_mask;
+    while fm != 0 {
+        let c = fm.trailing_zeros() as usize;
+        fm &= fm - 1;
+        if c < active_varyings.min(CLIP_DIST_VARYING_BASE) {
+            for v in &mut out_poly[..n] {
+                v.varyings[c] = v0.varyings[c];
+            }
+        }
+    }
+    let n_clip = clip_dist_count.min(MAX_CLIP_DISTANCES);
+    let inside = [v0, v1, v2].iter().all(|v| {
+        clip_outcode_opts(v.pos, depth_clamp, neg1) == 0
+            && v.clip_dist[..n_clip].iter().all(|&d| d >= 0.0)
+    });
+    if inside {
+        return n;
+    }
+    // Merge below one 24.8 sub-pixel step.
+    let same = |a: &ClipVertex, b: &ClipVertex| {
+        let d = |k: usize| (a.pos[k] / a.pos[3] - b.pos[k] / b.pos[3]).abs();
+        d(0) * viewport.width.abs() <= 1.0 / 128.0
+            && d(1) * viewport.height.abs() <= 1.0 / 128.0
+            && d(2) <= 1e-6
+    };
+    let mut m = 0;
+    for i in 0..n {
+        if m == 0 || !same(&out_poly[m - 1], &out_poly[i]) {
+            out_poly[m] = out_poly[i];
+            m += 1;
+        }
+    }
+    if m > 1 && same(&out_poly[m - 1], &out_poly[0]) {
+        m -= 1;
+    }
+    m
+}
+
+/// Facing of a triangle from its unclipped clip-space positions. The determinant of `(x, y, w)`
+/// has the sign of the framebuffer area of whatever part survives clipping, and keeps it when that
+/// part is only a segment or a point. Vulkan allows the clipped or the unclipped polygon's area,
+/// and a zero-area triangle is back-facing.
+pub fn triangle_is_front_facing(
+    p0: [f32; 4],
+    p1: [f32; 4],
+    p2: [f32; 4],
+    viewport: &Viewport,
+    front_face: FrontFace,
+) -> bool {
+    let [[x0, y0, w0], [x1, y1, w1], [x2, y2, w2]] =
+        [p0, p1, p2].map(|p| [p[0], p[1], p[3]].map(f64::from));
+    let det = x0 * (y1 * w2 - y2 * w1) - y0 * (x1 * w2 - x2 * w1) + w0 * (x1 * y2 - x2 * y1);
+    // A negative viewport height flips the winding on screen.
+    let area = det * f64::from(viewport.width) * f64::from(viewport.height);
+    match front_face {
+        FrontFace::CounterClockwise => area < 0.0,
+        FrontFace::Clockwise => area > 0.0,
+    }
+}
+
+/// Edges drawn in `VK_POLYGON_MODE_LINE` for a clipped polygon of `poly_n` vertices: a point has
+/// none, and two vertices make one edge, not a closed loop.
+pub const fn clipped_polygon_edge_count(poly_n: usize) -> usize {
+    match poly_n {
+        0 | 1 => 0,
+        2 => 1,
+        _ => poly_n,
+    }
+}
+
+/// Depth-bias offset shared by the edges or vertices of a clipped polygon, taken from its first
+/// vertex and the fan triangle with the largest screen area. `poly` holds exactly the polygon's
+/// vertices; fewer than 3 define no slope and get no offset.
+pub fn clipped_polygon_depth_bias(
+    poly: &[ClipVertex],
+    viewport: &Viewport,
+    rast_opts: &RasterOptions,
+) -> f32 {
+    if !rast_opts.depth_bias_enable || poly.len() < 3 {
+        return 0.0;
+    }
+    let screen = |v: &ClipVertex| {
+        (
+            viewport.x + (v.pos[0] / v.pos[3] * 0.5 + 0.5) * viewport.width,
+            viewport.y + (v.pos[1] / v.pos[3] * 0.5 + 0.5) * viewport.height,
+        )
+    };
+    let p0 = &poly[0];
+    let (sx0, sy0) = screen(p0);
+    let mut best_fi = 1usize;
+    let mut best_abs_det = -1.0f32;
+    for fi in 1..(poly.len() - 1) {
+        let (sxa, sya) = screen(&poly[fi]);
+        let (sxb, syb) = screen(&poly[fi + 1]);
+        let d_sub = (sxa - sx0) * (syb - sy0) - (sya - sy0) * (sxb - sx0);
+        if d_sub.abs() > best_abs_det {
+            best_abs_det = d_sub.abs();
+            best_fi = fi;
+        }
+    }
+    let p1 = &poly[best_fi];
+    let p2 = &poly[best_fi + 1];
+    let (sx1, sy1) = screen(p1);
+    let (sx2, sy2) = screen(p2);
+    let bias_det = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+    if bias_det.abs() > 1e-20 {
+        let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
+        let sz0 = z_bias + (p0.pos[2] / p0.pos[3]) * z_scale;
+        let sz1 = z_bias + (p1.pos[2] / p1.pos[3]) * z_scale;
+        let sz2 = z_bias + (p2.pos[2] / p2.pos[3]) * z_scale;
+        let inv_det = 1.0 / bias_det;
+        let db1_dx = (sy2 - sy0) * inv_det;
+        let db1_dy = -(sx2 - sx0) * inv_det;
+        let db2_dx = -(sy1 - sy0) * inv_det;
+        let db2_dy = (sx1 - sx0) * inv_det;
+        let dz_dx = db1_dx * (sz1 - sz0) + db2_dx * (sz2 - sz0);
+        let dz_dy = db1_dy * (sz1 - sz0) + db2_dy * (sz2 - sz0);
+        compute_depth_bias_offset(rast_opts, sz0, sz1, sz2, dz_dx, dz_dy)
+    } else {
+        0.0
+    }
+}
+
 /// Screen-space expanded quad (2 triangles) for a clipped point sprite or thick line segment.
 #[derive(Copy, Clone, Debug)]
 pub struct ExpandedQuadVerts {
@@ -452,7 +608,11 @@ pub fn expand_point_vulkan(
         return None;
     }
     let w = v.pos[3];
-    let z_min = if viewport.negative_one_to_one { -w } else { 0.0 };
+    let z_min = if viewport.negative_one_to_one {
+        -w
+    } else {
+        0.0
+    };
     if w <= 0.0
         || v.pos[0] < -w
         || v.pos[0] > w
@@ -472,7 +632,38 @@ pub fn expand_point_vulkan(
             return None;
         }
     }
-    let q = 1.0 / w;
+    let mut pt_vars = v.varyings;
+    let clip_n = clip_dist_count.min(MAX_CLIP_DISTANCES);
+    pt_vars[CLIP_DIST_VARYING_BASE..CLIP_DIST_VARYING_BASE + clip_n]
+        .copy_from_slice(&v.clip_dist[..clip_n]);
+    let cull_n = cull_dist_count.min(MAX_CULL_DISTANCES);
+    pt_vars[CULL_DIST_VARYING_BASE..CULL_DIST_VARYING_BASE + cull_n]
+        .copy_from_slice(&v.cull_dist[..cull_n]);
+    Some(point_quad(v, viewport, depth_clamp, pt_vars))
+}
+
+/// Point sprite for a vertex of an already clipped polygon. No clip or cull test is repeated:
+/// a created vertex lies on its plane only up to rounding, the primitive was culled as a whole,
+/// and `varyings` already carries the interpolated clip and cull distances. A non-finite
+/// position, as produced by a NaN clip distance, yields no sprite.
+pub fn expand_clipped_point_vulkan(
+    v: &ClipVertex,
+    viewport: &Viewport,
+    depth_clamp: bool,
+) -> Option<ExpandedQuadVerts> {
+    if !v.pos.iter().all(|c| c.is_finite()) || v.pos[3] <= 0.0 || !v.point_size.is_finite() {
+        return None;
+    }
+    Some(point_quad(v, viewport, depth_clamp, v.varyings))
+}
+
+fn point_quad(
+    v: &ClipVertex,
+    viewport: &Viewport,
+    depth_clamp: bool,
+    pt_vars: [f32; MAX_VARYING_SCALARS],
+) -> ExpandedQuadVerts {
+    let q = 1.0 / v.pos[3];
     let cx = viewport.x + (v.pos[0] * q * 0.5 + 0.5) * viewport.width;
     let cy = viewport.y + (v.pos[1] * q * 0.5 + 0.5) * viewport.height;
     let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
@@ -489,14 +680,7 @@ pub fn expand_point_vulkan(
     let max_x = cx + half;
     let min_y = cy - half;
     let max_y = cy + half;
-    let mut pt_vars = v.varyings;
-    for k in 0..clip_dist_count.min(MAX_CLIP_DISTANCES) {
-        pt_vars[CLIP_DIST_VARYING_BASE + k] = v.clip_dist[k];
-    }
-    for k in 0..cull_dist_count.min(MAX_CULL_DISTANCES) {
-        pt_vars[CULL_DIST_VARYING_BASE + k] = v.cull_dist[k];
-    }
-    Some(ExpandedQuadVerts {
+    ExpandedQuadVerts {
         corners: [
             [min_x, min_y, cz, q],
             [min_x, max_y, cz, q],
@@ -510,7 +694,7 @@ pub fn expand_point_vulkan(
         point_min_x: min_x,
         point_min_y: min_y,
         point_inv_size: 1.0 / size,
-    })
+    }
 }
 
 /// Clip a line segment against frustum + user clip/cull planes and expand into a thick-line quad
@@ -699,8 +883,51 @@ pub fn clip_and_expand_line_vulkan_with_interp(
         }
         (pos, vars)
     };
-    let (p0c, var0) = interp_vert(t0);
-    let (p1c, var1) = interp_vert(t1);
+    line_quad(
+        interp_vert(t0),
+        interp_vert(t1),
+        viewport,
+        line_width,
+        line_mode,
+        stipple_base,
+    )
+}
+
+/// Thick-line quad for an edge of an already clipped polygon, without repeating the clip or cull
+/// tests (see [`expand_clipped_point_vulkan`]). As in [`clip_and_expand_line_vulkan`], a
+/// non-finite end yields no quad: a NaN end would leave a wedge drawn from the other one.
+pub fn expand_clipped_line_vulkan(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    viewport: &Viewport,
+    line_width: f32,
+    line_mode: u32,
+    stipple_base: f32,
+) -> Option<(ExpandedQuadVerts, f32)> {
+    if !v0.pos.iter().chain(&v1.pos).all(|c| c.is_finite()) {
+        return None;
+    }
+    line_quad(
+        (v0.pos, v0.varyings),
+        (v1.pos, v1.varyings),
+        viewport,
+        line_width,
+        line_mode,
+        stipple_base,
+    )
+}
+
+/// Clip-space position and varyings of one line endpoint.
+type LineEnd = ([f32; 4], [f32; MAX_VARYING_SCALARS]);
+
+fn line_quad(
+    (p0c, var0): LineEnd,
+    (p1c, var1): LineEnd,
+    viewport: &Viewport,
+    line_width: f32,
+    line_mode: u32,
+    stipple_base: f32,
+) -> Option<(ExpandedQuadVerts, f32)> {
     if p0c[3] <= 0.0 || p1c[3] <= 0.0 {
         return None;
     }

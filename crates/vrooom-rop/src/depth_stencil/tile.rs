@@ -190,7 +190,7 @@ unsafe fn write_d32f_linear_full_tile_simd<S: Simd>(
     for (q, &(qx, qy)) in Z_ORDER_QUAD_OFFSETS.iter().enumerate() {
         let lane = q * 4;
         let zv = f32x4::from_slice(simd, &out_depth[lane..lane + 4]);
-        any_nan = any_nan | zv.is_nan();
+        any_nan |= zv.is_nan();
         vmin = vmin.min(zv);
         vmax = vmax.max(zv);
         let z64 = zv.bitcast::<fearless_simd::u64x2<S>>();
@@ -284,7 +284,8 @@ fn early_z_tile_d24_simd<S: Simd>(
             let cx = S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
             let cy = S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
             let z_raw = cy.mul_add(dz_dy, cx.mul_add(dz_dx, z_org));
-            let src_q = simd_quantize_d24_bounds::<S>(z_raw, eff_lo, eff_hi, scale, zero_i, d24_mask);
+            let src_q =
+                simd_quantize_d24_bounds::<S>(z_raw, eff_lo, eff_hi, scale, zero_i, d24_mask);
             let dst_q =
                 S::u32s::from_slice(simd, &z_tile[lane..lane + w]).bitcast::<S::i32s>() & d24_mask;
             let bits = simd_cmp_i32(simd, src_q, dst_q, cmp).to_bitmask() & chunk_mask_bits;
@@ -448,7 +449,10 @@ struct ArrayDepthD24<'a>(&'a [f32; 64]);
 impl<S: Simd> DepthChunkI32<S> for ArrayDepthD24<'_> {
     #[inline(always)]
     fn load(&self, simd: S, lane: usize) -> S::i32s {
-        simd_quantize_d24(simd, S::f32s::from_slice(simd, &self.0[lane..lane + S::f32s::LEN]))
+        simd_quantize_d24(
+            simd,
+            S::f32s::from_slice(simd, &self.0[lane..lane + S::f32s::LEN]),
+        )
     }
 }
 
@@ -486,7 +490,10 @@ struct ArrayDepthD16<'a>(&'a [f32; 64]);
 impl<S: Simd> DepthChunkI32<S> for ArrayDepthD16<'_> {
     #[inline(always)]
     fn load(&self, simd: S, lane: usize) -> S::i32s {
-        simd_quantize_d16(simd, S::f32s::from_slice(simd, &self.0[lane..lane + S::f32s::LEN]))
+        simd_quantize_d16(
+            simd,
+            S::f32s::from_slice(simd, &self.0[lane..lane + S::f32s::LEN]),
+        )
     }
 }
 
@@ -552,7 +559,7 @@ fn ds_tile_d32f_core<S: Simd, Src: DepthChunkF32<S>>(
         if live_mask == u64::MAX {
             while lane < 64 {
                 let src_z = src.load(simd, lane);
-                any_nan = any_nan | src_z.is_nan();
+                any_nan |= src_z.is_nan();
                 vmin = vmin.min(src_z);
                 vmax = vmax.max(src_z);
                 src_z.store_slice(&mut z_tile[lane..lane + w]);
@@ -563,7 +570,7 @@ fn ds_tile_d32f_core<S: Simd, Src: DepthChunkF32<S>>(
                 let mc = (live_mask >> lane) & chunk_bits;
                 if mc == chunk_bits {
                     let src_z = src.load(simd, lane);
-                    any_nan = any_nan | src_z.is_nan();
+                    any_nan |= src_z.is_nan();
                     vmin = vmin.min(src_z);
                     vmax = vmax.max(src_z);
                     src_z.store_slice(&mut z_tile[lane..lane + w]);
@@ -571,8 +578,9 @@ fn ds_tile_d32f_core<S: Simd, Src: DepthChunkF32<S>>(
                     let lm = S::mask32s::from_bitmask(simd, mc);
                     let src_z = src.load(simd, lane);
                     let dst = S::f32s::from_slice(simd, &z_tile[lane..lane + w]);
-                    lm.select(src_z, dst).store_slice(&mut z_tile[lane..lane + w]);
-                    any_nan = any_nan | (lm & src_z.is_nan());
+                    lm.select(src_z, dst)
+                        .store_slice(&mut z_tile[lane..lane + w]);
+                    any_nan |= lm & src_z.is_nan();
                     vmin = lm.select(vmin.min(src_z), vmin);
                     vmax = lm.select(vmax.max(src_z), vmax);
                 }
@@ -606,20 +614,25 @@ fn ds_tile_d32f_core<S: Simd, Src: DepthChunkF32<S>>(
             let dst_z = S::f32s::from_slice(simd, &z_tile[lane..lane + w]);
             let mut cm = simd_cmp_f32(simd, src_z, dst_z, cmp);
             if mc != chunk_bits {
-                cm = cm & S::mask32s::from_bitmask(simd, mc);
+                cm &= S::mask32s::from_bitmask(simd, mc);
             }
             let bits = cm.to_bitmask() & chunk_bits;
             surviving |= bits << lane;
             if write_depth && bits != 0 {
-                cm.select(src_z, dst_z).store_slice(&mut z_tile[lane..lane + w]);
-                any_nan = any_nan | (cm & src_z.is_nan());
+                cm.select(src_z, dst_z)
+                    .store_slice(&mut z_tile[lane..lane + w]);
+                any_nan |= cm & src_z.is_nan();
                 vmin = cm.select(vmin.min(src_z), vmin);
                 vmax = cm.select(vmax.max(src_z), vmax);
             }
         }
         lane += w;
     }
-    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
+    let write_cnt = if write_depth {
+        surviving.count_ones()
+    } else {
+        0
+    };
     let (written_z_min, written_z_max) = if write_cnt > 0 {
         if any_nan.any_true() {
             (f32::NEG_INFINITY, f32::INFINITY)
@@ -717,7 +730,7 @@ fn ds_tile_d24_cmp_loop<
                 _ => simd_cmp_i32(simd, src_q, dst_q, cmp_dyn),
             };
             if mc != chunk_bits {
-                cm = cm & S::mask32s::from_bitmask(simd, mc);
+                cm &= S::mask32s::from_bitmask(simd, mc);
             }
             let bits = cm.to_bitmask() & chunk_bits;
             surviving |= bits << lane;
@@ -736,7 +749,11 @@ fn ds_tile_d24_cmp_loop<
         }
         lane += w;
     }
-    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
+    let write_cnt = if write_depth {
+        surviving.count_ones()
+    } else {
+        0
+    };
     let (written_z_min, written_z_max) = if write_cnt > 0 {
         (
             d24_to_f32(vmin.reduce_min() as u32),
@@ -791,18 +808,20 @@ fn ds_tile_d24_core<S: Simd, const PRESERVE_STENCIL: bool, Src: DepthChunkI32<S>
                 let src_q = src.load(simd, lane);
                 if mc == chunk_bits {
                     let new_w = if PRESERVE_STENCIL {
-                        let dst_w = S::u32s::from_slice(simd, &z_tile[lane..lane + w])
-                            .bitcast::<S::i32s>();
+                        let dst_w =
+                            S::u32s::from_slice(simd, &z_tile[lane..lane + w]).bitcast::<S::i32s>();
                         (dst_w & s8_mask) | src_q
                     } else {
                         src_q
                     };
-                    new_w.bitcast::<S::u32s>().store_slice(&mut z_tile[lane..lane + w]);
+                    new_w
+                        .bitcast::<S::u32s>()
+                        .store_slice(&mut z_tile[lane..lane + w]);
                     vmin = vmin.min(src_q);
                     vmax = vmax.max(src_q);
                 } else {
-                    let dst_w = S::u32s::from_slice(simd, &z_tile[lane..lane + w])
-                        .bitcast::<S::i32s>();
+                    let dst_w =
+                        S::u32s::from_slice(simd, &z_tile[lane..lane + w]).bitcast::<S::i32s>();
                     let new_w = if PRESERVE_STENCIL {
                         (dst_w & s8_mask) | src_q
                     } else {
@@ -837,7 +856,9 @@ fn ds_tile_d24_core<S: Simd, const PRESERVE_STENCIL: bool, Src: DepthChunkI32<S>
             PRESERVE_STENCIL,
             { sys::VK_COMPARE_OP_LESS_OR_EQUAL },
             Src,
-        >(simd, z_tile, live_mask, write_depth, cmp, src),
+        >(
+            simd, z_tile, live_mask, write_depth, cmp, src
+        ),
         sys::VK_COMPARE_OP_LESS => ds_tile_d24_cmp_loop::<
             S,
             PRESERVE_STENCIL,
@@ -845,7 +866,12 @@ fn ds_tile_d24_core<S: Simd, const PRESERVE_STENCIL: bool, Src: DepthChunkI32<S>
             Src,
         >(simd, z_tile, live_mask, write_depth, cmp, src),
         _ => ds_tile_d24_cmp_loop::<S, PRESERVE_STENCIL, { u32::MAX }, Src>(
-            simd, z_tile, live_mask, write_depth, cmp, src,
+            simd,
+            z_tile,
+            live_mask,
+            write_depth,
+            cmp,
+            src,
         ),
     }
 }
@@ -951,7 +977,7 @@ unsafe fn ds_tile_d16_core<S: Simd, Src: DepthChunkI32<S>>(
                         let dst_q = dst_u.bitcast::<S::i32s>();
                         let mut cm = simd_cmp_i32(simd, src_q, dst_q, cmp);
                         if mc != chunk_w {
-                            cm = cm & S::mask32s::from_bitmask(simd, mc);
+                            cm &= S::mask32s::from_bitmask(simd, mc);
                         }
                         let bits = cm.to_bitmask() & chunk_w;
                         surviving |= bits << l;
@@ -970,7 +996,11 @@ unsafe fn ds_tile_d16_core<S: Simd, Src: DepthChunkI32<S>>(
         }
         lane += w16;
     }
-    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
+    let write_cnt = if write_depth {
+        surviving.count_ones()
+    } else {
+        0
+    };
     let (written_z_min, written_z_max) = if write_cnt > 0 {
         (
             (vmin.reduce_min() as f32) * D16_INV,
@@ -1162,7 +1192,14 @@ pub unsafe fn early_z_tile_32(
     }
     if interior && quad_base == 0 {
         if format == sys::VK_FORMAT_D32_SFLOAT {
-            return early_z_tile_d32f_fast(tile.as_f32_slice(), cmp, tri, tile_px_x, tile_px_y, live_mask);
+            return early_z_tile_d32f_fast(
+                tile.as_f32_slice(),
+                cmp,
+                tri,
+                tile_px_x,
+                tile_px_y,
+                live_mask,
+            );
         }
         return early_z_tile_d24_fast(&tile.0, cmp, tri, tile_px_x, tile_px_y, live_mask);
     }
@@ -1279,8 +1316,8 @@ unsafe fn ds_tile_s8_simd<S: Simd>(
     let cmp_op = stencil_face.compare_op;
     let fail_op = stencil_face.fail_op;
     let pass_op = stencil_face.pass_op;
-    let read_only = wr_mask == 0
-        || (fail_op == sys::VK_STENCIL_OP_KEEP && pass_op == sys::VK_STENCIL_OP_KEEP);
+    let read_only =
+        wr_mask == 0 || (fail_op == sys::VK_STENCIL_OP_KEEP && pass_op == sys::VK_STENCIL_OP_KEEP);
 
     let w = S::u8s::LEN;
     let chunk_bits: u64 = if w >= 64 { u64::MAX } else { (1u64 << w) - 1 };
@@ -1299,7 +1336,8 @@ unsafe fn ds_tile_s8_simd<S: Simd>(
         while off < 64 {
             let mc = (live_mask >> off) & chunk_bits;
             if mc != 0 {
-                let dst = S::u8s::from_slice(simd, core::slice::from_raw_parts(tile_ptr.add(off), w));
+                let dst =
+                    S::u8s::from_slice(simd, core::slice::from_raw_parts(tile_ptr.add(off), w));
                 let pass_v = simd_stencil_cmp_u8(simd, cmp_op, r_v, dst & cmp_m_v);
                 let bits = pass_v.to_bitmask() & mc;
                 surviving |= bits << off;
@@ -1334,7 +1372,7 @@ unsafe fn ds_tile_s8_simd<S: Simd>(
             } else {
                 S::mask8s::from_bitmask(simd, mc).select(masked_val, dst)
             };
-            diff_acc = diff_acc | (new_s ^ dst);
+            diff_acc |= new_s ^ dst;
             new_s.store_slice(sl);
         }
         off += w;
@@ -1642,11 +1680,7 @@ pub unsafe fn ds_wave_tile_32(
         let write_s = new_s != dst_s;
         let write_d = depth_test && depth_write;
         if write_d || write_s {
-            let d_bits = if write_d {
-                src_z_d24
-            } else {
-                v & 0x00FF_FFFF
-            };
+            let d_bits = if write_d { src_z_d24 } else { v & 0x00FF_FFFF };
             let s_bits = if write_s {
                 (new_s as u32) << 24
             } else {
@@ -2037,4 +2071,3 @@ pub unsafe fn ds_wave_tile_1x(
         dirty,
     )
 }
-

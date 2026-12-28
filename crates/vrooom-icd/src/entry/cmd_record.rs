@@ -635,8 +635,7 @@ impl VrooomDriver {
                         if (*node).sType
                             == sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK
                         {
-                            let ib =
-                                &*(node as *const sys::VkWriteDescriptorSetInlineUniformBlock);
+                            let ib = &*(node as *const sys::VkWriteDescriptorSetInlineUniformBlock);
                             inline_ptr = ib.pData as *const u8;
                             inline_size = ib.dataSize as usize;
                         }
@@ -645,17 +644,19 @@ impl VrooomDriver {
                         let n = inline_size
                             .min(w.descriptorCount as usize)
                             .min(MAX_INLINE_UBO_SLAB_BYTES);
-                        push_entry(PushDescriptorWriteEntry {
-                            dst_binding: w.dstBinding,
-                            dst_array_elem: w.dstArrayElement,
-                            desc_type: w.descriptorType as u32,
-                            kind: 3,
-                            handle_a: 0,
-                            handle_b: 0,
-                            offset: 0,
-                            range: n as u64,
-                        });
-                        inline_blobs.extend_from_slice(core::slice::from_raw_parts(inline_ptr, n));
+                        if let Some(blob) = checked_raw_slice(inline_ptr, n) {
+                            push_entry(PushDescriptorWriteEntry {
+                                dst_binding: w.dstBinding,
+                                dst_array_elem: w.dstArrayElement,
+                                desc_type: w.descriptorType as u32,
+                                kind: 3,
+                                handle_a: 0,
+                                handle_b: 0,
+                                offset: 0,
+                                range: n as u64,
+                            });
+                            inline_blobs.extend_from_slice(blob);
+                        }
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
@@ -703,20 +704,16 @@ impl VrooomDriver {
             entry_count: entries_slice.len() as u32,
             _pad: 0,
         };
-        let entry_bytes_len =
-            entries_slice.len() * core::mem::size_of::<PushDescriptorWriteEntry>();
+        let entry_bytes_len = std::mem::size_of_val(entries_slice);
         if inline_blobs.is_empty() {
             let entry_bytes = if entry_bytes_len > 0 {
                 core::slice::from_raw_parts(entries_slice.as_ptr() as *const u8, entry_bytes_len)
             } else {
                 &[]
             };
-            let _ = cb.tokens.push_pod_with_bytes(
-                CmdOpcode::PushDescriptorSet,
-                0,
-                &hdr,
-                entry_bytes,
-            );
+            let _ =
+                cb.tokens
+                    .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, entry_bytes);
         } else {
             let mut extra = Vec::with_capacity(entry_bytes_len + inline_blobs.len());
             if entry_bytes_len > 0 {
@@ -865,8 +862,7 @@ impl VrooomDriver {
                         let Some(step) = d.checked_mul(entry.stride) else {
                             break;
                         };
-                        let bi =
-                            &*(base.add(step) as *const sys::VkDescriptorBufferInfo);
+                        let bi = &*(base.add(step) as *const sys::VkDescriptorBufferInfo);
                         push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
@@ -888,8 +884,7 @@ impl VrooomDriver {
                         let Some(step) = d.checked_mul(entry.stride) else {
                             break;
                         };
-                        let ii =
-                            &*(base.add(step) as *const sys::VkDescriptorImageInfo);
+                        let ii = &*(base.add(step) as *const sys::VkDescriptorImageInfo);
                         push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
@@ -923,7 +918,7 @@ impl VrooomDriver {
                 }
                 sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
                     let n = (entry.descriptorCount as usize).min(MAX_INLINE_UBO_SLAB_BYTES);
-                    if n > 0 {
+                    if let Some(blob) = checked_raw_slice(base, n) {
                         push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement,
@@ -934,7 +929,7 @@ impl VrooomDriver {
                             offset: 0,
                             range: n as u64,
                         });
-                        inline_blobs.extend_from_slice(core::slice::from_raw_parts(base, n));
+                        inline_blobs.extend_from_slice(blob);
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
@@ -942,8 +937,7 @@ impl VrooomDriver {
                         let Some(step) = d.checked_mul(entry.stride) else {
                             break;
                         };
-                        let raw_as =
-                            *(base.add(step) as *const sys::VkAccelerationStructureKHR);
+                        let raw_as = *(base.add(step) as *const sys::VkAccelerationStructureKHR);
                         push_entry(PushDescriptorWriteEntry {
                             dst_binding: entry.dstBinding,
                             dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
@@ -971,20 +965,16 @@ impl VrooomDriver {
             entry_count: entries_slice.len() as u32,
             _pad: 0,
         };
-        let entry_bytes_len =
-            entries_slice.len() * core::mem::size_of::<PushDescriptorWriteEntry>();
+        let entry_bytes_len = std::mem::size_of_val(entries_slice);
         if inline_blobs.is_empty() {
             let entry_bytes = if entry_bytes_len > 0 {
                 core::slice::from_raw_parts(entries_slice.as_ptr() as *const u8, entry_bytes_len)
             } else {
                 &[]
             };
-            let _ = cb.tokens.push_pod_with_bytes(
-                CmdOpcode::PushDescriptorSet,
-                0,
-                &hdr,
-                entry_bytes,
-            );
+            let _ =
+                cb.tokens
+                    .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, entry_bytes);
         } else {
             let mut extra = Vec::with_capacity(entry_bytes_len + inline_blobs.len());
             if entry_bytes_len > 0 {
@@ -1035,11 +1025,9 @@ impl VrooomDriver {
         let mut flags = 0u16;
         if (src_stage_mask & sys::VK_PIPELINE_STAGE_HOST_BIT) != 0 {
             flags |= device::BARRIER_FLAG_EXTERNAL_ACQUIRE;
-        } else if image_memory_barrier_count > 0 && !p_image_memory_barriers.is_null() {
-            let barriers = core::slice::from_raw_parts(
-                p_image_memory_barriers,
-                image_memory_barrier_count as usize,
-            );
+        } else if let Some(barriers) =
+            checked_raw_slice(p_image_memory_barriers, image_memory_barrier_count as usize)
+        {
             const QF_EXT: u32 = sys::VK_QUEUE_FAMILY_EXTERNAL as u32;
             const QF_FOREIGN: u32 = sys::VK_QUEUE_FAMILY_FOREIGN_EXT as u32;
             if barriers
@@ -1068,32 +1056,52 @@ impl VrooomDriver {
             return;
         }
         let mut flags = 0u16;
+        let mut src_stage_mask = 0u64;
+        let mut dst_stage_mask = 0u64;
         if !p_dependency_info.is_null() {
             let dep = &*p_dependency_info;
             const QF_EXT: u32 = sys::VK_QUEUE_FAMILY_EXTERNAL as u32;
             const QF_FOREIGN: u32 = sys::VK_QUEUE_FAMILY_FOREIGN_EXT as u32;
-            if dep.imageMemoryBarrierCount > 0 && !dep.pImageMemoryBarriers.is_null() {
-                let barriers = core::slice::from_raw_parts(
-                    dep.pImageMemoryBarriers,
-                    dep.imageMemoryBarrierCount as usize,
-                );
-                if barriers.iter().any(|b| {
-                    b.srcQueueFamilyIndex == QF_EXT
-                        || b.srcQueueFamilyIndex == QF_FOREIGN
-                        || (b.srcStageMask & (sys::VK_PIPELINE_STAGE_HOST_BIT as u64)) != 0
-                }) {
-                    flags |= device::BARRIER_FLAG_EXTERNAL_ACQUIRE;
+            const HOST_STAGE: u64 = sys::VK_PIPELINE_STAGE_2_HOST_BIT;
+            if let Some(barriers) =
+                checked_raw_slice(dep.pMemoryBarriers, dep.memoryBarrierCount as usize)
+            {
+                for b in barriers {
+                    src_stage_mask |= b.srcStageMask;
+                    dst_stage_mask |= b.dstStageMask;
+                    if (b.srcStageMask & HOST_STAGE) != 0 {
+                        flags |= device::BARRIER_FLAG_EXTERNAL_ACQUIRE;
+                    }
                 }
             }
-            if flags == 0 && dep.memoryBarrierCount > 0 && !dep.pMemoryBarriers.is_null() {
-                let barriers = core::slice::from_raw_parts(
-                    dep.pMemoryBarriers,
-                    dep.memoryBarrierCount as usize,
-                );
-                if barriers.iter().any(|b| {
-                    (b.srcStageMask & (sys::VK_PIPELINE_STAGE_HOST_BIT as u64)) != 0
-                }) {
-                    flags |= device::BARRIER_FLAG_EXTERNAL_ACQUIRE;
+            if let Some(barriers) = checked_raw_slice(
+                dep.pBufferMemoryBarriers,
+                dep.bufferMemoryBarrierCount as usize,
+            ) {
+                for b in barriers {
+                    src_stage_mask |= b.srcStageMask;
+                    dst_stage_mask |= b.dstStageMask;
+                    if b.srcQueueFamilyIndex == QF_EXT
+                        || b.srcQueueFamilyIndex == QF_FOREIGN
+                        || (b.srcStageMask & HOST_STAGE) != 0
+                    {
+                        flags |= device::BARRIER_FLAG_EXTERNAL_ACQUIRE;
+                    }
+                }
+            }
+            if let Some(barriers) = checked_raw_slice(
+                dep.pImageMemoryBarriers,
+                dep.imageMemoryBarrierCount as usize,
+            ) {
+                for b in barriers {
+                    src_stage_mask |= b.srcStageMask;
+                    dst_stage_mask |= b.dstStageMask;
+                    if b.srcQueueFamilyIndex == QF_EXT
+                        || b.srcQueueFamilyIndex == QF_FOREIGN
+                        || (b.srcStageMask & HOST_STAGE) != 0
+                    {
+                        flags |= device::BARRIER_FLAG_EXTERNAL_ACQUIRE;
+                    }
                 }
             }
         }
@@ -1102,8 +1110,8 @@ impl VrooomDriver {
             CmdOpcode::PipelineBarrier2,
             flags,
             &CmdPipelineBarrierPayload {
-                src_stage_mask: !0u64,
-                dst_stage_mask: !0u64,
+                src_stage_mask,
+                dst_stage_mask,
             },
         );
     }
@@ -1251,10 +1259,13 @@ impl VrooomDriver {
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
         let bi = &*p_render_pass_begin;
         let mut clear_values = [[0u32; 4]; 16];
-        let total_clear_count = if bi.pClearValues.is_null() {
+        // Cap attachment / clear counts symmetrically with `create_framebuffer` and
+        // `cp_renderpass.rs` so payload headers and `extra_bytes` can never desync.
+        const MAX_RP_ATTACHMENTS: usize = 1024;
+        let mut total_clear_count = if bi.pClearValues.is_null() {
             0
         } else {
-            bi.clearValueCount as usize
+            (bi.clearValueCount as usize).min(MAX_RP_ATTACHMENTS)
         };
         let inline_clear_count = total_clear_count.min(16);
         for i in 0..inline_clear_count {
@@ -1268,8 +1279,7 @@ impl VrooomDriver {
         let mut override_attachments = [0u64; 16];
         let mut extra_override_attachments: Vec<u64> = Vec::new();
         walk_pnext(bi.pNext, |node| {
-            if (*node).sType == sys::VK_STRUCTURE_TYPE_RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT
-            {
+            if (*node).sType == sys::VK_STRUCTURE_TYPE_RENDER_PASS_SAMPLE_LOCATIONS_BEGIN_INFO_EXT {
                 let slbi = &*(node as *const sys::VkRenderPassSampleLocationsBeginInfoEXT);
                 if !slbi.pPostSubpassSampleLocations.is_null() {
                     for k in 0..slbi.postSubpassSampleLocationsCount as usize {
@@ -1295,25 +1305,52 @@ impl VrooomDriver {
             } else if (*node).sType == sys::VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO {
                 let abi = &*(node as *const sys::VkRenderPassAttachmentBeginInfo);
                 if !abi.pAttachments.is_null() && abi.attachmentCount > 0 {
-                    let cnt = abi.attachmentCount as usize;
-                    override_attachment_count = cnt as u32;
+                    let cnt = (abi.attachmentCount as usize).min(MAX_RP_ATTACHMENTS);
                     for k in 0..cnt.min(16) {
                         override_attachments[k] =
                             GenHandle::from_raw_handle(*abi.pAttachments.add(k)).0;
                     }
                     if cnt > 16 {
                         extra_override_attachments.clear();
-                        let extra = (cnt - 16).min(1024);
+                        let extra = cnt - 16;
                         if extra_override_attachments.try_reserve(extra).is_ok() {
-                            for k in 16..(16 + extra) {
+                            for k in 16..cnt {
                                 extra_override_attachments
                                     .push(GenHandle::from_raw_handle(*abi.pAttachments.add(k)).0);
                             }
+                            override_attachment_count = cnt as u32;
+                        } else {
+                            override_attachment_count = 16;
                         }
+                    } else {
+                        override_attachment_count = cnt as u32;
                     }
                 }
             }
         });
+        let mut extra_bytes = Vec::new();
+        if total_clear_count > 16 || !extra_override_attachments.is_empty() {
+            let extra_cv = total_clear_count.saturating_sub(16);
+            let req_bytes = extra_cv
+                .saturating_mul(16)
+                .saturating_add(extra_override_attachments.len().saturating_mul(8));
+            if extra_bytes.try_reserve(req_bytes).is_ok() {
+                for i in 16..(16 + extra_cv) {
+                    let u = (*bi.pClearValues.add(i)).color.uint32;
+                    for word in u {
+                        extra_bytes.extend_from_slice(&word.to_ne_bytes());
+                    }
+                }
+                for h in &extra_override_attachments {
+                    extra_bytes.extend_from_slice(&h.to_ne_bytes());
+                }
+            } else {
+                // Keep header counts synchronized with empty extra payload on host OOM.
+                total_clear_count = total_clear_count.min(16);
+                override_attachment_count = override_attachment_count.min(16);
+                extra_override_attachments.clear();
+            }
+        }
         let payload = CmdBeginRenderPassPayload {
             render_pass: GenHandle::from_raw_handle(bi.renderPass).0,
             framebuffer: GenHandle::from_raw_handle(bi.framebuffer).0,
@@ -1332,26 +1369,13 @@ impl VrooomDriver {
             subpass_sample_locs_count,
             subpass_sample_locs,
         };
-        if total_clear_count > 16 || !extra_override_attachments.is_empty() {
-            let extra_cv = total_clear_count.saturating_sub(16).min(1024);
-            let req_bytes = extra_cv
-                .saturating_mul(16)
-                .saturating_add(extra_override_attachments.len().saturating_mul(8));
-            let mut extra_bytes = Vec::new();
-            if extra_bytes.try_reserve(req_bytes).is_ok() {
-                for i in 16..(16 + extra_cv) {
-                    let u = (*bi.pClearValues.add(i)).color.uint32;
-                    for word in u {
-                        extra_bytes.extend_from_slice(&word.to_ne_bytes());
-                    }
-                }
-                for h in &extra_override_attachments {
-                    extra_bytes.extend_from_slice(&h.to_ne_bytes());
-                }
-            }
-            let _ = cb
-                .tokens
-                .push_pod_with_bytes(CmdOpcode::BeginRenderPass, 1, &payload, &extra_bytes);
+        if !extra_bytes.is_empty() {
+            let _ = cb.tokens.push_pod_with_bytes(
+                CmdOpcode::BeginRenderPass,
+                1,
+                &payload,
+                &extra_bytes,
+            );
         } else {
             let _ = cb.tokens.push_pod(CmdOpcode::BeginRenderPass, 0, &payload);
         }
@@ -1439,7 +1463,7 @@ impl VrooomDriver {
             clear_depth: 1.0,
             has_depth: 0,
             has_stencil: 0,
-            layer_count: ri.layerCount.max(1),
+            layer_count: ri.layerCount.clamp(1, 2048),
             rendering_flags: ri.flags,
             view_mask: ri.viewMask,
         };
@@ -1472,8 +1496,7 @@ impl VrooomDriver {
                 payload.clear_stencil = da.clearValue.depthStencil.stencil;
                 payload.has_depth = 1;
                 if da.resolveMode != sys::VK_RESOLVE_MODE_NONE && !da.resolveImageView.is_null() {
-                    payload.depth_resolve_view =
-                        GenHandle::from_raw_handle(da.resolveImageView).0;
+                    payload.depth_resolve_view = GenHandle::from_raw_handle(da.resolveImageView).0;
                     payload.depth_resolve_mode = da.resolveMode as u32;
                 }
             }
@@ -1519,7 +1542,13 @@ impl VrooomDriver {
         viewport_count: u32,
         p_viewports: *const sys::VkViewport,
     ) {
-        Self::push_viewports(command_buffer, first_viewport, viewport_count, p_viewports, false);
+        Self::push_viewports(
+            command_buffer,
+            first_viewport,
+            viewport_count,
+            p_viewports,
+            false,
+        );
     }
 
     unsafe fn push_viewports(
@@ -1566,7 +1595,13 @@ impl VrooomDriver {
         scissor_count: u32,
         p_scissors: *const sys::VkRect2D,
     ) {
-        Self::push_scissors(command_buffer, first_scissor, scissor_count, p_scissors, false);
+        Self::push_scissors(
+            command_buffer,
+            first_scissor,
+            scissor_count,
+            p_scissors,
+            false,
+        );
     }
 
     unsafe fn push_scissors(
@@ -1701,10 +1736,12 @@ impl VrooomDriver {
         };
         if !p_location_info.is_null() {
             let info = &*p_location_info;
+            // Per Vulkan 1.4 / VK_KHR_dynamic_rendering_local_read, passing
+            // `pColorAttachmentLocations == NULL` explicitly sets identity mapping `[0, 1, ...]`.
+            payload.has_locations = 1;
+            let cnt = (info.colorAttachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+            payload.count = cnt as u32;
             if !info.pColorAttachmentLocations.is_null() {
-                let cnt = (info.colorAttachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
-                payload.has_locations = 1;
-                payload.count = cnt as u32;
                 for k in 0..cnt {
                     payload.locations[k] = *info.pColorAttachmentLocations.add(k);
                 }
@@ -1719,6 +1756,10 @@ impl VrooomDriver {
         command_buffer: sys::VkCommandBuffer,
         _p_input_attachment_index_info: *const sys::VkRenderingInputAttachmentIndexInfo,
     ) {
+        // VROOOM reads `Dim::SubpassData` directly from each `VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT`
+        // descriptor's bound `VkImageView` (guaranteed by Vulkan VUID-vkCmdDraw-None-09549 to match
+        // the mapped dynamic rendering attachment), and `vkCmdPipelineBarrier*` flushes cached tiles
+        // to DRAM before local reads.
         if command_buffer.is_null() {
             return;
         }
@@ -1933,11 +1974,9 @@ impl VrooomDriver {
             return;
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
-        let _ = cb.tokens.push_pod(
-            CmdOpcode::SetDepthClampEnableEXT,
-            0,
-            &depth_clamp_enable,
-        );
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetDepthClampEnableEXT, 0, &depth_clamp_enable);
     }
 
     pub(crate) unsafe fn cmd_set_polygon_mode_ext(
@@ -1951,6 +1990,86 @@ impl VrooomDriver {
         let _ = cb
             .tokens
             .push_pod(CmdOpcode::SetPolygonModeEXT, 0, &polygon_mode);
+    }
+
+    pub(crate) unsafe fn cmd_set_sample_mask_ext(
+        command_buffer: sys::VkCommandBuffer,
+        _samples: sys::VkSampleCountFlagBits,
+        p_sample_mask: *const sys::VkSampleMask,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        // At most 4 samples, so one word. maintenance10 allows NULL for all ones.
+        let mask = if p_sample_mask.is_null() {
+            u32::MAX
+        } else if let Some(&[word]) = checked_raw_slice(p_sample_mask, 1) {
+            word
+        } else {
+            return;
+        };
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(CmdOpcode::SetSampleMaskEXT, 0, &mask);
+    }
+
+    pub(crate) unsafe fn cmd_set_alpha_to_coverage_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        alpha_to_coverage_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetAlphaToCoverageEnableEXT,
+            0,
+            &alpha_to_coverage_enable,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_alpha_to_one_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        alpha_to_one_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetAlphaToOneEnableEXT, 0, &alpha_to_one_enable);
+    }
+
+    pub(crate) unsafe fn cmd_set_color_write_mask_ext(
+        command_buffer: sys::VkCommandBuffer,
+        first_attachment: u32,
+        attachment_count: u32,
+        p_color_write_masks: *const sys::VkColorComponentFlags,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let first = first_attachment as usize;
+        if first >= MAX_COLOR_ATTACHMENTS {
+            return;
+        }
+        let count = (attachment_count as usize).min(MAX_COLOR_ATTACHMENTS - first);
+        let Some(masks) = checked_raw_slice(p_color_write_masks, count) else {
+            return;
+        };
+        let mut payload = CmdSetColorWriteMaskPayload {
+            first_attachment,
+            attachment_count: count as u32,
+            masks: [0; MAX_COLOR_ATTACHMENTS],
+        };
+        // Only the four component bits have a meaning.
+        for (dst, &mask) in payload.masks.iter_mut().zip(masks) {
+            *dst = (mask & 0xF) as u8;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetColorWriteMaskEXT, 0, &payload);
     }
 
     pub(crate) unsafe fn cmd_set_depth_bias_enable(
@@ -2231,7 +2350,11 @@ impl VrooomDriver {
                     buffer_row_length: r.bufferRowLength,
                     buffer_image_height: r.bufferImageHeight,
                     image_offset: [r.imageOffset.x, r.imageOffset.y, r.imageOffset.z],
-                    image_extent: [r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth],
+                    image_extent: [
+                        r.imageExtent.width,
+                        r.imageExtent.height,
+                        r.imageExtent.depth,
+                    ],
                     mip_level: r.imageSubresource.mipLevel,
                     base_array_layer: r.imageSubresource.baseArrayLayer,
                     layer_count: r.imageSubresource.layerCount,
@@ -2267,7 +2390,11 @@ impl VrooomDriver {
                     buffer_row_length: r.bufferRowLength,
                     buffer_image_height: r.bufferImageHeight,
                     image_offset: [r.imageOffset.x, r.imageOffset.y, r.imageOffset.z],
-                    image_extent: [r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth],
+                    image_extent: [
+                        r.imageExtent.width,
+                        r.imageExtent.height,
+                        r.imageExtent.depth,
+                    ],
                     mip_level: r.imageSubresource.mipLevel,
                     base_array_layer: r.imageSubresource.baseArrayLayer,
                     layer_count: r.imageSubresource.layerCount,
@@ -2303,7 +2430,11 @@ impl VrooomDriver {
                     buffer_row_length: r.bufferRowLength,
                     buffer_image_height: r.bufferImageHeight,
                     image_offset: [r.imageOffset.x, r.imageOffset.y, r.imageOffset.z],
-                    image_extent: [r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth],
+                    image_extent: [
+                        r.imageExtent.width,
+                        r.imageExtent.height,
+                        r.imageExtent.depth,
+                    ],
                     mip_level: r.imageSubresource.mipLevel,
                     base_array_layer: r.imageSubresource.baseArrayLayer,
                     layer_count: r.imageSubresource.layerCount,
@@ -2339,7 +2470,11 @@ impl VrooomDriver {
                     buffer_row_length: r.bufferRowLength,
                     buffer_image_height: r.bufferImageHeight,
                     image_offset: [r.imageOffset.x, r.imageOffset.y, r.imageOffset.z],
-                    image_extent: [r.imageExtent.width, r.imageExtent.height, r.imageExtent.depth],
+                    image_extent: [
+                        r.imageExtent.width,
+                        r.imageExtent.height,
+                        r.imageExtent.depth,
+                    ],
                     mip_level: r.imageSubresource.mipLevel,
                     base_array_layer: r.imageSubresource.baseArrayLayer,
                     layer_count: r.imageSubresource.layerCount,
@@ -2661,10 +2796,12 @@ impl VrooomDriver {
                 data_size: chunk as u32,
                 _pad: 0,
             };
-            if !cb
-                .tokens
-                .push_pod_with_bytes(CmdOpcode::UpdateBuffer, 0, &hdr, &bytes[cursor..cursor + chunk])
-            {
+            if !cb.tokens.push_pod_with_bytes(
+                CmdOpcode::UpdateBuffer,
+                0,
+                &hdr,
+                &bytes[cursor..cursor + chunk],
+            ) {
                 break;
             }
             cursor += chunk;
@@ -2959,5 +3096,4 @@ impl VrooomDriver {
             },
         );
     }
-
 }

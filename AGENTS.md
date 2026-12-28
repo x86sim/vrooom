@@ -7,7 +7,7 @@ VROOOM (**Vulkan Rust Out-of-Order Machine**) is a pure-Rust software Vulkan 1.4
 | Crate | Path | Responsibility |
 |-------|------|----------------|
 | `vrooom-vk` | `crates/vrooom-vk` | Generated Vulkan C FFI bindings (`sys`), format metadata, `GenHandle` / `DispatchableHeader`, `CmdOpcode`, shared `color_math` (`f16` + sRGB LUTs). |
-| `vrooom-spirv` | `crates/vrooom-spirv` | Zero-dep SPIR-V decoder, specialization constant evaluator, memoized type layout/size/alignment, and pre-JIT structural validator (`validate_for_jit`). |
+| `vrooom-spirv` | `crates/vrooom-spirv` | Zero-dep SPIR-V decoder, untyped-pointer lowering (`ir/untyped.rs`), specialization constant evaluator, memoized type layout/size/alignment, and pre-JIT structural validator (`validate_for_jit`). |
 | `vrooom-sched` | `crates/vrooom-sched` | Lock-free `BoundedRing`, `SlotPool`, `ConcurrentSlab`, magazine index pools, Morton tile/super-tile math, and adaptive `WorkerPool` / `SuperTileScheduler`. |
 | `vrooom-cmd` | `crates/vrooom-cmd` | 64B-aligned 128 KiB `TokenChunk` command streams, POD command payloads, and direct-threaded limited-tail-call command buffer execution. |
 | `vrooom-rast` | `crates/vrooom-rast` | Guard-band / plane clipping (`clip.rs`), triangle setup & SOA vertex pretransform (`setup.rs`), portable `fearless_simd` half-space edge evaluation (`edges.rs`: 1×, spill-free 4× MSAA, subpixel, conservative super-tile), and SIMD perspective varying pre-evaluation (`wave_interp.rs`). |
@@ -29,7 +29,7 @@ RUSTFLAGS="-D warnings" cargo test --release --workspace --all-features
 # Debug unit tests (catches alignment/overflow assertions, e.g. from_raw_parts)
 cargo test -p vrooom-vk -p vrooom-spirv -p vrooom-sched -p vrooom-cmd -p vrooom-rast -p vrooom-rop -p vrooom-tex
 
-# Build release ICD & run 13 local C E2E smoke tests
+# Build release ICD & run 19 local C E2E smoke tests
 cargo build --release -p vrooom-icd
 ./scripts/run_vk_tests.sh --driver vrooom --suite local
 

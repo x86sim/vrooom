@@ -422,7 +422,7 @@ fuzz_target!(|input: DiffInput| {
                             let ft = tile.0[tlane * 4 + ch];
                             let fw = unsafe {
                                 core::ptr::read_unaligned(
-                                    img_ptr.add((py * 8 + px) * 16 + ch * 4) as *const f32,
+                                    img_ptr.add((py * 8 + px) * 16 + ch * 4) as *const f32
                                 )
                             };
                             let same = (ft.is_nan() && fw.is_nan()) || ft.to_bits() == fw.to_bits();
@@ -508,9 +508,7 @@ fuzz_target!(|input: DiffInput| {
                         let py = qy + (sub >> 1);
                         let got_tile = tile.0[q * 4 + sub];
                         let got_wave = unsafe {
-                            core::ptr::read_unaligned(
-                                img_ptr.add((py * 8 + px) * 4) as *const u32,
-                            )
+                            core::ptr::read_unaligned(img_ptr.add((py * 8 + px) * 4) as *const u32)
                         };
                         if got_tile != got_wave {
                             // Allow 1-LSB FMA rounding difference only on blended conversions;

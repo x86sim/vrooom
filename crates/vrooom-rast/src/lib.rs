@@ -42,10 +42,22 @@ pub const MAX_VARYING_SCALARS: usize =
 /// 2D Morton (Z-order) offsets `(px, py)` for the 16 2×2 quads inside an 8×8 tile.
 /// Each entry gives the top-left pixel offset `(0|2|4|6, 0|2|4|6)` of the quad.
 pub const Z_ORDER_QUAD_OFFSETS: [(u8, u8); QUADS_PER_TILE] = [
-    (0, 0), (2, 0), (0, 2), (2, 2),
-    (4, 0), (6, 0), (4, 2), (6, 2),
-    (0, 4), (2, 4), (0, 6), (2, 6),
-    (4, 4), (6, 4), (4, 6), (6, 6),
+    (0, 0),
+    (2, 0),
+    (0, 2),
+    (2, 2),
+    (4, 0),
+    (6, 0),
+    (4, 2),
+    (6, 2),
+    (0, 4),
+    (2, 4),
+    (0, 6),
+    (2, 6),
+    (4, 4),
+    (6, 4),
+    (4, 6),
+    (6, 6),
 ];
 
 /// Integer pixel-space rectangle `[min_x, max_x) × [min_y, max_y)`.
@@ -178,8 +190,12 @@ impl Fixed24_8 {
 
     #[inline(always)]
     pub fn from_f32(v: f32) -> Self {
-        // Clamp using max/min so NaN becomes finite (matching SIMD max_precise/min_precise).
-        let clamped = v.max(-8_000_000.0).min(8_000_000.0);
+        // Map any NaN (including sNaN on AArch64) to finite lower bound consistently.
+        let clamped = if v.is_nan() {
+            -8_000_000.0
+        } else {
+            v.clamp(-8_000_000.0, 8_000_000.0)
+        };
         let scaled = clamped * (Self::SUBPIXEL_SCALE as f32);
         // Vulkan §27.3 permits round-to-nearest-even (matches HW GPUs, Lavapipe `lrintf`,
         // AVX2 `vcvtps2dq`, and ARMv8 `fcvtns` bit-for-bit).
@@ -306,9 +322,11 @@ mod tests;
 
 pub use clip::{
     clip_and_expand_line_vulkan, clip_and_expand_line_vulkan_mode,
-    clip_and_expand_line_vulkan_with_interp, clip_triangle_vulkan,
+    clip_and_expand_line_vulkan_with_interp, clip_polygon_outline_vulkan, clip_triangle_vulkan,
     clip_triangle_vulkan_full, clip_triangle_vulkan_guard_band, clip_triangle_vulkan_opts,
-    clip_triangle_vulkan_with_interp, expand_point_vulkan, ExpandedQuadVerts, MAX_CLIP_POLY_VERTS,
+    clip_triangle_vulkan_with_interp, clipped_polygon_depth_bias, clipped_polygon_edge_count,
+    expand_clipped_line_vulkan, expand_clipped_point_vulkan, expand_point_vulkan,
+    triangle_is_front_facing, ExpandedQuadVerts, MAX_CLIP_POLY_VERTS,
 };
 pub use edges::{
     evaluate_quad_coverage, evaluate_quad_coverage_clamped, evaluate_supertile_64x64,

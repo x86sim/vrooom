@@ -109,7 +109,11 @@ fn clamp_u8(v: i32) -> u8 {
 #[inline]
 fn sext3(v: u64) -> i32 {
     let v = (v & 7) as i32;
-    if v >= 4 { v - 8 } else { v }
+    if v >= 4 {
+        v - 8
+    } else {
+        v
+    }
 }
 
 #[inline]
@@ -385,7 +389,8 @@ fn decode_etc2_rgb_block_u32(w: u64, punchthrough: bool, out: &mut [u32; 16]) {
         for ly in 0..4u32 {
             for lx in 0..4u32 {
                 let pixel_idx = lx * 4 + ly;
-                let p_code = ((((w >> (pixel_idx + 16)) & 1) << 1) | ((w >> pixel_idx) & 1)) as usize;
+                let p_code =
+                    ((((w >> (pixel_idx + 16)) & 1) << 1) | ((w >> pixel_idx) & 1)) as usize;
                 let sb = usize::from(if flip { ly >= 2 } else { lx >= 2 });
                 out[(ly * 4 + lx) as usize] = pal[sb][p_code];
             }
@@ -420,7 +425,8 @@ fn decode_etc2_rgb_block_u32(w: u64, punchthrough: bool, out: &mut [u32; 16]) {
         for ly in 0..4u32 {
             for lx in 0..4u32 {
                 let pixel_idx = lx * 4 + ly;
-                let p_code = ((((w >> (pixel_idx + 16)) & 1) << 1) | ((w >> pixel_idx) & 1)) as usize;
+                let p_code =
+                    ((((w >> (pixel_idx + 16)) & 1) << 1) | ((w >> pixel_idx) & 1)) as usize;
                 out[(ly * 4 + lx) as usize] = pal[p_code];
             }
         }
@@ -454,7 +460,8 @@ fn decode_etc2_rgb_block_u32(w: u64, punchthrough: bool, out: &mut [u32; 16]) {
         for ly in 0..4u32 {
             for lx in 0..4u32 {
                 let pixel_idx = lx * 4 + ly;
-                let p_code = ((((w >> (pixel_idx + 16)) & 1) << 1) | ((w >> pixel_idx) & 1)) as usize;
+                let p_code =
+                    ((((w >> (pixel_idx + 16)) & 1) << 1) | ((w >> pixel_idx) & 1)) as usize;
                 out[(ly * 4 + lx) as usize] = pal[p_code];
             }
         }
@@ -486,7 +493,8 @@ fn decode_etc2_rgb_block_u32(w: u64, punchthrough: bool, out: &mut [u32; 16]) {
                 let r = (lx * drx + ry) >> 2;
                 let g = (lx * dgx + gy) >> 2;
                 let b = (lx * dbx + by) >> 2;
-                out[(ly * 4 + lx) as usize] = pack_rgba8(clamp_u8(r), clamp_u8(g), clamp_u8(b), 255);
+                out[(ly * 4 + lx) as usize] =
+                    pack_rgba8(clamp_u8(r), clamp_u8(g), clamp_u8(b), 255);
             }
         }
         return;
@@ -673,7 +681,11 @@ pub unsafe fn get_etc2_8bit_block(fmt: u32, block_ptr: *const u8) -> *const u32 
         VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK | VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK
     );
     let lo = read_be_u64(block_ptr);
-    let hi = if is_16b { read_be_u64(block_ptr.add(8)) } else { 0 };
+    let hi = if is_16b {
+        read_be_u64(block_ptr.add(8))
+    } else {
+        0
+    };
     // Normalize cache key fmt between UNORM/SRGB pairs because decoded 8-bit values are identical.
     let key_fmt = match fmt {
         VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK => VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
@@ -758,7 +770,11 @@ pub unsafe fn decode_etc2_eac_texel(fmt: u32, block_ptr: *const u8, lx: u32, ly:
         return [0.0, 0.0, 0.0, 1.0];
     }
     let lo = read_be_u64(block_ptr);
-    let hi = if is_rg { read_be_u64(block_ptr.add(8)) } else { 0 };
+    let hi = if is_rg {
+        read_be_u64(block_ptr.add(8))
+    } else {
+        0
+    };
     let set = hash_etc2_key(lo, hi, fmt) & (EAC_11_SETS - 1);
     EAC_11_CACHE.with(|cell| {
         let opt = &mut *cell.get();
@@ -798,7 +814,8 @@ mod tests {
     fn etc2_individual_and_punchthrough_basics() {
         // Individual mode (diff=0, flip=0): subblock 0 RGB=(15,0,0)->(255,0,0), table 0 (+2), p_code=0.
         let blk = (0xFu64 << 60).to_be_bytes();
-        let px = unsafe { decode_etc2_eac_texel(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, blk.as_ptr(), 0, 0) };
+        let px =
+            unsafe { decode_etc2_eac_texel(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, blk.as_ptr(), 0, 0) };
         assert!((px[0] - 1.0).abs() < 1e-6);
         assert!((px[1] - 2.0 / 255.0).abs() < 1e-6);
         assert!((px[2] - 2.0 / 255.0).abs() < 1e-6);
@@ -806,7 +823,9 @@ mod tests {
 
         // Punchthrough RGBA1 with opaque=0 and msb=1, lsb=0 on pixel (0,0) -> transparent [0,0,0,0].
         let pt_blk = (1u64 << 16).to_be_bytes();
-        let pt = unsafe { decode_etc2_eac_texel(VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, pt_blk.as_ptr(), 0, 0) };
+        let pt = unsafe {
+            decode_etc2_eac_texel(VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, pt_blk.as_ptr(), 0, 0)
+        };
         assert_eq!(pt, [0.0, 0.0, 0.0, 0.0]);
     }
 

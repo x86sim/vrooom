@@ -273,7 +273,7 @@ fn nearest_mip_ties_choose_lower_level_for_rgba8_and_bc1() {
                     data: [[0.25; 64]; 4],
                 };
                 unsafe { select_wave_compressed_bc_8bit(false)(&mut req) };
-                for (channel, expected) in req.data.iter().zip(scalar.chunks_exact(4)) {
+                for (channel, expected) in req.data.iter().zip(scalar.as_chunks::<4>().0) {
                     assert_eq!(&channel[..4], expected, "BC1 wave lod={lod}");
                 }
             }
@@ -310,7 +310,10 @@ fn simd_a2b10g10r10_wave_matches_scalar_reference() {
     img.layer_stride = (w * h * 4) as u64;
 
     for linear in [false, true] {
-        for addr in [VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE] {
+        for addr in [
+            VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        ] {
             let mut samp = DescriptorSamplerBinding::default();
             samp.mag_filter = u32::from(linear);
             samp.min_filter = u32::from(linear);
@@ -344,7 +347,11 @@ fn simd_a2b10g10r10_wave_matches_scalar_reference() {
                 _pad: [0; 8],
                 data: req_simd.data,
             };
-            let addr_mode = if addr == VK_SAMPLER_ADDRESS_MODE_REPEAT { 0 } else { 1 };
+            let addr_mode = if addr == VK_SAMPLER_ADDRESS_MODE_REPEAT {
+                0
+            } else {
+                1
+            };
             let f = select_wave_2d_single_a2b10g10r10(linear, addr_mode);
             unsafe {
                 f(&mut req_simd);
@@ -468,7 +475,10 @@ fn linear_to_srgb_lut_half_ulp_and_d16s8_exact_stencil_bound() {
         let got_u8 = linear_to_srgb_u8(x) as i32;
         max_err = max_err.max((got_u8 - expected_u8).abs());
     }
-    assert!(max_err <= 1, "sRGB LUT max 8-bit rounding error too high: {max_err}");
+    assert!(
+        max_err <= 1,
+        "sRGB LUT max 8-bit rounding error too high: {max_err}"
+    );
 
     let buf = [0x11u8, 0x22, 0xA7];
     let out = unsafe { read_texel_stencil_d16s8(buf.as_ptr()) };
@@ -650,13 +660,13 @@ fn simd_r8_a8_a2b10_and_f16_wave_match_scalar() {
     for i in 0..f16_tex.len() {
         // Mix positive, negative, subnormal, zero, and normal half-floats
         let v = match i % 7 {
-            0 => 0x0000u16,        // +0.0
-            1 => 0x3C00u16,        // 1.0
-            2 => 0xBC00u16,        // -1.0
-            3 => 0x3800u16,        // 0.5
-            4 => 0x0001u16,        // smallest positive subnormal
-            5 => 0x4200u16,        // 3.0
-            _ => 0x3555u16,        // ~0.33325
+            0 => 0x0000u16, // +0.0
+            1 => 0x3C00u16, // 1.0
+            2 => 0xBC00u16, // -1.0
+            3 => 0x3800u16, // 0.5
+            4 => 0x0001u16, // smallest positive subnormal
+            5 => 0x4200u16, // 3.0
+            _ => 0x3555u16, // ~0.33325
         };
         f16_tex[i] = v;
     }
@@ -722,7 +732,6 @@ fn simd_r8_a8_a2b10_and_f16_wave_match_scalar() {
         }
     }
 }
-
 
 #[test]
 fn integer_cube_gather_averages_texels_not_float_bit_patterns() {
@@ -809,12 +818,12 @@ fn cube_seamless_linear_edge_corner_and_continuous_3d_derivs() {
     // 6 faces × 4×4 RGBA8: each face filled with a distinct constant color
     let size = 4u32;
     let face_colors: [[u8; 4]; 6] = [
-        [255, 0, 0, 255],     // +X red
-        [0, 255, 0, 255],     // -X green
-        [0, 0, 255, 255],     // +Y blue
-        [255, 255, 0, 255],   // -Y yellow
-        [0, 255, 255, 255],   // +Z cyan
-        [255, 0, 255, 255],   // -Z magenta
+        [255, 0, 0, 255],   // +X red
+        [0, 255, 0, 255],   // -X green
+        [0, 0, 255, 255],   // +Y blue
+        [255, 255, 0, 255], // -Y yellow
+        [0, 255, 255, 255], // +Z cyan
+        [255, 0, 255, 255], // -Z magenta
     ];
     let layer_bytes = (size * size * 4) as usize;
     let mut buf = vec![0u8; layer_bytes * 6];
@@ -854,15 +863,27 @@ fn cube_seamless_linear_edge_corner_and_continuous_3d_derivs() {
     // 2. Corner (+X red, +Y blue, +Z cyan) at (u=0, v=0) on +X:
     // 3 valid taps = (+X, +Z, +Y), 4th corner tap = avg(+X,+Z,+Y) -> overall average = (1/3, 1/3, 2/3, 1.0)
     let corner_px = unsafe { sample_level_cube_seamless(&img, &samp, 0, 0, 0.0, 0.0, true, None) };
-    assert!((corner_px[0] - 1.0 / 3.0).abs() < 1e-4, "corner_px={corner_px:?}");
-    assert!((corner_px[1] - 1.0 / 3.0).abs() < 1e-4, "corner_px={corner_px:?}");
-    assert!((corner_px[2] - 2.0 / 3.0).abs() < 1e-4, "corner_px={corner_px:?}");
+    assert!(
+        (corner_px[0] - 1.0 / 3.0).abs() < 1e-4,
+        "corner_px={corner_px:?}"
+    );
+    assert!(
+        (corner_px[1] - 1.0 / 3.0).abs() < 1e-4,
+        "corner_px={corner_px:?}"
+    );
+    assert!(
+        (corner_px[2] - 2.0 / 3.0).abs() < 1e-4,
+        "corner_px={corner_px:?}"
+    );
 
     // 3. Continuous 3D derivatives across +X / +Z seam: no LOD spike!
     let (du0, dv0) = cube_uv_derivs_from_3d(0, 1.0, 0.0, 0.99, -0.02, 0.0, 0.02, 64.0);
     let (du1, dv1) = cube_uv_derivs_from_3d(4, 0.98, 0.0, 1.01, -0.02, 0.0, 0.02, 64.0);
     assert!(du0.abs() < 2.0 && du1.abs() < 2.0, "du0={du0} du1={du1}");
-    assert!((du0.abs() - du1.abs()).abs() < 0.1, "seam deriv mismatch: du0={du0} du1={du1}");
+    assert!(
+        (du0.abs() - du1.abs()).abs() < 0.1,
+        "seam deriv mismatch: du0={du0} du1={du1}"
+    );
     assert_eq!(dv0, 0.0);
     assert_eq!(dv1, 0.0);
 
@@ -888,7 +909,12 @@ fn cube_seamless_linear_edge_corner_and_continuous_3d_derivs() {
         out.as_mut_ptr(),
     );
     // Lane 0 is on the +X (red) / +Z (cyan) seam with minFilter=LINEAR => (0.5, 0.5, 0.5, 1.0).
-    assert!((out[0] - 0.5).abs() < 1e-4 && (out[4] - 0.5).abs() < 1e-4, "minFilter not selected on maxLevel=0: r={} g={}", out[0], out[4]);
+    assert!(
+        (out[0] - 0.5).abs() < 1e-4 && (out[4] - 0.5).abs() < 1e-4,
+        "minFilter not selected on maxLevel=0: r={} g={}",
+        out[0],
+        out[4]
+    );
 
     // 5. Cube-array out-of-range array layer must clamp cube index to (layer_count/6 - 1)
     //    WITHOUT corrupting the face index to face 5 (-Z).
@@ -927,9 +953,21 @@ fn cube_seamless_linear_edge_corner_and_continuous_3d_derivs() {
         SAMPLE_FLAG_DIM_CUBE | SAMPLE_FLAG_ARRAYED,
         out_arr.as_mut_ptr(),
     );
-    assert!((out_arr[0] - 10.0 / 255.0).abs() < 1e-3, "cube_array clamp corrupted face: r={}", out_arr[0]);
-    assert!((out_arr[4] - 20.0 / 255.0).abs() < 1e-3, "cube_array clamp corrupted face: g={}", out_arr[4]);
-    assert!((out_arr[8] - 30.0 / 255.0).abs() < 1e-3, "cube_array clamp corrupted face: b={}", out_arr[8]);
+    assert!(
+        (out_arr[0] - 10.0 / 255.0).abs() < 1e-3,
+        "cube_array clamp corrupted face: r={}",
+        out_arr[0]
+    );
+    assert!(
+        (out_arr[4] - 20.0 / 255.0).abs() < 1e-3,
+        "cube_array clamp corrupted face: g={}",
+        out_arr[4]
+    );
+    assert!(
+        (out_arr[8] - 30.0 / 255.0).abs() < 1e-3,
+        "cube_array clamp corrupted face: b={}",
+        out_arr[8]
+    );
 }
 
 #[test]
@@ -983,9 +1021,21 @@ fn wave_cached_rgba8_simd_matches_scalar_single_and_straddling_tiles() {
     ];
 
     for &(addr_u, addr_v, addr_mode) in &[
-        (VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT, 0u8),
-        (VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1u8),
-        (VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 2u8),
+        (
+            VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            VK_SAMPLER_ADDRESS_MODE_REPEAT,
+            0u8,
+        ),
+        (
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            1u8,
+        ),
+        (
+            VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            2u8,
+        ),
     ] {
         for bgra in [false, true] {
             for srgb in [false, true] {
@@ -997,11 +1047,19 @@ fn wave_cached_rgba8_simd_matches_scalar_single_and_straddling_tiles() {
                     samp.address_v = addr_v;
                     let simd_fn = select_wave_cached_rgba8(bgra, srgb, linear, addr_mode);
                     let scalar_fn: crate::abi::WaveSampleFn = match (bgra, srgb, linear) {
-                        (false, false, false) => vrooom_sample_wave_cached_rgba8::<false, false, false>,
-                        (false, false, true) => vrooom_sample_wave_cached_rgba8::<false, false, true>,
-                        (true, false, false) => vrooom_sample_wave_cached_rgba8::<true, false, false>,
+                        (false, false, false) => {
+                            vrooom_sample_wave_cached_rgba8::<false, false, false>
+                        }
+                        (false, false, true) => {
+                            vrooom_sample_wave_cached_rgba8::<false, false, true>
+                        }
+                        (true, false, false) => {
+                            vrooom_sample_wave_cached_rgba8::<true, false, false>
+                        }
                         (true, false, true) => vrooom_sample_wave_cached_rgba8::<true, false, true>,
-                        (false, true, false) => vrooom_sample_wave_cached_rgba8::<false, true, false>,
+                        (false, true, false) => {
+                            vrooom_sample_wave_cached_rgba8::<false, true, false>
+                        }
                         (false, true, true) => vrooom_sample_wave_cached_rgba8::<false, true, true>,
                         (true, true, false) => vrooom_sample_wave_cached_rgba8::<true, true, false>,
                         (true, true, true) => vrooom_sample_wave_cached_rgba8::<true, true, true>,
@@ -1052,7 +1110,10 @@ fn wave_cached_rgba8_simd_matches_scalar_single_and_straddling_tiles() {
                                 } else {
                                     // Inactive quads must never be clobbered.
                                     assert_eq!(req_simd.data[2][l], 7.5, "inactive lane clobbered");
-                                    assert_eq!(req_simd.data[3][l], -3.25, "inactive lane clobbered");
+                                    assert_eq!(
+                                        req_simd.data[3][l], -3.25,
+                                        "inactive lane clobbered"
+                                    );
                                 }
                             }
                         }
@@ -1387,9 +1448,16 @@ fn v5_12_unsupported_1_and_3_byte_formats_do_not_oob_read_or_write() {
     let mut rg10 = [0u8; 4];
     let w_rg10 = resolve_texel_write_fn(1000156008);
     let r_rg10 = resolve_texel_read_fn(1000156008);
-    unsafe { w_rg10(rg10.as_mut_ptr(), [256.0 / 1023.0, 768.0 / 1023.0, 0.0, 1.0]) };
+    unsafe {
+        w_rg10(
+            rg10.as_mut_ptr(),
+            [256.0 / 1023.0, 768.0 / 1023.0, 0.0, 1.0],
+        )
+    };
     let got_rg10 = unsafe { r_rg10(rg10.as_ptr()) };
-    assert!((got_rg10[0] - 256.0 / 1023.0).abs() < 1e-5 && (got_rg10[1] - 768.0 / 1023.0).abs() < 1e-5);
+    assert!(
+        (got_rg10[0] - 256.0 / 1023.0).abs() < 1e-5 && (got_rg10[1] - 768.0 / 1023.0).abs() < 1e-5
+    );
 }
 
 #[test]
@@ -1445,7 +1513,12 @@ fn sampler_lod_bias_clamped_to_max_sampler_lod_bias() {
             SAMPLE_FLAG_BIAS,
             out.as_mut_ptr(),
         );
-        assert!(out[0] > 0.9 && out[8] < 0.1, "quad bias={shader_bias}: r={} b={}", out[0], out[8]);
+        assert!(
+            out[0] > 0.9 && out[8] < 0.1,
+            "quad bias={shader_bias}: r={} b={}",
+            out[0],
+            out[8]
+        );
 
         // Also exercise the wave RGBA8 fast path with uniform and per-lane bias.
         for uniform_flag in [SAMPLE_FLAG_UNIFORM_LOD_OFFSET, 0] {
@@ -1492,7 +1565,12 @@ fn sampler_lod_bias_clamped_to_max_sampler_lod_bias() {
         SAMPLE_FLAG_BIAS,
         out.as_mut_ptr(),
     );
-    assert!(out[0] < 0.1 && out[8] > 0.9, "control mip 1: r={} b={}", out[0], out[8]);
+    assert!(
+        out[0] < 0.1 && out[8] > 0.9,
+        "control mip 1: r={} b={}",
+        out[0],
+        out[8]
+    );
 }
 
 #[test]
@@ -1557,7 +1635,12 @@ fn truncated_backing_wave_oob_and_compressed_divergent_bias_and_nearest_mip_half
         unsafe { wave_fn(&mut req) };
         let expected = formats::robust_oob_texel(&img, false);
         for l in 0..8 {
-            let got = [req.data[0][l], req.data[1][l], req.data[2][l], req.data[3][l]];
+            let got = [
+                req.data[0][l],
+                req.data[1][l],
+                req.data[2][l],
+                req.data[3][l],
+            ];
             assert_eq!(
                 got, expected,
                 "truncated backing leaked stale data on mip_linear={mip_linear} lane={l}: got {got:?}"
@@ -1723,9 +1806,18 @@ fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
                 let a = req_fast.data[c][l];
                 let ac = req_cached.data[c][l];
                 let b = req_ref.data[c][l];
-                assert!(!a.is_nan(), "fast sampler produced NaN linear={linear} lane={l} ch={c}");
-                assert!(!ac.is_nan(), "cached sampler produced NaN linear={linear} lane={l} ch={c}");
-                assert!(!b.is_nan(), "scalar ref produced NaN linear={linear} lane={l} ch={c}");
+                assert!(
+                    !a.is_nan(),
+                    "fast sampler produced NaN linear={linear} lane={l} ch={c}"
+                );
+                assert!(
+                    !ac.is_nan(),
+                    "cached sampler produced NaN linear={linear} lane={l} ch={c}"
+                );
+                assert!(
+                    !b.is_nan(),
+                    "scalar ref produced NaN linear={linear} lane={l} ch={c}"
+                );
                 assert!(
                     (a - b).abs() < 1e-4,
                     "large/inf/nan coord mismatch linear={linear} lane={l} ch={c}: fast={a} ref={b}"
@@ -1759,7 +1851,12 @@ fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
     unsafe { fast_rgba(&mut req_rgba) };
     for l in 0..4 {
         assert_eq!(
-            [req_rgba.data[0][l], req_rgba.data[1][l], req_rgba.data[2][l], req_rgba.data[3][l]],
+            [
+                req_rgba.data[0][l],
+                req_rgba.data[1][l],
+                req_rgba.data[2][l],
+                req_rgba.data[3][l]
+            ],
             [0.0, 0.0, 0.0, 0.0],
             "truncated RGBA8 must return alpha=0.0"
         );
@@ -1784,7 +1881,12 @@ fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
     unsafe { fast_r8(&mut req_r8) };
     for l in 0..4 {
         assert_eq!(
-            [req_r8.data[0][l], req_r8.data[1][l], req_r8.data[2][l], req_r8.data[3][l]],
+            [
+                req_r8.data[0][l],
+                req_r8.data[1][l],
+                req_r8.data[2][l],
+                req_r8.data[3][l]
+            ],
             [0.0, 0.0, 0.0, 1.0],
             "truncated R8 must return alpha=1.0"
         );
@@ -1810,9 +1912,22 @@ fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
     let y4 = [0i32; 4];
     let e4 = [0i32; 4];
     let mut out = [0.0f32; 16];
-    super::vrooom_image_fetch_quad(&*dt, 0, x4.as_ptr(), y4.as_ptr(), e4.as_ptr(), 0, out.as_mut_ptr());
+    super::vrooom_image_fetch_quad(
+        &*dt,
+        0,
+        x4.as_ptr(),
+        y4.as_ptr(),
+        e4.as_ptr(),
+        0,
+        out.as_mut_ptr(),
+    );
     let expected = ((0x00FF_FFFEu32 as f64) / 16_777_215.0) as f32;
-    assert_eq!(out[0].to_bits(), expected.to_bits(), "D24 fetch double-rounded: {}", out[0]);
+    assert_eq!(
+        out[0].to_bits(),
+        expected.to_bits(),
+        "D24 fetch double-rounded: {}",
+        out[0]
+    );
     assert!(out[0] < 1.0);
 }
 
@@ -1863,4 +1978,232 @@ fn nearest_mip_from_lod_handles_nan_and_extreme_values() {
     assert_eq!(nearest_mip_from_lod(1.501, 7), 2);
     assert_eq!(nearest_mip_from_lod(1e30, 7), 7);
     assert_eq!(nearest_mip_from_lod(f32::INFINITY, 7), 7);
+}
+
+#[test]
+fn query_lod_matches_anisotropic_sampler() {
+    // 16x16 with 5 mips. Every texel of mip N has red = 51 * N, so with linear mip
+    // filtering `red * 5` is the LOD the sampler used.
+    let mut pixels: Vec<[u8; 4]> = Vec::new();
+    let mut img = DescriptorImageBinding::default();
+    for mip in 0..5usize {
+        let size = 16usize >> mip;
+        img.mip_offsets[mip] = (pixels.len() * 4) as u64;
+        img.mip_strides[mip] = (size * 4) as u32;
+        pixels.resize(pixels.len() + size * size, [51 * mip as u8, 0, 0, 255]);
+    }
+    img.ptr = pixels.as_mut_ptr().cast();
+    img.size = (pixels.len() * 4) as u64;
+    img.layer_stride = img.size;
+    img.width = 16;
+    img.height = 16;
+    img.depth = 1;
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.bpp = 4;
+    img.mip_count = 5;
+    img.layer_count = 1;
+
+    // View type, anisotropyEnable, texels per pixel in x and y, maxAnisotropy, expected
+    // log2(rho_max / eta).
+    let view_2d = 1;
+    for (view_type, enable, dx, dy, max_anisotropy, lod) in [
+        (view_2d, 0, 16.0f32, 1.0f32, 16.0f32, 4.0f32),
+        (view_2d, 1, 16.0, 1.0, 4.0, 2.0),
+        (view_2d, 1, 16.0, 1.0, 16.0, 0.0),
+        (view_2d, 1, 1.0, 16.0, 4.0, 2.0),
+        (view_2d, 1, 8.0, 2.0, 16.0, 1.0),
+        (view_2d, 1, 4.0, 4.0, 16.0, 2.0),
+        (view_2d, 1, 16.0, 0.0, 4.0, 2.0),
+        (VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1, 16.0, 1.0, 4.0, 2.0),
+        // These views are sampled isotropically.
+        (VK_IMAGE_VIEW_TYPE_1D, 1, 16.0, 1.0, 4.0, 4.0),
+        (VK_IMAGE_VIEW_TYPE_3D, 1, 16.0, 1.0, 4.0, 4.0),
+        // On the +Z face a texel is 2/16 wide, so this is a 4 x 0.5 texel footprint.
+        (VK_IMAGE_VIEW_TYPE_CUBE, 1, 8.0, 1.0, 4.0, 2.0),
+    ] {
+        let case = format!("view={view_type} enable={enable} d=({dx}, {dy}) max={max_anisotropy}");
+        let mut desc = Box::new(crate::DescriptorTable::default());
+        img.view_type = view_type;
+        desc.images[0][0] = img;
+        let samp = &mut desc.samplers[0][0];
+        samp.mag_filter = VK_FILTER_LINEAR;
+        samp.min_filter = VK_FILTER_LINEAR;
+        samp.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        samp.anisotropy_enable = enable;
+        samp.max_anisotropy = max_anisotropy;
+
+        let u = [0.0, dx / 16.0, 0.0, dx / 16.0];
+        let v = [0.0, 0.0, dy / 16.0, dy / 16.0];
+        // Slots 0..4 of the output hold the third coordinate on input.
+        let mut query = [1.0f32; 8];
+        vrooom_image_query_lod_quad(&*desc, 0, 0, u.as_ptr(), v.as_ptr(), query.as_mut_ptr());
+        assert_eq!(query, [lod; 8], "query {case}");
+
+        let check = |path: &str, red: &[f32]| {
+            for r in &red[..4] {
+                assert!(
+                    (r * 5.0 - lod).abs() < 1e-3,
+                    "{path} lod={} {case}",
+                    r * 5.0
+                );
+            }
+        };
+        let (u4, v4, extra4) = (u.as_ptr(), v.as_ptr(), [0.0f32; 4]);
+        // The (zero) offset forces the generic path.
+        for (path, flags) in [("quad", 0), ("generic", SAMPLE_FLAG_CONST_OFFSET)] {
+            let mut out = [1.0f32; 64];
+            vrooom_sample_2d_quad(
+                &*desc,
+                0,
+                0,
+                u4,
+                v4,
+                extra4.as_ptr(),
+                flags,
+                out.as_mut_ptr(),
+            );
+            check(path, &out);
+        }
+        // The fast 2D kernels; the wave one is only selected with anisotropy enabled.
+        if view_type == view_2d && enable == 1 {
+            let mut out = [0.0f32; 64];
+            let quad_fast = vrooom_sample_2d_mip_rgba8_fast::<false, false>;
+            unsafe { quad_fast(&*desc, 0, 0, u4, v4, extra4.as_ptr(), 0, out.as_mut_ptr()) };
+            check("quad fast", &out);
+
+            let mut req = TexWaveRequest {
+                img: &desc.images[0][0],
+                samp: &desc.samplers[0][0],
+                flags: 0,
+                lane_count: 4,
+                active_quad_mask: 1,
+                lod_offset: 0.0,
+                _pad0: 0,
+                _pad: [0; 8],
+                data: [[0.0; 64]; 4],
+            };
+            req.data[0][..4].copy_from_slice(&u);
+            req.data[1][..4].copy_from_slice(&v);
+            unsafe { select_wave_rgba8_aniso(false, false)(&mut req) };
+            check("wave", &req.data[0]);
+        }
+    }
+}
+
+#[test]
+fn border_color_swizzle_applies_sampler_and_image_mapping() {
+    let mut img = DescriptorImageBinding::default();
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.swizzle = [6, 5, 4, 3]; // A, B, G, R
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.border_color = 2; // VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK -> (0, 0, 0, 1)
+
+    // Without explicit sampler border swizzle, uses image view's swizzle (borderColorSwizzleFromImage).
+    assert_eq!(border_color_for_image(&img, &samp), [1.0, 0.0, 0.0, 0.0]);
+
+    // With explicit VkSamplerBorderColorComponentMappingCreateInfoEXT, applies sampler mapping:
+    // (G=0, A=1, ONE=1, ZERO=0) -> [0.0, 1.0, 1.0, 0.0].
+    samp.border_swizzle_enable = 1;
+    samp.border_swizzle = [4, 6, 2, 1]; // G, A, ONE, ZERO
+    assert_eq!(border_color_for_image(&img, &samp), [0.0, 1.0, 1.0, 0.0]);
+}
+
+#[test]
+fn fast_and_wave_samplers_use_coarse_derivatives_consistent_with_query_and_scalar() {
+    use crate::DescriptorTable;
+    let mut pixels: Vec<[u8; 4]> = Vec::new();
+    let mut img = DescriptorImageBinding::default();
+    for mip in 0..5usize {
+        let size = 16usize >> mip;
+        img.mip_offsets[mip] = (pixels.len() * 4) as u64;
+        img.mip_strides[mip] = (size * 4) as u32;
+        pixels.resize(pixels.len() + size * size, [51 * mip as u8, 0, 0, 255]);
+    }
+    img.ptr = pixels.as_mut_ptr().cast();
+    img.size = (pixels.len() * 4) as u64;
+    img.layer_stride = img.size;
+    img.width = 16;
+    img.height = 16;
+    img.depth = 1;
+    img.format = 37; // VK_FORMAT_R8G8B8A8_UNORM
+    img.bpp = 4;
+    img.mip_count = 5;
+    img.layer_count = 1;
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.images[0][0] = img;
+    {
+        let s = &mut desc.samplers[0][0];
+        s.mag_filter = VK_FILTER_LINEAR;
+        s.min_filter = VK_FILTER_LINEAR;
+        s.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        s.anisotropy_enable = 1;
+        s.max_anisotropy = 16.0;
+    }
+    // Non-affine quad: top row du=4 texels, bottom row du=12, dv/dy=2, dv/dx=0.
+    let u = [0.0f32, 0.25, 0.0, 0.75];
+    let v = [0.0f32, 0.0, 0.125, 0.125];
+    let extra = [0.0f32; 4];
+    let mut q = [1.0f32; 8];
+    vrooom_image_query_lod_quad(&*desc, 0, 0, u.as_ptr(), v.as_ptr(), q.as_mut_ptr());
+    let mut sc = [0.0f32; 64];
+    vrooom_sample_2d_quad(
+        &*desc,
+        0,
+        0,
+        u.as_ptr(),
+        v.as_ptr(),
+        extra.as_ptr(),
+        SAMPLE_FLAG_CONST_OFFSET,
+        sc.as_mut_ptr(),
+    );
+    let mut ff = [0.0f32; 64];
+    unsafe {
+        vrooom_sample_2d_mip_rgba8_fast::<false, false>(
+            &*desc,
+            0,
+            0,
+            u.as_ptr(),
+            v.as_ptr(),
+            extra.as_ptr(),
+            0,
+            ff.as_mut_ptr(),
+        );
+    }
+    let mut req = TexWaveRequest {
+        img: &desc.images[0][0],
+        samp: &desc.samplers[0][0],
+        flags: 0,
+        lane_count: 4,
+        active_quad_mask: 1,
+        lod_offset: 0.0,
+        _pad0: 0,
+        _pad: [0; 8],
+        data: [[0.0; 64]; 4],
+    };
+    req.data[0][..4].copy_from_slice(&u);
+    req.data[1][..4].copy_from_slice(&v);
+    unsafe { select_wave_rgba8_aniso(false, false)(&mut req) };
+    for l in 0..4 {
+        assert!((q[l] - 1.0).abs() < 0.02, "query.x lane {l} = {}", q[l]);
+        assert!(
+            (q[4 + l] - 1.0).abs() < 0.02,
+            "query.y lane {l} = {}",
+            q[4 + l]
+        );
+        assert!(
+            (sc[l] * 5.0 - 1.0).abs() < 0.1,
+            "scalar lane {l} = {}",
+            sc[l] * 5.0
+        );
+        assert!(
+            (ff[l] * 5.0 - 1.0).abs() < 0.1,
+            "fast lane {l} = {}",
+            ff[l] * 5.0
+        );
+        assert!(
+            (req.data[0][l] * 5.0 - 1.0).abs() < 0.1,
+            "wave lane {l} = {}",
+            req.data[0][l] * 5.0
+        );
+    }
 }

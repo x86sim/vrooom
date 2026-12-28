@@ -28,7 +28,9 @@ pub use tile_sched::{
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -72,13 +74,14 @@ impl<T> core::ops::DerefMut for CachePadded<T> {
 /// Decoupled from Cranelift's physical 128-bit (`F32X4`/`I32X4`) vector width so
 /// each wave runs `W / 4` strips of 2x2 pixel quads (or vertices/compute lanes).
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub enum WaveWidth {
     /// 4 lanes = 1 quad (2x2), 1x F32X4.
     W4 = 4,
     /// 16 lanes = 4 quads (4x4 half-tile), 4x F32X4 (64 B per f32 attr = 1 cache line).
     W16 = 16,
     /// 64 lanes = 16 quads (full 8x8 tile!), 16x F32X4, native `u64` subgroup mask.
+    #[default]
     W64 = 64,
 }
 
@@ -101,12 +104,6 @@ impl WaveWidth {
     }
 }
 
-impl Default for WaveWidth {
-    fn default() -> Self {
-        Self::W64
-    }
-}
-
 struct RingSlot<T> {
     seq: AtomicUsize,
     val: UnsafeCell<MaybeUninit<T>>,
@@ -125,12 +122,16 @@ unsafe impl<T: Send, const CAP: usize> Send for BoundedRing<T, CAP> {}
 unsafe impl<T: Send, const CAP: usize> Sync for BoundedRing<T, CAP> {}
 
 impl<T, const CAP: usize> BoundedRing<T, CAP> {
-    const ASSERT_POW2: () = assert!(CAP >= 2 && CAP.is_power_of_two(), "CAP must be power of two >= 2");
     const MASK: usize = CAP - 1;
 
     /// Allocate the fixed backing array once (e.g., at `vkCreateDevice` time).
     pub fn new_boxed() -> Self {
-        let _ = Self::ASSERT_POW2;
+        const {
+            assert!(
+                CAP >= 2 && CAP.is_power_of_two(),
+                "CAP must be power of two >= 2"
+            )
+        };
         let mut vec: Vec<RingSlot<T>> = Vec::with_capacity(CAP);
         for i in 0..CAP {
             vec.push(RingSlot {
@@ -259,7 +260,10 @@ unsafe impl<T: Send> Sync for DynamicBoundedRing<T> {}
 
 impl<T> DynamicBoundedRing<T> {
     pub fn new_boxed(cap: usize) -> Self {
-        assert!(cap >= 2 && cap.is_power_of_two(), "cap must be power of two >= 2");
+        assert!(
+            cap >= 2 && cap.is_power_of_two(),
+            "cap must be power of two >= 2"
+        );
         let mut vec: Vec<RingSlot<T>> = Vec::with_capacity(cap);
         for i in 0..cap {
             vec.push(RingSlot {
@@ -348,7 +352,8 @@ impl<T> DynamicBoundedRing<T> {
                 ) {
                     Ok(_) => {
                         let val = unsafe { (*slot.val.get()).assume_init_read() };
-                        slot.seq.store(pos.wrapping_add(self.cap), Ordering::Release);
+                        slot.seq
+                            .store(pos.wrapping_add(self.cap), Ordering::Release);
                         return Some(val);
                     }
                     Err(next) => {
@@ -413,13 +418,13 @@ unsafe impl<const CAP: usize> Send for MagazineIndexPool<CAP> {}
 unsafe impl<const CAP: usize> Sync for MagazineIndexPool<CAP> {}
 
 impl<const CAP: usize> MagazineIndexPool<CAP> {
-    const ASSERT_VALID: () = assert!(
-        CAP >= MAG_BATCH && CAP.is_power_of_two() && CAP < (u32::MAX as usize),
-        "MagazineIndexPool CAP must be a power of two in [64, u32::MAX)"
-    );
-
     pub fn new_boxed() -> Self {
-        let _ = Self::ASSERT_VALID;
+        const {
+            assert!(
+                CAP >= MAG_BATCH && CAP.is_power_of_two() && CAP < (u32::MAX as usize),
+                "MagazineIndexPool CAP must be a power of two in [64, u32::MAX)"
+            );
+        };
         let mut wv: Vec<CachePadded<UnsafeCell<WorkerMagazine>>> =
             Vec::with_capacity(MAX_MAG_WORKERS);
         for _ in 0..MAX_MAG_WORKERS {
@@ -1044,7 +1049,10 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
         if let Some(slot) = self.alloc.free_queue.pop_front() {
             let chunk_idx = (slot >> CHUNK_SHIFT) as usize;
             let chunk_ptr = self.slab.chunks[chunk_idx].load(Ordering::Relaxed);
-            let entry = unsafe { &*chunk_ptr.add((slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize) };
+            let entry = unsafe {
+                &*chunk_ptr
+                    .add((slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize)
+            };
             let cur_state = entry.state.load(Ordering::Relaxed);
             debug_assert!((cur_state & SLAB_OCCUPIED_BIT) == 0);
             let gen = cur_state & SLAB_GEN_MASK;
@@ -1056,9 +1064,13 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
                 (*entry.value.get()).write(value);
                 *entry.initialized.get() = true;
             }
-            entry.state.store(SLAB_OCCUPIED_BIT | gen, Ordering::Release);
+            entry
+                .state
+                .store(SLAB_OCCUPIED_BIT | gen, Ordering::Release);
             self.alloc.live += 1;
-            self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+            self.slab
+                .live_atomic
+                .store(self.alloc.live, Ordering::Relaxed);
             return Ok((slot, gen));
         }
         let slot = self.alloc.next_slot;
@@ -1070,9 +1082,8 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
             return Err(value);
         };
         let entry = unsafe {
-            &*chunk_ptr.add(
-                (slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize,
-            )
+            &*chunk_ptr
+                .add((slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize)
         };
         unsafe {
             *entry.initialized.get() = true;
@@ -1081,7 +1092,9 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
         entry.state.store(SLAB_OCCUPIED_BIT | 1, Ordering::Release);
         self.alloc.next_slot = slot + 1;
         self.alloc.live += 1;
-        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+        self.slab
+            .live_atomic
+            .store(self.alloc.live, Ordering::Relaxed);
         Ok((slot, 1))
     }
 
@@ -1094,9 +1107,8 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
             let chunk_idx = (slot >> CHUNK_SHIFT) as usize;
             let chunk_ptr = self.slab.chunks[chunk_idx].load(Ordering::Relaxed);
             let entry = unsafe {
-                &*chunk_ptr.add(
-                    (slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize,
-                )
+                &*chunk_ptr
+                    .add((slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize)
             };
             let cur_state = entry.state.load(Ordering::Relaxed);
             debug_assert!((cur_state & SLAB_OCCUPIED_BIT) == 0);
@@ -1112,9 +1124,13 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
                 };
                 init(val_ref);
             }
-            entry.state.store(SLAB_OCCUPIED_BIT | gen, Ordering::Release);
+            entry
+                .state
+                .store(SLAB_OCCUPIED_BIT | gen, Ordering::Release);
             self.alloc.live += 1;
-            self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+            self.slab
+                .live_atomic
+                .store(self.alloc.live, Ordering::Relaxed);
             return Some((slot, gen));
         }
         let slot = self.alloc.next_slot;
@@ -1124,9 +1140,8 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
         let chunk_idx = (slot >> CHUNK_SHIFT) as usize;
         let chunk_ptr = self.slab.ensure_chunk(chunk_idx)?;
         let entry = unsafe {
-            &*chunk_ptr.add(
-                (slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize,
-            )
+            &*chunk_ptr
+                .add((slot & ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_MASK) as usize)
         };
         let mut val = default_fn();
         init(&mut val);
@@ -1137,7 +1152,9 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
         entry.state.store(SLAB_OCCUPIED_BIT | 1, Ordering::Release);
         self.alloc.next_slot = slot + 1;
         self.alloc.live += 1;
-        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+        self.slab
+            .live_atomic
+            .store(self.alloc.live, Ordering::Relaxed);
         Some((slot, 1))
     }
 
@@ -1174,7 +1191,9 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
             self.alloc.free_queue.push_back(slot);
         }
         self.alloc.live -= 1;
-        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+        self.slab
+            .live_atomic
+            .store(self.alloc.live, Ordering::Relaxed);
         Some(val)
     }
 
@@ -1197,7 +1216,9 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
         }
         entry.state.store(next_gen, Ordering::Release);
         self.alloc.live -= 1;
-        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+        self.slab
+            .live_atomic
+            .store(self.alloc.live, Ordering::Relaxed);
         struct RecycleGuard<'a> {
             q: &'a mut VecDeque<u32>,
             slot: u32,
@@ -1240,7 +1261,9 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
         }
         entry.state.store(next_gen, Ordering::Release);
         self.alloc.live -= 1;
-        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+        self.slab
+            .live_atomic
+            .store(self.alloc.live, Ordering::Relaxed);
         true
     }
 
@@ -1691,6 +1714,15 @@ impl DeviceScheduler {
         executor: JobExecutor,
         tiles: Option<TileWorkerHooks>,
     ) -> WorkerPool {
+        self.try_spawn_workers_with_tiles(executor, tiles)
+            .expect("failed to spawn vrooom worker thread")
+    }
+
+    pub fn try_spawn_workers_with_tiles(
+        self: &Arc<Self>,
+        executor: JobExecutor,
+        tiles: Option<TileWorkerHooks>,
+    ) -> std::io::Result<WorkerPool> {
         let mut handles = Vec::with_capacity(self.config.worker_threads);
         for idx in 0..self.config.worker_threads {
             let sched = Arc::clone(self);
@@ -1704,7 +1736,7 @@ impl DeviceScheduler {
             } else {
                 PipelineStage::Geometry
             };
-            let handle = thread::Builder::new()
+            let spawn_res = thread::Builder::new()
                 .name(format!("vrooom-w{idx}"))
                 .spawn(move || {
                     while !sched.shutdown.load(Ordering::Acquire) {
@@ -1852,14 +1884,27 @@ impl DeviceScheduler {
                             drop(seq);
                         }
                     }
-                })
-                .expect("failed to spawn vrooom worker thread");
-            handles.push(handle);
+                });
+            match spawn_res {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    // Cleanly tear down any already-spawned workers before returning error.
+                    self.shutdown.store(true, Ordering::Release);
+                    let mut g = self.wake_lock.lock().unpoisoned();
+                    *g = g.wrapping_add(1);
+                    self.wake_cv.notify_all();
+                    drop(g);
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                    return Err(err);
+                }
+            }
         }
-        WorkerPool {
+        Ok(WorkerPool {
             sched: Arc::clone(self),
             handles,
-        }
+        })
     }
 
     pub fn completed_jobs(&self) -> u64 {
@@ -1994,7 +2039,10 @@ mod tests {
         assert_eq!(pool.live_count(), 1);
 
         let (s2, g2) = pool
-            .alloc_reused(|| panic!("must reuse recycled slot without default_fn"), |v| v.0 = 77)
+            .alloc_reused(
+                || panic!("must reuse recycled slot without default_fn"),
+                |v| v.0 = 77,
+            )
             .unwrap();
         assert_eq!(s2, s0);
         assert_ne!(g2, g0);
@@ -2032,10 +2080,7 @@ mod tests {
         for _ in 0..20 {
             let mut g = slab.lock().unwrap();
             for j in 0..32u32 {
-                extra.push(
-                    g.alloc_reused(|| (0, 999), |v| v.0 = j + 1000)
-                        .unwrap(),
-                );
+                extra.push(g.alloc_reused(|| (0, 999), |v| v.0 = j + 1000).unwrap());
             }
             for (s, gen) in extra.drain(..) {
                 assert!(g.remove_recycle(s, gen, |v| v.0 = 0));
@@ -2051,7 +2096,10 @@ mod tests {
             .unwrap()
             .alloc_reused(|| panic!("must reuse recycled slot"), |v| v.0 = 42)
             .unwrap();
-        assert_eq!(unsafe { slab.get_ref_lockfree(s_new, g_new) }, Some(&(42, 999)));
+        assert_eq!(
+            unsafe { slab.get_ref_lockfree(s_new, g_new) },
+            Some(&(42, 999))
+        );
     }
 
     #[test]
@@ -2281,7 +2329,11 @@ mod tests {
     #[test]
     fn concurrent_slab_two_phase_detach_withholds_slot_until_finish() {
         let slab = ConcurrentSlab::<String, 4, 4>::new_boxed();
-        let (s0, g0) = slab.lock().unwrap().try_insert("alpha".to_string()).unwrap();
+        let (s0, g0) = slab
+            .lock()
+            .unwrap()
+            .try_insert("alpha".to_string())
+            .unwrap();
         let (s1, g1) = slab.lock().unwrap().try_insert("beta".to_string()).unwrap();
 
         // Simulate an in-flight lock-free reader borrowing s0 and s1 before detach.
@@ -2314,7 +2366,10 @@ mod tests {
         // Phase 2 (after readers finish): reclaim s0 via finish_detached_remove and s1 via
         // finish_detached_recycle; subsequent inserts reuse s0 then s1 with bumped generations.
         let mut g = slab.lock().unwrap();
-        assert_eq!(unsafe { g.finish_detached_remove(s0) }.as_deref(), Some("alpha"));
+        assert_eq!(
+            unsafe { g.finish_detached_remove(s0) }.as_deref(),
+            Some("alpha")
+        );
         unsafe {
             g.finish_detached_recycle(s1, |v| {
                 v.clear();

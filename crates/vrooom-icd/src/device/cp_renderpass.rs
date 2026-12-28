@@ -75,7 +75,8 @@ impl CpTokenSink<'_> {
             max_x: copy_w as i32,
             max_y: copy_h as i32,
         };
-        let is_ds = depth_stencil_bpp(src.format).is_some() && depth_stencil_bpp(dst.format).is_some();
+        let is_ds =
+            depth_stencil_bpp(src.format).is_some() && depth_stencil_bpp(dst.format).is_some();
         let custom_color_mode = !is_ds
             && p.resolve_mode != 0
             && p.resolve_mode != sys::VK_RESOLVE_MODE_AVERAGE_BIT as u32;
@@ -267,13 +268,7 @@ impl CpTokenSink<'_> {
                                             s_ptr.add(s * s_ss + soff),
                                             src.format,
                                         );
-                                        for k in 0..4 {
-                                            acc[k] = match mode {
-                                                sys::VK_RESOLVE_MODE_MIN_BIT => acc[k].min(c[k]),
-                                                sys::VK_RESOLVE_MODE_MAX_BIT => acc[k].max(c[k]),
-                                                _ => acc[k],
-                                            };
-                                        }
+                                        acc = combine_resolve_min_max(src.format, mode, acc, c);
                                     }
                                 }
                                 write_color_pixel_fast(d_ptr.add(doff), dst.format, acc);
@@ -320,7 +315,8 @@ impl CpTokenSink<'_> {
         };
         let img_opt = {
             let imgs = self.shared.pools.images.lock().unpoisoned();
-            imgs.get(view.image.slot(), view.image.generation()).copied()
+            imgs.get(view.image.slot(), view.image.generation())
+                .copied()
         };
         let Some(img) = img_opt else {
             return ActiveAttachment::default();
@@ -462,7 +458,8 @@ impl CpTokenSink<'_> {
             views.get(view_h.slot(), view_h.generation()).copied()
         }?;
         let imgs = self.shared.pools.images.lock().unpoisoned();
-        imgs.get(view.image.slot(), view.image.generation()).copied()
+        imgs.get(view.image.slot(), view.image.generation())
+            .copied()
     }
 
     pub(super) fn is_multiplane_or_external_view(&self, view_h: GenHandle) -> bool {
@@ -492,7 +489,8 @@ impl CpTokenSink<'_> {
                 if let Some(im) = self.resolve_view_image(self.state.active_color_views[loc]) {
                     sync_img(im);
                 }
-                if let Some(im) = self.resolve_view_image(self.state.active_color_resolve_views[loc])
+                if let Some(im) =
+                    self.resolve_view_image(self.state.active_color_resolve_views[loc])
                 {
                     sync_img(im);
                 }
@@ -502,7 +500,12 @@ impl CpTokenSink<'_> {
         let _ = end;
     }
 
-    pub(super) fn bind_subpass_attachments(&mut self, rp: &RenderPassState, fb: &FramebufferState, sp_idx: usize) {
+    pub(super) fn bind_subpass_attachments(
+        &mut self,
+        rp: &RenderPassState,
+        fb: &FramebufferState,
+        sp_idx: usize,
+    ) {
         self.state.active_colors = [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
         self.state.active_color_views = [GenHandle::NULL; MAX_COLOR_ATTACHMENTS];
         self.state.active_color_resolves = [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
@@ -616,11 +619,10 @@ impl CpTokenSink<'_> {
                     return false;
                 }
                 let ia_att = self.resolve_image_view(fb.attachments[ia]);
-                self.shared.graphics_arena.subpass_dirty.matches_tracked_input(
-                    &ia_att,
-                    self.state.render_area,
-                    cur_ep,
-                )
+                self.shared
+                    .graphics_arena
+                    .subpass_dirty
+                    .matches_tracked_input(&ia_att, self.state.render_area, cur_ep)
             });
         self.sync_active_attachment_dmabufs(false);
     }
@@ -648,7 +650,8 @@ impl CpTokenSink<'_> {
                 ..
             } => {
                 let px = w.saturating_mul(h as u64);
-                if crate::rop::is_byte_unorm_resolve_format(src_format) && src_format == dst_format {
+                if crate::rop::is_byte_unorm_resolve_format(src_format) && src_format == dst_format
+                {
                     px < 131_072
                 } else {
                     px < 32_768
@@ -757,9 +760,17 @@ impl CpTokenSink<'_> {
                 },
                 TransferTask::ResolveFastClear { is_depth, area } => unsafe {
                     if is_depth {
-                        self.shared.graphics_arena.fast_clear.depth.resolve_band(area);
+                        self.shared
+                            .graphics_arena
+                            .fast_clear
+                            .depth
+                            .resolve_band(area);
                     } else {
-                        self.shared.graphics_arena.fast_clear.color.resolve_band(area);
+                        self.shared
+                            .graphics_arena
+                            .fast_clear
+                            .color
+                            .resolve_band(area);
                     }
                 },
                 TransferTask::ClearDepthStencil {
@@ -794,10 +805,7 @@ impl CpTokenSink<'_> {
         let band_rows = (((h + target_bands - 1) / target_bands + 7) & !7).max(16);
         let num_bands = ((h + band_rows - 1) / band_rows) as u32;
         let tb = &self.shared.graphics_arena.transfer_batch;
-        let gen = tb
-            .next_gen_counter
-            .fetch_add(1, Ordering::Relaxed)
-            .max(1);
+        let gen = tb.next_gen_counter.fetch_add(1, Ordering::Relaxed).max(1);
         unsafe {
             *tb.task.get() = task;
             *tb.band_rows.get() = band_rows;
@@ -883,12 +891,9 @@ impl CpTokenSink<'_> {
             return;
         }
         let target_chunks = (worker_threads * 2).clamp(4, 128);
-        let chunk_size = ((count + target_chunks - 1) / target_chunks).clamp(1, 8) as u32;
-        let num_bands = ((count as u32) + chunk_size - 1) / chunk_size;
-        let gen = tb
-            .next_gen_counter
-            .fetch_add(1, Ordering::Relaxed)
-            .max(1);
+        let chunk_size = count.div_ceil(target_chunks).clamp(1, 8) as u32;
+        let num_bands = (count as u32).div_ceil(chunk_size);
+        let gen = tb.next_gen_counter.fetch_add(1, Ordering::Relaxed).max(1);
         unsafe {
             *tb.task.get() = TransferTask::FlushScreenTileCaches { opts };
             *tb.flush_count.get() = count as u32;
@@ -967,6 +972,8 @@ impl CpTokenSink<'_> {
         }
         let mode = self.state.active_color_resolve_modes[0];
         if mode == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+            || mode == sys::VK_RESOLVE_MODE_MIN_BIT
+            || mode == sys::VK_RESOLVE_MODE_MAX_BIT
             || mode == sys::VK_RESOLVE_MODE_EXTERNAL_FORMAT_DOWNSAMPLE_ANDROID
         {
             return false;
@@ -978,9 +985,7 @@ impl CpTokenSink<'_> {
             return false;
         }
         let plan = self.state.active_color_cache_plans[0];
-        plan.is_cached()
-            && plan.is_msaa
-            && self.shared.graphics_arena.fast_clear.color.is_active()
+        plan.is_cached() && plan.is_msaa && self.shared.graphics_arena.fast_clear.color.is_active()
     }
 
     /// Returns a bitmask of color attachment locations `loc` in `subpass_idx` whose MSAA color
@@ -1067,11 +1072,13 @@ impl CpTokenSink<'_> {
                 continue;
             }
             let res_img = self.resolve_view_image(self.state.active_color_resolve_views[loc]);
-            let ext_downsample = self.state.active_color_resolve_modes[loc]
+            let res_mode = self.state.active_color_resolve_modes[loc];
+            let ext_downsample = res_mode
                 == sys::VK_RESOLVE_MODE_EXTERNAL_FORMAT_DOWNSAMPLE_ANDROID
                 || res_img.is_some_and(|im| im.external_format != 0);
-            let sample_zero_only =
-                self.state.active_color_resolve_modes[loc] == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            let sample_zero_only = res_mode == sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            let min_max_mode = res_mode == sys::VK_RESOLVE_MODE_MIN_BIT
+                || res_mode == sys::VK_RESOLVE_MODE_MAX_BIT;
             if ext_downsample {
                 // Materialize any deferred fast-clear on color0 so clear-only passes have valid pixels in src.ptr.
                 if loc == 0 && self.shared.graphics_arena.fast_clear.color.is_active() {
@@ -1129,11 +1136,9 @@ impl CpTokenSink<'_> {
                                 .is_some_and(|min_uv| (im.plane_strides[1] as usize) >= min_uv)
                         {
                             Some((
-                                [
-                                    im.plane_ptrs[0],
-                                    im.plane_ptrs[1],
-                                    unsafe { im.plane_ptrs[1].add(comp_bytes) },
-                                ],
+                                [im.plane_ptrs[0], im.plane_ptrs[1], unsafe {
+                                    im.plane_ptrs[1].add(comp_bytes)
+                                }],
                                 [
                                     im.plane_sizes[0] as usize,
                                     im.plane_sizes[1] as usize,
@@ -1199,12 +1204,59 @@ impl CpTokenSink<'_> {
                 let cur_ep = self.shared.graphics_arena.current_track_epoch();
                 let use_fc = vm == 0 && fb_layers == 1 && loc == 0;
                 if use_fc
-                    && sample_zero_only
+                    && (sample_zero_only || min_max_mode)
                     && self.shared.graphics_arena.fast_clear.color.is_active()
                 {
                     unsafe {
                         self.shared.graphics_arena.fast_clear.color.resolve();
                     }
+                }
+                if min_max_mode {
+                    if vm == 0
+                        && fb_layers == 1
+                        && loc == 0
+                        && self.state.active_color0_discard_on_end
+                        && s_layer.samples > 1
+                        && is_cached_color_32_format(s_layer.format)
+                        && self
+                            .shared
+                            .graphics_arena
+                            .color_packed
+                            .matches_owner(&s_layer, bounds, cur_ep)
+                    {
+                        unsafe {
+                            replicate_packed_tiles_msaa4(
+                                &s_layer,
+                                bounds,
+                                &self.shared.graphics_arena.color_packed,
+                            );
+                        }
+                    }
+                    let n_samples = s_layer.samples.max(1) as usize;
+                    let s_ss = s_layer.sample_stride as usize;
+                    let s_stride = s_layer.row_stride as usize;
+                    let d_stride = d_layer.row_stride as usize;
+                    let s_bpp = s_layer.bpp as usize;
+                    let d_bpp = d_layer.bpp as usize;
+                    unsafe {
+                        for py in bounds.min_y.max(0) as usize..bounds.max_y.max(0) as usize {
+                            for px in bounds.min_x.max(0) as usize..bounds.max_x.max(0) as usize {
+                                let soff = py * s_stride + px * s_bpp;
+                                let doff = py * d_stride + px * d_bpp;
+                                let mut acc =
+                                    read_color_pixel_fast(s_layer.ptr.add(soff), s_layer.format);
+                                for s in 1..n_samples {
+                                    let c = read_color_pixel_fast(
+                                        s_layer.ptr.add(s * s_ss + soff),
+                                        s_layer.format,
+                                    );
+                                    acc = combine_resolve_min_max(s_layer.format, res_mode, acc, c);
+                                }
+                                write_color_pixel_fast(d_layer.ptr.add(doff), d_layer.format, acc);
+                            }
+                        }
+                    }
+                    continue;
                 }
                 let use_pt = vm == 0
                     && fb_layers == 1
@@ -1415,8 +1467,12 @@ impl CpTokenSink<'_> {
         unsafe {
             self.shared.graphics_arena.fast_clear.resolve_all();
         }
-        if self.state.active_has_uncached_rt {
+        if self.state.active_has_uncached_rt
+            || self.state.async_mem_write_dirty
+            || self.state.sync_tex_write_dirty
+        {
             vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+            self.state.sync_tex_write_dirty = false;
         }
         self.state.gpu_work_dirty = false;
         self.state.async_mem_write_dirty = false;
@@ -1426,12 +1482,6 @@ impl CpTokenSink<'_> {
         };
         let next = self.state.active_subpass + 1;
         if next < rp.subpass_count {
-            let prev_c0_ptr = if self.state.active_color_count > 0 {
-                self.state.active_colors[0].ptr
-            } else {
-                core::ptr::null_mut()
-            };
-            let prev_depth_ptr = self.state.active_depth.ptr;
             self.state.active_subpass = next;
             self.bind_subpass_attachments(&rp, &fb, next);
             let is_last = next + 1 == rp.subpass_count;
@@ -1466,15 +1516,25 @@ impl CpTokenSink<'_> {
             // straight into SUBPASS_OIT_RESOLVE and final ResolveColor!).
             let cur_ep = self.shared.graphics_arena.current_track_epoch();
             let area = self.state.render_area;
-            if self.state.active_depth.ptr != prev_depth_ptr {
-                if !self.state.active_depth.ptr.is_null()
-                    && !self
-                        .shared
-                        .graphics_arena
-                        .hiz
-                        .matches_owner(&self.state.active_depth, area, cur_ep)
-                {
-                    self.shared.graphics_arena.hiz.reset_area(area, 0.0, 1.0);
+            let (c0_aliased, ds_aliased) = self.packed_attachment_aliasing();
+            if !self.state.active_depth.ptr.is_null() {
+                if ds_aliased {
+                    self.shared.graphics_arena.hiz.reset_area(
+                        area,
+                        f32::NEG_INFINITY,
+                        f32::INFINITY,
+                    );
+                    self.shared.graphics_arena.hiz.invalidate_all();
+                } else if !self.shared.graphics_arena.hiz.matches_owner(
+                    &self.state.active_depth,
+                    area,
+                    cur_ep,
+                ) {
+                    self.shared.graphics_arena.hiz.reset_area(
+                        area,
+                        f32::NEG_INFINITY,
+                        f32::INFINITY,
+                    );
                     if self.state.active_fb_layers == 1 {
                         self.shared.graphics_arena.hiz.set_owner(
                             &self.state.active_depth,
@@ -1485,53 +1545,123 @@ impl CpTokenSink<'_> {
                         self.shared.graphics_arena.hiz.invalidate_all();
                     }
                 }
-                if !self.state.active_depth.ptr.is_null()
-                    && self.state.active_depth.samples > 1
-                    && !self.shared.graphics_arena.depth_packed.matches_owner(
-                        &self.state.active_depth,
-                        area,
-                        cur_ep,
-                    )
-                {
-                    self.shared
+                if self.state.active_depth.samples > 1 {
+                    let ds_att = &self.state.active_depth;
+                    if ds_aliased {
+                        self.shared.graphics_arena.depth_packed.reset_area(
+                            area,
+                            ds_att.width,
+                            ds_att.height,
+                            0,
+                        );
+                        self.shared
+                            .graphics_arena
+                            .depth_packed
+                            .invalidate_ptr(ds_att.ptr);
+                    } else if !self
+                        .shared
                         .graphics_arena
                         .depth_packed
-                        .reset_area(area, 0);
-                    if self.state.active_fb_layers == 1 {
-                        self.shared.graphics_arena.depth_packed.set_owner(
-                            &self.state.active_depth,
+                        .matches_owner(ds_att, area, cur_ep)
+                    {
+                        self.shared.graphics_arena.depth_packed.reset_area(
                             area,
-                            cur_ep,
+                            ds_att.width,
+                            ds_att.height,
+                            0,
                         );
-                    } else {
-                        self.shared.graphics_arena.depth_packed.invalidate_all();
+                        if self.state.active_fb_layers == 1 {
+                            self.shared
+                                .graphics_arena
+                                .depth_packed
+                                .set_owner(ds_att, area, cur_ep);
+                        } else {
+                            self.shared.graphics_arena.depth_packed.invalidate_all();
+                        }
                     }
                 }
             }
             if self.state.active_color_count > 0
                 && self.state.active_colors[0].samples > 1
                 && is_cached_color_32_format(self.state.active_colors[0].format)
-                && self.state.active_colors[0].ptr != prev_c0_ptr
-                && !self.shared.graphics_arena.color_packed.matches_owner(
-                    &self.state.active_colors[0],
-                    area,
-                    cur_ep,
-                )
             {
-                self.shared
+                let c0_att = &self.state.active_colors[0];
+                if c0_aliased {
+                    self.shared.graphics_arena.color_packed.reset_area(
+                        area,
+                        c0_att.width,
+                        c0_att.height,
+                        0,
+                    );
+                    self.shared
+                        .graphics_arena
+                        .color_packed
+                        .invalidate_ptr(c0_att.ptr);
+                } else if !self
+                    .shared
                     .graphics_arena
                     .color_packed
-                    .reset_area(area, 0);
-                if self.state.active_fb_layers == 1 {
-                    self.shared.graphics_arena.color_packed.set_owner(
-                        &self.state.active_colors[0],
+                    .matches_owner(c0_att, area, cur_ep)
+                {
+                    self.shared.graphics_arena.color_packed.reset_area(
                         area,
-                        cur_ep,
+                        c0_att.width,
+                        c0_att.height,
+                        0,
                     );
-                } else {
-                    self.shared.graphics_arena.color_packed.invalidate_all();
+                    if self.state.active_fb_layers == 1 {
+                        self.shared
+                            .graphics_arena
+                            .color_packed
+                            .set_owner(c0_att, area, cur_ep);
+                    } else {
+                        self.shared.graphics_arena.color_packed.invalidate_all();
+                    }
                 }
             }
+            for i in 0..self.state.active_color_count {
+                let att = &self.state.active_colors[i];
+                if att.samples > 1 && (i > 0 || !is_cached_color_32_format(att.format)) {
+                    if self.state.active_color_count > 0
+                        && !att.ptr.is_null()
+                        && att.ptr == self.state.active_colors[0].ptr
+                    {
+                        self.shared
+                            .graphics_arena
+                            .color_packed
+                            .reset_area(area, att.width, att.height, 0);
+                    }
+                    self.shared
+                        .graphics_arena
+                        .color_packed
+                        .invalidate_ptr(att.ptr);
+                }
+            }
+        }
+    }
+
+    /// Returns `(c0_aliased, ds_aliased)` when `active_colors[0]` or `active_depth` aliases
+    /// another active color/depth attachment in the current subpass.
+    #[inline]
+    pub(super) fn packed_attachment_aliasing(&self) -> (bool, bool) {
+        let c0_aliased = self.state.active_color_count > 0
+            && !self.state.active_colors[0].ptr.is_null()
+            && ((1..self.state.active_color_count)
+                .any(|j| self.state.active_colors[j].ptr == self.state.active_colors[0].ptr)
+                || self.state.active_depth.ptr == self.state.active_colors[0].ptr);
+        let ds_aliased = !self.state.active_depth.ptr.is_null()
+            && (0..self.state.active_color_count)
+                .any(|j| self.state.active_colors[j].ptr == self.state.active_depth.ptr);
+        (c0_aliased, ds_aliased)
+    }
+
+    #[inline]
+    fn hiz_clear_bounds(clear_depth: f32) -> (f32, f32) {
+        let cd = clear_depth.clamp(0.0, 1.0);
+        if cd.is_finite() {
+            (cd, cd)
+        } else {
+            (f32::NEG_INFINITY, f32::INFINITY)
         }
     }
 
@@ -1540,12 +1670,16 @@ impl CpTokenSink<'_> {
             crate::perfetto::Category::Cp,
             crate::perfetto::EventName::BeginRenderPass,
         );
-        if crate::perfetto::gpu_stages_enabled() || crate::perfetto::level_enabled(crate::perfetto::TraceLevel::Frame) {
+        if crate::perfetto::gpu_stages_enabled()
+            || crate::perfetto::level_enabled(crate::perfetto::TraceLevel::Frame)
+        {
             self.state.trace_rp_start_ns = crate::perfetto::now_ns();
             self.state.trace_rp_draws = 0;
             self.state.trace_rp_handle = p.render_pass;
         }
-        crate::stats::STATS.render_passes.fetch_add(1, Ordering::Relaxed);
+        crate::stats::STATS
+            .render_passes
+            .fetch_add(1, Ordering::Relaxed);
         self.invalidate_gfx_state_slot();
         self.flush_and_wait_idle();
         self.state.dynamic_color_att_locations = None;
@@ -1563,21 +1697,28 @@ impl CpTokenSink<'_> {
             return;
         };
         let fb = if p.override_attachment_count > 0 {
-            let cnt = p.override_attachment_count as usize;
+            const MAX_RP_ATTACHMENTS: usize = 1024;
+            let cnt = (p.override_attachment_count as usize).min(MAX_RP_ATTACHMENTS);
             let mut fb_mod = (*fb_orig).clone();
-            fb_mod.attachment_count = cnt;
+            fb_mod.attachments.clear();
+            if fb_mod.attachments.try_reserve_exact(cnt).is_err() {
+                return;
+            }
             fb_mod.attachments.resize(cnt, GenHandle::NULL);
+            fb_mod.attachment_count = cnt;
             for i in 0..cnt.min(16) {
                 fb_mod.attachments[i] = GenHandle(p.override_attachments[i]);
             }
             if cnt > 16 {
-                let base_off = (p.clear_value_count as usize).saturating_sub(16) * 16;
+                let base_off = (p.clear_value_count as usize)
+                    .min(MAX_RP_ATTACHMENTS)
+                    .saturating_sub(16)
+                    .saturating_mul(16);
                 for i in 16..cnt {
-                    let off = base_off + (i - 16) * 8;
-                    if off + 8 <= extra.len() {
-                        fb_mod.attachments[i] = GenHandle(u64::from_ne_bytes(
-                            extra[off..off + 8].try_into().unwrap(),
-                        ));
+                    let off = base_off.saturating_add((i - 16).saturating_mul(8));
+                    if off.checked_add(8).is_some_and(|end| end <= extra.len()) {
+                        fb_mod.attachments[i] =
+                            GenHandle(u64::from_ne_bytes(extra[off..off + 8].try_into().unwrap()));
                     }
                 }
             }
@@ -1900,12 +2041,11 @@ impl CpTokenSink<'_> {
                             && bounds.max_x <= 8192
                             && bounds.max_y <= 8192;
                         if track_ok
-                            && self.shared.graphics_arena.subpass_dirty.matches_clean_clear(
-                                &att,
-                                bounds,
-                                cc,
-                                cur_ep_clear,
-                            )
+                            && self
+                                .shared
+                                .graphics_arena
+                                .subpass_dirty
+                                .matches_clean_clear(&att, bounds, cc, cur_ep_clear)
                         {
                             #[cfg(feature = "workload-hist")]
                             {
@@ -2045,111 +2185,180 @@ impl CpTokenSink<'_> {
 
         let cur_ep = self.shared.graphics_arena.current_track_epoch();
         let area = self.state.render_area;
+        let (c0_aliased, ds_aliased) = self.packed_attachment_aliasing();
         if self.state.active_color_count > 0
             && self.state.active_colors[0].samples > 1
             && is_cached_color_32_format(self.state.active_colors[0].format)
         {
             let c0_att = &self.state.active_colors[0];
-            let c0_load = subpass0_c0.map(|i| rp.attachment_load_ops[i as usize]);
-            let c0_packed_init = fb_layers == 1
-                && matches!(
-                    c0_load,
-                    Some(sys::VK_ATTACHMENT_LOAD_OP_CLEAR | sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE)
+            if c0_aliased {
+                self.shared.graphics_arena.color_packed.reset_area(
+                    area,
+                    c0_att.width,
+                    c0_att.height,
+                    0,
                 );
-            if c0_packed_init {
                 self.shared
                     .graphics_arena
                     .color_packed
-                    .reset_area(area, u64::MAX);
-                self.shared
-                    .graphics_arena
-                    .color_packed
-                    .set_owner(c0_att, area, cur_ep);
-            } else if fb_layers == 1
-                && c0_load == Some(sys::VK_ATTACHMENT_LOAD_OP_LOAD)
-                && self
-                    .shared
-                    .graphics_arena
-                    .color_packed
-                    .matches_owner(c0_att, area, cur_ep)
-            {
-                // Preserve valid per-pixel MSAA packed table across LOAD_OP_LOAD passes!
+                    .invalidate_ptr(c0_att.ptr);
             } else {
-                self.shared.graphics_arena.color_packed.reset_area(area, 0);
-                if fb_layers == 1 {
+                let c0_load = subpass0_c0.map(|i| rp.attachment_load_ops[i as usize]);
+                let c0_packed_init = fb_layers == 1
+                    && matches!(
+                        c0_load,
+                        Some(
+                            sys::VK_ATTACHMENT_LOAD_OP_CLEAR | sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                        )
+                    );
+                if c0_packed_init {
+                    self.shared.graphics_arena.color_packed.reset_area(
+                        area,
+                        c0_att.width,
+                        c0_att.height,
+                        u64::MAX,
+                    );
                     self.shared
                         .graphics_arena
                         .color_packed
                         .set_owner(c0_att, area, cur_ep);
+                } else if fb_layers == 1
+                    && c0_load == Some(sys::VK_ATTACHMENT_LOAD_OP_LOAD)
+                    && self
+                        .shared
+                        .graphics_arena
+                        .color_packed
+                        .matches_owner(c0_att, area, cur_ep)
+                {
+                    // Preserve valid per-pixel MSAA packed table across LOAD_OP_LOAD passes!
                 } else {
-                    self.shared.graphics_arena.color_packed.invalidate_all();
+                    self.shared.graphics_arena.color_packed.reset_area(
+                        area,
+                        c0_att.width,
+                        c0_att.height,
+                        0,
+                    );
+                    if fb_layers == 1 {
+                        self.shared
+                            .graphics_arena
+                            .color_packed
+                            .set_owner(c0_att, area, cur_ep);
+                    } else {
+                        self.shared.graphics_arena.color_packed.invalidate_all();
+                    }
                 }
+            }
+        }
+        for i in 0..self.state.active_color_count {
+            let att = &self.state.active_colors[i];
+            if att.samples > 1 && (i > 0 || !is_cached_color_32_format(att.format)) {
+                if self.state.active_color_count > 0
+                    && !att.ptr.is_null()
+                    && att.ptr == self.state.active_colors[0].ptr
+                {
+                    self.shared
+                        .graphics_arena
+                        .color_packed
+                        .reset_area(area, att.width, att.height, 0);
+                }
+                self.shared
+                    .graphics_arena
+                    .color_packed
+                    .invalidate_ptr(att.ptr);
             }
         }
         if !self.state.active_depth.ptr.is_null() && self.state.active_depth.samples > 1 {
             let ds_att = &self.state.active_depth;
-            let ds_packed_init = fb_layers == 1
-                && subpass0_ds.is_some_and(|i| {
-                    let idx = i as usize;
-                    let d_ok = !format_has_depth(ds_att.format)
-                        || matches!(
-                            rp.attachment_load_ops[idx],
-                            sys::VK_ATTACHMENT_LOAD_OP_CLEAR | sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE
-                        );
-                    let s_ok = !format_has_stencil(ds_att.format)
-                        || matches!(
-                            rp.attachment_stencil_load_ops[idx],
-                            sys::VK_ATTACHMENT_LOAD_OP_CLEAR
-                                | sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE
-                        );
-                    d_ok && s_ok
-                });
-            let ds_preserve_ok = fb_layers == 1
-                && subpass0_ds.is_some_and(|i| {
-                    let idx = i as usize;
-                    let d_pres = !format_has_depth(ds_att.format)
-                        || rp.attachment_load_ops[idx] == sys::VK_ATTACHMENT_LOAD_OP_LOAD;
-                    let s_pres = !format_has_stencil(ds_att.format)
-                        || matches!(
-                            rp.attachment_stencil_load_ops[idx],
-                            sys::VK_ATTACHMENT_LOAD_OP_LOAD | sys::VK_ATTACHMENT_LOAD_OP_CLEAR
-                        );
-                    d_pres && s_pres
-                });
-            if ds_packed_init {
+            if ds_aliased {
+                self.shared.graphics_arena.depth_packed.reset_area(
+                    area,
+                    ds_att.width,
+                    ds_att.height,
+                    0,
+                );
                 self.shared
                     .graphics_arena
                     .depth_packed
-                    .reset_area(area, u64::MAX);
-                self.shared
-                    .graphics_arena
-                    .depth_packed
-                    .set_owner(ds_att, area, cur_ep);
-            } else if ds_preserve_ok
-                && self
-                    .shared
-                    .graphics_arena
-                    .depth_packed
-                    .matches_owner(ds_att, area, cur_ep)
-            {
-                // Preserve valid MSAA depth/stencil packed table across LOAD (or depth-LOAD + uniform stencil-CLEAR)!
+                    .invalidate_ptr(ds_att.ptr);
             } else {
-                self.shared.graphics_arena.depth_packed.reset_area(area, 0);
-                if fb_layers == 1 {
+                let ds_packed_init = fb_layers == 1
+                    && subpass0_ds.is_some_and(|i| {
+                        let idx = i as usize;
+                        let d_ok = !format_has_depth(ds_att.format)
+                            || matches!(
+                                rp.attachment_load_ops[idx],
+                                sys::VK_ATTACHMENT_LOAD_OP_CLEAR
+                                    | sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                            );
+                        let s_ok = !format_has_stencil(ds_att.format)
+                            || matches!(
+                                rp.attachment_stencil_load_ops[idx],
+                                sys::VK_ATTACHMENT_LOAD_OP_CLEAR
+                                    | sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                            );
+                        d_ok && s_ok
+                    });
+                let ds_preserve_ok = fb_layers == 1
+                    && subpass0_ds.is_some_and(|i| {
+                        let idx = i as usize;
+                        let d_pres = !format_has_depth(ds_att.format)
+                            || rp.attachment_load_ops[idx] == sys::VK_ATTACHMENT_LOAD_OP_LOAD;
+                        let s_pres = !format_has_stencil(ds_att.format)
+                            || matches!(
+                                rp.attachment_stencil_load_ops[idx],
+                                sys::VK_ATTACHMENT_LOAD_OP_LOAD | sys::VK_ATTACHMENT_LOAD_OP_CLEAR
+                            );
+                        d_pres && s_pres
+                    });
+                if ds_packed_init {
+                    self.shared.graphics_arena.depth_packed.reset_area(
+                        area,
+                        ds_att.width,
+                        ds_att.height,
+                        u64::MAX,
+                    );
                     self.shared
                         .graphics_arena
                         .depth_packed
                         .set_owner(ds_att, area, cur_ep);
+                } else if ds_preserve_ok
+                    && self
+                        .shared
+                        .graphics_arena
+                        .depth_packed
+                        .matches_owner(ds_att, area, cur_ep)
+                {
+                    // Preserve valid MSAA depth/stencil packed table across LOAD (or depth-LOAD + uniform stencil-CLEAR)!
                 } else {
-                    self.shared.graphics_arena.depth_packed.invalidate_all();
+                    self.shared.graphics_arena.depth_packed.reset_area(
+                        area,
+                        ds_att.width,
+                        ds_att.height,
+                        0,
+                    );
+                    if fb_layers == 1 {
+                        self.shared
+                            .graphics_arena
+                            .depth_packed
+                            .set_owner(ds_att, area, cur_ep);
+                    } else {
+                        self.shared.graphics_arena.depth_packed.invalidate_all();
+                    }
                 }
             }
         }
 
         if let Some(ds_i) = subpass0_ds {
             let ds_att = &self.state.active_depth;
-            if let Some(cd) = subpass0_clear_d {
-                self.shared.graphics_arena.hiz.reset_area(area, cd, cd);
+            if ds_aliased {
+                self.shared
+                    .graphics_arena
+                    .hiz
+                    .reset_area(area, f32::NEG_INFINITY, f32::INFINITY);
+                self.shared.graphics_arena.hiz.invalidate_all();
+            } else if let Some(cd) = subpass0_clear_d {
+                let (zlo, zhi) = Self::hiz_clear_bounds(cd);
+                self.shared.graphics_arena.hiz.reset_area(area, zlo, zhi);
                 if fb_layers == 1 && !ds_att.ptr.is_null() {
                     self.shared
                         .graphics_arena
@@ -2168,7 +2377,10 @@ impl CpTokenSink<'_> {
             {
                 // Preserve valid Hi-Z bounds across depth LOAD_OP_LOAD passes!
             } else {
-                self.shared.graphics_arena.hiz.reset_area(area, 0.0, 1.0);
+                self.shared
+                    .graphics_arena
+                    .hiz
+                    .reset_area(area, f32::NEG_INFINITY, f32::INFINITY);
                 if fb_layers == 1 && !ds_att.ptr.is_null() {
                     self.shared
                         .graphics_arena
@@ -2186,7 +2398,9 @@ impl CpTokenSink<'_> {
             crate::perfetto::Category::Cp,
             crate::perfetto::EventName::BeginRendering,
         );
-        if crate::perfetto::gpu_stages_enabled() || crate::perfetto::level_enabled(crate::perfetto::TraceLevel::Frame) {
+        if crate::perfetto::gpu_stages_enabled()
+            || crate::perfetto::level_enabled(crate::perfetto::TraceLevel::Frame)
+        {
             self.state.trace_rp_start_ns = crate::perfetto::now_ns();
             self.state.trace_rp_draws = 0;
             self.state.trace_rp_handle = 0;
@@ -2254,7 +2468,8 @@ impl CpTokenSink<'_> {
         } else {
             ActiveAttachment::default()
         };
-        self.state.active_depth_enabled = p.has_depth != 0 && !self.state.active_depth.ptr.is_null();
+        self.state.active_depth_enabled =
+            p.has_depth != 0 && !self.state.active_depth.ptr.is_null();
         self.state.active_stencil_enabled =
             p.has_stencil != 0 && !self.state.active_depth.ptr.is_null();
         self.state.active_depth_resolve = ActiveAttachment::default();
@@ -2299,12 +2514,12 @@ impl CpTokenSink<'_> {
             && p.color_store_ops[0] == sys::VK_ATTACHMENT_STORE_OP_DONT_CARE as u32;
         self.state.active_depth_discard_on_end = !is_suspending
             && has_ds_view
-            && (!self.state.active_depth_enabled
-                || !format_has_depth(self.state.active_depth.format)
-                || p.depth_store_op == sys::VK_ATTACHMENT_STORE_OP_DONT_CARE as u32)
-            && (!self.state.active_stencil_enabled
-                || !format_has_stencil(self.state.active_depth.format)
-                || p.stencil_store_op == sys::VK_ATTACHMENT_STORE_OP_DONT_CARE as u32);
+            && (!format_has_depth(self.state.active_depth.format)
+                || (self.state.active_depth_enabled
+                    && p.depth_store_op == sys::VK_ATTACHMENT_STORE_OP_DONT_CARE as u32))
+            && (!format_has_stencil(self.state.active_depth.format)
+                || (self.state.active_stencil_enabled
+                    && p.stencil_store_op == sys::VK_ATTACHMENT_STORE_OP_DONT_CARE as u32));
         let mut dyn_transient_mask = 0u8;
         let mut dyn_clear_mask = 0u8;
         for i in 0..self.state.active_color_count {
@@ -2359,96 +2574,161 @@ impl CpTokenSink<'_> {
 
         let cur_ep = self.shared.graphics_arena.current_track_epoch();
         let area = self.state.render_area;
+        let (c0_aliased, ds_aliased) = self.packed_attachment_aliasing();
         if self.state.active_color_count > 0
             && self.state.active_colors[0].samples > 1
             && is_cached_color_32_format(self.state.active_colors[0].format)
         {
             let c0_att = &self.state.active_colors[0];
-            let c0_packed_init = !is_resuming
-                && p.view_mask == 0
-                && fb_layers == 1
-                && (p.color_load_ops[0] == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32
-                    || p.color_load_ops[0] == sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32);
-            let c0_preserve = p.view_mask == 0
-                && fb_layers == 1
-                && (is_resuming || p.color_load_ops[0] == sys::VK_ATTACHMENT_LOAD_OP_LOAD as u32)
-                && self
-                    .shared
-                    .graphics_arena
-                    .color_packed
-                    .matches_owner(c0_att, area, cur_ep);
-            if c0_packed_init {
+            if c0_aliased {
+                self.shared.graphics_arena.color_packed.reset_area(
+                    area,
+                    c0_att.width,
+                    c0_att.height,
+                    0,
+                );
                 self.shared
                     .graphics_arena
                     .color_packed
-                    .reset_area(area, u64::MAX);
-                self.shared
-                    .graphics_arena
-                    .color_packed
-                    .set_owner(c0_att, area, cur_ep);
-            } else if !c0_preserve {
-                self.shared.graphics_arena.color_packed.reset_area(area, 0);
-                if p.view_mask == 0 && fb_layers == 1 {
+                    .invalidate_ptr(c0_att.ptr);
+            } else {
+                let c0_packed_init = !is_resuming
+                    && p.view_mask == 0
+                    && fb_layers == 1
+                    && (p.color_load_ops[0] == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32
+                        || p.color_load_ops[0] == sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32);
+                let c0_preserve = p.view_mask == 0
+                    && fb_layers == 1
+                    && (is_resuming
+                        || p.color_load_ops[0] == sys::VK_ATTACHMENT_LOAD_OP_LOAD as u32)
+                    && self
+                        .shared
+                        .graphics_arena
+                        .color_packed
+                        .matches_owner(c0_att, area, cur_ep);
+                if c0_packed_init {
+                    self.shared.graphics_arena.color_packed.reset_area(
+                        area,
+                        c0_att.width,
+                        c0_att.height,
+                        u64::MAX,
+                    );
                     self.shared
                         .graphics_arena
                         .color_packed
                         .set_owner(c0_att, area, cur_ep);
-                } else {
-                    self.shared.graphics_arena.color_packed.invalidate_all();
+                } else if !c0_preserve {
+                    self.shared.graphics_arena.color_packed.reset_area(
+                        area,
+                        c0_att.width,
+                        c0_att.height,
+                        0,
+                    );
+                    if p.view_mask == 0 && fb_layers == 1 {
+                        self.shared
+                            .graphics_arena
+                            .color_packed
+                            .set_owner(c0_att, area, cur_ep);
+                    } else {
+                        self.shared.graphics_arena.color_packed.invalidate_all();
+                    }
                 }
+            }
+        }
+        for i in 0..self.state.active_color_count {
+            let att = &self.state.active_colors[i];
+            if att.samples > 1 && (i > 0 || !is_cached_color_32_format(att.format)) {
+                if self.state.active_color_count > 0
+                    && !att.ptr.is_null()
+                    && att.ptr == self.state.active_colors[0].ptr
+                {
+                    self.shared
+                        .graphics_arena
+                        .color_packed
+                        .reset_area(area, att.width, att.height, 0);
+                }
+                self.shared
+                    .graphics_arena
+                    .color_packed
+                    .invalidate_ptr(att.ptr);
             }
         }
         if !self.state.active_depth.ptr.is_null() && self.state.active_depth.samples > 1 {
             let ds_att = &self.state.active_depth;
-            let ds_packed_init = !is_resuming
-                && p.view_mask == 0
-                && fb_layers == 1
-                && (!format_has_depth(ds_att.format)
-                    || p.depth_load_op == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32
-                    || p.depth_load_op == sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32)
-                && (!format_has_stencil(ds_att.format)
-                    || p.stencil_load_op == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32
-                    || p.stencil_load_op == sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32);
-            let ds_preserve = p.view_mask == 0
-                && fb_layers == 1
-                && (is_resuming
-                    || ((!format_has_depth(ds_att.format)
-                        || p.depth_load_op == sys::VK_ATTACHMENT_LOAD_OP_LOAD as u32)
-                        && (!format_has_stencil(ds_att.format)
-                            || p.stencil_load_op == sys::VK_ATTACHMENT_LOAD_OP_LOAD as u32
-                            || p.stencil_load_op == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32)))
-                && self
-                    .shared
-                    .graphics_arena
-                    .depth_packed
-                    .matches_owner(ds_att, area, cur_ep);
-            if ds_packed_init {
+            if ds_aliased {
+                self.shared.graphics_arena.depth_packed.reset_area(
+                    area,
+                    ds_att.width,
+                    ds_att.height,
+                    0,
+                );
                 self.shared
                     .graphics_arena
                     .depth_packed
-                    .reset_area(area, u64::MAX);
-                self.shared
-                    .graphics_arena
-                    .depth_packed
-                    .set_owner(ds_att, area, cur_ep);
-            } else if !ds_preserve {
-                self.shared.graphics_arena.depth_packed.reset_area(area, 0);
-                if p.view_mask == 0 && fb_layers == 1 {
+                    .invalidate_ptr(ds_att.ptr);
+            } else {
+                let eff_d_load = if self.state.active_depth_enabled {
+                    p.depth_load_op
+                } else {
+                    sys::VK_ATTACHMENT_LOAD_OP_LOAD as u32
+                };
+                let eff_s_load = if self.state.active_stencil_enabled {
+                    p.stencil_load_op
+                } else {
+                    sys::VK_ATTACHMENT_LOAD_OP_LOAD as u32
+                };
+                let ds_packed_init = !is_resuming
+                    && p.view_mask == 0
+                    && fb_layers == 1
+                    && (!format_has_depth(ds_att.format)
+                        || eff_d_load == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32
+                        || eff_d_load == sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32)
+                    && (!format_has_stencil(ds_att.format)
+                        || eff_s_load == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32
+                        || eff_s_load == sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32);
+                let ds_preserve = p.view_mask == 0
+                    && fb_layers == 1
+                    && (is_resuming
+                        || ((!format_has_depth(ds_att.format)
+                            || eff_d_load == sys::VK_ATTACHMENT_LOAD_OP_LOAD as u32)
+                            && (!format_has_stencil(ds_att.format)
+                                || eff_s_load == sys::VK_ATTACHMENT_LOAD_OP_LOAD as u32
+                                || eff_s_load == sys::VK_ATTACHMENT_LOAD_OP_CLEAR as u32)))
+                    && self
+                        .shared
+                        .graphics_arena
+                        .depth_packed
+                        .matches_owner(ds_att, area, cur_ep);
+                if ds_packed_init {
+                    self.shared.graphics_arena.depth_packed.reset_area(
+                        area,
+                        ds_att.width,
+                        ds_att.height,
+                        u64::MAX,
+                    );
                     self.shared
                         .graphics_arena
                         .depth_packed
                         .set_owner(ds_att, area, cur_ep);
-                } else {
-                    self.shared.graphics_arena.depth_packed.invalidate_all();
+                } else if !ds_preserve {
+                    self.shared.graphics_arena.depth_packed.reset_area(
+                        area,
+                        ds_att.width,
+                        ds_att.height,
+                        0,
+                    );
+                    if p.view_mask == 0 && fb_layers == 1 {
+                        self.shared
+                            .graphics_arena
+                            .depth_packed
+                            .set_owner(ds_att, area, cur_ep);
+                    } else {
+                        self.shared.graphics_arena.depth_packed.invalidate_all();
+                    }
                 }
             }
         }
 
-        let c0_ptr = self.state.active_colors[0].ptr;
-        let c0_aliased = !c0_ptr.is_null()
-            && ((1..self.state.active_color_count)
-                .any(|j| self.state.active_colors[j].ptr == c0_ptr)
-                || self.state.active_depth.ptr == c0_ptr);
         for i in 0..self.state.active_color_count {
             if !is_resuming
                 && p.color_image_views[i] != 0
@@ -2534,13 +2814,9 @@ impl CpTokenSink<'_> {
                         && p.has_stencil != 0
                         && p.stencil_load_op == sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32);
                 let cs_eff = if clear_s { p.clear_stencil } else { 0 };
-                let d_ptr = self.state.active_depth.ptr;
-                let d_aliased = !d_ptr.is_null()
-                    && (0..self.state.active_color_count)
-                        .any(|j| self.state.active_colors[j].ptr == d_ptr);
                 let deferred = p.view_mask == 0
                     && fb_layers == 1
-                    && !d_aliased
+                    && !ds_aliased
                     && unsafe {
                         self.shared.graphics_arena.fast_clear.try_arm_depth(
                             &self.state.active_depth,
@@ -2566,7 +2842,7 @@ impl CpTokenSink<'_> {
                     && format_has_stencil(att.format)
                     && p.view_mask == 0
                     && fb_layers == 1
-                    && !d_aliased
+                    && !ds_aliased
                     && !bounds.is_empty()
                     && bounds.min_x >= 0
                     && bounds.min_y >= 0
@@ -2597,12 +2873,11 @@ impl CpTokenSink<'_> {
                 } else if !att.ptr.is_null() && !bounds.is_empty() {
                     if !clear_d
                         && stencil_track_ok
-                        && self.shared.graphics_arena.stencil_dirty.matches_clean_clear(
-                            &att,
-                            bounds,
-                            (cs_eff & 0xFF) as u8,
-                            cur_ep,
-                        )
+                        && self
+                            .shared
+                            .graphics_arena
+                            .stencil_dirty
+                            .matches_clean_clear(&att, bounds, (cs_eff & 0xFF) as u8, cur_ep)
                     {
                         let any_dirty = unsafe {
                             self.shared
@@ -2699,6 +2974,7 @@ impl CpTokenSink<'_> {
                     );
                 }
             } else if !is_resuming
+                && self.state.active_stencil_enabled
                 && p.stencil_load_op == sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE as u32
             {
                 self.shared
@@ -2706,12 +2982,19 @@ impl CpTokenSink<'_> {
                     .stencil_dirty
                     .invalidate_ptr(self.state.active_depth.ptr);
             }
-            if clear_d {
+            if ds_aliased {
                 self.shared.graphics_arena.hiz.reset_area(
                     self.state.render_area,
-                    p.clear_depth,
-                    p.clear_depth,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
                 );
+                self.shared.graphics_arena.hiz.invalidate_all();
+            } else if clear_d {
+                let (zlo, zhi) = Self::hiz_clear_bounds(p.clear_depth);
+                self.shared
+                    .graphics_arena
+                    .hiz
+                    .reset_area(self.state.render_area, zlo, zhi);
                 if p.view_mask == 0 && fb_layers == 1 && !self.state.active_depth.ptr.is_null() {
                     self.shared.graphics_arena.hiz.set_owner(
                         &self.state.active_depth,
@@ -2723,19 +3006,22 @@ impl CpTokenSink<'_> {
                 }
             } else if p.view_mask == 0
                 && fb_layers == 1
-                && (is_resuming || p.depth_load_op == sys::VK_ATTACHMENT_LOAD_OP_LOAD as u32)
+                && (is_resuming
+                    || !self.state.active_depth_enabled
+                    || p.depth_load_op == sys::VK_ATTACHMENT_LOAD_OP_LOAD as u32)
                 && self.shared.graphics_arena.hiz.matches_owner(
                     &self.state.active_depth,
                     self.state.render_area,
                     cur_ep,
                 )
             {
-                // Preserve valid Hi-Z across resuming / LOAD_OP_LOAD dynamic rendering!
+                // Preserve valid Hi-Z across resuming / LOAD_OP_LOAD / stencil-only dynamic rendering!
             } else {
-                self.shared
-                    .graphics_arena
-                    .hiz
-                    .reset_area(self.state.render_area, 0.0, 1.0);
+                self.shared.graphics_arena.hiz.reset_area(
+                    self.state.render_area,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                );
                 if p.view_mask == 0 && fb_layers == 1 && !self.state.active_depth.ptr.is_null() {
                     self.shared.graphics_arena.hiz.set_owner(
                         &self.state.active_depth,
@@ -2794,9 +3080,7 @@ impl CpTokenSink<'_> {
             stalls = stalls.wrapping_add(1);
             if stalls < 64 {
                 core::hint::spin_loop();
-            } else if stalls < 512 {
-                thread::yield_now();
-            } else if !self.shared.graphics_arena.run_one_supertile(CP_WORKER_ID) {
+            } else if stalls < 512 || !self.shared.graphics_arena.run_one_supertile(CP_WORKER_ID) {
                 thread::yield_now();
             }
         }
@@ -2838,7 +3122,11 @@ impl CpTokenSink<'_> {
                         if att.samples > 1
                             || loc >= crate::graphics::MAX_CACHED_COLOR_SLOTS
                             || crate::rop::cached_color_tile_layout(att.format, 1).is_none()
-                            || self.shared.graphics_arena.subpass_dirty.has_tracked_ptr(att.ptr)
+                            || self
+                                .shared
+                                .graphics_arena
+                                .subpass_dirty
+                                .has_tracked_ptr(att.ptr)
                         {
                             return false;
                         }
@@ -2898,9 +3186,12 @@ impl CpTokenSink<'_> {
                             if !bounds.is_empty() {
                                 let stx0 = (bounds.min_x >> st_shift).clamp(0, st_grid);
                                 let sty0 = (bounds.min_y >> st_shift).clamp(0, st_grid);
-                                let stx1 = ((bounds.max_x + (st_px - 1)) >> st_shift).clamp(0, st_grid);
-                                let sty1 = ((bounds.max_y + (st_px - 1)) >> st_shift).clamp(0, st_grid);
-                                let n_st = ((stx1 - stx0).max(0) as u32) * ((sty1 - sty0).max(0) as u32);
+                                let stx1 =
+                                    ((bounds.max_x + (st_px - 1)) >> st_shift).clamp(0, st_grid);
+                                let sty1 =
+                                    ((bounds.max_y + (st_px - 1)) >> st_shift).clamp(0, st_grid);
+                                let n_st =
+                                    ((stx1 - stx0).max(0) as u32) * ((sty1 - sty0).max(0) as u32);
                                 if n_st > 0 {
                                     let slot = self.alloc_clear_slot();
                                     unsafe {
@@ -2928,8 +3219,18 @@ impl CpTokenSink<'_> {
                         }
                     }
                 }
-                let ds_mask = entry.aspect_mask
+                let mut ds_mask = entry.aspect_mask
                     & (sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT);
+                if !self.state.active_depth_enabled
+                    || !format_has_depth(self.state.active_depth.format)
+                {
+                    ds_mask &= !sys::VK_IMAGE_ASPECT_DEPTH_BIT;
+                }
+                if !self.state.active_stencil_enabled
+                    || !format_has_stencil(self.state.active_depth.format)
+                {
+                    ds_mask &= !sys::VK_IMAGE_ASPECT_STENCIL_BIT;
+                }
                 if ds_mask != 0 && !self.state.active_depth.ptr.is_null() {
                     let att = self.state.active_depth;
                     let bounds = rect.intersect(PixelRect {
@@ -3008,6 +3309,12 @@ impl CpTokenSink<'_> {
                     let loc = entry.color_attachment as usize;
                     if loc < self.state.active_color_count {
                         let att = &self.state.active_colors[loc];
+                        if loc > 0 && att.samples > 1 {
+                            self.shared
+                                .graphics_arena
+                                .color_packed
+                                .invalidate_ptr(att.ptr);
+                        }
                         self.shared
                             .graphics_arena
                             .subpass_dirty
@@ -3069,6 +3376,8 @@ impl CpTokenSink<'_> {
                                 ) {
                                     self.shared.graphics_arena.color_packed.reset_area(
                                         rect,
+                                        att.width,
+                                        att.height,
                                         if tile_aligned { u64::MAX } else { 0 },
                                     );
                                 }
@@ -3098,16 +3407,30 @@ impl CpTokenSink<'_> {
                                     );
                                 }
                             }
-                        } else if loc == 0 && att.samples > 1 {
-                            self.shared
-                                .graphics_arena
-                                .color_packed
-                                .reset_area(rect, u64::MAX);
+                        } else if loc == 0
+                            && att.samples > 1
+                            && is_cached_color_32_format(att.format)
+                            && self.shared.graphics_arena.color_packed.matches_owner(
+                                att,
+                                self.state.render_area,
+                                self.shared.graphics_arena.current_track_epoch(),
+                            )
+                        {
+                            self.shared.graphics_arena.color_packed.reset_area(
+                                rect,
+                                att.width,
+                                att.height,
+                                u64::MAX,
+                            );
                         }
                     }
                 }
-                let do_d = (entry.aspect_mask & sys::VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
-                let do_s = (entry.aspect_mask & sys::VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+                let do_d = (entry.aspect_mask & sys::VK_IMAGE_ASPECT_DEPTH_BIT) != 0
+                    && self.state.active_depth_enabled
+                    && format_has_depth(self.state.active_depth.format);
+                let do_s = (entry.aspect_mask & sys::VK_IMAGE_ASPECT_STENCIL_BIT) != 0
+                    && self.state.active_stencil_enabled
+                    && format_has_stencil(self.state.active_depth.format);
                 if (do_d || do_s) && !self.state.active_depth.ptr.is_null() {
                     let d_ptr = self.state.active_depth.ptr;
                     if do_s {
@@ -3167,6 +3490,8 @@ impl CpTokenSink<'_> {
                             if owns_dp {
                                 self.shared.graphics_arena.depth_packed.reset_area(
                                     rect,
+                                    self.state.active_depth.width,
+                                    self.state.active_depth.height,
                                     if tile_aligned { u64::MAX } else { 0 },
                                 );
                             }
@@ -3185,7 +3510,8 @@ impl CpTokenSink<'_> {
                                 if vm != 0 && (vm & (1u32.checked_shl(l).unwrap_or(0))) == 0 {
                                     continue;
                                 }
-                                let layer_att = offset_attachment_layer(&self.state.active_depth, l);
+                                let layer_att =
+                                    offset_attachment_layer(&self.state.active_depth, l);
                                 self.dispatch_parallel_transfer(
                                     TransferTask::ClearDepthStencil {
                                         att: layer_att,
@@ -3199,11 +3525,19 @@ impl CpTokenSink<'_> {
                                 );
                             }
                         }
-                    } else if self.state.active_depth.samples > 1 {
-                        self.shared
-                            .graphics_arena
-                            .depth_packed
-                            .reset_area(rect, u64::MAX);
+                    } else if self.state.active_depth.samples > 1
+                        && self.shared.graphics_arena.depth_packed.matches_owner(
+                            &self.state.active_depth,
+                            self.state.render_area,
+                            self.shared.graphics_arena.current_track_epoch(),
+                        )
+                    {
+                        self.shared.graphics_arena.depth_packed.reset_area(
+                            rect,
+                            self.state.active_depth.width,
+                            self.state.active_depth.height,
+                            u64::MAX,
+                        );
                     }
                     if do_d {
                         // Reset Hi-Z conservatively to [0, 1] for partial-tile clears so no
@@ -3215,18 +3549,18 @@ impl CpTokenSink<'_> {
                             && ((rect.max_y & 7) == 0
                                 || rect.max_y >= self.state.active_depth.height as i32);
                         if tile_aligned {
+                            let (zlo, zhi) = Self::hiz_clear_bounds(entry.clear_depth);
+                            self.shared.graphics_arena.hiz.reset_area(rect, zlo, zhi);
+                        } else {
                             self.shared.graphics_arena.hiz.reset_area(
                                 rect,
-                                entry.clear_depth,
-                                entry.clear_depth,
+                                f32::NEG_INFINITY,
+                                f32::INFINITY,
                             );
-                        } else {
-                            self.shared.graphics_arena.hiz.reset_area(rect, 0.0, 1.0);
                         }
                     }
                 }
             }
         }
     }
-
 }

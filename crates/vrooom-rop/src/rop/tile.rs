@@ -175,8 +175,7 @@ pub const fn is_opaque_full_blend(blend: &ColorBlendState, logic_op_enable: bool
 
 /// Row-pair to quad-index mapping for sequential 32-byte scanline gather/scatter on 8×8 tiles:
 /// `(row_y, left_quad_idx, right_quad_idx)` where `left+1` and `right+1` are the adjacent quads.
-const TILE_ROW_QUADS: [(usize, usize, usize); 4] =
-    [(0, 0, 4), (2, 2, 6), (4, 8, 12), (6, 10, 14)];
+const TILE_ROW_QUADS: [(usize, usize, usize); 4] = [(0, 0, 4), (2, 2, 6), (4, 8, 12), (6, 10, 14)];
 
 /// Shared 32bpp plane fetcher for both 1× (`QUAD_U32_STRIDE = 4`, `s_off = 0`) and
 /// 4× MSAA (`QUAD_U32_STRIDE = 16`, `s_off = s * 4`) quad-linear tiles.
@@ -195,8 +194,7 @@ unsafe fn fetch_tile_u32_plane<const QUAD_U32_STRIDE: usize>(
     dst: *mut u32,
 ) {
     if interior {
-        let tile_base =
-            plane_ptr.add((tile_px_y as usize) * row_stride + (tile_px_x as usize) * 4);
+        let tile_base = plane_ptr.add((tile_px_y as usize) * row_stride + (tile_px_x as usize) * 4);
         let mut line0 = [0u64; 4];
         let mut line1 = [0u64; 4];
         for &(y, ql, qr) in &TILE_ROW_QUADS {
@@ -245,8 +243,7 @@ unsafe fn flush_tile_u32_plane<const QUAD_U32_STRIDE: usize>(
     src: *const u32,
 ) {
     if interior {
-        let tile_base =
-            plane_ptr.add((tile_px_y as usize) * row_stride + (tile_px_x as usize) * 4);
+        let tile_base = plane_ptr.add((tile_px_y as usize) * row_stride + (tile_px_x as usize) * 4);
         let mut line0 = [0u64; 4];
         let mut line1 = [0u64; 4];
         for &(y, ql, qr) in &TILE_ROW_QUADS {
@@ -432,7 +429,13 @@ pub unsafe fn fetch_tile_1x(
     bpp: u8,
 ) {
     if bpp == 4 {
-        fetch_tile_32(att, tile_px_x, tile_px_y, interior, &mut *(dst_ptr as *mut TileU32));
+        fetch_tile_32(
+            att,
+            tile_px_x,
+            tile_px_y,
+            interior,
+            &mut *(dst_ptr as *mut TileU32),
+        );
         return;
     }
     let row_stride = att.row_stride as usize;
@@ -480,7 +483,13 @@ pub unsafe fn flush_tile_1x(
     bpp: u8,
 ) {
     if bpp == 4 {
-        flush_tile_32(att, tile_px_x, tile_px_y, interior, &*(src_ptr as *const TileU32));
+        flush_tile_32(
+            att,
+            tile_px_x,
+            tile_px_y,
+            interior,
+            &*(src_ptr as *const TileU32),
+        );
         return;
     }
     let row_stride = att.row_stride as usize;
@@ -639,12 +648,12 @@ unsafe fn fetch_tile_msaa4_u8_plane(
         for sub in 0..4usize {
             let px = tile_px_x + (qx as i32) + ((sub & 1) as i32);
             let py = tile_px_y + (qy as i32) + (((sub >> 1) & 1) as i32);
-            dst.0[base + sub] =
-                if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
-                    *plane_ptr.add((py as usize) * row_stride + (px as usize))
-                } else {
-                    0
-                };
+            dst.0[base + sub] = if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height
+            {
+                *plane_ptr.add((py as usize) * row_stride + (px as usize))
+            } else {
+                0
+            };
         }
     }
 }
@@ -662,15 +671,7 @@ pub unsafe fn fetch_tile_msaa4_u8(
     let row_stride = att.row_stride as usize;
     let sample_stride = att.sample_stride as usize;
     fetch_tile_msaa4_u8_plane(
-        att.ptr,
-        row_stride,
-        att.width,
-        att.height,
-        tile_px_x,
-        tile_px_y,
-        interior,
-        0,
-        dst,
+        att.ptr, row_stride, att.width, att.height, tile_px_x, tile_px_y, interior, 0, dst,
     );
     if packed_mask == u64::MAX || att.samples <= 1 || sample_stride == 0 {
         return;
@@ -742,15 +743,7 @@ pub unsafe fn flush_tile_msaa4_u8(
     let row_stride = att.row_stride as usize;
     let sample_stride = att.sample_stride as usize;
     flush_tile_msaa4_u8_plane(
-        att.ptr,
-        row_stride,
-        att.width,
-        att.height,
-        tile_px_x,
-        tile_px_y,
-        interior,
-        0,
-        src,
+        att.ptr, row_stride, att.width, att.height, tile_px_x, tile_px_y, interior, 0, src,
     );
     if att.samples <= 1 || sample_stride == 0 {
         return;
@@ -886,16 +879,7 @@ pub unsafe fn fetch_tile_msaa4_d32s8(
     let row_stride = att.row_stride as usize;
     let sample_stride = att.sample_stride as usize;
     fetch_tile_msaa4_d32s8_plane(
-        att.ptr,
-        row_stride,
-        att.width,
-        att.height,
-        tile_px_x,
-        tile_px_y,
-        interior,
-        0,
-        dst_d,
-        dst_s,
+        att.ptr, row_stride, att.width, att.height, tile_px_x, tile_px_y, interior, 0, dst_d, dst_s,
     );
     if packed_mask == u64::MAX || att.samples <= 1 || sample_stride == 0 {
         return;
@@ -936,18 +920,14 @@ unsafe fn flush_tile_msaa4_d32s8_plane(
             let base = q * 16 + s_off;
             let r0 = tile_base.add((qy as usize) * row_stride + (qx as usize) * 8);
             let r1 = r0.add(row_stride);
-            (r0 as *mut u64).write_unaligned(
-                (src_d.0[base] as u64) | ((src_s.0[base] as u64) << 32),
-            );
-            (r0.add(8) as *mut u64).write_unaligned(
-                (src_d.0[base + 1] as u64) | ((src_s.0[base + 1] as u64) << 32),
-            );
-            (r1 as *mut u64).write_unaligned(
-                (src_d.0[base + 2] as u64) | ((src_s.0[base + 2] as u64) << 32),
-            );
-            (r1.add(8) as *mut u64).write_unaligned(
-                (src_d.0[base + 3] as u64) | ((src_s.0[base + 3] as u64) << 32),
-            );
+            (r0 as *mut u64)
+                .write_unaligned((src_d.0[base] as u64) | ((src_s.0[base] as u64) << 32));
+            (r0.add(8) as *mut u64)
+                .write_unaligned((src_d.0[base + 1] as u64) | ((src_s.0[base + 1] as u64) << 32));
+            (r1 as *mut u64)
+                .write_unaligned((src_d.0[base + 2] as u64) | ((src_s.0[base + 2] as u64) << 32));
+            (r1.add(8) as *mut u64)
+                .write_unaligned((src_d.0[base + 3] as u64) | ((src_s.0[base + 3] as u64) << 32));
         }
         return;
     }
@@ -981,16 +961,7 @@ pub unsafe fn flush_tile_msaa4_d32s8(
     let row_stride = att.row_stride as usize;
     let sample_stride = att.sample_stride as usize;
     flush_tile_msaa4_d32s8_plane(
-        att.ptr,
-        row_stride,
-        att.width,
-        att.height,
-        tile_px_x,
-        tile_px_y,
-        interior,
-        0,
-        src_d,
-        src_s,
+        att.ptr, row_stride, att.width, att.height, tile_px_x, tile_px_y, interior, 0, src_d, src_s,
     );
     if att.samples <= 1 || sample_stride == 0 {
         return;
@@ -1049,8 +1020,8 @@ pub unsafe fn flush_tile_msaa4_d32s8(
             let pix_off = (py as usize) * row_stride + (px as usize) * 8;
             if (nibble & (1u8 << sub)) != 0 {
                 if replicate_packed {
-                    let word = (src_d.0[s0_base + sub] as u64)
-                        | ((src_s.0[s0_base + sub] as u64) << 32);
+                    let word =
+                        (src_d.0[s0_base + sub] as u64) | ((src_s.0[s0_base + sub] as u64) << 32);
                     for s in 1..4usize {
                         (att.ptr.add(s * sample_stride + pix_off) as *mut u64)
                             .write_unaligned(word);
@@ -1107,15 +1078,7 @@ pub unsafe fn fetch_tile_msaa4(
     let row_stride = att.row_stride as usize;
     let sample_stride = att.sample_stride as usize;
     fetch_tile_msaa4_plane(
-        att.ptr,
-        row_stride,
-        att.width,
-        att.height,
-        tile_px_x,
-        tile_px_y,
-        interior,
-        0,
-        dst,
+        att.ptr, row_stride, att.width, att.height, tile_px_x, tile_px_y, interior, 0, dst,
     );
     if packed_mask != u64::MAX && att.samples > 1 && sample_stride > 0 {
         for s in 1..4usize {
@@ -1178,15 +1141,7 @@ pub unsafe fn flush_tile_msaa4(
     let row_stride = att.row_stride as usize;
     let sample_stride = att.sample_stride as usize;
     flush_tile_msaa4_plane(
-        att.ptr,
-        row_stride,
-        att.width,
-        att.height,
-        tile_px_x,
-        tile_px_y,
-        interior,
-        0,
-        src,
+        att.ptr, row_stride, att.width, att.height, tile_px_x, tile_px_y, interior, 0, src,
     );
     if att.samples <= 1 || sample_stride == 0 {
         return;
@@ -1261,4 +1216,3 @@ pub unsafe fn flush_tile_msaa4(
         }
     }
 }
-

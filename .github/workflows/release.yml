@@ -1,0 +1,154 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Dry-run archive label (does not publish a GitHub Release)'
+        required: false
+        default: 'v0.1.1-dryrun'
+
+permissions: {}
+
+jobs:
+  build:
+    name: Package (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-24.04
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag matches Cargo.toml & Android.bp
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          tag_ver="${TAG#v}"
+          tag_base="${tag_ver%%-*}"
+          cargo_ver="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          bp_ver="$(sed -n 's/^[[:space:]]*cargo_pkg_version: "\([^"]*\)",/\1/p' Android.bp | head -n 1)"
+          if [[ "$tag_base" != "$cargo_ver" || "$tag_base" != "$bp_ver" ]]; then
+            echo "ERROR: tag $TAG (base $tag_base) mismatches Cargo.toml ($cargo_ver) or Android.bp ($bp_ver)" >&2
+            exit 1
+          fi
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            libwayland-dev \
+            libxcb-shm0-dev \
+            libxcb1-dev \
+            wayland-protocols
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build release ICD & verify ELF .dynsym exports
+        run: |
+          export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${PWD}=/src"
+          cargo build --locked --release -p vrooom-icd
+          actual="$(nm -D --defined-only target/release/libvulkan_vrooom.so | awk '{print $3}' | sort)"
+          expected="$(printf '%s\n' \
+            vk_icdGetInstanceProcAddr \
+            vk_icdGetPhysicalDeviceProcAddr \
+            vk_icdNegotiateLoaderICDInterfaceVersion)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "ERROR: unexpected exported symbols in libvulkan_vrooom.so:" >&2
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
+            exit 1
+          fi
+
+      - name: Package release archive
+        env:
+          RAW_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          TAG="${RAW_TAG:-$GITHUB_REF_NAME}"
+          TAG="${TAG//[^A-Za-z0-9._-]/-}"
+          mkdir -p staging dist
+          install -m755 target/release/libvulkan_vrooom.so staging/libvulkan_vrooom.so
+          sed -e "s|@LIBRARY_PATH@|./libvulkan_vrooom.so|g" \
+              -e "s|@API_VERSION@|1.4.369|g" \
+              vrooom_icd.json.in > "staging/vrooom_icd.${ARCH}.json"
+          install -m644 LICENSE staging/LICENSE
+          install -m644 README.md staging/README.md
+          install -m644 CHANGELOG.md staging/CHANGELOG.md
+          tar -C staging -czf "dist/vrooom-${TAG}-linux-${ARCH}.tar.gz" \
+            libvulkan_vrooom.so \
+            "vrooom_icd.${ARCH}.json" \
+            LICENSE \
+            README.md \
+            CHANGELOG.md
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vrooom-linux-${{ matrix.arch }}
+          path: dist/vrooom-*.tar.gz
+          retention-days: 7
+
+  publish:
+    name: Attest & Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          (cd dist && sha256sum vrooom-*.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: 'dist/vrooom-*.tar.gz'
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

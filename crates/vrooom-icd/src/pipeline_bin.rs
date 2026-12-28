@@ -27,12 +27,12 @@ use crate::graphics::{
 /// Global key encoding target architecture and serialization format version so cached
 /// binaries never silently mismatch across ISA/ABI/format upgrades.
 pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
-    *b"VROOOM-PIPEBIN-AARCH64-CL136-V05"
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V07"
 } else {
-    *b"VROOOM-PIPEBIN-X86_64--CL136-V05"
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V07"
 };
-const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC3";
-const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG4";
+const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC4";
+const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG6";
 
 pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
     vrooom_jit::sha256_tagged(tag, payload)
@@ -401,6 +401,8 @@ pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> 
     w.u32(part.fs_sample_mask);
     w.bool(part.fs_sample_locations_enable);
     w.sample_locs(&part.fs_static_sample_locations);
+    w.bool(part.pre_raster_view_index_from_device_index);
+    w.bool(part.frag_view_index_from_device_index);
     w.u32(part.color_blend_count as u32);
     for bl in &part.blends {
         w.bool(bl.enable);
@@ -559,6 +561,8 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.fs_sample_mask = r.u32()?;
     part.fs_sample_locations_enable = r.bool()?;
     part.fs_static_sample_locations = r.sample_locs()?;
+    part.pre_raster_view_index_from_device_index = r.bool()?;
+    part.frag_view_index_from_device_index = r.bool()?;
     part.color_blend_count = (r.u32()? as usize).min(MAX_COLOR_ATTACHMENTS);
     for bl in &mut part.blends {
         *bl = ColorBlendState {
@@ -625,6 +629,8 @@ mod tests {
         part.depth_bounds_test_enable = true;
         part.min_depth_bounds = 0.2;
         part.max_depth_bounds = 0.8;
+        part.pre_raster_view_index_from_device_index = true;
+        part.frag_view_index_from_device_index = true;
         let encoded = serialize_graphics_binary(&part);
         let decoded = deserialize_graphics_binary(&encoded).expect("valid graphics binary");
         assert_eq!(decoded.rasterization_stream, 2);
@@ -632,6 +638,8 @@ mod tests {
         assert!(decoded.depth_bounds_test_enable);
         assert_eq!(decoded.min_depth_bounds, 0.2);
         assert_eq!(decoded.max_depth_bounds, 0.8);
+        assert!(decoded.pre_raster_view_index_from_device_index);
+        assert!(decoded.frag_view_index_from_device_index);
 
         let mut with_trailing = encoded.clone();
         with_trailing.push(0xAA);
@@ -645,19 +653,43 @@ mod tests {
     fn dynamic_state_mask_bit_meanings_and_high_bits_round_trip() {
         use crate::graphics::*;
         // Snapshot: widening the mask must not renumber any existing state.
-        let bits: [u64; 32] = [
-            DYN_VIEWPORT, DYN_SCISSOR, DYN_LINE_WIDTH, DYN_DEPTH_BIAS,
-            DYN_BLEND_CONSTANTS, DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_WRITE_MASK,
-            DYN_STENCIL_REFERENCE, DYN_CULL_MODE, DYN_FRONT_FACE,
-            DYN_PRIMITIVE_TOPOLOGY, DYN_DEPTH_TEST_ENABLE, DYN_DEPTH_WRITE_ENABLE,
-            DYN_DEPTH_COMPARE_OP, DYN_STENCIL_TEST_ENABLE, DYN_STENCIL_OP,
-            DYN_RASTERIZER_DISCARD_ENABLE, DYN_DEPTH_BIAS_ENABLE,
-            DYN_PRIMITIVE_RESTART_ENABLE, DYN_SAMPLE_LOCATIONS_EXT,
-            DYN_VERTEX_INPUT_BINDING_STRIDE, DYN_DEPTH_BOUNDS_TEST_ENABLE,
-            DYN_DEPTH_BOUNDS, DYN_LOGIC_OP_EXT, DYN_PATCH_CONTROL_POINTS_EXT,
-            DYN_VERTEX_INPUT_EXT, DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT,
-            DYN_VIEWPORT_WITH_COUNT, DYN_SCISSOR_WITH_COUNT,
-            DYN_DEPTH_CLAMP_ENABLE_EXT, DYN_POLYGON_MODE_EXT,
+        let bits: [u64; 36] = [
+            DYN_VIEWPORT,
+            DYN_SCISSOR,
+            DYN_LINE_WIDTH,
+            DYN_DEPTH_BIAS,
+            DYN_BLEND_CONSTANTS,
+            DYN_STENCIL_COMPARE_MASK,
+            DYN_STENCIL_WRITE_MASK,
+            DYN_STENCIL_REFERENCE,
+            DYN_CULL_MODE,
+            DYN_FRONT_FACE,
+            DYN_PRIMITIVE_TOPOLOGY,
+            DYN_DEPTH_TEST_ENABLE,
+            DYN_DEPTH_WRITE_ENABLE,
+            DYN_DEPTH_COMPARE_OP,
+            DYN_STENCIL_TEST_ENABLE,
+            DYN_STENCIL_OP,
+            DYN_RASTERIZER_DISCARD_ENABLE,
+            DYN_DEPTH_BIAS_ENABLE,
+            DYN_PRIMITIVE_RESTART_ENABLE,
+            DYN_SAMPLE_LOCATIONS_EXT,
+            DYN_VERTEX_INPUT_BINDING_STRIDE,
+            DYN_DEPTH_BOUNDS_TEST_ENABLE,
+            DYN_DEPTH_BOUNDS,
+            DYN_LOGIC_OP_EXT,
+            DYN_PATCH_CONTROL_POINTS_EXT,
+            DYN_VERTEX_INPUT_EXT,
+            DYN_LINE_STIPPLE,
+            DYN_LINE_STIPPLE_ENABLE_EXT,
+            DYN_VIEWPORT_WITH_COUNT,
+            DYN_SCISSOR_WITH_COUNT,
+            DYN_DEPTH_CLAMP_ENABLE_EXT,
+            DYN_POLYGON_MODE_EXT,
+            DYN_COLOR_WRITE_MASK_EXT,
+            DYN_SAMPLE_MASK_EXT,
+            DYN_ALPHA_TO_COVERAGE_ENABLE_EXT,
+            DYN_ALPHA_TO_ONE_ENABLE_EXT,
         ];
         for (i, bit) in bits.iter().enumerate() {
             assert_eq!(*bit, 1u64 << i, "bit {i} renumbered");

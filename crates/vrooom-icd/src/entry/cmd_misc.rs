@@ -47,7 +47,7 @@ impl VrooomDriver {
             let mut out_n = 0usize;
             for i in 0..chunk {
                 let sec_raw = *p_command_buffers.add(idx + i) as *const VrooomCommandBuffer;
-                if sec_raw.is_null() || sec_raw == (cb as *const VrooomCommandBuffer) {
+                if sec_raw.is_null() || std::ptr::eq(sec_raw, cb) {
                     continue;
                 }
                 let sec = &*sec_raw;
@@ -90,8 +90,7 @@ impl VrooomDriver {
         }
         let ci = &*p_create_info;
         let dev = &*(device as *const VrooomDevice);
-        let Some(qp) =
-            QueryPoolState::try_new(ci.queryType, ci.queryCount, ci.pipelineStatistics)
+        let Some(qp) = QueryPoolState::try_new(ci.queryType, ci.queryCount, ci.pipelineStatistics)
         else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -759,7 +758,10 @@ impl VrooomDriver {
         p_offsets: *const sys::VkDeviceSize,
         p_sizes: *const sys::VkDeviceSize,
     ) {
-        if command_buffer.is_null() || p_buffers.is_null() || p_offsets.is_null() || binding_count == 0
+        if command_buffer.is_null()
+            || p_buffers.is_null()
+            || p_offsets.is_null()
+            || binding_count == 0
         {
             return;
         }
@@ -1044,7 +1046,10 @@ impl VrooomDriver {
         }
     }
 
-    pub(crate) unsafe fn get_event_status(device: sys::VkDevice, event: sys::VkEvent) -> sys::VkResult {
+    pub(crate) unsafe fn get_event_status(
+        device: sys::VkDevice,
+        event: sys::VkEvent,
+    ) -> sys::VkResult {
         if device.is_null() || event.is_null() {
             return sys::VK_ERROR_DEVICE_LOST;
         }
@@ -1247,5 +1252,4 @@ impl VrooomDriver {
             idx += chunk;
         }
     }
-
 }

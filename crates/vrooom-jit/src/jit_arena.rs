@@ -92,15 +92,69 @@ impl Sha256 {
     ];
 
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
         0xc671_78f2,
     ];
 
@@ -327,8 +381,7 @@ pub fn perf_map(name: std::fmt::Arguments, code: *const u8, len: usize) {
 pub fn verify_ir_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(debug_assertions)
-            || std::env::var("VROOOM_VERIFY_IR").ok().as_deref() == Some("1")
+        cfg!(debug_assertions) || std::env::var("VROOOM_VERIFY_IR").ok().as_deref() == Some("1")
     })
 }
 
@@ -380,6 +433,14 @@ pub fn cached_native_isa(opt_level: &str) -> Result<OwnedTargetIsa, CompileError
             .map_err(|e| e.to_string())?;
         flag_builder
             .set("use_colocated_libcalls", "false")
+            .map_err(|e| e.to_string())?;
+        // Defense in depth for large JIT frames: probe each guard-page sized stack step
+        // before moving rsp past it. Inline strategy needs no external symbol.
+        flag_builder
+            .set("enable_probestack", "true")
+            .map_err(|e| e.to_string())?;
+        flag_builder
+            .set("probestack_strategy", "inline")
             .map_err(|e| e.to_string())?;
         if !verify_ir_enabled() {
             flag_builder
@@ -596,7 +657,10 @@ impl ArenaSlab {
         if ptr == libc::MAP_FAILED || ptr.is_null() {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
-                format!("JIT arena mmap({aligned_cap} B) failed: {}", io::Error::last_os_error()),
+                format!(
+                    "JIT arena mmap({aligned_cap} B) failed: {}",
+                    io::Error::last_os_error()
+                ),
             ));
         }
         Ok(Arc::new(Self {
@@ -716,7 +780,11 @@ impl KindArenaState {
         self.reclaim_dead_slabs();
     }
 
-    fn acquire_fresh_slab(&mut self, min_bytes: usize, kind: SlabKind) -> io::Result<Arc<ArenaSlab>> {
+    fn acquire_fresh_slab(
+        &mut self,
+        min_bytes: usize,
+        kind: SlabKind,
+    ) -> io::Result<Arc<ArenaSlab>> {
         self.reclaim_dead_slabs();
         if min_bytes <= self.default_slab_bytes {
             if let Some(slab) = self.standby.pop_front() {
@@ -735,7 +803,11 @@ impl KindArenaState {
 
     /// Reserve a page-aligned writable run `[ptr, ptr + run_len)` and increment the slab's
     /// `live_allocs` before returning.
-    fn reserve_pages(&mut self, kind: SlabKind, min_bytes: usize) -> io::Result<(Arc<ArenaSlab>, *mut u8, usize)> {
+    fn reserve_pages(
+        &mut self,
+        kind: SlabKind,
+        min_bytes: usize,
+    ) -> io::Result<(Arc<ArenaSlab>, *mut u8, usize)> {
         let ps = host_page_size();
         let run_len = align_up(min_bytes.max(ps), ps)
             .ok_or_else(|| io::Error::new(io::ErrorKind::OutOfMemory, "JIT run size overflow"))?;
@@ -940,7 +1012,9 @@ impl JitArenaPool {
     /// Create a fresh `JITMemoryProvider` bound to this shared arena plus a receiver slot
     /// that receives the finalized [`JitCodeLease`] once `JITModule::finalize_definitions()`
     /// completes.
-    pub fn make_provider(self: &Arc<Self>) -> (Box<dyn JITMemoryProvider + Send>, JitLeaseReceiver) {
+    pub fn make_provider(
+        self: &Arc<Self>,
+    ) -> (Box<dyn JITMemoryProvider + Send>, JitLeaseReceiver) {
         let slot = Arc::new(Mutex::new(None));
         let provider = JitArenaProvider {
             pool: Arc::clone(self),
@@ -1004,7 +1078,10 @@ impl JitArenaPool {
     /// freeing leases retired in the previous epoch and reclaiming any emptied slabs.
     pub fn advance_epoch(&self) {
         let to_drop = if let Ok(mut bins) = self.retire_bins.lock() {
-            let next = self.retire_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            let next = self
+                .retire_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
             let drain_idx = (next & 1) as usize;
             core::mem::take(&mut bins[drain_idx])
         } else {
@@ -1045,7 +1122,11 @@ impl JitArenaPool {
 
     // ---- Content-addressed SPIR-V shader cache helpers ----
 
-    pub fn get_or_compile_compute<F>(&self, hash: [u8; 32], compile: F) -> Result<Arc<CompiledComputeShader>, CompileError>
+    pub fn get_or_compile_compute<F>(
+        &self,
+        hash: [u8; 32],
+        compile: F,
+    ) -> Result<Arc<CompiledComputeShader>, CompileError>
     where
         F: FnOnce() -> Result<CompiledComputeShader, CompileError>,
     {
@@ -1066,7 +1147,11 @@ impl JitArenaPool {
         Ok(compiled)
     }
 
-    pub fn get_or_compile_vertex<F>(&self, hash: [u8; 32], compile: F) -> Result<Arc<CompiledVertexShader>, CompileError>
+    pub fn get_or_compile_vertex<F>(
+        &self,
+        hash: [u8; 32],
+        compile: F,
+    ) -> Result<Arc<CompiledVertexShader>, CompileError>
     where
         F: FnOnce() -> Result<CompiledVertexShader, CompileError>,
     {
@@ -1087,7 +1172,11 @@ impl JitArenaPool {
         Ok(compiled)
     }
 
-    pub fn get_or_compile_geometry<F>(&self, hash: [u8; 32], compile: F) -> Result<Arc<CompiledGeometryShader>, CompileError>
+    pub fn get_or_compile_geometry<F>(
+        &self,
+        hash: [u8; 32],
+        compile: F,
+    ) -> Result<Arc<CompiledGeometryShader>, CompileError>
     where
         F: FnOnce() -> Result<CompiledGeometryShader, CompileError>,
     {
@@ -1108,7 +1197,11 @@ impl JitArenaPool {
         Ok(compiled)
     }
 
-    pub fn get_or_compile_fragment<F>(&self, hash: [u8; 32], compile: F) -> Result<Arc<CompiledFragmentShader>, CompileError>
+    pub fn get_or_compile_fragment<F>(
+        &self,
+        hash: [u8; 32],
+        compile: F,
+    ) -> Result<Arc<CompiledFragmentShader>, CompileError>
     where
         F: FnOnce() -> Result<CompiledFragmentShader, CompileError>,
     {
@@ -1196,9 +1289,9 @@ impl JITMemoryProvider for JitArenaProvider {
         }
 
         // Reserve a fresh page-aligned RW run from the shared arena pool.
-        let mut st = self.pool.kinds[sk.index()].lock().map_err(|_| {
-            io::Error::new(io::ErrorKind::Other, "JIT arena mutex poisoned")
-        })?;
+        let mut st = self.pool.kinds[sk.index()]
+            .lock()
+            .map_err(|_| io::Error::other("JIT arena mutex poisoned"))?;
         let (slab, ptr, len) = st.reserve_pages(sk, size)?;
         drop(st);
 
@@ -1316,9 +1409,7 @@ mod tests {
 
     #[test]
     fn sha256_matches_nist_test_vectors() {
-        let hex = |d: [u8; 32]| -> String {
-            d.iter().map(|b| format!("{b:02x}")).collect()
-        };
+        let hex = |d: [u8; 32]| -> String { d.iter().map(|b| format!("{b:02x}")).collect() };
         let mut h = Sha256::new();
         h.update(b"");
         assert_eq!(

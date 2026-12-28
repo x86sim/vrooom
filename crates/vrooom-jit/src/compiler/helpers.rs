@@ -61,6 +61,7 @@ pub(super) struct MathHelperIds {
     pub(super) rq_confirm: FuncId,
     pub(super) rq_generate: FuncId,
     pub(super) rq_get: FuncId,
+    pub(super) copy_memory_sized: FuncId,
     #[cfg(feature = "workload-hist")]
     pub(super) hist_inline_sample: FuncId,
     #[cfg(feature = "workload-hist")]
@@ -110,6 +111,7 @@ pub(super) struct MathHelperRefs {
     pub(super) rq_confirm: FuncRef,
     pub(super) rq_generate: FuncRef,
     pub(super) rq_get: FuncRef,
+    pub(super) copy_memory_sized: FuncRef,
     #[cfg(feature = "workload-hist")]
     pub(super) hist_inline_sample: FuncRef,
     #[cfg(feature = "workload-hist")]
@@ -181,8 +183,12 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
     // (desc, img_sb) -> i32
     let mut image_query_samples_sig = Signature::new(cc);
     image_query_samples_sig.params.push(AbiParam::new(ptr_ty));
-    image_query_samples_sig.params.push(AbiParam::new(types::I32));
-    image_query_samples_sig.returns.push(AbiParam::new(types::I32));
+    image_query_samples_sig
+        .params
+        .push(AbiParam::new(types::I32));
+    image_query_samples_sig
+        .returns
+        .push(AbiParam::new(types::I32));
 
     // (desc, img_sb, samp_sb, u4, v4, out_xy4) -> void
     let mut query_lod_sig = Signature::new(cc);
@@ -316,7 +322,11 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         .declare_function("vrooom_image_gather_quad", Linkage::Import, &sample_2d_sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     let image_query_lod = module
-        .declare_function("vrooom_image_query_lod_quad", Linkage::Import, &query_lod_sig)
+        .declare_function(
+            "vrooom_image_query_lod_quad",
+            Linkage::Import,
+            &query_lod_sig,
+        )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     // Non-uniform waterfall helpers
     // (desc, img_sb4, samp_sb4, mask4, u4, v4, extra4, flags, out_rgba4) -> void
@@ -327,7 +337,11 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
     sample_2d_nu_sig.params.push(AbiParam::new(types::I32));
     sample_2d_nu_sig.params.push(AbiParam::new(ptr_ty));
     let sample_2d_nu = module
-        .declare_function("vrooom_sample_2d_quad_nu", Linkage::Import, &sample_2d_nu_sig)
+        .declare_function(
+            "vrooom_sample_2d_quad_nu",
+            Linkage::Import,
+            &sample_2d_nu_sig,
+        )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     let image_gather_nu = module
         .declare_function(
@@ -407,6 +421,13 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
     idot_accsat_sig.returns.push(AbiParam::new(types::I64));
     let idot_accsat_64 = module
         .declare_function("vrooom_idot_accsat_64", Linkage::Import, &idot_accsat_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+
+    let mut copy_sized_sig = Signature::new(cc);
+    copy_sized_sig.params.extend([AbiParam::new(types::I64); 8]);
+    copy_sized_sig.returns.push(AbiParam::new(types::I64));
+    let copy_memory_sized = module
+        .declare_function("vrooom_copy_memory_sized", Linkage::Import, &copy_sized_sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
 
     #[cfg(feature = "hardened")]
@@ -570,6 +591,7 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         rq_confirm,
         rq_generate,
         rq_get,
+        copy_memory_sized,
         #[cfg(feature = "workload-hist")]
         hist_inline_sample,
         #[cfg(feature = "workload-hist")]
@@ -623,8 +645,7 @@ pub(super) fn import_math_helpers(
     let gs_emit_vertex = module.declare_func_in_func(ids.gs_emit_vertex, func);
     let gs_end_primitive = module.declare_func_in_func(ids.gs_end_primitive, func);
     let idot_accsat_64 = module.declare_func_in_func(ids.idot_accsat_64, func);
-    let eval_wave_persp_varyings =
-        module.declare_func_in_func(ids.eval_wave_persp_varyings, func);
+    let eval_wave_persp_varyings = module.declare_func_in_func(ids.eval_wave_persp_varyings, func);
     let rq_zero = module.declare_func_in_func(ids.rq_zero, func);
     let rq_init = module.declare_func_in_func(ids.rq_init, func);
     let rq_proceed = module.declare_func_in_func(ids.rq_proceed, func);
@@ -636,6 +657,7 @@ pub(super) fn import_math_helpers(
     let hist_inline_sample = module.declare_func_in_func(ids.hist_inline_sample, func);
     #[cfg(feature = "workload-hist")]
     let hist_inline_img_op = module.declare_func_in_func(ids.hist_inline_img_op, func);
+    let copy_memory_sized = module.declare_func_in_func(ids.copy_memory_sized, func);
     #[cfg(feature = "hardened")]
     let hardened_check_bda = module.declare_func_in_func(ids.hardened_check_bda, func);
     #[cfg(feature = "hardened")]
@@ -688,6 +710,7 @@ pub(super) fn import_math_helpers(
         rq_confirm,
         rq_generate,
         rq_get,
+        copy_memory_sized,
         #[cfg(feature = "workload-hist")]
         hist_inline_sample,
         #[cfg(feature = "workload-hist")]
@@ -700,4 +723,3 @@ pub(super) fn import_math_helpers(
         sample_wave_sig,
     }
 }
-

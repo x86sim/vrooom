@@ -72,8 +72,14 @@ unsafe fn eval_quad4_persp<S: Simd, const N: usize>(
     let ly = f32x4::from_slice(simd, &Z_LANE_DY[off..off + 4]);
     let dx = f32x4::splat(simd, dx_org) + lx;
     let dy = f32x4::splat(simd, dy_org) + ly;
-    let b1 = dy.mul_add(f32x4::splat(simd, t.db1_dy), dx * f32x4::splat(simd, t.db1_dx));
-    let b2 = dy.mul_add(f32x4::splat(simd, t.db2_dy), dx * f32x4::splat(simd, t.db2_dx));
+    let b1 = dy.mul_add(
+        f32x4::splat(simd, t.db1_dy),
+        dx * f32x4::splat(simd, t.db1_dx),
+    );
+    let b2 = dy.mul_add(
+        f32x4::splat(simd, t.db2_dy),
+        dx * f32x4::splat(simd, t.db2_dx),
+    );
     let q = b2.mul_add(
         f32x4::splat(simd, t.q2 - t.q0),
         b1.mul_add(f32x4::splat(simd, t.q1 - t.q0), f32x4::splat(simd, t.q0)),
@@ -198,109 +204,118 @@ unsafe fn eval_general_slots<S: Simd>(
 ) {
     // Re-enter target-feature vectorization across the `#[inline(never)]` boundary so
     // affine 2D quads and arbitrary slot counts compile with full AVX2/FMA/NEON codegen.
-    simd.vectorize(#[inline(always)] move || {
-        let write_bary = !out_pi.is_null() && !out_pj.is_null();
-        let w = S::f32s::LEN;
-        let qpv = w >> 2;
-        let full = ((1u32 << qpv) - 1) as u16;
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let write_bary = !out_pi.is_null() && !out_pj.is_null();
+            let w = S::f32s::LEN;
+            let qpv = w >> 2;
+            let full = ((1u32 << qpv) - 1) as u16;
 
-        let dx_org_v = S::f32s::splat(simd, dx_org);
-        let dy_org_v = S::f32s::splat(simd, dy_org);
-        let db1_dx_v = S::f32s::splat(simd, t.db1_dx);
-        let db1_dy_v = S::f32s::splat(simd, t.db1_dy);
-        let db2_dx_v = S::f32s::splat(simd, t.db2_dx);
-        let db2_dy_v = S::f32s::splat(simd, t.db2_dy);
-        let q0_v = S::f32s::splat(simd, t.q0);
-        let q1_v = S::f32s::splat(simd, t.q1);
-        let q2_v = S::f32s::splat(simd, t.q2);
-        let dq10_v = S::f32s::splat(simd, t.q1 - t.q0);
-        let dq20_v = S::f32s::splat(simd, t.q2 - t.q0);
-        let eps_v = S::f32s::splat(simd, 1e-20);
-        let one_v = S::f32s::splat(simd, 1.0);
+            let dx_org_v = S::f32s::splat(simd, dx_org);
+            let dy_org_v = S::f32s::splat(simd, dy_org);
+            let db1_dx_v = S::f32s::splat(simd, t.db1_dx);
+            let db1_dy_v = S::f32s::splat(simd, t.db1_dy);
+            let db2_dx_v = S::f32s::splat(simd, t.db2_dx);
+            let db2_dy_v = S::f32s::splat(simd, t.db2_dy);
+            let q0_v = S::f32s::splat(simd, t.q0);
+            let q1_v = S::f32s::splat(simd, t.q1);
+            let q2_v = S::f32s::splat(simd, t.q2);
+            let dq10_v = S::f32s::splat(simd, t.q1 - t.q0);
+            let dq20_v = S::f32s::splat(simd, t.q2 - t.q0);
+            let eps_v = S::f32s::splat(simd, 1e-20);
+            let one_v = S::f32s::splat(simd, 1.0);
 
-        let mut base = 0usize;
-        let mut rem = qmask;
-        while rem != 0 {
-            let bits = rem & full;
-            rem >>= qpv;
-            if bits == full {
-                let lx = S::f32s::from_slice(simd, &Z_LANE_DX[base..base + w]);
-                let ly = S::f32s::from_slice(simd, &Z_LANE_DY[base..base + w]);
-                let dx = dx_org_v + lx;
-                let dy = dy_org_v + ly;
-                let b1 = dy.mul_add(db1_dy_v, dx * db1_dx_v);
-                let b2 = dy.mul_add(db2_dy_v, dx * db2_dx_v);
-                let (pi, pj) = if is_affine {
-                    (b1, b2)
-                } else {
-                    let q = b2.mul_add(dq20_v, b1.mul_add(dq10_v, q0_v));
-                    let tiny = q.abs().simd_lt(eps_v);
-                    let inv_q = one_v / tiny.select(one_v, q);
-                    ((b1 * q1_v) * inv_q, (b2 * q2_v) * inv_q)
-                };
-                if write_bary {
-                    pi.store_slice(core::slice::from_raw_parts_mut(out_pi.add(base), w));
-                    pj.store_slice(core::slice::from_raw_parts_mut(out_pj.add(base), w));
-                }
-                for k in 0..num_slots {
-                    let d = *dsts.add(k);
-                    let s = (d.slot as usize).min(MAX_VARYING_SCALARS - 1);
-                    let sv = t.varyings[s];
-                    let v = pj.mul_add(
-                        S::f32s::splat(simd, sv[2]),
-                        pi.mul_add(S::f32s::splat(simd, sv[1]), S::f32s::splat(simd, sv[0])),
-                    );
-                    v.store_slice(core::slice::from_raw_parts_mut(d.dst.add(base), w));
-                }
-            } else if bits != 0 {
-                let mut qb = bits;
-                while qb != 0 {
-                    let q_rel = qb.trailing_zeros() as usize;
-                    qb &= qb - 1;
-                    let off = base + q_rel * 4;
-                    let lx = f32x4::from_slice(simd, &Z_LANE_DX[off..off + 4]);
-                    let ly = f32x4::from_slice(simd, &Z_LANE_DY[off..off + 4]);
-                    let dx = f32x4::splat(simd, dx_org) + lx;
-                    let dy = f32x4::splat(simd, dy_org) + ly;
-                    let b1 = dy.mul_add(
-                        f32x4::splat(simd, t.db1_dy),
-                        dx * f32x4::splat(simd, t.db1_dx),
-                    );
-                    let b2 = dy.mul_add(
-                        f32x4::splat(simd, t.db2_dy),
-                        dx * f32x4::splat(simd, t.db2_dx),
-                    );
+            let mut base = 0usize;
+            let mut rem = qmask;
+            while rem != 0 {
+                let bits = rem & full;
+                rem >>= qpv;
+                if bits == full {
+                    let lx = S::f32s::from_slice(simd, &Z_LANE_DX[base..base + w]);
+                    let ly = S::f32s::from_slice(simd, &Z_LANE_DY[base..base + w]);
+                    let dx = dx_org_v + lx;
+                    let dy = dy_org_v + ly;
+                    let b1 = dy.mul_add(db1_dy_v, dx * db1_dx_v);
+                    let b2 = dy.mul_add(db2_dy_v, dx * db2_dx_v);
                     let (pi, pj) = if is_affine {
                         (b1, b2)
                     } else {
-                        let q = b2.mul_add(
-                            f32x4::splat(simd, t.q2 - t.q0),
-                            b1.mul_add(f32x4::splat(simd, t.q1 - t.q0), f32x4::splat(simd, t.q0)),
-                        );
-                        let one4 = f32x4::splat(simd, 1.0);
-                        let tiny = q.abs().simd_lt(f32x4::splat(simd, 1e-20));
-                        let inv_q = one4 / tiny.select(one4, q);
-                        ((b1 * f32x4::splat(simd, t.q1)) * inv_q, (b2 * f32x4::splat(simd, t.q2)) * inv_q)
+                        let q = b2.mul_add(dq20_v, b1.mul_add(dq10_v, q0_v));
+                        let tiny = q.abs().simd_lt(eps_v);
+                        let inv_q = one_v / tiny.select(one_v, q);
+                        ((b1 * q1_v) * inv_q, (b2 * q2_v) * inv_q)
                     };
                     if write_bary {
-                        pi.store_slice(core::slice::from_raw_parts_mut(out_pi.add(off), 4));
-                        pj.store_slice(core::slice::from_raw_parts_mut(out_pj.add(off), 4));
+                        pi.store_slice(core::slice::from_raw_parts_mut(out_pi.add(base), w));
+                        pj.store_slice(core::slice::from_raw_parts_mut(out_pj.add(base), w));
                     }
                     for k in 0..num_slots {
                         let d = *dsts.add(k);
                         let s = (d.slot as usize).min(MAX_VARYING_SCALARS - 1);
                         let sv = t.varyings[s];
                         let v = pj.mul_add(
-                            f32x4::splat(simd, sv[2]),
-                            pi.mul_add(f32x4::splat(simd, sv[1]), f32x4::splat(simd, sv[0])),
+                            S::f32s::splat(simd, sv[2]),
+                            pi.mul_add(S::f32s::splat(simd, sv[1]), S::f32s::splat(simd, sv[0])),
                         );
-                        v.store_slice(core::slice::from_raw_parts_mut(d.dst.add(off), 4));
+                        v.store_slice(core::slice::from_raw_parts_mut(d.dst.add(base), w));
+                    }
+                } else if bits != 0 {
+                    let mut qb = bits;
+                    while qb != 0 {
+                        let q_rel = qb.trailing_zeros() as usize;
+                        qb &= qb - 1;
+                        let off = base + q_rel * 4;
+                        let lx = f32x4::from_slice(simd, &Z_LANE_DX[off..off + 4]);
+                        let ly = f32x4::from_slice(simd, &Z_LANE_DY[off..off + 4]);
+                        let dx = f32x4::splat(simd, dx_org) + lx;
+                        let dy = f32x4::splat(simd, dy_org) + ly;
+                        let b1 = dy.mul_add(
+                            f32x4::splat(simd, t.db1_dy),
+                            dx * f32x4::splat(simd, t.db1_dx),
+                        );
+                        let b2 = dy.mul_add(
+                            f32x4::splat(simd, t.db2_dy),
+                            dx * f32x4::splat(simd, t.db2_dx),
+                        );
+                        let (pi, pj) = if is_affine {
+                            (b1, b2)
+                        } else {
+                            let q = b2.mul_add(
+                                f32x4::splat(simd, t.q2 - t.q0),
+                                b1.mul_add(
+                                    f32x4::splat(simd, t.q1 - t.q0),
+                                    f32x4::splat(simd, t.q0),
+                                ),
+                            );
+                            let one4 = f32x4::splat(simd, 1.0);
+                            let tiny = q.abs().simd_lt(f32x4::splat(simd, 1e-20));
+                            let inv_q = one4 / tiny.select(one4, q);
+                            (
+                                (b1 * f32x4::splat(simd, t.q1)) * inv_q,
+                                (b2 * f32x4::splat(simd, t.q2)) * inv_q,
+                            )
+                        };
+                        if write_bary {
+                            pi.store_slice(core::slice::from_raw_parts_mut(out_pi.add(off), 4));
+                            pj.store_slice(core::slice::from_raw_parts_mut(out_pj.add(off), 4));
+                        }
+                        for k in 0..num_slots {
+                            let d = *dsts.add(k);
+                            let s = (d.slot as usize).min(MAX_VARYING_SCALARS - 1);
+                            let sv = t.varyings[s];
+                            let v = pj.mul_add(
+                                f32x4::splat(simd, sv[2]),
+                                pi.mul_add(f32x4::splat(simd, sv[1]), f32x4::splat(simd, sv[0])),
+                            );
+                            v.store_slice(core::slice::from_raw_parts_mut(d.dst.add(off), 4));
+                        }
                     }
                 }
+                base += w;
             }
-            base += w;
-        }
-    });
+        },
+    );
 }
 
 #[inline(always)]

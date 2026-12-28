@@ -101,7 +101,11 @@ fuzz_target!(|data: &[u8]| {
         match ep.model {
             ExecutionModel::GLCompute => {
                 check_compile_res(compile_compute_shader_with_subgroup_size(
-                    &words, &ep.name, &spec, &[], sg_size,
+                    &words,
+                    &ep.name,
+                    &spec,
+                    &[],
+                    sg_size,
                 ));
             }
             ExecutionModel::Vertex => {
@@ -121,7 +125,11 @@ fuzz_target!(|data: &[u8]| {
         if ep.model != ExecutionModel::GLCompute {
             // Probe cross-stage isolation (expected to fail cleanly, never panic or miscompile).
             check_compile_res(compile_compute_shader_with_subgroup_size(
-                &words, &ep.name, &spec, &[], 4,
+                &words,
+                &ep.name,
+                &spec,
+                &[],
+                4,
             ));
         }
     }

@@ -252,10 +252,26 @@ pub(super) unsafe fn apply_rop_pixel_generic(
         MODE_OPAQUE_MASKED => {
             let dst = read_color_pixel_fast(dst_ptr, format);
             let out = [
-                if (write_mask & 1) != 0 { src[0] } else { dst[0] },
-                if (write_mask & 2) != 0 { src[1] } else { dst[1] },
-                if (write_mask & 4) != 0 { src[2] } else { dst[2] },
-                if (write_mask & 8) != 0 { src[3] } else { dst[3] },
+                if (write_mask & 1) != 0 {
+                    src[0]
+                } else {
+                    dst[0]
+                },
+                if (write_mask & 2) != 0 {
+                    src[1]
+                } else {
+                    dst[1]
+                },
+                if (write_mask & 4) != 0 {
+                    src[2]
+                } else {
+                    dst[2]
+                },
+                if (write_mask & 8) != 0 {
+                    src[3]
+                } else {
+                    dst[3]
+                },
             ];
             write_color_pixel_fast(dst_ptr, format, out);
         }
@@ -275,12 +291,16 @@ pub(super) unsafe fn apply_rop_pixel_generic(
             sys::VK_FORMAT_R8_SINT => apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R8_SINT }>(
                 dst_ptr, src, logic_op, write_mask,
             ),
-            sys::VK_FORMAT_R8G8_UNORM => apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R8G8_UNORM }>(
-                dst_ptr, src, logic_op, write_mask,
-            ),
-            sys::VK_FORMAT_R8G8_SNORM => apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R8G8_SNORM }>(
-                dst_ptr, src, logic_op, write_mask,
-            ),
+            sys::VK_FORMAT_R8G8_UNORM => {
+                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R8G8_UNORM }>(
+                    dst_ptr, src, logic_op, write_mask,
+                )
+            }
+            sys::VK_FORMAT_R8G8_SNORM => {
+                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R8G8_SNORM }>(
+                    dst_ptr, src, logic_op, write_mask,
+                )
+            }
             sys::VK_FORMAT_R8G8_UINT => apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R8G8_UINT }>(
                 dst_ptr, src, logic_op, write_mask,
             ),
@@ -297,16 +317,12 @@ pub(super) unsafe fn apply_rop_pixel_generic(
                     dst_ptr, src, logic_op, write_mask,
                 )
             }
-            sys::VK_FORMAT_B8G8R8A8_UNORM => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_B8G8R8A8_UNORM }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_B8G8R8A8_SNORM => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_B8G8R8A8_SNORM }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
+            sys::VK_FORMAT_B8G8R8A8_UNORM => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_B8G8R8A8_UNORM },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_B8G8R8A8_SNORM => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_B8G8R8A8_SNORM },
+            >(dst_ptr, src, logic_op, write_mask),
             sys::VK_FORMAT_R8G8B8A8_UINT | sys::VK_FORMAT_A8B8G8R8_UINT_PACK32 => {
                 apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R8G8B8A8_UINT }>(
                     dst_ptr, src, logic_op, write_mask,
@@ -337,16 +353,12 @@ pub(super) unsafe fn apply_rop_pixel_generic(
                     dst_ptr, src, logic_op, write_mask,
                 )
             }
-            sys::VK_FORMAT_R5G6B5_UNORM_PACK16 => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R5G6B5_UNORM_PACK16 }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_B5G6R5_UNORM_PACK16 => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_B5G6R5_UNORM_PACK16 }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
+            sys::VK_FORMAT_R5G6B5_UNORM_PACK16 => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R5G6B5_UNORM_PACK16 },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_B5G6R5_UNORM_PACK16 => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_B5G6R5_UNORM_PACK16 },
+            >(dst_ptr, src, logic_op, write_mask),
             sys::VK_FORMAT_R5G5B5A1_UNORM_PACK16 => {
                 apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R5G5B5A1_UNORM_PACK16 }>(
                     dst_ptr, src, logic_op, write_mask,
@@ -399,79 +411,71 @@ pub(super) unsafe fn apply_rop_pixel_generic(
             sys::VK_FORMAT_R16_SINT => apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R16_SINT }>(
                 dst_ptr, src, logic_op, write_mask,
             ),
-            sys::VK_FORMAT_R16G16_UNORM => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R16G16_UNORM }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_R16G16_SNORM => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R16G16_SNORM }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_R16G16_UINT => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R16G16_UINT }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_R16G16_SINT => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R16G16_SINT }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_R16G16B16A16_UNORM => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R16G16B16A16_UNORM }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_R16G16B16A16_SNORM => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R16G16B16A16_SNORM }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_R16G16B16A16_UINT => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R16G16B16A16_UINT }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_R16G16B16A16_SINT => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R16G16B16A16_SINT }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
+            sys::VK_FORMAT_R16G16_UNORM => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R16G16_UNORM },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_R16G16_SNORM => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R16G16_SNORM },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_R16G16_UINT => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R16G16_UINT },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_R16G16_SINT => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R16G16_SINT },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_R16G16B16A16_UNORM => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R16G16B16A16_UNORM },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_R16G16B16A16_SNORM => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R16G16B16A16_SNORM },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_R16G16B16A16_UINT => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R16G16B16A16_UINT },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_R16G16B16A16_SINT => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R16G16B16A16_SINT },
+            >(dst_ptr, src, logic_op, write_mask),
             sys::VK_FORMAT_R32_UINT => apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R32_UINT }>(
                 dst_ptr, src, logic_op, write_mask,
             ),
             sys::VK_FORMAT_R32_SINT => apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R32_SINT }>(
                 dst_ptr, src, logic_op, write_mask,
             ),
-            sys::VK_FORMAT_R32G32_UINT => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R32G32_UINT }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_R32G32_SINT => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R32G32_SINT }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_R32G32B32A32_UINT => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R32G32B32A32_UINT }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
-            sys::VK_FORMAT_R32G32B32A32_SINT => {
-                apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R32G32B32A32_SINT }>(
-                    dst_ptr, src, logic_op, write_mask,
-                )
-            }
+            sys::VK_FORMAT_R32G32_UINT => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R32G32_UINT },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_R32G32_SINT => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R32G32_SINT },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_R32G32B32A32_UINT => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R32G32B32A32_UINT },
+            >(dst_ptr, src, logic_op, write_mask),
+            sys::VK_FORMAT_R32G32B32A32_SINT => apply_logic_op_pixel_const::<
+                { sys::VK_FORMAT_R32G32B32A32_SINT },
+            >(dst_ptr, src, logic_op, write_mask),
             _ => {
                 let dst = read_color_pixel_fast(dst_ptr, format);
                 let out = [
-                    if (write_mask & 1) != 0 { src[0] } else { dst[0] },
-                    if (write_mask & 2) != 0 { src[1] } else { dst[1] },
-                    if (write_mask & 4) != 0 { src[2] } else { dst[2] },
-                    if (write_mask & 8) != 0 { src[3] } else { dst[3] },
+                    if (write_mask & 1) != 0 {
+                        src[0]
+                    } else {
+                        dst[0]
+                    },
+                    if (write_mask & 2) != 0 {
+                        src[1]
+                    } else {
+                        dst[1]
+                    },
+                    if (write_mask & 4) != 0 {
+                        src[2]
+                    } else {
+                        dst[2]
+                    },
+                    if (write_mask & 8) != 0 {
+                        src[3]
+                    } else {
+                        dst[3]
+                    },
                 ];
                 write_color_pixel_fast(dst_ptr, format, out);
             }
@@ -588,15 +592,24 @@ fn rt_tile_msaa4_opaque_unorm8_simd<S: Simd, const IS_BGRA: bool>(
     let mut q = 0usize;
     while lane < 64 {
         let r = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
-        let g = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
-        let b = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
+        let g = super::wave::clamp_unit_f32(
+            simd,
+            S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+        );
+        let b = super::wave::clamp_unit_f32(
+            simd,
+            S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+        );
         let ri = S::i32s::truncate_from(r.mul_add(c255, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c255, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c255, half)).bitcast::<S::u32s>();
         let ai = if alpha_to_one {
             a_one
         } else {
-            let a = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
+            let a = super::wave::clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+            );
             S::i32s::truncate_from(a.mul_add(c255, half)).bitcast::<S::u32s>()
         };
         let packed = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai);
@@ -626,15 +639,24 @@ fn rt_tile_msaa4_opaque_a2b10_simd<S: Simd>(
     let mut q = 0usize;
     while lane < 64 {
         let r = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
-        let g = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]));
-        let b = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]));
+        let g = super::wave::clamp_unit_f32(
+            simd,
+            S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+        );
+        let b = super::wave::clamp_unit_f32(
+            simd,
+            S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+        );
         let ri = S::i32s::truncate_from(r.mul_add(c1023, half)).bitcast::<S::u32s>();
         let gi = S::i32s::truncate_from(g.mul_add(c1023, half)).bitcast::<S::u32s>();
         let bi = S::i32s::truncate_from(b.mul_add(c1023, half)).bitcast::<S::u32s>();
         let ai = if alpha_to_one {
             a_one
         } else {
-            let a = super::wave::clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]));
+            let a = super::wave::clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+            );
             S::i32s::truncate_from(a.mul_add(c3, half)).bitcast::<S::u32s>()
         };
         let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));
@@ -754,9 +776,7 @@ pub unsafe fn write_rt_tile_msaa4_u32(
         }
         let src_a = if alpha_to_one { 1.0 } else { soa[192 + lane] };
         // Exact identity no-op blend skip (preserves single-sample packing on transparent passes!).
-        if (mode == MODE_ALPHA_OVER
-            || mode == MODE_ALPHA_OVER_SAME
-            || mode == MODE_ALPHA_OVER_RGB)
+        if (mode == MODE_ALPHA_OVER || mode == MODE_ALPHA_OVER_SAME || mode == MODE_ALPHA_OVER_RGB)
             && src_a <= 0.0
         {
             continue;
@@ -914,7 +934,11 @@ pub unsafe fn write_rt_tile_msaa4_u8(
                 }
             }
             let ch_val = if is_a8 {
-                if alpha_to_one { 1.0 } else { soa[192 + lane] }
+                if alpha_to_one {
+                    1.0
+                } else {
+                    soa[192 + lane]
+                }
             } else {
                 soa[lane]
             };
@@ -1184,10 +1208,8 @@ unsafe fn resolve_bytes_unorm8_simd<S: Simd>(
         i += w;
     }
     while i < bytes {
-        let sum = (*s0.add(i) as u32)
-            + (*s1.add(i) as u32)
-            + (*s2.add(i) as u32)
-            + (*s3.add(i) as u32);
+        let sum =
+            (*s0.add(i) as u32) + (*s1.add(i) as u32) + (*s2.add(i) as u32) + (*s3.add(i) as u32);
         *d.add(i) = ((sum + 2) >> 2) as u8;
         i += 1;
     }
@@ -1204,6 +1226,30 @@ crate::define_simd_dispatch! {
     ) => resolve_bytes_unorm8_simd
 }
 
+#[inline(always)]
+fn byte_ranges_overlap(a: *const u8, b: *const u8, len: usize) -> bool {
+    let al = a as usize;
+    let ah = al.saturating_add(len);
+    let bl = b as usize;
+    let bh = bl.saturating_add(len);
+    al < bh && bl < ah
+}
+
+#[inline(always)]
+fn any_sample_overlaps_dst(
+    s0: *const u8,
+    s1: *const u8,
+    s2: *const u8,
+    s3: *const u8,
+    d: *const u8,
+    bytes: usize,
+) -> bool {
+    byte_ranges_overlap(s0, d, bytes)
+        || byte_ranges_overlap(s1, d, bytes)
+        || byte_ranges_overlap(s2, d, bytes)
+        || byte_ranges_overlap(s3, d, bytes)
+}
+
 /// Fast exact 4× MSAA resolve for arbitrary byte-aligned UNORM8 streams (`R8_UNORM`, `A8_UNORM`,
 /// `R8G8_UNORM`, `R8G8B8_UNORM`, `RGBA8_UNORM`, `BGRA8_UNORM`).
 #[inline(always)]
@@ -1215,15 +1261,13 @@ pub(super) unsafe fn resolve_bytes_unorm8_fast(
     d: *mut u8,
     bytes: usize,
 ) {
-    if bytes >= 16 {
+    if bytes >= 16 && !any_sample_overlaps_dst(s0, s1, s2, s3, d as *const u8, bytes) {
         resolve_bytes_unorm8_dispatch(s0, s1, s2, s3, d, bytes);
         return;
     }
     for i in 0..bytes {
-        let sum = (*s0.add(i) as u32)
-            + (*s1.add(i) as u32)
-            + (*s2.add(i) as u32)
-            + (*s3.add(i) as u32);
+        let sum =
+            (*s0.add(i) as u32) + (*s1.add(i) as u32) + (*s2.add(i) as u32) + (*s3.add(i) as u32);
         *d.add(i) = ((sum + 2) >> 2) as u8;
     }
 }
@@ -1439,18 +1483,27 @@ pub(super) unsafe fn resolve_row_32_masked_fast(
     d: *mut u32,
     row_packed: u8,
 ) {
-    match format {
-        sys::VK_FORMAT_R8G8B8A8_UNORM
-        | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32
-        | sys::VK_FORMAT_B8G8R8A8_UNORM => {
-            resolve_row8_unorm8_masked_dispatch(s0, s1, s2, s3, d, row_packed);
-            return;
+    if !any_sample_overlaps_dst(
+        s0 as *const u8,
+        s1 as *const u8,
+        s2 as *const u8,
+        s3 as *const u8,
+        d as *const u8,
+        32,
+    ) {
+        match format {
+            sys::VK_FORMAT_R8G8B8A8_UNORM
+            | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32
+            | sys::VK_FORMAT_B8G8R8A8_UNORM => {
+                resolve_row8_unorm8_masked_dispatch(s0, s1, s2, s3, d, row_packed);
+                return;
+            }
+            sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 => {
+                resolve_row8_a2b10_masked_dispatch(s0, s1, s2, s3, d, row_packed);
+                return;
+            }
+            _ => {}
         }
-        sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 => {
-            resolve_row8_a2b10_masked_dispatch(s0, s1, s2, s3, d, row_packed);
-            return;
-        }
-        _ => {}
     }
     for i in 0..8usize {
         let v0 = s0.add(i).read_unaligned();
@@ -1478,7 +1531,17 @@ pub(super) unsafe fn resolve_row_32_fast(
     d: *mut u32,
     count: usize,
 ) {
-    if count >= 4 {
+    let row_bytes = count.saturating_mul(4);
+    if count >= 4
+        && !any_sample_overlaps_dst(
+            s0 as *const u8,
+            s1 as *const u8,
+            s2 as *const u8,
+            s3 as *const u8,
+            d as *const u8,
+            row_bytes,
+        )
+    {
         match format {
             sys::VK_FORMAT_R8G8B8A8_UNORM
             | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32
@@ -1489,7 +1552,7 @@ pub(super) unsafe fn resolve_row_32_fast(
                     s2 as *const u8,
                     s3 as *const u8,
                     d as *mut u8,
-                    count * 4,
+                    row_bytes,
                 );
                 return;
             }
@@ -1515,11 +1578,7 @@ pub(super) unsafe fn resolve_row_32_fast(
 /// Resolve one 8×8 4× MSAA `TileMsaa4` in-cache into a quad-linear 1× `TileU32` (exploiting
 /// `packed` so interior pixels copy sample 0 directly with zero averaging or sRGB conversion).
 #[inline]
-pub fn resolve_tile_msaa4_to_u32(
-    format: sys::VkFormat,
-    packed: u64,
-    src: &TileMsaa4,
-) -> TileU32 {
+pub fn resolve_tile_msaa4_to_u32(format: sys::VkFormat, packed: u64, src: &TileMsaa4) -> TileU32 {
     let mut out = TileU32([0u32; 64]);
     if packed == u64::MAX {
         for q in 0..16usize {
@@ -1547,13 +1606,7 @@ pub fn resolve_tile_msaa4_to_u32(
                 out.0[dbase + sub] = if (qp & (1u64 << sub)) != 0 {
                     src.0[p]
                 } else {
-                    resolve_word_32(
-                        format,
-                        src.0[p],
-                        src.0[p + 4],
-                        src.0[p + 8],
-                        src.0[p + 12],
-                    )
+                    resolve_word_32(format, src.0[p], src.0[p + 4], src.0[p + 8], src.0[p + 12])
                 };
             }
         }
@@ -1596,13 +1649,8 @@ pub unsafe fn resolve_tile_msaa4_to_dst(
         for sub in 0..4usize {
             let px = tile_px_x + (qx as i32) + ((sub & 1) as i32);
             let py = tile_px_y + (qy as i32) + (((sub >> 1) & 1) as i32);
-            if px >= bounds.min_x
-                && py >= bounds.min_y
-                && px < bounds.max_x
-                && py < bounds.max_y
-            {
-                let p =
-                    dst.ptr.add((py as usize) * row_stride + (px as usize) * 4) as *mut u32;
+            if px >= bounds.min_x && py >= bounds.min_y && px < bounds.max_x && py < bounds.max_y {
+                let p = dst.ptr.add((py as usize) * row_stride + (px as usize) * 4) as *mut u32;
                 p.write_unaligned(resolved.0[base_lane + sub]);
             }
         }
@@ -1653,8 +1701,12 @@ pub unsafe fn resolve_color_attachment_msaa4(
         } else {
             for py in bounds.min_y..bounds.max_y {
                 for px in bounds.min_x..bounds.max_x {
-                    let s_ptr = src.ptr.add((py as usize) * src_stride + (px as usize) * bpp);
-                    let d_ptr = dst.ptr.add((py as usize) * dst_stride + (px as usize) * dst_bpp);
+                    let s_ptr = src
+                        .ptr
+                        .add((py as usize) * src_stride + (px as usize) * bpp);
+                    let d_ptr = dst
+                        .ptr
+                        .add((py as usize) * dst_stride + (px as usize) * dst_bpp);
                     let c = read_color_pixel_fast(s_ptr, src.format);
                     write_color_pixel_fast(d_ptr, dst.format, c);
                 }
@@ -1756,9 +1808,13 @@ pub unsafe fn resolve_color_attachment_msaa4(
                     // Entire 8×8 tile is single-sample packed -> straight plane-0 copy (0 averaging!).
                     let copy_bytes = rw * 4;
                     for py in y_lo..y_hi {
-                        let s_row = src.ptr.add((py as usize) * src_stride + (x_lo as usize) * 4);
-                        let d_row = dst.ptr.add((py as usize) * dst_stride + (x_lo as usize) * 4);
-                        core::ptr::copy_nonoverlapping(s_row, d_row, copy_bytes);
+                        let s_row = src
+                            .ptr
+                            .add((py as usize) * src_stride + (x_lo as usize) * 4);
+                        let d_row = dst
+                            .ptr
+                            .add((py as usize) * dst_stride + (x_lo as usize) * 4);
+                        core::ptr::copy(s_row, d_row, copy_bytes);
                     }
                     continue;
                 }
@@ -1791,11 +1847,7 @@ pub unsafe fn resolve_color_attachment_msaa4(
                         let s_off = (py as usize) * src_stride + (x_lo as usize) * 4;
                         let d_off = (py as usize) * dst_stride + (x_lo as usize) * 4;
                         if rmask == 0xFF {
-                            core::ptr::copy_nonoverlapping(
-                                src.ptr.add(s_off),
-                                dst.ptr.add(d_off),
-                                32,
-                            );
+                            core::ptr::copy(src.ptr.add(s_off), dst.ptr.add(d_off), 32);
                         } else if rmask == 0 {
                             resolve_row_32_fast(
                                 src.format,
@@ -1829,10 +1881,8 @@ pub unsafe fn resolve_color_attachment_msaa4(
                             continue;
                         }
                         let s_off = (py as usize) * src_stride + (px as usize) * 4;
-                        let d_ptr = dst
-                            .ptr
-                            .add((py as usize) * dst_stride + (px as usize) * 4)
-                            as *mut u32;
+                        let d_ptr =
+                            dst.ptr.add((py as usize) * dst_stride + (px as usize) * 4) as *mut u32;
                         let v0 = (src.ptr.add(s_off) as *const u32).read_unaligned();
                         if (nibble & (1u8 << sub)) != 0 {
                             d_ptr.write_unaligned(v0);
@@ -1898,7 +1948,9 @@ pub unsafe fn resolve_color_attachment_msaa4(
     let inv_n = 1.0 / (n_samp as f32);
     for py in bounds.min_y..bounds.max_y {
         for px in bounds.min_x..bounds.max_x {
-            let d_ptr = dst.ptr.add((py as usize) * dst_stride + (px as usize) * dst_bpp);
+            let d_ptr = dst
+                .ptr
+                .add((py as usize) * dst_stride + (px as usize) * dst_bpp);
             let tx = (px as u32) >> 3;
             let ty = (py as u32) >> 3;
             if let Some(fc) = fast_clear {
@@ -1940,7 +1992,12 @@ pub unsafe fn resolve_color_attachment_msaa4(
             write_color_pixel_fast(
                 d_ptr,
                 dst.format,
-                [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n, sum[3] * inv_n],
+                [
+                    sum[0] * inv_n,
+                    sum[1] * inv_n,
+                    sum[2] * inv_n,
+                    sum[3] * inv_n,
+                ],
             );
         }
     }
@@ -2051,10 +2108,8 @@ pub unsafe fn resolve_image_region_msaa4(
             let d_ptr = dst_ptr.add((dst_y0 + row) * dst_stride + (dst_x0 + x) * dst_bpp);
             let mut sum = [0.0f32; 4];
             for s in 0..n_samp {
-                let c = read_color_pixel_fast(
-                    src_ptr.add(s * src_sample_stride + s_off),
-                    src_format,
-                );
+                let c =
+                    read_color_pixel_fast(src_ptr.add(s * src_sample_stride + s_off), src_format);
                 sum[0] += c[0];
                 sum[1] += c[1];
                 sum[2] += c[2];
@@ -2063,7 +2118,12 @@ pub unsafe fn resolve_image_region_msaa4(
             write_color_pixel_fast(
                 d_ptr,
                 dst_format,
-                [sum[0] * inv_n, sum[1] * inv_n, sum[2] * inv_n, sum[3] * inv_n],
+                [
+                    sum[0] * inv_n,
+                    sum[1] * inv_n,
+                    sum[2] * inv_n,
+                    sum[3] * inv_n,
+                ],
             );
         }
     }
@@ -2178,4 +2238,3 @@ pub fn clear_color_attachment_fast(att: &ActiveAttachment, area: PixelRect, rgba
         }
     }
 }
-

@@ -25,8 +25,8 @@
 //! (`libnativewindow`) and the exported `HMI` HAL symbol are gated on
 //! `#[cfg(target_os = "android")]`.
 
-use vrooom_sched::PoisonExt;
 use core::ffi::{c_char, c_int, c_void, CStr};
+use vrooom_sched::PoisonExt;
 
 use vrooom_vk::handles::HandleKind;
 use vrooom_vk::{sys, GenHandle};
@@ -663,7 +663,9 @@ pub fn external_format_to_internal_vk_format(ext_fmt: u64) -> sys::VkFormat {
             sys::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM
         }
         HAL_PIXEL_FORMAT_YV12 => sys::VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM,
-        AHARDWAREBUFFER_FORMAT_YCBCR_P010 => sys::VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+        AHARDWAREBUFFER_FORMAT_YCBCR_P010 => {
+            sys::VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        }
         other => {
             let f = ahb_format_to_vk_format(other);
             if f != sys::VK_FORMAT_UNDEFINED {
@@ -913,7 +915,7 @@ pub unsafe fn fill_ahb_properties_from_desc(
     let align = core::mem::align_of::<sys::VkBaseOutStructure>();
     let mut hops = 0usize;
     while !cur.is_null() && hops < vrooom_vk::MAX_PNEXT_CHAIN_DEPTH {
-        if (cur as usize) % align != 0 {
+        if !(cur as usize).is_multiple_of(align) {
             break;
         }
         hops += 1;
@@ -1013,7 +1015,9 @@ pub unsafe fn resolve_rgba8_to_nv12_ycbcr(
     let ch = h.div_ceil(2);
     if w.checked_mul(4).is_none_or(|min_s| src_stride < min_s)
         || dst_y_stride < w
-        || cw.checked_mul(2).is_none_or(|min_uv| dst_uv_stride < min_uv)
+        || cw
+            .checked_mul(2)
+            .is_none_or(|min_uv| dst_uv_stride < min_uv)
         || (h - 1).checked_mul(src_stride).is_none()
         || (h - 1).checked_mul(dst_y_stride).is_none()
         || (ch - 1).checked_mul(dst_uv_stride).is_none()
@@ -1050,16 +1054,12 @@ pub unsafe fn resolve_rgba8_to_nv12_ycbcr(
             let p01 = srow1.add(x0 * 4);
             let p11 = srow1.add(x1 * 4);
             let r = (*p00 as f32 + *p10 as f32 + *p01 as f32 + *p11 as f32) * (0.25 * INV255);
-            let g = (*p00.add(1) as f32
-                + *p10.add(1) as f32
-                + *p01.add(1) as f32
-                + *p11.add(1) as f32)
-                * (0.25 * INV255);
-            let b = (*p00.add(2) as f32
-                + *p10.add(2) as f32
-                + *p01.add(2) as f32
-                + *p11.add(2) as f32)
-                * (0.25 * INV255);
+            let g =
+                (*p00.add(1) as f32 + *p10.add(1) as f32 + *p01.add(1) as f32 + *p11.add(1) as f32)
+                    * (0.25 * INV255);
+            let b =
+                (*p00.add(2) as f32 + *p10.add(2) as f32 + *p01.add(2) as f32 + *p11.add(2) as f32)
+                    * (0.25 * INV255);
             let (_, cb, cr) = rgb_to_ycbcr(r, g, b);
             *drow.add(cx * 2) = cb;
             *drow.add(cx * 2 + 1) = cr;
@@ -1323,7 +1323,12 @@ pub unsafe fn dmabuf_sync_fd(fd: i32, end: bool) {
         return;
     }
     let sync = DmaBufSync {
-        flags: DMA_BUF_SYNC_RW | if end { DMA_BUF_SYNC_END } else { DMA_BUF_SYNC_START },
+        flags: DMA_BUF_SYNC_RW
+            | if end {
+                DMA_BUF_SYNC_END
+            } else {
+                DMA_BUF_SYNC_START
+            },
     };
     loop {
         let rc = libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as DmaBufIoctlReq, &sync);
@@ -1448,8 +1453,7 @@ pub unsafe extern "system" fn vk_queue_signal_release_image_android(
             }
         }
         // Wait for all in-flight command buffers / raster workers to finish writing the native buffer.
-        let _ =
-            <crate::VrooomDriver as vrooom_vk::dispatch::VulkanDriver>::queue_wait_idle(queue);
+        let _ = <crate::VrooomDriver as vrooom_vk::dispatch::VulkanDriver>::queue_wait_idle(queue);
         // Flush CPU cache lines to DRAM so non-coherent ARM64 display/HWC scanout sees the rendered frame.
         sync_native_image_dmabuf(dev, image, true);
         if !p_native_fence_fd.is_null() {
@@ -1863,7 +1867,9 @@ unsafe fn import_ahb_memory_inner(
                         );
                         if p_addr < base0
                             || span.is_none_or(|sp| {
-                                (p_addr - base0).checked_add(sp).is_none_or(|e| e > mem.size)
+                                (p_addr - base0)
+                                    .checked_add(sp)
+                                    .is_none_or(|e| e > mem.size)
                             })
                         {
                             valid = false;
@@ -1968,9 +1974,11 @@ pub unsafe fn release_ahb_ref_only(ahb: *mut c_void) {
 /// Resolves Android extension instance-level entrypoints (`vkCreateAndroidSurfaceKHR`).
 pub unsafe fn lookup_android_instance_proc(name: &str) -> sys::PFN_vkVoidFunction {
     match name {
-        "vkCreateAndroidSurfaceKHR" => core::mem::transmute::<*const c_void, sys::PFN_vkVoidFunction>(
-            vk_create_android_surface_khr as *const c_void,
-        ),
+        "vkCreateAndroidSurfaceKHR" => {
+            core::mem::transmute::<*const c_void, sys::PFN_vkVoidFunction>(
+                vk_create_android_surface_khr as *const c_void,
+            )
+        }
         _ => None,
     }
 }
@@ -2004,11 +2012,10 @@ pub unsafe fn lookup_android_device_proc(
                 vk_get_swapchain_gralloc_usage4_android as *const c_void,
             )
         }
-        "vkAcquireImageANDROID" if anb() => {
-            core::mem::transmute::<*const c_void, sys::PFN_vkVoidFunction>(
-                vk_acquire_image_android as *const c_void,
-            )
-        }
+        "vkAcquireImageANDROID" if anb() => core::mem::transmute::<
+            *const c_void,
+            sys::PFN_vkVoidFunction,
+        >(vk_acquire_image_android as *const c_void),
         "vkQueueSignalReleaseImageANDROID" if anb() => {
             core::mem::transmute::<*const c_void, sys::PFN_vkVoidFunction>(
                 vk_queue_signal_release_image_android as *const c_void,
@@ -2048,7 +2055,10 @@ mod tests {
 
         let module = make_hwvulkan_module();
         assert_eq!(module.common.tag, HARDWARE_MODULE_TAG);
-        assert_eq!(module.common.module_api_version, HWVULKAN_MODULE_API_VERSION_0_1);
+        assert_eq!(
+            module.common.module_api_version,
+            HWVULKAN_MODULE_API_VERSION_0_1
+        );
         assert_eq!(module.common.hal_api_version, HARDWARE_HAL_API_VERSION);
 
         let mut dev_ptr: *mut HwDeviceT = core::ptr::null_mut();
@@ -2056,14 +2066,11 @@ mod tests {
             let open_fn = (*module.common.methods).open.unwrap();
             // Wrong device ID must fail with -ENOENT.
             assert_eq!(
-                open_fn(&module.common, b"bad\0".as_ptr() as *const c_char, &mut dev_ptr),
+                open_fn(&module.common, c"bad".as_ptr(), &mut dev_ptr),
                 -libc::ENOENT
             );
             // Valid HWVULKAN_DEVICE_0 ("vk0") must succeed and populate all 3 Vulkan loader hooks.
-            assert_eq!(
-                open_fn(&module.common, b"vk0\0".as_ptr() as *const c_char, &mut dev_ptr),
-                0
-            );
+            assert_eq!(open_fn(&module.common, c"vk0".as_ptr(), &mut dev_ptr), 0);
             assert!(!dev_ptr.is_null());
             let vk_dev = &*(dev_ptr as *const HwVulkanDeviceT);
             assert_eq!(vk_dev.common.tag, HARDWARE_DEVICE_TAG);
@@ -2114,13 +2121,15 @@ mod tests {
             rfu1: 0,
         };
         let mut resolve_props = VkAndroidHardwareBufferFormatResolvePropertiesANDROID {
-            s_type: sys::VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_RESOLVE_PROPERTIES_ANDROID,
+            s_type:
+                sys::VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_RESOLVE_PROPERTIES_ANDROID,
             p_next: core::ptr::null_mut(),
             color_attachment_format: sys::VK_FORMAT_UNDEFINED,
         };
         let mut fmt_props = VkAndroidHardwareBufferFormatPropertiesANDROID {
             s_type: sys::VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID,
-            p_next: (&mut resolve_props as *mut VkAndroidHardwareBufferFormatResolvePropertiesANDROID)
+            p_next: (&mut resolve_props
+                as *mut VkAndroidHardwareBufferFormatResolvePropertiesANDROID)
                 as *mut c_void,
             format: sys::VK_FORMAT_R8G8B8A8_UNORM,
             external_format: 0,
@@ -2142,7 +2151,10 @@ mod tests {
         assert_eq!(props.allocation_size, (1920 * 1080 * 3 / 2 + 63) & !63);
         assert_eq!(props.memory_type_bits, 1);
         assert_eq!(fmt_props.format, sys::VK_FORMAT_UNDEFINED);
-        assert_eq!(fmt_props.external_format, AHARDWAREBUFFER_FORMAT_Y8CB8CR8_420 as u64);
+        assert_eq!(
+            fmt_props.external_format,
+            AHARDWAREBUFFER_FORMAT_Y8CB8CR8_420 as u64
+        );
         assert_eq!(
             resolve_props.color_attachment_format,
             sys::VK_FORMAT_R8G8B8A8_UNORM
@@ -2224,7 +2236,11 @@ mod tests {
                 src.as_ptr(),
                 16,
                 sys::VK_FORMAT_R8G8B8A8_UNORM,
-                [tiny_y.as_mut_ptr(), tiny_cb.as_mut_ptr(), tiny_cr.as_mut_ptr()],
+                [
+                    tiny_y.as_mut_ptr(),
+                    tiny_cb.as_mut_ptr(),
+                    tiny_cr.as_mut_ptr(),
+                ],
                 [tiny_y.len(), tiny_cb.len(), tiny_cr.len()],
                 [4, 2, 2],
                 [1, 1, 1],

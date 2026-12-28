@@ -26,7 +26,11 @@
 use super::*;
 
 impl<'a> WaveLowerer<'a> {
-    pub(super) fn update_target_phis(&mut self, from_label: u32, target_label: u32) -> Result<(), CompileError> {
+    pub(super) fn update_target_phis(
+        &mut self,
+        from_label: u32,
+        target_label: u32,
+    ) -> Result<(), CompileError> {
         let Some(&target_blk) = self.blocks_by_label.get(&target_label) else {
             return Ok(());
         };
@@ -108,7 +112,8 @@ impl<'a> WaveLowerer<'a> {
                         let (in_b, in_e) = if let Some((bb, ee)) = ptr_bounds_opt {
                             (bb, ee)
                         } else if let Ok(p) = self.resolve_ptr(val_id) {
-                            if let Ok((_, Some((bb, ee)))) = self.emit_ptr_to_raw_addrs_and_bounds(&p)
+                            if let Ok((_, Some((bb, ee)))) =
+                                self.emit_ptr_to_raw_addrs_and_bounds(&p)
                             {
                                 (bb, ee)
                             } else {
@@ -176,16 +181,29 @@ impl<'a> WaveLowerer<'a> {
         self.fb.ins().vconst(types::F32X4, c)
     }
 
-    pub(super) fn masked_select(&mut self, mask_i32x4: Value, true_v: Value, false_v: Value) -> Value {
+    pub(super) fn masked_select(
+        &mut self,
+        mask_i32x4: Value,
+        true_v: Value,
+        false_v: Value,
+    ) -> Value {
         if self.is_full_mask(mask_i32x4) {
             return true_v;
         }
         let vty = self.fb.func.dfg.value_type(true_v);
         if vty == types::F32X4 {
-            let ti = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), true_v);
-            let fi = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), false_v);
+            let ti = self
+                .fb
+                .ins()
+                .bitcast(types::I32X4, MemFlagsData::new(), true_v);
+            let fi = self
+                .fb
+                .ins()
+                .bitcast(types::I32X4, MemFlagsData::new(), false_v);
             let sel = self.fb.ins().bitselect(mask_i32x4, ti, fi);
-            self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), sel)
+            self.fb
+                .ins()
+                .bitcast(types::F32X4, MemFlagsData::new(), sel)
         } else {
             self.fb.ins().bitselect(mask_i32x4, true_v, false_v)
         }
@@ -209,10 +227,11 @@ impl<'a> WaveLowerer<'a> {
                 for lane in 0..4u8 {
                     let m = self.fb.ins().extractlane(mask_i32x4, lane);
                     let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m, 0);
-                    let sel = self
-                        .fb
-                        .ins()
-                        .select(on, true_vals[i + lane as usize], false_vals[i + lane as usize]);
+                    let sel = self.fb.ins().select(
+                        on,
+                        true_vals[i + lane as usize],
+                        false_vals[i + lane as usize],
+                    );
                     out.push(sel);
                 }
                 i += 4;
@@ -354,7 +373,8 @@ impl<'a> WaveLowerer<'a> {
         }
         self.region_depth += 1;
         let mut entered: Vec<u32> = Vec::new();
-        let res = self.emit_region_inner(start_label, stop_label, loop_ctx, switch_ctx, &mut entered);
+        let res =
+            self.emit_region_inner(start_label, stop_label, loop_ctx, switch_ctx, &mut entered);
         for lbl in entered {
             self.region_active.remove(&lbl);
         }
@@ -480,10 +500,8 @@ impl<'a> WaveLowerer<'a> {
                 ) => {
                     let bar_start = self.barriers.len();
                     let sync_sel = self.has_cross_strip_subgroup_ops
-                        && self.region_has_subgroup_sync(
-                            &[*true_block, *false_block],
-                            &[merge_block],
-                        );
+                        && self
+                            .region_has_subgroup_sync(&[*true_block, *false_block], &[merge_block]);
                     let saved_mask = self.fb.use_var(self.exec_mask_var);
                     let (saved_mask_var, sm_idx) =
                         self.new_scoped_tracked_var(types::I32X4, saved_mask, bar_start);
@@ -534,7 +552,9 @@ impl<'a> WaveLowerer<'a> {
                             let at = self.fb.ins().vany_true(then_mask);
                             (None, None, None, None, at)
                         };
-                    self.fb.ins().brif(any_then, clif_then, &[], clif_check_else, &[]);
+                    self.fb
+                        .ins()
+                        .brif(any_then, clif_then, &[], clif_check_else, &[]);
 
                     self.fb.switch_to_block(clif_then);
                     self.maybe_seal(clif_then);
@@ -561,7 +581,9 @@ impl<'a> WaveLowerer<'a> {
                             self.fb.ins().vany_true(em_chk)
                         }
                     };
-                    self.fb.ins().brif(any_else, clif_else, &[], clif_merge, &[]);
+                    self.fb
+                        .ins()
+                        .brif(any_else, clif_else, &[], clif_merge, &[]);
 
                     self.fb.switch_to_block(clif_else);
                     self.maybe_seal(clif_else);
@@ -700,7 +722,11 @@ impl<'a> WaveLowerer<'a> {
                             let neg1 = self.fb.ins().iconst(types::I32, -1);
                             let zero32 = self.fb.ins().iconst(types::I32, 0);
                             for lane in 0..4u8 {
-                                let c = self.fb.ins().icmp(IntCC::Equal, sel_comps[lane as usize], lit_v);
+                                let c = self.fb.ins().icmp(
+                                    IntCC::Equal,
+                                    sel_comps[lane as usize],
+                                    lit_v,
+                                );
                                 let lv = self.fb.ins().select(c, neg1, zero32);
                                 lane_m = self.fb.ins().insertlane(lane_m, lv, lane);
                             }
@@ -923,9 +949,7 @@ impl<'a> WaveLowerer<'a> {
                     } else {
                         self.fb.ins().vany_true(init_mask)
                     };
-                    self.fb
-                        .ins()
-                        .brif(init_any, clif_hdr, &[], clif_merge, &[]);
+                    self.fb.ins().brif(init_any, clif_hdr, &[], clif_merge, &[]);
 
                     self.fb.switch_to_block(clif_hdr);
                     let la = self.fb.use_var(loop_active_var);
@@ -938,12 +962,16 @@ impl<'a> WaveLowerer<'a> {
                         // extra body iteration with `exec_mask == 0`.
                         self.fb.def_var(hmv, cur_loop_mask);
                         let any_active = self.emit_sg_any_sync(cur_loop_mask);
-                        self.fb.ins().brif(any_active, clif_body, &[], clif_merge, &[]);
+                        self.fb
+                            .ins()
+                            .brif(any_active, clif_body, &[], clif_merge, &[]);
                     } else if sync_loop {
                         self.fb.ins().jump(clif_body, &[]);
                     } else {
                         let any_active = self.fb.ins().vany_true(cur_loop_mask);
-                        self.fb.ins().brif(any_active, clif_body, &[], clif_merge, &[]);
+                        self.fb
+                            .ins()
+                            .brif(any_active, clif_body, &[], clif_merge, &[]);
                     }
 
                     self.fb.switch_to_block(clif_body);
@@ -980,9 +1008,7 @@ impl<'a> WaveLowerer<'a> {
                         }
                         self.in_loop_hdr_emit = saved_in_hdr;
                         let hdr_new_vars = self.hdr_var_recording.pop().unwrap_or_default();
-                        if let Err(e) = hdr_err {
-                            return Err(e);
-                        }
+                        hdr_err?;
                         self.fb.ins().jump(clif_hdr_term, &[]);
                         self.fb.switch_to_block(pre_init_blk);
                         for (var, vty) in hdr_new_vars {
@@ -1017,7 +1043,12 @@ impl<'a> WaveLowerer<'a> {
                                 let new_a = self.fb.ins().band(old_a, not_em);
                                 self.fb.def_var(inner_ctx.loop_active_var, new_a);
                             } else {
-                                self.emit_region(*target, Some(merge_block), Some(inner_ctx), None)?;
+                                self.emit_region(
+                                    *target,
+                                    Some(merge_block),
+                                    Some(inner_ctx),
+                                    None,
+                                )?;
                             }
                         }
                         BlockTerminator::BranchConditional {
@@ -1154,7 +1185,9 @@ impl<'a> WaveLowerer<'a> {
                             // divergent loops can never split strips across a `sync_loop` exit.
                             self.fb.def_var(cav, cont_alive);
                             let out_of_fuel =
-                                self.fb.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, f_next, 0);
+                                self.fb
+                                    .ins()
+                                    .icmp_imm_s(IntCC::SignedLessThanOrEqual, f_next, 0);
                             let neg1 = self.fb.ins().iconst(types::I32, -1);
                             let zero = self.fb.ins().iconst(types::I32, 0);
                             let oof_s = self.fb.ins().select(out_of_fuel, neg1, zero);
@@ -1165,7 +1198,9 @@ impl<'a> WaveLowerer<'a> {
                         } else {
                             let any_c = self.fb.ins().vany_true(cont_alive);
                             let has_fuel =
-                                self.fb.ins().icmp_imm_s(IntCC::SignedGreaterThan, f_next, 0);
+                                self.fb
+                                    .ins()
+                                    .icmp_imm_s(IntCC::SignedGreaterThan, f_next, 0);
                             self.fb.ins().band(any_c, has_fuel)
                         }
                     };
@@ -1421,7 +1456,9 @@ impl<'a> WaveLowerer<'a> {
                             self.fb.ins().vany_true(em_chk)
                         }
                     };
-                    self.fb.ins().brif(any_else, clif_else, &[], clif_merge, &[]);
+                    self.fb
+                        .ins()
+                        .brif(any_else, clif_else, &[], clif_merge, &[]);
 
                     self.fb.switch_to_block(clif_else);
                     self.maybe_seal(clif_else);
@@ -1544,7 +1581,8 @@ impl<'a> WaveLowerer<'a> {
                             } else {
                                 let old_vals: Vec<Value> =
                                     ret_vars.iter().map(|&v| self.fb.use_var(v)).collect();
-                                for (ci, (&rv, &ov)) in ret_comps.iter().zip(old_vals.iter()).enumerate()
+                                for (ci, (&rv, &ov)) in
+                                    ret_comps.iter().zip(old_vals.iter()).enumerate()
                                 {
                                     let rt = self.fb.func.dfg.value_type(rv);
                                     let ot = self.fb.func.dfg.value_type(ov);
@@ -1709,15 +1747,32 @@ impl<'a> WaveLowerer<'a> {
             CompileError::Unsupported(format!("OpFunctionCall missing callee %{callee_id}"))
         })?;
 
+        if arg_ids.len() != callee.params.len() {
+            return Err(CompileError::Unsupported(format!(
+                "OpFunctionCall argument count mismatch for callee %{callee_id}: expected {}, got {}",
+                callee.params.len(),
+                arg_ids.len()
+            )));
+        }
+
         // 1. Evaluate / resolve all arguments in the caller's scope before mutating tables.
         let mut bound_ptrs: Vec<(u32, u32, PtrVal)> = Vec::new();
         let mut bound_res: Vec<(u32, ResourceVal)> = Vec::new();
         let mut bound_vals: Vec<(u32, u32, SimdVal)> = Vec::new();
         for (&(param_ty, param_id), &arg_id) in callee.params.iter().zip(arg_ids.iter()) {
             match self.spv.types.get(&param_ty) {
-                Some(SpirvType::Pointer { .. }) => {
+                Some(&SpirvType::Pointer {
+                    pointee_ty: param_pt,
+                    ..
+                }) => {
                     self.verify_ptr_storage_class(param_ty, arg_id, "OpFunctionCall")?;
                     let p = self.resolve_ptr(arg_id)?;
+                    if param_pt != 0 && Self::ptr_pointee_ty(&p) != param_pt {
+                        return Err(CompileError::Unsupported(format!(
+                            "OpFunctionCall pointer pointee mismatch for param %{param_id}: expected %{param_pt}, got %{}",
+                            Self::ptr_pointee_ty(&p)
+                        )));
+                    }
                     let cloned = self.clone_ptr_fresh(p);
                     bound_ptrs.push((param_id, param_ty, cloned));
                 }
@@ -1860,7 +1915,10 @@ impl<'a> WaveLowerer<'a> {
             let mut vars = Vec::with_capacity(comp_tys.len());
             if has_non_bda_ptr_lv {
                 let z64 = self.fb.ins().iconst(types::I64, 0);
-                if matches!(self.spv.types.get(&lv.pointee_ty), Some(SpirvType::Pointer { .. })) {
+                if matches!(
+                    self.spv.types.get(&lv.pointee_ty),
+                    Some(SpirvType::Pointer { .. })
+                ) {
                     let (addrs, in_b, in_e) = if let Some(init_id) = lv.initializer {
                         self.verify_ptr_storage_class(lv.pointee_ty, init_id, "OpVariable")?;
                         let p = self.resolve_ptr(init_id)?;
@@ -2027,7 +2085,8 @@ impl<'a> WaveLowerer<'a> {
 
         let mut ca = self.fb.use_var(caller_alive_var);
         let ce = self.fb.use_var(caller_exec_var);
-        if self.is_uncond_local_lane() && !(self.stage == CompileStage::Fragment && self.uses_discard)
+        if self.is_uncond_local_lane()
+            && !(self.stage == CompileStage::Fragment && self.uses_discard)
         {
             self.fb.def_var(self.alive_mask_var, ca);
             self.fb.def_var(self.exec_mask_var, ce);

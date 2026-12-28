@@ -168,9 +168,13 @@ impl VrooomDriver {
                         .all(|(s, v)| s.get_counter_value() >= *v)
                 }
             } else if wait_any {
-                heap_targets.iter().any(|(s, v)| s.get_counter_value() >= *v)
+                heap_targets
+                    .iter()
+                    .any(|(s, v)| s.get_counter_value() >= *v)
             } else {
-                heap_targets.iter().all(|(s, v)| s.get_counter_value() >= *v)
+                heap_targets
+                    .iter()
+                    .all(|(s, v)| s.get_counter_value() >= *v)
             }
         };
         if check_ready() {
@@ -179,13 +183,15 @@ impl VrooomDriver {
         if timeout == 0 {
             return sys::VK_TIMEOUT;
         }
-        let any_external = if count <= 8 {
-            stack_targets[..stack_len]
-                .iter()
-                .flatten()
-                .any(|(s, _)| s.has_external_timeline())
-        } else {
-            heap_targets.iter().any(|(s, _)| s.has_external_timeline())
+        let any_external = || {
+            if count <= 8 {
+                stack_targets[..stack_len]
+                    .iter()
+                    .flatten()
+                    .any(|(s, _)| s.has_external_timeline())
+            } else {
+                heap_targets.iter().any(|(s, _)| s.has_external_timeline())
+            }
         };
         let mut seq = dev.cp_shared.wake_notify.lock.lock().unpoisoned();
         if check_ready() {
@@ -196,7 +202,7 @@ impl VrooomDriver {
                 if check_ready() {
                     return sys::VK_SUCCESS;
                 }
-                if any_external {
+                if any_external() {
                     let (next_seq, _) = dev
                         .cp_shared
                         .wake_notify
@@ -215,7 +221,17 @@ impl VrooomDriver {
                 return sys::VK_SUCCESS;
             }
             let Some(dl) = deadline else {
-                seq = dev.cp_shared.wake_notify.cv.wait(seq).unpoisoned();
+                if any_external() {
+                    let (next_seq, _) = dev
+                        .cp_shared
+                        .wake_notify
+                        .cv
+                        .wait_timeout(seq, Duration::from_millis(1))
+                        .unpoisoned();
+                    seq = next_seq;
+                } else {
+                    seq = dev.cp_shared.wake_notify.cv.wait(seq).unpoisoned();
+                }
                 continue;
             };
             let now = Instant::now();
@@ -223,7 +239,7 @@ impl VrooomDriver {
                 return sys::VK_TIMEOUT;
             }
             let rem = dl - now;
-            let step = if any_external {
+            let step = if any_external() {
                 rem.min(Duration::from_millis(1))
             } else {
                 rem
@@ -289,8 +305,11 @@ impl VrooomDriver {
             return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE;
         };
         let temporary = (info.flags & sys::VK_SEMAPHORE_IMPORT_TEMPORARY_BIT) != 0;
-        sem.import_fd(info.fd, info.handleType, temporary);
-        sys::VK_SUCCESS
+        if sem.import_fd(info.fd, info.handleType, temporary) {
+            sys::VK_SUCCESS
+        } else {
+            sys::VK_ERROR_INVALID_EXTERNAL_HANDLE
+        }
     }
 
     pub(crate) unsafe fn create_sampler_ycbcr_conversion(
@@ -391,13 +410,11 @@ impl VrooomDriver {
             }
         });
         let mut fences = dev.pools.fences.lock().unpoisoned();
-        let Some((slot, gen)) =
-            fences.insert(Arc::new(FenceState::new_with_export_and_wake(
-                signaled,
-                export_handle_types,
-                Some(Arc::clone(&dev.cp_shared.wake_notify)),
-            )))
-        else {
+        let Some((slot, gen)) = fences.insert(Arc::new(FenceState::new_with_export_and_wake(
+            signaled,
+            export_handle_types,
+            Some(Arc::clone(&dev.cp_shared.wake_notify)),
+        ))) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
         *p_fence = GenHandle::pack(HandleKind::Fence, slot, gen).into_raw_handle();
@@ -478,8 +495,7 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(fence);
-        dev.pools
-            .remove_object_name(sys::VK_OBJECT_TYPE_FENCE, h.0);
+        dev.pools.remove_object_name(sys::VK_OBJECT_TYPE_FENCE, h.0);
         if h.matches_kind(HandleKind::Fence) {
             dev.pools
                 .fences
@@ -489,7 +505,10 @@ impl VrooomDriver {
         }
     }
 
-    pub(crate) unsafe fn get_fence_status(device: sys::VkDevice, fence: sys::VkFence) -> sys::VkResult {
+    pub(crate) unsafe fn get_fence_status(
+        device: sys::VkDevice,
+        fence: sys::VkFence,
+    ) -> sys::VkResult {
         if device.is_null() || fence.is_null() {
             return sys::VK_ERROR_DEVICE_LOST;
         }
@@ -577,7 +596,12 @@ impl VrooomDriver {
                 FenceState::wait_many(&slice, wait_all != 0, timeout, &dev.cp_shared.wake_notify)
             }
         } else {
-            FenceState::wait_many(&heap_list, wait_all != 0, timeout, &dev.cp_shared.wake_notify)
+            FenceState::wait_many(
+                &heap_list,
+                wait_all != 0,
+                timeout,
+                &dev.cp_shared.wake_notify,
+            )
         };
         let res = if ok { sys::VK_SUCCESS } else { sys::VK_TIMEOUT };
         if let Some(t0) = prof_t0 {
@@ -611,7 +635,9 @@ impl VrooomDriver {
             submit_flow,
             false,
         );
-        stats::STATS.submits.fetch_add(submit_count as u64, Ordering::Relaxed);
+        stats::STATS
+            .submits
+            .fetch_add(submit_count as u64, Ordering::Relaxed);
         stats::maybe_dump(&dev.pools);
 
         let fence_arc = if !fence.is_null() {
@@ -667,7 +693,11 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
 
-        let mut pushed_any = false;
+        let Some(mut pending_pkts): Option<Vec<SubmitPacket>> =
+            try_vec_with_capacity(submit_count as usize)
+        else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
         for s in 0..submit_count as usize {
             let sub = &*p_submits.add(s);
             let is_last = s + 1 == submit_count as usize;
@@ -719,6 +749,9 @@ impl VrooomDriver {
                 let sems = dev.pools.semaphores.lock().unpoisoned();
                 if has_waits {
                     let n = sub.waitSemaphoreCount as usize;
+                    if n > 8 && extra_waits.try_reserve_exact(n - 8).is_err() {
+                        return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
                     for i in 0..n {
                         let h = GenHandle::from_raw_handle(*sub.pWaitSemaphores.add(i));
                         let val = if !tl_wait_vals.is_null() && i < tl_wait_cnt {
@@ -739,6 +772,9 @@ impl VrooomDriver {
                 }
                 if has_signals {
                     let n = sub.signalSemaphoreCount as usize;
+                    if n > 8 && extra_signals.try_reserve_exact(n - 8).is_err() {
+                        return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
                     for i in 0..n {
                         let h = GenHandle::from_raw_handle(*sub.pSignalSemaphores.add(i));
                         let val = if !tl_sig_vals.is_null() && i < tl_sig_cnt {
@@ -767,10 +803,9 @@ impl VrooomDriver {
             } else {
                 Vec::new()
             };
-            let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::SeqCst) + 1;
             let mut pkt = SubmitPacket {
-                epoch: dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel),
-                submit_seq,
+                epoch: 0,
+                submit_seq: 0,
                 queue_index: q.queue_index,
                 cmd_buffers: [core::ptr::null(); SUBMIT_INLINE_CMDS],
                 cmd_count: inline_cmds,
@@ -788,24 +823,35 @@ impl VrooomDriver {
             };
             if total_cmds > 0 {
                 for i in 0..inline_cmds {
-                    let cb_ptr = *sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer;
-                    if !cb_ptr.is_null() {
-                        (*cb_ptr)
-                            .last_submit_seq
-                            .fetch_max(submit_seq, Ordering::AcqRel);
-                    }
-                    pkt.cmd_buffers[i] = cb_ptr;
+                    pkt.cmd_buffers[i] = *sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer;
                 }
                 for i in inline_cmds..total_cmds {
-                    let cb_ptr = *sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer;
-                    if !cb_ptr.is_null() {
-                        (*cb_ptr)
-                            .last_submit_seq
-                            .fetch_max(submit_seq, Ordering::AcqRel);
-                    }
-                    extra_cmds.push(cb_ptr);
+                    extra_cmds.push(*sub.pCommandBuffers.add(i) as *const VrooomCommandBuffer);
                 }
                 pkt.extra_cmds = extra_cmds;
+            }
+            pending_pkts.push(pkt);
+        }
+        // Phase 2 (infallible): stamp epochs/submit_seqs, push all packets atomically, and wake CP.
+        let pushed_any = !pending_pkts.is_empty();
+        for mut pkt in pending_pkts {
+            let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::SeqCst) + 1;
+            pkt.epoch = dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel);
+            pkt.submit_seq = submit_seq;
+            for i in 0..pkt.cmd_count {
+                let cb_ptr = pkt.cmd_buffers[i];
+                if !cb_ptr.is_null() {
+                    (*cb_ptr)
+                        .last_submit_seq
+                        .fetch_max(submit_seq, Ordering::AcqRel);
+                }
+            }
+            for &cb_ptr in &pkt.extra_cmds {
+                if !cb_ptr.is_null() {
+                    (*cb_ptr)
+                        .last_submit_seq
+                        .fetch_max(submit_seq, Ordering::AcqRel);
+                }
             }
             loop {
                 match dev.cp_shared.submit_ring.try_push(pkt) {
@@ -817,7 +863,6 @@ impl VrooomDriver {
                     }
                 }
             }
-            pushed_any = true;
         }
         if pushed_any {
             dev.cp_shared.wake_cp();
@@ -905,7 +950,11 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
 
-        let mut pushed_any = false;
+        let Some(mut pending_pkts): Option<Vec<SubmitPacket>> =
+            try_vec_with_capacity(submit_count as usize)
+        else {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
         for s in 0..submit_count as usize {
             let sub = &*p_submits.add(s);
             let is_last = s + 1 == submit_count as usize;
@@ -944,6 +993,9 @@ impl VrooomDriver {
                 let sems = dev.pools.semaphores.lock().unpoisoned();
                 if has_waits {
                     let n = sub.waitSemaphoreInfoCount as usize;
+                    if n > 8 && extra_waits.try_reserve_exact(n - 8).is_err() {
+                        return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
                     for i in 0..n {
                         let info = &*sub.pWaitSemaphoreInfos.add(i);
                         let h = GenHandle::from_raw_handle(info.semaphore);
@@ -960,6 +1012,9 @@ impl VrooomDriver {
                 }
                 if has_signals {
                     let n = sub.signalSemaphoreInfoCount as usize;
+                    if n > 8 && extra_signals.try_reserve_exact(n - 8).is_err() {
+                        return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
                     for i in 0..n {
                         let info = &*sub.pSignalSemaphoreInfos.add(i);
                         let h = GenHandle::from_raw_handle(info.semaphore);
@@ -984,10 +1039,9 @@ impl VrooomDriver {
             } else {
                 Vec::new()
             };
-            let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::SeqCst) + 1;
             let mut pkt = SubmitPacket {
-                epoch: dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel),
-                submit_seq,
+                epoch: 0,
+                submit_seq: 0,
                 queue_index: q.queue_index,
                 cmd_buffers: [core::ptr::null(); SUBMIT_INLINE_CMDS],
                 cmd_count: inline_cmds,
@@ -1006,25 +1060,36 @@ impl VrooomDriver {
             if total_cmds > 0 {
                 for i in 0..inline_cmds {
                     let cb_info = &*sub.pCommandBufferInfos.add(i);
-                    let cb_ptr = cb_info.commandBuffer as *const VrooomCommandBuffer;
-                    if !cb_ptr.is_null() {
-                        (*cb_ptr)
-                            .last_submit_seq
-                            .fetch_max(submit_seq, Ordering::AcqRel);
-                    }
-                    pkt.cmd_buffers[i] = cb_ptr;
+                    pkt.cmd_buffers[i] = cb_info.commandBuffer as *const VrooomCommandBuffer;
                 }
                 for i in inline_cmds..total_cmds {
                     let cb_info = &*sub.pCommandBufferInfos.add(i);
-                    let cb_ptr = cb_info.commandBuffer as *const VrooomCommandBuffer;
-                    if !cb_ptr.is_null() {
-                        (*cb_ptr)
-                            .last_submit_seq
-                            .fetch_max(submit_seq, Ordering::AcqRel);
-                    }
-                    extra_cmds.push(cb_ptr);
+                    extra_cmds.push(cb_info.commandBuffer as *const VrooomCommandBuffer);
                 }
                 pkt.extra_cmds = extra_cmds;
+            }
+            pending_pkts.push(pkt);
+        }
+        // Phase 2 (infallible): stamp epochs/submit_seqs, push all packets atomically, and wake CP.
+        let pushed_any = !pending_pkts.is_empty();
+        for mut pkt in pending_pkts {
+            let submit_seq = dev.cp_shared.submitted_count.fetch_add(1, Ordering::SeqCst) + 1;
+            pkt.epoch = dev.cp_shared.next_epoch.fetch_add(1, Ordering::AcqRel);
+            pkt.submit_seq = submit_seq;
+            for i in 0..pkt.cmd_count {
+                let cb_ptr = pkt.cmd_buffers[i];
+                if !cb_ptr.is_null() {
+                    (*cb_ptr)
+                        .last_submit_seq
+                        .fetch_max(submit_seq, Ordering::AcqRel);
+                }
+            }
+            for &cb_ptr in &pkt.extra_cmds {
+                if !cb_ptr.is_null() {
+                    (*cb_ptr)
+                        .last_submit_seq
+                        .fetch_max(submit_seq, Ordering::AcqRel);
+                }
             }
             loop {
                 match dev.cp_shared.submit_ring.try_push(pkt) {
@@ -1036,7 +1101,6 @@ impl VrooomDriver {
                     }
                 }
             }
-            pushed_any = true;
         }
         if pushed_any {
             dev.cp_shared.wake_cp();
@@ -1201,7 +1265,9 @@ impl VrooomDriver {
             let guard = inst.debug_messengers.lock().unpoisoned();
             guard
                 .iter()
-                .filter(|e| (e.severity & message_severity) != 0 && (e.msg_type & message_types) != 0)
+                .filter(|e| {
+                    (e.severity & message_severity) != 0 && (e.msg_type & message_types) != 0
+                })
                 .map(|e| (e.callback, e.user_data))
                 .collect()
         };
@@ -1374,7 +1440,10 @@ impl VrooomDriver {
         }
         let inst = &*(instance as *const VrooomInstance);
         let id = callback as usize as u64;
-        inst.debug_reports.lock().unpoisoned().retain(|e| e.id != id);
+        inst.debug_reports
+            .lock()
+            .unpoisoned()
+            .retain(|e| e.id != id);
     }
 
     pub(crate) unsafe fn debug_report_message_ext(
@@ -1414,5 +1483,4 @@ impl VrooomDriver {
             }
         }
     }
-
 }
