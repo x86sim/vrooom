@@ -649,6 +649,8 @@ pub(super) struct WaveLowerer<'a> {
     /// component took gigabytes on a shader with 27k blocks.
     pub(super) ssa_vals: HashMap<u32, SimdVal>,
     pub(super) block_local: std::collections::HashSet<u32>,
+    /// `loop_body_escapes`.
+    pub(super) loop_escapes: std::collections::HashSet<u32>,
     /// The shader writes no memory, so what it reads can't change under it.
     pub(super) reads_only: bool,
     /// The search for the shader's inputs, or their values to build in.
@@ -1171,6 +1173,7 @@ impl<'a> WaveLowerer<'a> {
             ssa_vars: HashMap::new(),
             ssa_vals: HashMap::new(),
             block_local: block_local_results(spv),
+            loop_escapes: loop_body_escapes(spv),
             reads_only: false,
             inputs: None,
             push_load: None,
