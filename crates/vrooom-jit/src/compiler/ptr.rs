@@ -3257,7 +3257,7 @@ impl<'a> WaveLowerer<'a> {
 
     /// Branchless 4-lane scalar gather fallback. Relies on `buf_size_u64 == 0` whenever
     /// `base_ptr == 0` (enforced by `load_buffer_base_and_size` / prologue) and redirects any
-    /// OOB lane to `ZERO_UBO_PAGE`. Inactive lanes never leak into stores, atomics, subgroup ops,
+    /// OOB lane to `vrooom_zero_page`. Inactive lanes never leak into stores, atomics, subgroup ops,
     /// or merged PHIs (all of which mask by `exec_mask_var`), while `end_u64 <= buf_size_u64`
     /// strictly guarantees memory safety for every lane.
     fn emit_masked_load_elem_gather(
@@ -3512,7 +3512,7 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.switch_to_block(slow_blk);
                 self.maybe_seal(slow_blk);
                 // Uniform-offset fast path (`[o0, o0, o0, o0]`): 1 branchless scalar load + splat
-                // via `ZERO_UBO_PAGE` mux instead of 4-lane scalar gather.
+                // via `vrooom_zero_page` mux instead of 4-lane scalar gather.
                 let u_diff = self.fb.ins().bxor(byte_offset_v, o0_v);
                 let u_any = self.fb.ins().vany_true(u_diff);
                 let u_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, u_any, 0);
@@ -3531,7 +3531,7 @@ impl<'a> WaveLowerer<'a> {
                 let zero_page_ptr = self
                     .fb
                     .ins()
-                    .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+                    .symbol_value(self.ptr_ty, self.math.zero_page);
                 let u_addr = self.fb.ins().iadd(base_ptr, o0_eff);
                 let safe_u_ptr = self.fb.ins().select(u_in_b, u_addr, zero_page_ptr);
                 let u_scalar = self.emit_mem_load_at(safe_u_ptr, kind);
@@ -3614,7 +3614,7 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.switch_to_block(slow_blk);
                 self.maybe_seal(slow_blk);
                 // Uniform-offset fast path (`[o0, o0, o0, o0]`): 1 branchless scalar load + splat
-                // via `ZERO_UBO_PAGE` mux instead of 4-lane scalar gather.
+                // via `vrooom_zero_page` mux instead of 4-lane scalar gather.
                 let u_diff = self.fb.ins().bxor(byte_offset_v, o0_v);
                 let u_any = self.fb.ins().vany_true(u_diff);
                 let u_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, u_any, 0);
@@ -3633,7 +3633,7 @@ impl<'a> WaveLowerer<'a> {
                 let zero_page_ptr = self
                     .fb
                     .ins()
-                    .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+                    .symbol_value(self.ptr_ty, self.math.zero_page);
                 let u_addr = self.fb.ins().iadd(base_ptr, o0_eff);
                 let safe_u_ptr = self.fb.ins().select(u_in_b, u_addr, zero_page_ptr);
                 let u_scalar = self.emit_mem_load_at(safe_u_ptr, kind);
@@ -3765,7 +3765,7 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.switch_to_block(slow_blk);
                 self.maybe_seal(slow_blk);
                 // Uniform-offset fast path (`[o0, o0, o0, o0]`): 1 branchless scalar load + splat
-                // via `ZERO_UBO_PAGE` mux instead of 4-lane scalar gather.
+                // via `vrooom_zero_page` mux instead of 4-lane scalar gather.
                 let u_diff = self.fb.ins().bxor(byte_offset_v, o0_v);
                 let u_any = self.fb.ins().vany_true(u_diff);
                 let u_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, u_any, 0);
@@ -3784,7 +3784,7 @@ impl<'a> WaveLowerer<'a> {
                 let zero_page_ptr = self
                     .fb
                     .ins()
-                    .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+                    .symbol_value(self.ptr_ty, self.math.zero_page);
                 let u_addr = self.fb.ins().iadd(base_ptr, o0_eff);
                 let safe_u_ptr = self.fb.ins().select(u_in_b, u_addr, zero_page_ptr);
                 let u_scalar = self.emit_mem_load_at(safe_u_ptr, kind);
@@ -3973,7 +3973,6 @@ impl<'a> WaveLowerer<'a> {
             }
             return;
         }
-
 
         for lane in 0..4u8 {
             let m_lane = self.fb.ins().extractlane(mask, lane);

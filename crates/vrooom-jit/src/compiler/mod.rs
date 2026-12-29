@@ -431,7 +431,7 @@ fn create_jit_module(
     for &(name, ptr) in RUNTIME_SYMBOLS {
         jit_builder.symbol(name, ptr);
     }
-    jit_builder.symbol("vrooom_zero_page", ZERO_UBO_PAGE.0.as_ptr());
+    jit_builder.symbol("vrooom_zero_page", RELOCATED_ZERO_PAGE.0.as_ptr());
     jit_builder.symbol("vrooom_f16_table", crate::texture::f16_table().as_ptr() as *const u8);
     #[cfg(feature = "workload-hist")]
     {
@@ -996,7 +996,9 @@ fn extract_xfb_layout(spv: &SpirvModule, ep: &vrooom_spirv::EntryPoint) -> XfbLa
 /// for uniform read-only UBO and PushConstant loads (robustBufferAccess zero-fill semantics).
 #[repr(align(64))]
 struct AlignedZeroPage([u8; 4096]);
-static ZERO_UBO_PAGE: AlignedZeroPage = AlignedZeroPage([0u8; 4096]);
+// Shader code names it by its symbol, `vrooom_zero_page`: saved code runs in other processes, where an address of
+// this one is wrong. Upstream bakes in the address of `ZERO_UBO_PAGE`; the other name here keeps that from compiling.
+static RELOCATED_ZERO_PAGE: AlignedZeroPage = AlignedZeroPage([0u8; 4096]);
 
 /// Maximum Cranelift SSA value count for which we keep a `(Context, FunctionBuilderContext)`
 /// cached in thread-local storage; compilations exceeding this drop their buffers afterward so
