@@ -646,8 +646,7 @@ impl FenceState {
                 wn.notify_all();
             }
             true
-        } else {
-            // OPAQUE_FD_BIT
+        } else if handle_type == sys::VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT && fd >= 0 {
             let Some(ptr) = map_fence_memfd(fd) else {
                 return false;
             };
@@ -681,6 +680,8 @@ impl FenceState {
                 wn.notify_all();
             }
             true
+        } else {
+            false
         }
     }
 }
@@ -1095,6 +1096,21 @@ impl SemaphoreState {
             }
             #[cfg(not(target_os = "android"))]
             {
+                // If a temporary payload is active (e.g. from a prior SYNC_FD import), export
+                // and consume it first so the semaphore restores its untouched permanent payload
+                // (Vulkan §7.4.3 / §7.4.5).
+                if let Some(tfd) = g.temp_fd.take() {
+                    if tfd >= 0 {
+                        return Some(tfd);
+                    }
+                    let efd = unsafe {
+                        libc::eventfd(
+                            1,
+                            libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE,
+                        )
+                    };
+                    return (efd >= 0).then_some(efd);
+                }
                 // Check whether already signaled (locally or via eventfd).
                 let mut is_sig = g.signaled;
                 if let Some(efd) = g.perm_fd {
@@ -1106,14 +1122,23 @@ impl SemaphoreState {
                 }
                 if is_sig {
                     g.signaled = false;
-                    let efd = unsafe { libc::eventfd(1, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                    let efd = unsafe {
+                        libc::eventfd(
+                            1,
+                            libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE,
+                        )
+                    };
                     return (efd >= 0).then_some(efd);
                 }
                 let efd = match g.perm_fd {
                     Some(fd) => fd,
                     None => {
-                        let fd =
-                            unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                        let fd = unsafe {
+                            libc::eventfd(
+                                0,
+                                libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE,
+                            )
+                        };
                         if fd < 0 {
                             return None;
                         }
@@ -1136,7 +1161,12 @@ impl SemaphoreState {
                 Some(fd) => fd,
                 None => {
                     let init = if g.signaled { 1 } else { 0 };
-                    let fd = unsafe { libc::eventfd(init, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+                    let fd = unsafe {
+                        libc::eventfd(
+                            init,
+                            libc::EFD_CLOEXEC | libc::EFD_NONBLOCK | libc::EFD_SEMAPHORE,
+                        )
+                    };
                     if fd < 0 {
                         return None;
                     }
@@ -1185,6 +1215,10 @@ impl SemaphoreState {
             return true;
         }
         let is_sync_fd = handle_type == sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        let is_opaque_fd = handle_type == sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+        if !is_sync_fd && !is_opaque_fd {
+            return false;
+        }
         if !is_sync_fd && fd < 0 {
             return false;
         }

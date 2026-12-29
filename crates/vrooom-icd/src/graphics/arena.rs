@@ -72,9 +72,11 @@ impl InBandClearPool {
         }
     }
 
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn alloc_local(&self, worker_id: usize) -> Option<u32> {
-        self.indices.alloc_local(worker_id)
+    pub unsafe fn alloc_local(&self, worker_id: usize) -> Option<u32> {
+        unsafe { self.indices.alloc_local(worker_id) }
     }
 
     #[allow(clippy::mut_from_ref)]
@@ -88,24 +90,30 @@ impl InBandClearPool {
         &*self.slots[idx as usize].get()
     }
 
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn release_ref_local(&self, worker_id: usize, idx: u32) {
+    pub unsafe fn release_ref_local(&self, worker_id: usize, idx: u32) {
         let prev = unsafe {
             (*self.slots[idx as usize].get())
                 .refcount
                 .fetch_sub(1, Ordering::AcqRel)
         };
         if prev == 1 {
-            self.indices.free_local(worker_id, idx);
-            if self.indices.approx_free() < (IN_BAND_CLEAR_POOL_CAP / 2) {
-                self.indices.flush_local(worker_id);
+            unsafe {
+                self.indices.free_local(worker_id, idx);
+                if self.indices.approx_free() < (IN_BAND_CLEAR_POOL_CAP / 2) {
+                    self.indices.flush_local(worker_id);
+                }
             }
         }
     }
 
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn flush_local(&self, worker_id: usize) {
-        self.indices.flush_local(worker_id);
+    pub unsafe fn flush_local(&self, worker_id: usize) {
+        unsafe { self.indices.flush_local(worker_id) };
     }
 }
 
@@ -134,6 +142,9 @@ pub struct GraphicsArena {
 
 unsafe impl Send for GraphicsArena {}
 unsafe impl Sync for GraphicsArena {}
+
+/// How many triangles ahead `run_one_supertile` prefetches within a `BinBlock`.
+const TRI_PREFETCH_DISTANCE: usize = 3;
 
 impl GraphicsArena {
     pub fn try_new() -> Option<Arc<Self>> {
@@ -489,13 +500,16 @@ impl GraphicsArena {
     /// a pool drops below 50% free so steady-state workers keep L1-hot zero-atomic magazines.
     #[inline]
     pub fn flush_worker_caches(&self, worker_id: usize) {
-        if self.st_sched.blocks.free_count() < (BIN_BLOCK_POOL_CAP / 2) {
-            self.st_sched.blocks.flush_local(worker_id);
+        // SAFETY: `worker_id` is exclusively owned by the calling worker / CP thread.
+        unsafe {
+            if self.st_sched.blocks.free_count() < (BIN_BLOCK_POOL_CAP / 2) {
+                self.st_sched.blocks.flush_local(worker_id);
+            }
+            if self.tri_pool.free_count() < (TRI_POOL_CAP / 2) {
+                self.tri_pool.flush_local(worker_id);
+            }
+            self.clear_pool.flush_local(worker_id);
         }
-        if self.tri_pool.free_count() < (TRI_POOL_CAP / 2) {
-            self.tri_pool.flush_local(worker_id);
-        }
-        self.clear_pool.flush_local(worker_id);
     }
 
     /// True when fragment bin-block or triangle pools are >= 75% occupied (backpressure trigger).
@@ -589,18 +603,125 @@ impl GraphicsArena {
         let mut stat_ds_surv = 0u64;
 
         let st_size = self.st_size;
-        let mut run_blocks = |cache: &mut SuperTileCache| -> u32 {
-            let mut ran = 0u32;
-            while ran < self.st_sched.block_quantum {
+
+        struct SuperTileGuard<'a> {
+            arena: &'a GraphicsArena,
+            st_idx: usize,
+            popped_blocks: u32,
+            released: bool,
+        }
+        impl Drop for SuperTileGuard<'_> {
+            fn drop(&mut self) {
+                if !self.released {
+                    self.arena.st_sched.release_supertile(self.st_idx);
+                    self.released = true;
+                }
+                if self.popped_blocks > 0 {
+                    let n = self.popped_blocks as u64;
+                    if self
+                        .arena
+                        .in_flight_tile_waves
+                        .fetch_sub(n, Ordering::SeqCst)
+                        == n
+                        && self.arena.tile_drain_waiters.load(Ordering::SeqCst) > 0
+                    {
+                        let _g = self.arena.tile_drain_lock.lock().unpoisoned();
+                        self.arena.tile_drain_cv.notify_all();
+                    }
+                }
+            }
+        }
+        struct CacheCleanupGuard<'a> {
+            arena: &'a GraphicsArena,
+            cache: &'a mut SuperTileCache,
+            screen_st_idx: Option<usize>,
+        }
+        impl Drop for CacheCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(st_idx) = self.screen_st_idx {
+                    if self.cache.has_any_active() && !self.cache.resident_marked {
+                        self.cache.resident_marked = true;
+                        self.arena.screen_cache.mark_resident(st_idx);
+                    }
+                } else {
+                    self.cache.flush_all();
+                }
+            }
+        }
+        struct ActiveBlockGuard<'a> {
+            arena: &'a GraphicsArena,
+            worker_id: usize,
+            blk_idx: u32,
+            entries: &'a [vrooom_sched::BinTriRef],
+            next_unreleased: usize,
+        }
+        impl Drop for ActiveBlockGuard<'_> {
+            fn drop(&mut self) {
+                for entry in &self.entries[self.next_unreleased..] {
+                    if entry.tri_idx == IN_BAND_CLEAR_TRI_IDX {
+                        // SAFETY: `worker_id` is exclusive to this tile worker / CP thread.
+                        unsafe {
+                            self.arena
+                                .clear_pool
+                                .release_ref_local(self.worker_id, entry.state_slot);
+                        }
+                    } else {
+                        // SAFETY: `worker_id` is exclusive to this tile worker / CP thread.
+                        unsafe {
+                            self.arena
+                                .tri_pool
+                                .release_ref_local(self.worker_id, entry.tri_idx);
+                        }
+                    }
+                }
+                // SAFETY: `worker_id` is exclusive to this tile worker / CP thread.
+                unsafe {
+                    self.arena
+                        .st_sched
+                        .blocks
+                        .free_local(self.worker_id, self.blk_idx);
+                }
+            }
+        }
+
+        let mut st_guard = SuperTileGuard {
+            arena: self,
+            st_idx,
+            popped_blocks: 0,
+            released: false,
+        };
+
+        let mut run_blocks = |cache: &mut SuperTileCache, popped_blocks: &mut u32| {
+            while *popped_blocks < self.st_sched.block_quantum {
                 let Some(blk_idx) = self.st_sched.pop_block(st_idx) else {
                     break;
                 };
+                *popped_blocks += 1;
                 let entries = unsafe {
                     let blk = self.st_sched.blocks.get(blk_idx);
                     let len = (blk.len as usize).min(blk.entries.len());
                     &blk.entries[..len]
                 };
-                for entry in entries {
+                let mut blk_guard = ActiveBlockGuard {
+                    arena: self,
+                    worker_id,
+                    blk_idx,
+                    entries,
+                    next_unreleased: 0,
+                };
+                #[cfg(test)]
+                if TEST_PANIC_IN_SUPERTILE.with(|c| c.replace(false)) {
+                    panic!("simulated supertile worker unwind");
+                }
+                for i in 0..entries.len() {
+                    let entry = blk_guard.entries[i];
+                    // Triangles are written by whichever worker ran their geometry shard, so
+                    // their slots are usually cold here.
+                    if let Some(next) = blk_guard.entries.get(i + TRI_PREFETCH_DISTANCE) {
+                        if next.tri_idx != IN_BAND_CLEAR_TRI_IDX {
+                            self.tri_pool.prefetch(next.tri_idx);
+                        }
+                    }
                     if entry.tri_idx == IN_BAND_CLEAR_TRI_IDX {
                         self.exec_in_band_clear_in_supertile(
                             cache,
@@ -614,8 +735,12 @@ impl GraphicsArena {
                             st_ty0,
                             entry.state_slot,
                         );
-                        self.clear_pool
-                            .release_ref_local(worker_id, entry.state_slot);
+                        blk_guard.next_unreleased = i + 1;
+                        // SAFETY: `worker_id` is exclusive to this tile worker / CP thread.
+                        unsafe {
+                            self.clear_pool
+                                .release_ref_local(worker_id, entry.state_slot);
+                        }
                         continue;
                     }
                     let state = unsafe { self.state_ref(entry.state_slot as usize) };
@@ -732,28 +857,31 @@ impl GraphicsArena {
                         }
                     }
 
-                    self.tri_pool.release_ref_local(worker_id, entry.tri_idx);
+                    blk_guard.next_unreleased = i + 1;
+                    // SAFETY: `worker_id` is exclusive to this tile worker / CP thread.
+                    unsafe { self.tri_pool.release_ref_local(worker_id, entry.tri_idx) };
                 }
-                self.st_sched.blocks.free_local(worker_id, blk_idx);
-                ran += 1;
+                drop(blk_guard);
             }
-            ran
         };
 
-        let ran_blocks = if self.screen_cache.is_enabled() {
+        if self.screen_cache.is_enabled() {
             // We hold exclusive `TILE_OWNED` ownership of `st_idx`, so `slots[st_idx]` is race-free.
             let slot_cell = unsafe { &mut *self.screen_cache.slots[st_idx].get() };
             let use_screen = slot_cell.as_ref().is_some_and(|c| c.has_any_active())
                 || self.screen_cache.quarters.has_free();
             if use_screen {
                 let cache = slot_cell.get_or_insert_with(|| self.screen_cache.new_cache());
-                let ran = run_blocks(cache);
-                if cache.has_any_active() && !cache.resident_marked {
-                    cache.resident_marked = true;
-                    self.screen_cache.mark_resident(st_idx);
+                {
+                    let cache_guard = CacheCleanupGuard {
+                        arena: self,
+                        cache,
+                        screen_st_idx: Some(st_idx),
+                    };
+                    run_blocks(cache_guard.cache, &mut st_guard.popped_blocks);
                 }
                 self.st_sched.release_supertile(st_idx);
-                ran
+                st_guard.released = true;
             } else {
                 // Quarter pool exhausted and `st_idx` not yet resident: fall back cleanly to
                 // per-worker L1 cache (flush before releasing `TILE_OWNED`).
@@ -763,11 +891,17 @@ impl GraphicsArena {
                     let cache = cache_slot
                         .get_or_insert_with(|| SuperTileCache::new_boxed_with_size(st_size));
                     cache.st_size = st_size;
-                    let ran = run_blocks(cache);
-                    cache.flush_all();
+                    {
+                        let cache_guard = CacheCleanupGuard {
+                            arena: self,
+                            cache,
+                            screen_st_idx: None,
+                        };
+                        run_blocks(cache_guard.cache, &mut st_guard.popped_blocks);
+                    }
                     self.st_sched.release_supertile(st_idx);
-                    ran
-                })
+                    st_guard.released = true;
+                });
             }
         } else {
             WORKER_SUPERTILE_CACHE.with(|cell| {
@@ -775,13 +909,20 @@ impl GraphicsArena {
                 let cache =
                     cache_slot.get_or_insert_with(|| SuperTileCache::new_boxed_with_size(st_size));
                 cache.st_size = st_size;
-                let ran = run_blocks(cache);
+                {
+                    let cache_guard = CacheCleanupGuard {
+                        arena: self,
+                        cache,
+                        screen_st_idx: None,
+                    };
+                    run_blocks(cache_guard.cache, &mut st_guard.popped_blocks);
+                }
                 // Flush all dirty 8×8 quad-linear tiles strictly BEFORE releasing `TILE_OWNED`!
-                cache.flush_all();
                 self.st_sched.release_supertile(st_idx);
-                ran
-            })
-        };
+                st_guard.released = true;
+            });
+        }
+        let ran_blocks = st_guard.popped_blocks;
 
         if let Some(t0) = prof_t0 {
             crate::stats::prof_record_gfx_claim(t0.elapsed().as_nanos() as u64);
@@ -830,17 +971,7 @@ impl GraphicsArena {
             }
         }
 
-        if ran_blocks > 0 {
-            if self
-                .in_flight_tile_waves
-                .fetch_sub(ran_blocks as u64, Ordering::SeqCst)
-                == ran_blocks as u64
-                && self.tile_drain_waiters.load(Ordering::SeqCst) > 0
-            {
-                let _g = self.tile_drain_lock.lock().unpoisoned();
-                self.tile_drain_cv.notify_all();
-            }
-        }
+        drop(st_guard);
         true
     }
 
@@ -880,11 +1011,21 @@ impl GraphicsArena {
         let sub_y1 = ((st_rect.max_y - st_px_y + 7) >> 3).clamp(0, tps);
 
         if (cmd.aspect_mask & sys::VK_IMAGE_ASPECT_COLOR_BIT) != 0 {
-            let slot_idx = cmd.color_slot as usize;
+            let mut slot_idx = cmd.color_slot as usize;
+            if let Some(existing) = cache.color_slots.iter().position(|s| {
+                !s.base_ptr.is_null()
+                    && s.st_x == st_px_x
+                    && s.st_y == st_px_y
+                    && s.att.ptr == att.ptr
+                    && s.att.format == att.format
+                    && s.att.samples == att.samples
+            }) {
+                slot_idx = existing;
+            }
             let bound = if slot_idx < MAX_CACHED_COLOR_SLOTS {
                 if let Some((q_units, tile_bpp)) = cached_color_tile_layout(att.format, att.samples)
                 {
-                    let fc_opt = if slot_idx == 0
+                    let fc_opt = if cmd.color_slot == 0
                         && (is_cached_color_32_format(att.format)
                             || att.format == sys::VK_FORMAT_R8_UNORM)
                     {
@@ -940,7 +1081,7 @@ impl GraphicsArena {
 
             if !bound {
                 cache.flush_color_matching_ptr(att.ptr);
-                if slot_idx == 0 {
+                if cmd.color_slot == 0 || slot_idx == 0 {
                     unsafe {
                         self.fast_clear
                             .color
@@ -1280,11 +1421,13 @@ impl GraphicsArena {
         stat_fs_ran: &mut u64,
         stat_ds_surv: &mut u64,
     ) {
-        if MSAA {
-            if (state.sample_mask & 0xF) == 0 {
-                return;
-            }
-        } else if (state.sample_mask & 1) == 0 {
+        let n_samples = if MSAA {
+            state.rasterization_samples.clamp(1, 4)
+        } else {
+            1
+        };
+        let valid_sm = (1u32 << n_samples) - 1;
+        if (state.sample_mask & valid_sm) == 0 {
             return;
         }
 
@@ -1769,7 +1912,7 @@ impl GraphicsArena {
                             &state.sample_locations,
                         )
                     };
-                    let sm = (state.sample_mask & 0xF) as u8;
+                    let sm = (state.sample_mask & valid_sm) as u8;
                     if sm != 0xF && eval.live_mask != 0 {
                         let mut new_live = 0u64;
                         let mut new_exec = 0u64;
@@ -1949,7 +2092,7 @@ impl GraphicsArena {
                 }
 
                 if tile_wrote_depth {
-                    let full_tile = tile_written_count == if MSAA { 256 } else { 64 };
+                    let full_tile = tile_written_count == if MSAA { 64 * n_samples } else { 64 };
                     unsafe {
                         self.hiz
                             .update_tile(tile_idx, tile_z_min, tile_z_max, full_tile);
@@ -2027,5 +2170,59 @@ impl GraphicsArena {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PANIC_IN_SUPERTILE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod unwind_tests {
+    use super::*;
+
+    #[test]
+    fn supertile_unwind_releases_ownership_block_and_in_flight_counter() {
+        let arena = GraphicsArena::try_new().expect("alloc arena");
+        let clear_slot = unsafe { arena.clear_pool.alloc_local(0).expect("alloc clear slot") };
+        unsafe {
+            let cmd = arena.clear_pool.get_mut(clear_slot);
+            *cmd = InBandClearCmd::default();
+            cmd.refcount.store(1, Ordering::Release);
+        }
+        let blk_idx = unsafe { arena.st_sched.blocks.alloc_local(0).expect("alloc block") };
+        unsafe {
+            let blk = arena.st_sched.blocks.get_mut(blk_idx);
+            blk.len = 1;
+            blk.entries[0] = vrooom_sched::BinTriRef {
+                tri_idx: IN_BAND_CLEAR_TRI_IDX,
+                state_slot: clear_slot,
+            };
+        }
+        arena.add_in_flight_work(1);
+        arena.st_sched.enqueue_block(0, blk_idx);
+
+        TEST_PANIC_IN_SUPERTILE.with(|c| c.set(true));
+        let res =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| arena.run_one_supertile(0)));
+        assert!(res.is_err(), "expected simulated supertile panic");
+
+        // `wait_tiles_idle()` must return immediately (in_flight_tile_waves decremented to 0).
+        assert_eq!(arena.in_flight_work_relaxed(), 0);
+        arena.wait_tiles_idle();
+
+        // Super-tile 0 must NOT be stranded in TILE_OWNED: pushing a fresh block must succeed
+        // and execute cleanly without deadlocking.
+        let blk_idx2 = unsafe { arena.st_sched.blocks.alloc_local(0).expect("alloc block 2") };
+        unsafe {
+            let blk = arena.st_sched.blocks.get_mut(blk_idx2);
+            blk.len = 0;
+        }
+        arena.add_in_flight_work(1);
+        arena.st_sched.enqueue_block(0, blk_idx2);
+        assert!(arena.run_one_supertile(0));
+        assert_eq!(arena.in_flight_work_relaxed(), 0);
+        arena.wait_tiles_idle();
     }
 }

@@ -235,7 +235,9 @@ impl<'a> WaveLowerer<'a> {
                     offset_of!(ComputeWaveContext, sg_scratch_read) as i32,
                 );
                 let z_yield = self.fb.ins().iconst(types::I32, 0);
-                self.fb.def_var(self.yield_phase_var, z_yield);
+                if let Some(ypv) = self.yield_phase_var {
+                    self.fb.def_var(ypv, z_yield);
+                }
                 (ww, em, llb)
             }
             CompileStage::Vertex => {
@@ -920,6 +922,7 @@ impl<'a> WaveLowerer<'a> {
                 }
             }
         }
+        self.dyn_indexed_locals = collect_dyn_indexed_locals(self.spv, self.func, true);
         for lv in &self.func.local_vars {
             if let Some(rq_count) = self.ray_query_elem_count(lv.pointee_ty) {
                 let storage = self.alloc_ray_query_storage(rq_count)?;
@@ -928,14 +931,10 @@ impl<'a> WaveLowerer<'a> {
                 continue;
             }
             let comp_tys = self.type_component_types(lv.pointee_ty);
-            let mut vars = Vec::with_capacity(comp_tys.len());
-            for &vty in &comp_tys {
-                let z = self.zero_vec(vty);
-                let var = self.new_tracked_var(vty, z);
-                vars.push(var);
-            }
-            let n_vars = vars.len();
-            self.local_vars.insert(lv.id, vars);
+            let is_dyn = self.dyn_indexed_locals.contains(&lv.id);
+            let storage = self.declare_local_storage(lv.pointee_ty, &comp_tys, is_dyn);
+            let n_vars = storage.len();
+            self.local_vars.insert(lv.id, storage);
             self.local_var_tys.insert(lv.id, lv.pointee_ty);
             if self.type_contains_non_bda_ptr(lv.pointee_ty) {
                 let z = self.fb.ins().iconst(types::I64, 0);
@@ -964,14 +963,10 @@ impl<'a> WaveLowerer<'a> {
                 continue;
             }
             let comp_tys = self.type_component_types(pointee_ty);
-            let mut vars = Vec::with_capacity(comp_tys.len());
-            for &vty in &comp_tys {
-                let z = self.zero_vec(vty);
-                let var = self.new_tracked_var(vty, z);
-                vars.push(var);
-            }
-            let n_vars = vars.len();
-            self.local_vars.insert(gv_id, vars);
+            let is_dyn = self.dyn_indexed_locals.contains(&gv_id);
+            let storage = self.declare_local_storage(pointee_ty, &comp_tys, is_dyn);
+            let n_vars = storage.len();
+            self.local_vars.insert(gv_id, storage);
             self.local_var_tys.insert(gv_id, pointee_ty);
             if self.type_contains_non_bda_ptr(pointee_ty) {
                 let z = self.fb.ins().iconst(types::I64, 0);
@@ -1117,9 +1112,13 @@ impl<'a> WaveLowerer<'a> {
             self.strip_byte_off = self.fb.ins().ishl_imm_u(strip_u64, 4);
             self.fb.def_var(self.exec_mask_var, all_ones_v);
             self.fb.def_var(self.alive_mask_var, all_ones_v);
-            self.fb.def_var(self.fs_live_mask_var, all_ones_v);
-            let zero_km = self.splat_i32(0);
-            self.fb.def_var(self.fs_killed_mask_var, zero_km);
+            if let Some(flv) = self.fs_live_mask_var {
+                self.fb.def_var(flv, all_ones_v);
+            }
+            if let Some(fkv) = self.fs_killed_mask_var {
+                let zero_km = self.splat_i32(0);
+                self.fb.def_var(fkv, zero_km);
+            }
             (strip, zero_i32, strip_u64)
         } else if let (Some(qm), Some(rem_var)) = (fs_active_qmask_opt, fs_rem_var_opt) {
             let any_quads = self.fb.ins().icmp_imm_u(IntCC::NotEqual, qm, 0);
@@ -1138,9 +1137,13 @@ impl<'a> WaveLowerer<'a> {
             if is_fast_persp {
                 self.fb.def_var(self.exec_mask_var, all_ones_v);
                 self.fb.def_var(self.alive_mask_var, all_ones_v);
-                self.fb.def_var(self.fs_live_mask_var, all_ones_v);
-                let zero_km = self.splat_i32(0);
-                self.fb.def_var(self.fs_killed_mask_var, zero_km);
+                if let Some(flv) = self.fs_live_mask_var {
+                    self.fb.def_var(flv, all_ones_v);
+                }
+                if let Some(fkv) = self.fs_killed_mask_var {
+                    let zero_km = self.splat_i32(0);
+                    self.fb.def_var(fkv, zero_km);
+                }
                 (strip, zero_i32, strip_u64)
             } else {
                 let shift_amt = self.fb.ins().ishl_imm_u(strip, 2); // strip * 4
@@ -1154,19 +1157,25 @@ impl<'a> WaveLowerer<'a> {
                 let strip_mask = self.fb.ins().icmp(IntCC::Equal, masked_bits, bit_lanes_v);
                 self.fb.def_var(self.exec_mask_var, strip_mask);
                 self.fb.def_var(self.alive_mask_var, strip_mask);
-                if self.fs_static.needs_live_mask {
-                    let live_shifted = self.fb.ins().ushr(self.fs_initial_live_mask_u64, shift_i64);
-                    let live_nibble = self.fb.ins().band_imm_u(live_shifted, 0xF);
-                    let lnib_i32 = self.fb.ins().ireduce(types::I32, live_nibble);
-                    let lnib_v = self.fb.ins().splat(types::I32X4, lnib_i32);
-                    let lmasked = self.fb.ins().band(lnib_v, bit_lanes_v);
-                    let live_strip_mask = self.fb.ins().icmp(IntCC::Equal, lmasked, bit_lanes_v);
-                    self.fb.def_var(self.fs_live_mask_var, live_strip_mask);
-                } else {
-                    self.fb.def_var(self.fs_live_mask_var, strip_mask);
+                if let Some(flv) = self.fs_live_mask_var {
+                    if self.fs_static.needs_live_mask {
+                        let live_shifted =
+                            self.fb.ins().ushr(self.fs_initial_live_mask_u64, shift_i64);
+                        let live_nibble = self.fb.ins().band_imm_u(live_shifted, 0xF);
+                        let lnib_i32 = self.fb.ins().ireduce(types::I32, live_nibble);
+                        let lnib_v = self.fb.ins().splat(types::I32X4, lnib_i32);
+                        let lmasked = self.fb.ins().band(lnib_v, bit_lanes_v);
+                        let live_strip_mask =
+                            self.fb.ins().icmp(IntCC::Equal, lmasked, bit_lanes_v);
+                        self.fb.def_var(flv, live_strip_mask);
+                    } else {
+                        self.fb.def_var(flv, strip_mask);
+                    }
                 }
-                let zero_km = self.splat_i32(0);
-                self.fb.def_var(self.fs_killed_mask_var, zero_km);
+                if let Some(fkv) = self.fs_killed_mask_var {
+                    let zero_km = self.splat_i32(0);
+                    self.fb.def_var(fkv, zero_km);
+                }
                 (strip, shift_amt, shift_i64)
             }
         } else {
@@ -1207,19 +1216,23 @@ impl<'a> WaveLowerer<'a> {
             };
             self.fb.def_var(self.exec_mask_var, runs);
             self.fb.def_var(self.alive_mask_var, runs);
-            if self.stage == CompileStage::Fragment && self.fs_static.needs_live_mask {
-                let live_shifted = self.fb.ins().ushr(self.fs_initial_live_mask_u64, shift_i64);
-                let live_nibble = self.fb.ins().band_imm_u(live_shifted, 0xF);
-                let lnib_i32 = self.fb.ins().ireduce(types::I32, live_nibble);
-                let lnib_v = self.fb.ins().splat(types::I32X4, lnib_i32);
-                let lmasked = self.fb.ins().band(lnib_v, bit_lanes_v);
-                let live_strip_mask = self.fb.ins().icmp(IntCC::Equal, lmasked, bit_lanes_v);
-                self.fb.def_var(self.fs_live_mask_var, live_strip_mask);
-            } else {
-                self.fb.def_var(self.fs_live_mask_var, strip_mask);
+            if let Some(flv) = self.fs_live_mask_var {
+                if self.fs_static.needs_live_mask {
+                    let live_shifted = self.fb.ins().ushr(self.fs_initial_live_mask_u64, shift_i64);
+                    let live_nibble = self.fb.ins().band_imm_u(live_shifted, 0xF);
+                    let lnib_i32 = self.fb.ins().ireduce(types::I32, live_nibble);
+                    let lnib_v = self.fb.ins().splat(types::I32X4, lnib_i32);
+                    let lmasked = self.fb.ins().band(lnib_v, bit_lanes_v);
+                    let live_strip_mask = self.fb.ins().icmp(IntCC::Equal, lmasked, bit_lanes_v);
+                    self.fb.def_var(flv, live_strip_mask);
+                } else {
+                    self.fb.def_var(flv, strip_mask);
+                }
             }
-            let zero_km = self.splat_i32(0);
-            self.fb.def_var(self.fs_killed_mask_var, zero_km);
+            if let Some(fkv) = self.fs_killed_mask_var {
+                let zero_km = self.splat_i32(0);
+                self.fb.def_var(fkv, zero_km);
+            }
             (strip, shift_amt, shift_i64)
         };
 
@@ -1507,8 +1520,8 @@ impl<'a> WaveLowerer<'a> {
                                 let q2_v = self.fb.ins().splat(types::F32X4, q2_s);
                                 let dq10_v = self.fb.ins().fsub(q1_v, q0_v);
                                 let dq20_v = self.fb.ins().fsub(q2_v, q0_v);
-                                let q_tmp = self.fb.ins().fma(b1, dq10_v, q0_v);
-                                let q = self.fb.ins().fma(b2, dq20_v, q_tmp);
+                                let q_tmp = self.fast_fma(b1, dq10_v, q0_v);
+                                let q = self.fast_fma(b2, dq20_v, q_tmp);
                                 let abs_q = self.fb.ins().fabs(q);
                                 let eps = self.splat_f32(1e-20);
                                 let one_v = self.splat_f32(1.0);
@@ -1607,6 +1620,7 @@ impl<'a> WaveLowerer<'a> {
             let dispatch_blk = self.fb.create_block();
             let normal_entry_blk = self.fb.create_block();
             self.fb.ins().jump(dispatch_blk, &[]);
+            self.fb.seal_block(dispatch_blk);
             self.fb.switch_to_block(normal_entry_blk);
             Some((strip_init_blk, dispatch_blk, normal_entry_blk))
         } else {
@@ -1627,7 +1641,14 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.ins().call(self.math.rq_zero, &[rq_ptr, cnt]);
                 continue;
             }
-            let vars = self.local_vars[&lv_id].clone();
+            let storage = self.local_vars[&lv_id].clone();
+            let vars = match storage {
+                LocalStorage::Slot { slot, comp_tys } => {
+                    self.init_local_slot(slot, &comp_tys, init_opt)?;
+                    continue;
+                }
+                LocalStorage::Vars(vars) => vars,
+            };
             if let Some((b_vars, e_vars)) = self.local_ptr_bounds.get(&lv_id).cloned() {
                 let pty = self.local_var_tys[&lv_id];
                 if let Some(init_id) = init_opt {
@@ -1670,17 +1691,9 @@ impl<'a> WaveLowerer<'a> {
                         self.fb.def_var(e_vars[i], z64);
                     }
                 }
-            } else if let Some(init_id) = init_opt {
-                let init_comps = self.eval_val(init_id)?.as_components();
-                for (&var, &val) in vars.iter().zip(init_comps.iter()) {
-                    self.fb.def_var(var, val);
-                }
             } else {
                 let comp_tys = self.type_component_types(self.local_var_tys[&lv_id]);
-                for (var, vty) in vars.into_iter().zip(comp_tys) {
-                    let z = self.zero_vec(vty);
-                    self.fb.def_var(var, z);
-                }
+                self.init_local_vars(&vars, &comp_tys, init_opt, true)?;
             }
         }
         let priv_inits: Vec<(u32, Option<u32>)> = self
@@ -1697,7 +1710,14 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.ins().call(self.math.rq_zero, &[rq_ptr, cnt]);
                 continue;
             }
-            let vars = self.local_vars[&gv_id].clone();
+            let storage = self.local_vars[&gv_id].clone();
+            let vars = match storage {
+                LocalStorage::Slot { slot, comp_tys } => {
+                    self.init_local_slot(slot, &comp_tys, init_opt)?;
+                    continue;
+                }
+                LocalStorage::Vars(vars) => vars,
+            };
             if let Some((b_vars, e_vars)) = self.local_ptr_bounds.get(&gv_id).cloned() {
                 let pty = self.local_var_tys[&gv_id];
                 if let Some(init_id) = init_opt {
@@ -1739,23 +1759,14 @@ impl<'a> WaveLowerer<'a> {
                         self.fb.def_var(e_vars[i], z64);
                     }
                 }
-            } else if let Some(init_id) = init_opt {
-                let init_comps = self.eval_val(init_id)?.as_components();
-                for (&var, &val) in vars.iter().zip(init_comps.iter()) {
-                    self.fb.def_var(var, val);
-                }
             } else {
                 let comp_tys = self.type_component_types(self.local_var_tys[&gv_id]);
-                for (var, vty) in vars.into_iter().zip(comp_tys) {
-                    let z = self.zero_vec(vty);
-                    self.fb.def_var(var, z);
-                }
+                self.init_local_vars(&vars, &comp_tys, init_opt, true)?;
             }
         }
         self.ptrs.clear();
         self.resources.clear();
         self.ssa_vars.clear();
-        self.ssa_vals.clear();
         self.fs_strip_varying_cache.clear();
         self.fs_strip_centroid_bary = [None, None];
         self.sincos_cache.clear();
@@ -1795,6 +1806,10 @@ impl<'a> WaveLowerer<'a> {
 
         let body_done_blk = self.fb.create_block();
         self.main_early_exit_blk = Some(body_done_blk);
+        self.ssa_plan = self.get_or_build_ssa_plan(self.func);
+        self.cur_func_has_barriers = self.has_barrier_coroutine;
+        self.live_cf_stack.clear();
+        self.live_bar_epoch = 0;
         if let Some(first_blk) = self.func.blocks.first() {
             let start_label = first_blk.label_id;
             self.emit_region(start_label, None, None, None)?;
@@ -1806,16 +1821,9 @@ impl<'a> WaveLowerer<'a> {
 
         // If fragment shader used discard/OpKill, clear discarded lane bits in ctx.live_mask.
         if self.stage == CompileStage::Fragment && self.uses_discard {
-            let surv = self.fb.use_var(self.fs_live_mask_var);
-            let mut surv_nib = self.fb.ins().iconst(types::I64, 0);
-            for lane in 0..4u8 {
-                let lv = self.fb.ins().extractlane(surv, lane);
-                let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, lv, 0);
-                let bit = self.fb.ins().iconst(types::I64, 1i64 << lane);
-                let zero64 = self.fb.ins().iconst(types::I64, 0);
-                let add = self.fb.ins().select(on, bit, zero64);
-                surv_nib = self.fb.ins().bor(surv_nib, add);
-            }
+            let surv = self.fb.use_var(self.fs_live_mask_var.unwrap());
+            let surv_hb = self.fb.ins().vhigh_bits(types::I8, surv);
+            let surv_nib = self.fb.ins().uextend(types::I64, surv_hb);
             let clear_mask_nibble = self.fb.ins().iconst(types::I64, 0xF);
             let shifted_clear = self.fb.ins().ishl(clear_mask_nibble, shift_i64);
             let keep_other = self.fb.ins().bnot(shifted_clear);
@@ -1914,7 +1922,7 @@ impl<'a> WaveLowerer<'a> {
                 })?;
             if self.spill_next_off > MAX_SPILL_FRAME_BYTES {
                 return Err(CompileError::Unsupported(
-                    "barrier coroutine spill frame exceeds 16 MiB cap".into(),
+                    "barrier coroutine spill frame exceeds 8 MiB cap".into(),
                 ));
             }
             // Reserve a per-strip `saved_phase: u32` sentinel inside the spill frame whenever
@@ -1928,7 +1936,7 @@ impl<'a> WaveLowerer<'a> {
                 })?;
                 if next_off > MAX_SPILL_FRAME_BYTES {
                     return Err(CompileError::Unsupported(
-                        "barrier coroutine spill frame exceeds 16 MiB cap".into(),
+                        "barrier coroutine spill frame exceeds 8 MiB cap".into(),
                     ));
                 }
                 self.spill_next_off = next_off;
@@ -2008,7 +2016,7 @@ impl<'a> WaveLowerer<'a> {
                     })?;
                     if next_off > MAX_SPILL_FRAME_BYTES {
                         return Err(CompileError::Unsupported(
-                            "barrier coroutine spill frame exceeds 16 MiB cap".into(),
+                            "barrier coroutine spill frame exceeds 8 MiB cap".into(),
                         ));
                     }
                     self.spill_next_off = next_off;
@@ -2072,7 +2080,9 @@ impl<'a> WaveLowerer<'a> {
                 }
                 let p_const = self.fb.ins().iconst(types::I32, phase_id as i64);
                 self.fb.ins().store(mf, p_const, frame_ptr, sp_off as i32);
-                self.fb.def_var(self.yield_phase_var, p_const);
+                if let Some(ypv) = self.yield_phase_var {
+                    self.fb.def_var(ypv, p_const);
+                }
                 self.fb.ins().jump(strip_next, &[]);
 
                 let restore_blk = self.fb.create_block();
@@ -2189,8 +2199,8 @@ impl<'a> WaveLowerer<'a> {
 
         self.fb.switch_to_block(exit_blk);
         self.maybe_seal(exit_blk);
-        if self.stage == CompileStage::Compute {
-            let ret = self.fb.use_var(self.yield_phase_var);
+        if let Some(ypv) = self.yield_phase_var {
+            let ret = self.fb.use_var(ypv);
             self.fb.ins().return_(&[ret]);
         } else {
             self.fb.ins().return_(&[]);
@@ -2252,10 +2262,10 @@ impl<'a> WaveLowerer<'a> {
             let db1_dy_v = self.fb.ins().splat(types::F32X4, db1_dy_s);
             let db2_dx_v = self.fb.ins().splat(types::F32X4, db2_dx_s);
             let db2_dy_v = self.fb.ins().splat(types::F32X4, db2_dy_s);
-            let b1_t = self.fb.ins().fma(ox_v, db1_dx_v, self.fs_b1_quad0_v);
-            let b1 = self.fb.ins().fma(oy_v, db1_dy_v, b1_t);
-            let b2_t = self.fb.ins().fma(ox_v, db2_dx_v, self.fs_b2_quad0_v);
-            let b2 = self.fb.ins().fma(oy_v, db2_dy_v, b2_t);
+            let b1_t = self.fast_fma(ox_v, db1_dx_v, self.fs_b1_quad0_v);
+            let b1 = self.fast_fma(oy_v, db1_dy_v, b1_t);
+            let b2_t = self.fast_fma(ox_v, db2_dx_v, self.fs_b2_quad0_v);
+            let b2 = self.fast_fma(oy_v, db2_dy_v, b2_t);
             self.fs_b1_v = b1;
             self.fs_b2_v = b2;
             self.fs_bary_inited = true;
@@ -2317,8 +2327,8 @@ impl<'a> WaveLowerer<'a> {
                     let q2_v = self.fb.ins().splat(types::F32X4, q2_s);
                     let dq10_v = self.fb.ins().fsub(q1_v, q0_v);
                     let dq20_v = self.fb.ins().fsub(q2_v, q0_v);
-                    let q_tmp = self.fb.ins().fma(b1, dq10_v, q0_v);
-                    let q = self.fb.ins().fma(b2, dq20_v, q_tmp);
+                    let q_tmp = self.fast_fma(b1, dq10_v, q0_v);
+                    let q = self.fast_fma(b2, dq20_v, q_tmp);
                     let abs_q = self.fb.ins().fabs(q);
                     let eps = self.splat_f32(1e-20);
                     let one_v = self.splat_f32(1.0);
@@ -2383,8 +2393,8 @@ impl<'a> WaveLowerer<'a> {
         let ro_flags = MemFlagsData::trusted().with_readonly().with_can_move();
         let cx_v = self.fb.ins().fadd(self.fs_cx_quad0_v, ox_v);
         let cy_v = self.fb.ins().fadd(self.fs_cy_quad0_v, oy_v);
-        let z_tmp = self.fb.ins().fma(cx_v, self.fs_dz_dx_v, self.fs_z_org_v);
-        let frag_z_raw = self.fb.ins().fma(cy_v, self.fs_dz_dy_v, z_tmp);
+        let z_tmp = self.fast_fma(cx_v, self.fs_dz_dx_v, self.fs_z_org_v);
+        let frag_z_raw = self.fast_fma(cy_v, self.fs_dz_dy_v, z_tmp);
         let zmin_s = self.fb.ins().load(
             types::F32,
             ro_flags,
@@ -3053,7 +3063,9 @@ impl<'a> WaveLowerer<'a> {
                 self.strip_byte_off = self.fb.ins().ishl_imm_u(su64, 4);
                 self.fb.def_var(self.exec_mask_var, all_ones_v);
                 self.fb.def_var(self.alive_mask_var, all_ones_v);
-                self.fb.def_var(self.fs_live_mask_var, all_ones_v);
+                if let Some(flv) = self.fs_live_mask_var {
+                    self.fb.def_var(flv, all_ones_v);
+                }
                 s
             } else if let (Some(qm), Some(rem_var)) = (fs_active_qmask_opt, rem_var_opt) {
                 let any = self.fb.ins().icmp_imm_u(IntCC::NotEqual, qm, 0);
@@ -3080,7 +3092,9 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.def_var(self.exec_mask_var, exec_v);
                 }
                 self.fb.def_var(self.alive_mask_var, all_ones_v);
-                self.fb.def_var(self.fs_live_mask_var, all_ones_v);
+                if let Some(flv) = self.fs_live_mask_var {
+                    self.fb.def_var(flv, all_ones_v);
+                }
                 s
             } else {
                 let run_check = if lvl == 0 {
@@ -3120,7 +3134,9 @@ impl<'a> WaveLowerer<'a> {
                 let exec_v = self.fb.ins().icmp(IntCC::Equal, masked, bit_lanes_v);
                 self.fb.def_var(self.exec_mask_var, exec_v);
                 self.fb.def_var(self.alive_mask_var, all_ones_v);
-                self.fb.def_var(self.fs_live_mask_var, all_ones_v);
+                if let Some(flv) = self.fs_live_mask_var {
+                    self.fb.def_var(flv, all_ones_v);
+                }
                 s
             };
 
@@ -3156,7 +3172,6 @@ impl<'a> WaveLowerer<'a> {
             self.ptrs.clear();
             self.resources.clear();
             self.ssa_vars.clear();
-            self.ssa_vals.clear();
             self.fs_strip_varying_cache.clear();
             self.fs_strip_centroid_bary = [None, None];
             self.sincos_cache.clear();
@@ -3305,6 +3320,153 @@ impl<'a> WaveLowerer<'a> {
         }
         self.fs_bary_inited = false;
         self.fs_persp_inited = false;
+        Ok(())
+    }
+
+    /// Lower a pure SPIR-V helper function as a standalone `CallConv::Tail` Cranelift function.
+    ///
+    /// Signature: `(exec_mask: I32X4, [hardened: loop_fuel: I32], ...flattened_params) ->
+    /// (...flattened_ret_comps, [hardened: loop_fuel_out: I32])`.
+    pub(super) fn emit_outlined_helper(
+        &mut self,
+        spec: &OutlinedHelperSpec,
+    ) -> Result<(), CompileError> {
+        let entry_blk = self.fb.create_block();
+        self.fb.append_block_params_for_function_params(entry_blk);
+        self.fb.switch_to_block(entry_blk);
+        self.fb.seal_block(entry_blk);
+
+        self.ssa_plan = self.get_or_build_ssa_plan(self.func);
+        self.cur_func_has_barriers = false;
+        self.live_cf_stack.clear();
+        self.live_cf_stack.push(0);
+        self.next_cf_arm_id = 1;
+        self.live_bar_epoch = 0;
+
+        let params: Vec<Value> = self.fb.block_params(entry_blk).to_vec();
+        let mut p_cursor = 0usize;
+        let exec_mask_in = params[p_cursor];
+        p_cursor += 1;
+        self.fb.def_var(self.exec_mask_var, exec_mask_in);
+        self.fb.def_var(self.alive_mask_var, exec_mask_in);
+        #[cfg(feature = "hardened")]
+        {
+            let loop_fuel_in = params[p_cursor];
+            p_cursor += 1;
+            self.fb.def_var(self.loop_fuel_var, loop_fuel_in);
+        }
+
+        // Bind incoming helper parameters (by-value SSA or copy-in Function local).
+        for &(param_ty, param_id, ref kind) in &spec.params {
+            match kind {
+                OutlinedParamKind::Value { comp_tys } => {
+                    let vals = params[p_cursor..p_cursor + comp_tys.len()].to_vec();
+                    p_cursor += comp_tys.len();
+                    let sv = if vals.len() == 1 {
+                        SimdVal::Scalar(vals[0])
+                    } else {
+                        SimdVal::Vector(vals)
+                    };
+                    self.define_ssa(param_id, param_ty, sv);
+                }
+                OutlinedParamKind::FunctionPtrCopyIn {
+                    pointee_ty,
+                    comp_tys,
+                    ..
+                } => {
+                    let vals = &params[p_cursor..p_cursor + comp_tys.len()];
+                    p_cursor += comp_tys.len();
+                    let mut vars = Vec::with_capacity(comp_tys.len());
+                    for (&vty, &val) in comp_tys.iter().zip(vals.iter()) {
+                        vars.push(self.new_tracked_var(vty, val));
+                    }
+                    self.local_vars.insert(param_id, LocalStorage::Vars(vars));
+                    self.local_var_tys.insert(param_id, *pointee_ty);
+                }
+            }
+        }
+
+        // Pre-declare OpPhi variables for this helper.
+        for blk in &self.func.blocks {
+            for binst in &blk.instructions {
+                if binst.op == Op::Phi {
+                    if let (Some(ty_id), Some(res_id)) = (binst.result_type, binst.result_id) {
+                        let comp_tys = self.type_component_types(ty_id);
+                        let mut vars = Vec::with_capacity(comp_tys.len());
+                        for &vty in &comp_tys {
+                            let z = self.zero_vec(vty);
+                            vars.push(self.new_tracked_var(vty, z));
+                        }
+                        self.phi_vars.insert(res_id, vars);
+                        self.ssa_types.insert(res_id, ty_id);
+                    }
+                }
+            }
+        }
+
+        // Allocate & initialize helper-scoped local variables (with StackSlot backing for
+        // large or dynamically-indexed arrays).
+        self.dyn_indexed_locals = collect_dyn_indexed_locals(self.spv, self.func, false);
+        for lv in &self.func.local_vars {
+            let comp_tys = self.type_component_types(lv.pointee_ty);
+            let is_dyn = self.dyn_indexed_locals.contains(&lv.id);
+            let storage = self.declare_local_storage(lv.pointee_ty, &comp_tys, is_dyn);
+            match &storage {
+                LocalStorage::Slot { slot, comp_tys } => {
+                    self.init_local_slot(*slot, comp_tys, lv.initializer)?;
+                }
+                LocalStorage::Vars(vars) => {
+                    self.init_local_vars(vars, &comp_tys, lv.initializer, false)?;
+                }
+            }
+            self.local_vars.insert(lv.id, storage);
+            self.local_var_tys.insert(lv.id, lv.pointee_ty);
+        }
+
+        let is_void = spec.ret_comp_tys.is_empty();
+        if !is_void {
+            let mut rvars = Vec::with_capacity(spec.ret_comp_tys.len());
+            for &vty in &spec.ret_comp_tys {
+                let z = self.zero_vec(vty);
+                rvars.push(self.new_tracked_var(vty, z));
+            }
+            self.call_ret_stack.push(CallRetSlot {
+                ret_ty: spec.ret_ty,
+                vars: rvars,
+                ptr_bounds: None,
+                ptr_is_readonly: false,
+                ptr_is_image: false,
+            });
+        }
+
+        let fn_done_blk = self.fb.create_block();
+        self.fn_early_exit_stack.push(Some(fn_done_blk));
+        self.call_depth = 1;
+        let emit_res = if let Some(first_blk) = self.func.blocks.first() {
+            self.emit_region(first_blk.label_id, None, None, None)
+        } else {
+            Ok(())
+        };
+        self.fn_early_exit_stack.pop();
+        emit_res?;
+
+        self.fb.ins().jump(fn_done_blk, &[]);
+        self.fb.switch_to_block(fn_done_blk);
+        self.fb.seal_block(fn_done_blk);
+
+        let mut ret_vals = Vec::with_capacity(spec.ret_comp_tys.len() + 1);
+        if !is_void {
+            if let Some(slot) = self.call_ret_stack.pop() {
+                for &rv in &slot.vars {
+                    ret_vals.push(self.fb.use_var(rv));
+                }
+            }
+        }
+        #[cfg(feature = "hardened")]
+        {
+            ret_vals.push(self.fb.use_var(self.loop_fuel_var));
+        }
+        self.fb.ins().return_(&ret_vals);
         Ok(())
     }
 }

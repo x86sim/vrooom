@@ -95,6 +95,89 @@ fn bitcast_inst(ty: u32, id: u32, operand: u32) -> SpirvInst {
     }
 }
 
+/// Compute a CFG reverse post-order (RPO) over `blocks` starting from `blocks[0]`, followed by
+/// any unreachable blocks in their original binary order. Iterative DFS avoids stack overflows
+/// on deep CFGs.
+fn block_rpo_order(blocks: &[SpirvBlock]) -> Vec<usize> {
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+    let mut label_to_idx: HashMap<u32, usize> = HashMap::with_capacity(blocks.len());
+    for (idx, blk) in blocks.iter().enumerate() {
+        label_to_idx.entry(blk.label_id).or_insert(idx);
+    }
+    let mut visited = vec![false; blocks.len()];
+    let mut postorder = Vec::with_capacity(blocks.len());
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(blocks.len());
+    visited[0] = true;
+    stack.push((0, false));
+    while let Some((idx, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(idx);
+            continue;
+        }
+        stack.push((idx, true));
+        // Push successors in reverse so the first successor is visited first.
+        match &blocks[idx].terminator {
+            BlockTerminator::Branch(t) => {
+                if let Some(&ni) = label_to_idx.get(t) {
+                    if !visited[ni] {
+                        visited[ni] = true;
+                        stack.push((ni, false));
+                    }
+                }
+            }
+            BlockTerminator::BranchConditional {
+                true_block,
+                false_block,
+                ..
+            } => {
+                for t in [*false_block, *true_block] {
+                    if let Some(&ni) = label_to_idx.get(&t) {
+                        if !visited[ni] {
+                            visited[ni] = true;
+                            stack.push((ni, false));
+                        }
+                    }
+                }
+            }
+            BlockTerminator::Switch {
+                default_block,
+                targets,
+                ..
+            } => {
+                for &(_, t) in targets.iter().rev() {
+                    if let Some(&ni) = label_to_idx.get(&t) {
+                        if !visited[ni] {
+                            visited[ni] = true;
+                            stack.push((ni, false));
+                        }
+                    }
+                }
+                if let Some(&ni) = label_to_idx.get(default_block) {
+                    if !visited[ni] {
+                        visited[ni] = true;
+                        stack.push((ni, false));
+                    }
+                }
+            }
+            BlockTerminator::Return
+            | BlockTerminator::ReturnValue(_)
+            | BlockTerminator::Kill
+            | BlockTerminator::Unreachable => {}
+        }
+    }
+    postorder.reverse();
+    if postorder.len() < blocks.len() {
+        for (idx, &v) in visited.iter().enumerate() {
+            if !v {
+                postorder.push(idx);
+            }
+        }
+    }
+    postorder
+}
+
 struct Pass<'a> {
     module: &'a mut SpirvModule,
     untyped_types: &'a HashSet<u32>,
@@ -233,7 +316,11 @@ impl Pass<'_> {
                 self.value_types.insert(def_id, ty);
                 self.known_pointees.remove(&def_id);
             }
-            for block in &mut func.blocks {
+            // Traverse blocks in CFG reverse post-order from the entry block so defs
+            // strictly dominate uses even when non-entry blocks appear out of order in binary.
+            let order = block_rpo_order(&func.blocks);
+            for b_idx in order {
+                let block = &mut func.blocks[b_idx];
                 let mut out = Vec::with_capacity(block.instructions.len());
                 for inst in core::mem::take(&mut block.instructions) {
                     let inst = self.lower_inst(inst, &mut out)?;
@@ -548,5 +635,60 @@ impl Pass<'_> {
             },
         );
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_inst(op: Op, operands: &[u32]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(1 + operands.len());
+        out.push((((1 + operands.len()) as u32) << 16) | (op as u32));
+        out.extend_from_slice(operands);
+        out
+    }
+
+    #[test]
+    fn untyped_lowering_traverses_blocks_in_cfg_rpo() {
+        // Non-entry blocks appear out of order in the binary: [%entry, %B1, %B2]
+        // with CFG `%entry -> %B2 -> %B1`. %B2 copies the untyped image variable via
+        // OpCopyObject and %B1 consumes that copy in OpImageTexelPointer.
+        let mut w = vec![crate::SPIRV_MAGIC, 0x0001_0600, 0, 50, 0];
+        w.extend(mk_inst(Op::Capability, &[1])); // Shader
+        w.extend(mk_inst(Op::Capability, &[4473])); // UntypedPointersKHR
+        w.extend(mk_inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+        w.extend(mk_inst(Op::EntryPoint, &[5, 20, 0x6e69_616d, 0, 15]));
+        w.extend(mk_inst(Op::ExecutionMode, &[20, 17, 1, 1, 1]));
+        w.extend(mk_inst(Op::TypeVoid, &[1]));
+        w.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(mk_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(mk_inst(Op::TypeVector, &[4, 3, 2])); // uvec2
+        w.extend(mk_inst(Op::Constant, &[3, 5, 0])); // 0u
+        w.extend(mk_inst(Op::ConstantComposite, &[4, 6, 5, 5])); // uvec2(0, 0)
+                                                                 // Image2D R32ui (StorageImage: sampled=2, format=33)
+        w.extend(mk_inst(Op::TypeImage, &[7, 3, 1, 0, 0, 0, 2, 33]));
+        w.extend(mk_inst(Op::TypePointer, &[8, 0, 7])); // UniformConstant *Image
+        w.extend(mk_inst(Op::TypeUntypedPointerKHR, &[9, 11])); // UntypedPtr Image
+        w.extend(mk_inst(Op::Variable, &[8, 15, 0])); // uniform image2D
+        w.extend(mk_inst(Op::Function, &[1, 20, 0, 2]));
+        // %entry -> %B2
+        w.extend(mk_inst(Op::Label, &[21]));
+        w.extend(mk_inst(Op::Branch, &[23]));
+        // %B1 appears BEFORE %B2 in binary, consumes %30 defined in %B2
+        w.extend(mk_inst(Op::Label, &[22]));
+        w.extend(mk_inst(Op::ImageTexelPointer, &[9, 31, 30, 6, 5]));
+        w.extend(mk_inst(Op::Load, &[3, 32, 31]));
+        w.extend(mk_inst(Op::Return, &[]));
+        // %B2 defines %30 (OpCopyObject of %15) and branches to %B1
+        w.extend(mk_inst(Op::Label, &[23]));
+        w.extend(mk_inst(Op::CopyObject, &[8, 30, 15]));
+        w.extend(mk_inst(Op::Branch, &[22]));
+        w.extend(mk_inst(Op::FunctionEnd, &[]));
+
+        let m = SpirvModule::from_words(&w)
+            .expect("RPO lowering must propagate known_pointees from %B2 to %B1");
+        m.validate_for_jit()
+            .expect("lowered out-of-order untyped module must validate");
     }
 }

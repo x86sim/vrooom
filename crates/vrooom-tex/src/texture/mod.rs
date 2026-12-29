@@ -69,9 +69,9 @@ pub use scalar_ops::{
     vrooom_image_query_lod_quad, vrooom_image_query_lod_quad_nu, vrooom_image_query_samples,
     vrooom_image_query_size, vrooom_image_texel_ptr, vrooom_image_write_quad,
     vrooom_image_write_quad_nu, vrooom_sample_2d_quad, vrooom_sample_2d_quad_nu, ATOMIC_OP_AND,
-    ATOMIC_OP_COMPARE_EXCHANGE, ATOMIC_OP_EXCHANGE, ATOMIC_OP_IADD, ATOMIC_OP_ISUB, ATOMIC_OP_LOAD,
-    ATOMIC_OP_OR, ATOMIC_OP_SMAX, ATOMIC_OP_SMIN, ATOMIC_OP_STORE, ATOMIC_OP_UMAX, ATOMIC_OP_UMIN,
-    ATOMIC_OP_XOR,
+    ATOMIC_OP_COMPARE_EXCHANGE, ATOMIC_OP_EXCHANGE, ATOMIC_OP_FADD, ATOMIC_OP_IADD, ATOMIC_OP_ISUB,
+    ATOMIC_OP_LOAD, ATOMIC_OP_OR, ATOMIC_OP_SMAX, ATOMIC_OP_SMIN, ATOMIC_OP_STORE, ATOMIC_OP_UMAX,
+    ATOMIC_OP_UMIN, ATOMIC_OP_XOR,
 };
 pub use wave_simd::{
     select_sample_2d_single_mip_fast, select_wave_2d_generic_fmt, select_wave_2d_mip,

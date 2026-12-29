@@ -140,7 +140,9 @@ pub fn compute_depth_bias_offset(
 /// Read-only triangle setup & pre-differenced attribute block (`P0, P10, P20`)
 /// read directly by Cranelift-JIT pull-model Fragment Shaders.
 ///
-/// Field layout is part of the Cranelift FS ABI (`offset_of!`).
+/// Field layout is part of the Cranelift FS ABI (`offset_of!`). Everything a super-tile reads
+/// for every triangle sits in the first four cache lines ([`TriangleSetup::HOT_BYTES`]); the
+/// large `varyings` array comes last so its unused tail never splits them.
 #[repr(C, align(64))]
 pub struct TriangleSetup {
     // Vertex 0 screen-space anchor (avoids catastrophic cancellation at high coords)
@@ -158,11 +160,8 @@ pub struct TriangleSetup {
     pub db1_dy: f32,
     pub db2_dx: f32,
     pub db2_dy: f32,
-    /// Pre-differenced varyings `[P0 = a0, P10 = a1 - a0, P20 = a2 - a0]` per scalar component.
-    /// Flat interpolation reads `[c][0]` (`P0`, provoking vertex 0).
-    pub varyings: [[f32; 3]; MAX_VARYING_SCALARS],
-    pub edges: [EdgeEquation; 3],
     pub bbox: PixelRect,
+    pub edges: [EdgeEquation; 3],
     pub active_varying_count: u32,
     pub is_front_facing: u32,
     pub prim_id: u32,
@@ -176,7 +175,12 @@ pub struct TriangleSetup {
     pub z_clamp_max: f32,
     pub is_line: u32,
     pub refcount: AtomicU32,
+    /// Pre-differenced varyings `[P0 = a0, P10 = a1 - a0, P20 = a2 - a0]` per scalar component.
+    /// Flat interpolation reads `[c][0]` (`P0`, provoking vertex 0).
+    pub varyings: [[f32; 3]; MAX_VARYING_SCALARS],
 }
+
+const _: () = assert!(TriangleSetup::HOT_BYTES <= 256);
 
 impl Default for TriangleSetup {
     fn default() -> Self {
@@ -317,9 +321,11 @@ pub fn precheck_triangle(
     cull_mode: CullMode,
     front_face: FrontFace,
 ) -> Option<PrecheckedTri> {
-    if !(p0[3] > 0.0 && p1[3] > 0.0 && p2[3] > 0.0)
-        || !((p0[0] + p0[1] + p0[2]) + (p1[0] + p1[1] + p1[2]) + (p2[0] + p2[1] + p2[2]))
-            .is_finite()
+    if !(p0[3] > 0.0
+        && p1[3] > 0.0
+        && p2[3] > 0.0
+        && ((p0[0] + p0[1] + p0[2]) + (p1[0] + p1[1] + p1[2]) + (p2[0] + p2[1] + p2[2]))
+            .is_finite())
     {
         return None;
     }
@@ -690,6 +696,15 @@ pub fn precheck_triangle_pretransformed(
     })
 }
 
+/// Origin of the 8×8 tile containing pixel coordinate `v` (`|v| <= 2^23`), without the libm
+/// `floor` call that baseline x86-64 builds would make.
+#[inline(always)]
+pub(crate) fn tile_origin_px(v: f32) -> i32 {
+    debug_assert!((-8_388_608.0..=8_388_608.0).contains(&v));
+    let t = v as i32;
+    (t - i32::from(v < t as f32)) & !7
+}
+
 /// Ultra-fast triangle pre-check reading pre-transformed vertices from `PretransformedWave`.
 /// Caller MUST have already verified `(pw.oc[l0] | pw.oc[l1] | pw.oc[l2]) == 0`.
 /// Rejects degenerate, backfaced, and out-of-clip-rect triangles using pure integer arithmetic
@@ -712,6 +727,10 @@ pub fn precheck_triangle_from_wave(
 }
 
 impl TriangleSetup {
+    /// Bytes from the start of the struct through `refcount` (all per-triangle fields except
+    /// `varyings`).
+    pub const HOT_BYTES: usize = core::mem::offset_of!(TriangleSetup, varyings);
+
     /// Copy all active fields from `src` into `self`, copying ONLY `varyings[..active_varying_count]`
     /// (typically ~160–280 B instead of the full ~1.8 KiB struct) and leaving `self.refcount` intact.
     #[inline]
@@ -945,17 +964,21 @@ impl TriangleSetup {
         active_varying_count: usize,
         opts: &RasterOptions,
     ) -> bool {
-        if !(v0.pos[3] > 0.0 && v1.pos[3] > 0.0 && v2.pos[3] > 0.0)
-            || !(v0.pos[3].is_finite() && v1.pos[3].is_finite() && v2.pos[3].is_finite())
-            || !v0.pos[0].is_finite()
-            || !v0.pos[1].is_finite()
-            || !v0.pos[2].is_finite()
-            || !v1.pos[0].is_finite()
-            || !v1.pos[1].is_finite()
-            || !v1.pos[2].is_finite()
-            || !v2.pos[0].is_finite()
-            || !v2.pos[1].is_finite()
-            || !v2.pos[2].is_finite()
+        if !(v0.pos[3] > 0.0
+            && v1.pos[3] > 0.0
+            && v2.pos[3] > 0.0
+            && v0.pos[3].is_finite()
+            && v1.pos[3].is_finite()
+            && v2.pos[3].is_finite()
+            && v0.pos[0].is_finite()
+            && v0.pos[1].is_finite()
+            && v0.pos[2].is_finite()
+            && v1.pos[0].is_finite()
+            && v1.pos[1].is_finite()
+            && v1.pos[2].is_finite()
+            && v2.pos[0].is_finite()
+            && v2.pos[1].is_finite()
+            && v2.pos[2].is_finite())
         {
             return false;
         }
@@ -1303,8 +1326,8 @@ impl TriangleSetup {
     pub fn eval_depth_unclamped(&self, px: f32, py: f32) -> f32 {
         if (-8_388_608.0..=8_388_608.0).contains(&px) && (-8_388_608.0..=8_388_608.0).contains(&py)
         {
-            let tile_px_x = (px.floor() as i32) & !7;
-            let tile_px_y = (py.floor() as i32) & !7;
+            let tile_px_x = tile_origin_px(px);
+            let tile_px_y = tile_origin_px(py);
             let (z_org, dz_dx, dz_dy) = self.tile_z_plane(tile_px_x, tile_px_y);
             let cx = px - tile_px_x as f32;
             let cy = py - tile_px_y as f32;
@@ -1324,6 +1347,33 @@ impl TriangleSetup {
             .clamp(self.z_clamp_min, self.z_clamp_max)
     }
 
+    /// [`Self::eval_depth_at`] at the box corners `[(x0, y0), (x1, y0), (x0, y1), (x1, y1)]`.
+    /// A box inside one 8×8 tile (every small triangle) derives the tile depth plane once.
+    #[inline]
+    fn eval_depth_corners(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
+        let in_range = [x0, y0, x1, y1]
+            .iter()
+            .all(|v| (-8_388_608.0..=8_388_608.0).contains(v));
+        if in_range {
+            let (tile_px_x, tile_px_y) = (tile_origin_px(x0), tile_origin_px(y0));
+            if tile_px_x == tile_origin_px(x1) && tile_px_y == tile_origin_px(y1) {
+                let (z_org, dz_dx, dz_dy) = self.tile_z_plane(tile_px_x, tile_px_y);
+                let (cx0, cx1) = (x0 - tile_px_x as f32, x1 - tile_px_x as f32);
+                let (cy0, cy1) = (y0 - tile_px_y as f32, y1 - tile_px_y as f32);
+                return [(cx0, cy0), (cx1, cy0), (cx0, cy1), (cx1, cy1)].map(|(cx, cy)| {
+                    Self::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy)
+                        .clamp(self.z_clamp_min, self.z_clamp_max)
+                });
+            }
+        }
+        [
+            self.eval_depth_at(x0, y0),
+            self.eval_depth_at(x1, y0),
+            self.eval_depth_at(x0, y1),
+            self.eval_depth_at(x1, y1),
+        ]
+    }
+
     /// Conservative `(z_min, z_max)` depth range of this linear triangle plane across pixel centers
     /// of `[min_x, max_x) × [min_y, max_y)` with ULP + format quantization margin (`depth_res_r`)
     /// for Hi-Z safety across D32F, D24, and D16 depth buffers.
@@ -1340,10 +1390,7 @@ impl TriangleSetup {
         let y0 = min_y as f32 + 0.5;
         let x1 = (max_x - 1).max(min_x) as f32 + 0.5;
         let y1 = (max_y - 1).max(min_y) as f32 + 0.5;
-        let z00 = self.eval_depth_at(x0, y0);
-        let z10 = self.eval_depth_at(x1, y0);
-        let z01 = self.eval_depth_at(x0, y1);
-        let z11 = self.eval_depth_at(x1, y1);
+        let [z00, z10, z01, z11] = self.eval_depth_corners(x0, y0, x1, y1);
         if !z00.is_finite() || !z10.is_finite() || !z01.is_finite() || !z11.is_finite() {
             return (f32::NEG_INFINITY, f32::INFINITY);
         }
@@ -1370,10 +1417,7 @@ impl TriangleSetup {
         let y0 = min_y as f32;
         let x1 = max_x.max(min_x) as f32;
         let y1 = max_y.max(min_y) as f32;
-        let z00 = self.eval_depth_at(x0, y0);
-        let z10 = self.eval_depth_at(x1, y0);
-        let z01 = self.eval_depth_at(x0, y1);
-        let z11 = self.eval_depth_at(x1, y1);
+        let [z00, z10, z01, z11] = self.eval_depth_corners(x0, y0, x1, y1);
         if !z00.is_finite() || !z10.is_finite() || !z01.is_finite() || !z11.is_finite() {
             return (f32::NEG_INFINITY, f32::INFINITY);
         }
@@ -1450,6 +1494,9 @@ pub struct TriangleSetupPool<const CAP: usize> {
 unsafe impl<const CAP: usize> Send for TriangleSetupPool<CAP> {}
 unsafe impl<const CAP: usize> Sync for TriangleSetupPool<CAP> {}
 
+/// How many allocations ahead `alloc_local` prefetches.
+const ALLOC_PREFETCH_DISTANCE: usize = 3;
+
 impl<const CAP: usize> TriangleSetupPool<CAP> {
     pub fn new_boxed() -> Self {
         Self {
@@ -1463,9 +1510,20 @@ impl<const CAP: usize> TriangleSetupPool<CAP> {
         self.free.alloc_central()
     }
 
+    /// Allocate a triangle slot using `worker_id`'s exclusive local magazine, prefetching ahead.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn alloc_local(&self, worker_id: usize) -> Option<u32> {
-        self.free.alloc_local(worker_id)
+    pub unsafe fn alloc_local(&self, worker_id: usize) -> Option<u32> {
+        // Recycled slots were last touched by another worker: fetch the next ones early.
+        if let Some(next) = unsafe { self.free.peek_local(worker_id, ALLOC_PREFETCH_DISTANCE) } {
+            let base = self.slots[next as usize].get() as *const u8;
+            for line in 0..TriangleSetup::HOT_BYTES.div_ceil(64) + 1 {
+                vrooom_sched::prefetch_write(base.wrapping_add(line * 64));
+            }
+        }
+        unsafe { self.free.alloc_local(worker_id) }
     }
 
     #[inline]
@@ -1473,14 +1531,22 @@ impl<const CAP: usize> TriangleSetupPool<CAP> {
         self.free.free_central(idx);
     }
 
+    /// Free a triangle slot into `worker_id`'s exclusive local magazine.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn free_local(&self, worker_id: usize, idx: u32) {
-        self.free.free_local(worker_id, idx);
+    pub unsafe fn free_local(&self, worker_id: usize, idx: u32) {
+        unsafe { self.free.free_local(worker_id, idx) };
     }
 
+    /// Flush `worker_id`'s exclusive local magazine to the central pool.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn flush_local(&self, worker_id: usize) {
-        self.free.flush_local(worker_id);
+    pub unsafe fn flush_local(&self, worker_id: usize) {
+        unsafe { self.free.flush_local(worker_id) };
     }
 
     #[inline]
@@ -1498,23 +1564,38 @@ impl<const CAP: usize> TriangleSetupPool<CAP> {
     }
 
     /// Decrement a triangle's refcount and recycle via `worker_id`'s 64-entry local free magazine.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn release_ref_local(&self, worker_id: usize, idx: u32) {
+    pub unsafe fn release_ref_local(&self, worker_id: usize, idx: u32) {
         let tri = unsafe { &*self.slots[idx as usize].get() };
         if tri.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.free_local(worker_id, idx);
+            unsafe { self.free_local(worker_id, idx) };
         }
     }
 
     /// Decrement a triangle's refcount by `count` (e.g. skipped super-tiles) and recycle locally if 0.
+    ///
+    /// # Safety
+    /// No other thread may concurrently access magazine `worker_id`.
     #[inline]
-    pub fn release_refs_local(&self, worker_id: usize, idx: u32, count: u32) {
+    pub unsafe fn release_refs_local(&self, worker_id: usize, idx: u32, count: u32) {
         if count == 0 {
             return;
         }
         let tri = unsafe { &*self.slots[idx as usize].get() };
         if tri.refcount.fetch_sub(count, Ordering::AcqRel) == count {
-            self.free_local(worker_id, idx);
+            unsafe { self.free_local(worker_id, idx) };
+        }
+    }
+
+    /// Hint the CPU to load slot `idx` (hot fields plus the first varyings) ahead of use.
+    #[inline(always)]
+    pub fn prefetch(&self, idx: u32) {
+        let base = self.slots[idx as usize].get() as *const u8;
+        for line in 0..TriangleSetup::HOT_BYTES.div_ceil(64) + 1 {
+            vrooom_sched::prefetch_read(base.wrapping_add(line * 64));
         }
     }
 

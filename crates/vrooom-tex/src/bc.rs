@@ -1643,6 +1643,7 @@ mod tests {
             out_rgba.as_mut_ptr(),
         );
         assert_eq!(&out_rgba[0..4], &[0.0; 4]);
-        assert_eq!(&out_rgba[12..16], &[1.0; 4]);
+        // ASTC 4x4 SRGB has an alpha channel, so VK_KHR_robustness2 OOB returns [0, 0, 0, 0].
+        assert_eq!(&out_rgba[12..16], &[0.0; 4]);
     }
 }

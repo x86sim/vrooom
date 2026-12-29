@@ -27,12 +27,12 @@ use crate::graphics::{
 /// Global key encoding target architecture and serialization format version so cached
 /// binaries never silently mismatch across ISA/ABI/format upgrades.
 pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
-    *b"VROOOM-PIPEBIN-AARCH64-CL136-V07"
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V08"
 } else {
-    *b"VROOOM-PIPEBIN-X86_64--CL136-V07"
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V08"
 };
 const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC4";
-const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG6";
+const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG7";
 
 pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
     vrooom_jit::sha256_tagged(tag, payload)
@@ -404,6 +404,7 @@ pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> 
     w.bool(part.pre_raster_view_index_from_device_index);
     w.bool(part.frag_view_index_from_device_index);
     w.u32(part.color_blend_count as u32);
+    w.u8(part.color_write_disable);
     for bl in &part.blends {
         w.bool(bl.enable);
         w.u32(bl.src_color as u32);
@@ -564,6 +565,7 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.pre_raster_view_index_from_device_index = r.bool()?;
     part.frag_view_index_from_device_index = r.bool()?;
     part.color_blend_count = (r.u32()? as usize).min(MAX_COLOR_ATTACHMENTS);
+    part.color_write_disable = r.u8()?;
     for bl in &mut part.blends {
         *bl = ColorBlendState {
             enable: r.bool()?,
@@ -653,7 +655,7 @@ mod tests {
     fn dynamic_state_mask_bit_meanings_and_high_bits_round_trip() {
         use crate::graphics::*;
         // Snapshot: widening the mask must not renumber any existing state.
-        let bits: [u64; 36] = [
+        let bits: [u64; 40] = [
             DYN_VIEWPORT,
             DYN_SCISSOR,
             DYN_LINE_WIDTH,
@@ -690,6 +692,10 @@ mod tests {
             DYN_SAMPLE_MASK_EXT,
             DYN_ALPHA_TO_COVERAGE_ENABLE_EXT,
             DYN_ALPHA_TO_ONE_ENABLE_EXT,
+            DYN_COLOR_WRITE_ENABLE_EXT,
+            DYN_LOGIC_OP_ENABLE_EXT,
+            DYN_COLOR_BLEND_ENABLE_EXT,
+            DYN_COLOR_BLEND_EQUATION_EXT,
         ];
         for (i, bit) in bits.iter().enumerate() {
             assert_eq!(*bit, 1u64 << i, "bit {i} renumbered");
@@ -697,9 +703,17 @@ mod tests {
         // Bits above 31 (reserved for the next dynamic states) survive the
         // pipeline-binary round trip instead of truncating to u32.
         let mut part = GraphicsPipelineLibraryPart::default();
-        part.dynamic_state_mask = DYN_POLYGON_MODE_EXT | (1u64 << 32) | (1u64 << 63);
+        part.dynamic_state_mask =
+            DYN_POLYGON_MODE_EXT | DYN_COLOR_WRITE_MASK_EXT | (1u64 << 33) | (1u64 << 63);
+        part.color_write_disable = 0x82;
         let encoded = serialize_graphics_binary(&part);
         let decoded = deserialize_graphics_binary(&encoded).expect("valid graphics binary");
         assert_eq!(decoded.dynamic_state_mask, part.dynamic_state_mask);
+        assert_eq!(decoded.color_write_disable, part.color_write_disable);
+        // Linking a fragment-output library carries the disable bits over.
+        part.flags = sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+        let mut linked = GraphicsPipelineLibraryPart::default();
+        linked.merge_from(&part);
+        assert_eq!(linked.color_write_disable, part.color_write_disable);
     }
 }

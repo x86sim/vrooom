@@ -53,6 +53,7 @@ static const FeatureStruct kFeatureStructs[] = {
     ROW(VkPhysicalDeviceShaderFloat16Int8Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, shaderInt8),
     ROW(VkPhysicalDeviceShaderDrawParametersFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES, shaderDrawParameters),
     ROW(VkPhysicalDeviceShaderAtomicInt64Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES, shaderSharedInt64Atomics),
+    ROW(VkPhysicalDeviceShaderAtomicFloatFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT, sparseImageFloat32AtomicAdd),
     ROW(VkPhysicalDeviceScalarBlockLayoutFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES, scalarBlockLayout),
     ROW(VkPhysicalDeviceUniformBufferStandardLayoutFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES, uniformBufferStandardLayout),
     ROW(VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES, shaderSubgroupExtendedTypes),
@@ -86,6 +87,7 @@ static const FeatureStruct kFeatureStructs[] = {
     ROW(VkPhysicalDeviceDynamicRenderingLocalReadFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES, dynamicRenderingLocalRead),
     ROW(VkPhysicalDeviceGlobalPriorityQueryFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES, globalPriorityQuery),
     ROW(VkPhysicalDeviceIndexTypeUint8Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES, indexTypeUint8),
+    ROW(VkPhysicalDeviceMultiDrawFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT, multiDraw),
     ROW(VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT, primitiveTopologyPatchListRestart),
     ROW(VkPhysicalDevice4444FormatsFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT, formatA4B4G4R4),
     ROW(VkPhysicalDeviceDepthClipControlFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT, depthClipControl),
@@ -94,6 +96,7 @@ static const FeatureStruct kFeatureStructs[] = {
     ROW(VkPhysicalDeviceExtendedDynamicStateFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, extendedDynamicState),
     ROW(VkPhysicalDeviceExtendedDynamicState2FeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT, extendedDynamicState2PatchControlPoints),
     ROW(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT, extendedDynamicState3ShadingRateImageEnable),
+    ROW(VkPhysicalDeviceColorWriteEnableFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT, colorWriteEnable),
     ROW(VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT, vertexInputDynamicState),
     ROW(VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR, pipelineExecutableInfo),
     ROW(VkPhysicalDeviceImage2DViewOf3DFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT, sampler2DViewOf3D),
@@ -125,6 +128,7 @@ static const FeatureStruct kFeatureStructs[] = {
     ROW(VkPhysicalDevicePresentWait2FeaturesKHR, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR, presentWait2),
     ROW(VkPhysicalDevicePresentTimingFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT, presentAtRelativeTime),
     ROW(VkPhysicalDeviceShaderExpectAssumeFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES, shaderExpectAssume),
+    ROW(VkPhysicalDeviceShaderClockFeaturesKHR, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR, shaderDeviceClock),
     ROW(VkPhysicalDeviceShaderFloatControls2Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES, shaderFloatControls2),
     ROW(VkPhysicalDeviceShaderSubgroupRotateFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES, shaderSubgroupRotateClustered),
     ROW(VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR, shaderMaximalReconvergence),
@@ -202,6 +206,41 @@ static int check_features(VkPhysicalDevice gpu) {
     return failures;
 }
 
+// The layer must lower a host's maxMultiDrawCount to VROOOM's and keep a smaller one.
+static int check_multi_draw_limit(VkPhysicalDevice gpu) {
+    VkPhysicalDeviceMultiDrawPropertiesEXT driver = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT,
+    };
+    VkPhysicalDeviceProperties2 query = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &driver,
+    };
+    vkGetPhysicalDeviceProperties2(gpu, &query);
+
+    const uint32_t limit = driver.maxMultiDrawCount;
+    const uint32_t hosts[] = {UINT32_MAX, limit + 1, limit, limit - 1};
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); ++i) {
+        // Untyped storage: the layer walks the chain through VkBaseOutStructure.
+        const size_t at = offsetof(VkPhysicalDeviceMultiDrawPropertiesEXT, maxMultiDrawCount);
+        Scratch compat;
+        memset(&compat, 0, sizeof(compat));
+        compat.base.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT;
+        memcpy((char*)&compat + at, &hosts[i], sizeof(hosts[i]));
+        clamp_properties_pnext(&compat);
+
+        uint32_t got;
+        memcpy(&got, (const char*)&compat + at, sizeof(got));
+        const uint32_t want = hosts[i] < limit ? hosts[i] : limit;
+        if (got != want) {
+            fprintf(stderr, "FAIL: maxMultiDrawCount: host=%u compat=%u want=%u\n", hosts[i],
+                    got, want);
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 static int check_extensions(VkPhysicalDevice gpu) {
     uint32_t count = 0;
     if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL) != VK_SUCCESS) return 1;
@@ -262,13 +301,14 @@ int main(void) {
         return 0;
     }
 
-    const int failures = check_features(gpu) + check_extensions(gpu);
+    const int failures =
+        check_features(gpu) + check_multi_draw_limit(gpu) + check_extensions(gpu);
     vkDestroyInstance(instance, NULL);
     if (failures) {
         fprintf(stderr, "FAIL: %d feature coherence mismatch(es)\n", failures);
         return 1;
     }
-    printf("PASS: compat layer matches driver features and extensions\n");
+    printf("PASS: compat layer matches driver features, multi-draw limit and extensions\n");
     return 0;
 }
 

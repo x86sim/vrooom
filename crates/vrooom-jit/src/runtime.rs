@@ -634,7 +634,18 @@ pub extern "C" fn vrooom_idot_accsat_64(
     }
 }
 
+/// Backs `OpReadClockKHR` for both `Subgroup` and `Device` scope: nanoseconds of the host
+/// monotonic clock since the first shader read in this process. One origin for every thread
+/// keeps reads comparable across subgroups and never decreasing. The count starts at `2^32` so
+/// both words of the `uvec2` form carry data from the first read.
+pub extern "C" fn vrooom_read_clock() -> u64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = ORIGIN.get_or_init(std::time::Instant::now).elapsed();
+    (1u64 << 32).wrapping_add(elapsed.as_nanos() as u64)
+}
+
 pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
+    ("vrooom_read_clock", vrooom_read_clock as *const u8),
     ("vrooom_sin_f32", vrooom_sin_f32 as *const u8),
     ("vrooom_cos_f32", vrooom_cos_f32 as *const u8),
     ("vrooom_tan_f32", vrooom_tan_f32 as *const u8),

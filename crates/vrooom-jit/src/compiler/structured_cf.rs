@@ -358,6 +358,206 @@ impl<'a> WaveLowerer<'a> {
         self.emit_region(arm_block, stop_target, loop_ctx, switch_ctx)
     }
 
+    /// Returns `true` when `arm_lbl` is a single straight-line block exiting directly to
+    /// `merge_block` containing only a small sequence of trap-free, lane-independent ALU and
+    /// `Function`/`Private` local-variable ops (no calls, divisions, barriers, kills, global
+    /// memory ops, derivatives, or `OpPhi`s), making branchless predicated execution in the
+    /// caller's Cranelift block both 100% sound and faster than emitting CFG branches.
+    fn can_if_convert_selection_arm(
+        &self,
+        arm_lbl: u32,
+        merge_block: u32,
+        max_insts: usize,
+    ) -> bool {
+        if self.has_barrier_coroutine
+            || arm_lbl == merge_block
+            || self.region_active.contains(&arm_lbl)
+        {
+            return false;
+        }
+        let Some(&arm_blk) = self.blocks_by_label.get(&arm_lbl) else {
+            return false;
+        };
+        if arm_blk.merge.is_some()
+            || arm_blk.instructions.len() > max_insts
+            || !matches!(arm_blk.terminator, BlockTerminator::Branch(t) if t == merge_block)
+        {
+            return false;
+        }
+        let mut arm_local_ptrs: HashSet<u32> = HashSet::new();
+        let is_safe_local_ptr = |id: u32, local_ptrs: &HashSet<u32>| -> bool {
+            if local_ptrs.contains(&id) {
+                return true;
+            }
+            if self.local_vars.contains_key(&id) {
+                return !self.local_ptr_bounds.contains_key(&id)
+                    && !self
+                        .local_var_tys
+                        .get(&id)
+                        .is_some_and(|&t| self.type_contains_non_bda_ptr(t));
+            }
+            matches!(
+                self.ptrs.get(&id),
+                Some(PtrVal::Local {
+                    pointee_ty,
+                    ptr_bounds: None,
+                    ..
+                }) if !self.type_contains_non_bda_ptr(*pointee_ty)
+            )
+        };
+        for inst in &arm_blk.instructions {
+            match inst.op {
+                Op::Nop | Op::Undef => {}
+                Op::CopyObject => {
+                    if let Some(rt) = inst.result_type {
+                        if matches!(self.spv.types.get(&rt), Some(SpirvType::Pointer { .. })) {
+                            let Some(&base) = inst.operands.get(2) else {
+                                return false;
+                            };
+                            if !is_safe_local_ptr(base, &arm_local_ptrs) {
+                                return false;
+                            }
+                            if let Some(rid) = inst.result_id {
+                                arm_local_ptrs.insert(rid);
+                            }
+                        }
+                    }
+                }
+                Op::AccessChain | Op::InBoundsAccessChain => {
+                    let Some(&base) = inst.operands.get(2) else {
+                        return false;
+                    };
+                    if !is_safe_local_ptr(base, &arm_local_ptrs) {
+                        return false;
+                    }
+                    if let Some(rt) = inst.result_type {
+                        if let Some(SpirvType::Pointer { pointee_ty, .. }) = self.spv.types.get(&rt)
+                        {
+                            if self.type_contains_non_bda_ptr(*pointee_ty) {
+                                return false;
+                            }
+                        }
+                    }
+                    if let Some(rid) = inst.result_id {
+                        arm_local_ptrs.insert(rid);
+                    }
+                }
+                Op::Load => {
+                    let Some(&ptr_id) = inst.operands.get(2) else {
+                        return false;
+                    };
+                    // Reject Vulkan Memory Model fences/volatile loads.
+                    if inst.operands.get(3).is_some_and(|&m| (m & 0x11) != 0) {
+                        return false;
+                    }
+                    if !is_safe_local_ptr(ptr_id, &arm_local_ptrs) {
+                        return false;
+                    }
+                }
+                Op::Store => {
+                    let Some(&ptr_id) = inst.operands.first() else {
+                        return false;
+                    };
+                    if inst.operands.get(2).is_some_and(|&m| (m & 0x09) != 0) {
+                        return false;
+                    }
+                    if !is_safe_local_ptr(ptr_id, &arm_local_ptrs) {
+                        return false;
+                    }
+                }
+                Op::Bitcast | Op::Select => {
+                    if inst.result_type.is_some_and(|rt| {
+                        matches!(self.spv.types.get(&rt), Some(SpirvType::Pointer { .. }))
+                    }) {
+                        return false;
+                    }
+                }
+                Op::FNegate
+                | Op::FAdd
+                | Op::FSub
+                | Op::FMul
+                | Op::SNegate
+                | Op::IAdd
+                | Op::ISub
+                | Op::IMul
+                | Op::ShiftRightLogical
+                | Op::ShiftRightArithmetic
+                | Op::ShiftLeftLogical
+                | Op::BitwiseOr
+                | Op::BitwiseXor
+                | Op::BitwiseAnd
+                | Op::Not
+                | Op::LogicalEqual
+                | Op::LogicalNotEqual
+                | Op::LogicalOr
+                | Op::LogicalAnd
+                | Op::LogicalNot
+                | Op::Any
+                | Op::All
+                | Op::IsNan
+                | Op::IsInf
+                | Op::IsFinite
+                | Op::IsNormal
+                | Op::SignBitSet
+                | Op::LessOrGreater
+                | Op::Ordered
+                | Op::Unordered
+                | Op::IEqual
+                | Op::INotEqual
+                | Op::UGreaterThan
+                | Op::SGreaterThan
+                | Op::UGreaterThanEqual
+                | Op::SGreaterThanEqual
+                | Op::ULessThan
+                | Op::SLessThan
+                | Op::ULessThanEqual
+                | Op::SLessThanEqual
+                | Op::FOrdEqual
+                | Op::FUnordEqual
+                | Op::FOrdNotEqual
+                | Op::FUnordNotEqual
+                | Op::FOrdLessThan
+                | Op::FUnordLessThan
+                | Op::FOrdGreaterThan
+                | Op::FUnordGreaterThan
+                | Op::FOrdLessThanEqual
+                | Op::FUnordLessThanEqual
+                | Op::FOrdGreaterThanEqual
+                | Op::FUnordGreaterThanEqual
+                | Op::ConvertFToU
+                | Op::ConvertFToS
+                | Op::ConvertSToF
+                | Op::ConvertUToF
+                | Op::UConvert
+                | Op::SConvert
+                | Op::FConvert
+                | Op::QuantizeToF16
+                | Op::CompositeConstruct
+                | Op::CompositeExtract
+                | Op::CompositeInsert
+                | Op::VectorShuffle
+                | Op::VectorTimesScalar
+                | Op::MatrixTimesScalar
+                | Op::VectorTimesMatrix
+                | Op::MatrixTimesVector
+                | Op::Dot => {}
+                Op::ExtInst => {
+                    // Only cheap trap-free, lane-independent GLSL.std.450 ops (no transcendentals,
+                    // no sqrt/div, no InterpolateAt*, no Modf/Frexp pointer writes).
+                    let ext_set = inst.operands.get(2).copied().unwrap_or(0);
+                    let ext_op = inst.operands.get(3).copied().unwrap_or(0);
+                    if self.spv.glsl_std_450_id != Some(ext_set)
+                        || !matches!(ext_op, 1..=10 | 37..=46 | 48..=50 | 79..=81)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(super) fn emit_region(
         &mut self,
         start_label: u32,
@@ -506,8 +706,6 @@ impl<'a> WaveLowerer<'a> {
                         && self
                             .region_has_subgroup_sync(&[*true_block, *false_block], &[merge_block]);
                     let saved_mask = self.fb.use_var(self.exec_mask_var);
-                    let (saved_mask_var, sm_idx) =
-                        self.new_scoped_tracked_var(types::I32X4, saved_mask, bar_start);
                     let cond_v = self.eval_val(*cond_id)?.as_scalar()?;
                     if !self.has_barrier_coroutine && !sync_sel && self.is_uniform(cond_v) {
                         if let Some(cond) = self.decided(cond_v) {
@@ -521,6 +719,234 @@ impl<'a> WaveLowerer<'a> {
                             cur_label = merge_block;
                             continue;
                         }
+                    }
+
+                    let empty_else = *false_block == merge_block && *true_block != merge_block;
+                    let empty_then = *true_block == merge_block && *false_block != merge_block;
+                    let arm_is_enclosing_target = |lbl: u32| -> bool {
+                        loop_ctx.is_some_and(|lc| lbl == lc.merge_label || lbl == lc.continue_label)
+                            || switch_ctx.is_some_and(|sc| {
+                                lbl == sc.merge_label || sc.target_masks.contains_key(&lbl)
+                            })
+                    };
+                    let merge_has_phi = self
+                        .blocks_by_label
+                        .get(&merge_block)
+                        .is_some_and(|mb| mb.instructions.first().is_some_and(|i| i.op == Op::Phi));
+
+                    // Tier 1a: Branchless predicated if-conversion for tiny pure 1-arm selections
+                    // (0 extra Cranelift blocks — collapses straight-line `if (cond) { x = ...; }`
+                    // ladders like 432-stage shader chains into a single basic block!).
+                    let single_arm_ifconv = if !sync_sel && (empty_else || empty_then) {
+                        let arm_lbl = if empty_else {
+                            *true_block
+                        } else {
+                            *false_block
+                        };
+                        if !arm_is_enclosing_target(arm_lbl)
+                            && self.can_if_convert_selection_arm(arm_lbl, merge_block, 16)
+                        {
+                            Some((arm_lbl, empty_else))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    // Tier 1b: Branchless predicated if-conversion for tiny pure 2-arm diamonds
+                    // (`if (cond) { ... } else { ... }` with <= 16 total trap-free local/ALU ops).
+                    let two_arm_ifconv = !sync_sel
+                        && !empty_else
+                        && !empty_then
+                        && *true_block != *false_block
+                        && !arm_is_enclosing_target(*true_block)
+                        && !arm_is_enclosing_target(*false_block)
+                        && self.can_if_convert_selection_arm(*true_block, merge_block, 12)
+                        && self.can_if_convert_selection_arm(*false_block, merge_block, 12)
+                        && (self.blocks_by_label[true_block].instructions.len()
+                            + self.blocks_by_label[false_block].instructions.len()
+                            <= 16);
+
+                    if let Some((arm_lbl, is_then)) = single_arm_ifconv {
+                        let arm_mask = if is_then {
+                            self.fb.ins().band(saved_mask, cond_v)
+                        } else {
+                            let not_c = self.fb.ins().bnot(cond_v);
+                            self.fb.ins().band(saved_mask, not_c)
+                        };
+                        if merge_has_phi {
+                            let empty_mask = if is_then {
+                                let not_c = self.fb.ins().bnot(cond_v);
+                                self.fb.ins().band(saved_mask, not_c)
+                            } else {
+                                self.fb.ins().band(saved_mask, cond_v)
+                            };
+                            self.fb.def_var(self.exec_mask_var, empty_mask);
+                            self.update_target_phis(cur_label, merge_block)?;
+                        }
+                        self.emitted_blocks = self.emitted_blocks.saturating_add(1);
+                        let saved_cf = self.cf_depth;
+                        self.cf_depth = saved_cf + 1;
+                        self.push_cf_arm();
+                        self.fb.def_var(self.exec_mask_var, arm_mask);
+                        let &arm_blk = &self.blocks_by_label[&arm_lbl];
+                        let mut arm_err = Ok(());
+                        for inst in &arm_blk.instructions {
+                            if let Err(e) = self.emit_inst(inst) {
+                                arm_err = Err(e);
+                                break;
+                            }
+                        }
+                        if arm_err.is_ok() && merge_has_phi {
+                            arm_err = self.update_target_phis(arm_lbl, merge_block);
+                        }
+                        self.pop_cf_arm();
+                        self.cf_depth = saved_cf;
+                        self.fb.def_var(self.exec_mask_var, saved_mask);
+                        arm_err?;
+                        cur_label = merge_block;
+                        continue;
+                    }
+
+                    if two_arm_ifconv {
+                        let then_mask = self.fb.ins().band(saved_mask, cond_v);
+                        let not_cond = self.fb.ins().bnot(cond_v);
+                        let else_mask = self.fb.ins().band(saved_mask, not_cond);
+                        self.emitted_blocks = self.emitted_blocks.saturating_add(2);
+                        let saved_cf = self.cf_depth;
+                        self.cf_depth = saved_cf + 1;
+
+                        self.push_cf_arm();
+                        self.fb.def_var(self.exec_mask_var, then_mask);
+                        let &then_blk = &self.blocks_by_label[true_block];
+                        let mut err = Ok(());
+                        for inst in &then_blk.instructions {
+                            if let Err(e) = self.emit_inst(inst) {
+                                err = Err(e);
+                                break;
+                            }
+                        }
+                        if err.is_ok() && merge_has_phi {
+                            err = self.update_target_phis(*true_block, merge_block);
+                        }
+                        self.pop_cf_arm();
+
+                        if err.is_ok() {
+                            self.push_cf_arm();
+                            self.fb.def_var(self.exec_mask_var, else_mask);
+                            let &else_blk = &self.blocks_by_label[false_block];
+                            for inst in &else_blk.instructions {
+                                if let Err(e) = self.emit_inst(inst) {
+                                    err = Err(e);
+                                    break;
+                                }
+                            }
+                            if err.is_ok() && merge_has_phi {
+                                err = self.update_target_phis(*false_block, merge_block);
+                            }
+                            self.pop_cf_arm();
+                        }
+
+                        self.cf_depth = saved_cf;
+                        self.fb.def_var(self.exec_mask_var, saved_mask);
+                        err?;
+                        cur_label = merge_block;
+                        continue;
+                    }
+
+                    // Tier 2: 2-block empty-arm `Selection` (`if (cond) { ... }` with no `else`,
+                    // or inverted): drops `clif_check_else`, `clif_else`, and `else_mask_var`.
+                    if !sync_sel && (empty_else || empty_then) {
+                        let (saved_mask_var, sm_idx) =
+                            self.new_scoped_tracked_var(types::I32X4, saved_mask, bar_start);
+                        let (arm_block, arm_mask) = if empty_else {
+                            if merge_has_phi {
+                                let not_c = self.fb.ins().bnot(cond_v);
+                                let empty_m = self.fb.ins().band(saved_mask, not_c);
+                                self.fb.def_var(self.exec_mask_var, empty_m);
+                                self.update_target_phis(cur_label, merge_block)?;
+                            }
+                            (*true_block, self.fb.ins().band(saved_mask, cond_v))
+                        } else {
+                            if merge_has_phi {
+                                let empty_m = self.fb.ins().band(saved_mask, cond_v);
+                                self.fb.def_var(self.exec_mask_var, empty_m);
+                                self.update_target_phis(cur_label, merge_block)?;
+                            }
+                            let not_c = self.fb.ins().bnot(cond_v);
+                            (*false_block, self.fb.ins().band(saved_mask, not_c))
+                        };
+
+                        let clif_arm = self.fb.create_block();
+                        let clif_merge = self.fb.create_block();
+                        let any_arm = self.fb.ins().vany_true(arm_mask);
+                        self.fb.ins().brif(any_arm, clif_arm, &[], clif_merge, &[]);
+
+                        self.fb.switch_to_block(clif_arm);
+                        self.maybe_seal(clif_arm);
+                        self.push_cf_arm();
+                        self.fb.def_var(self.exec_mask_var, arm_mask);
+                        self.update_target_phis(cur_label, arm_block)?;
+                        let saved_cf = self.cf_depth;
+                        let saved_early_events = self.early_exit_events;
+                        let saved_blen = self.cf_boundary_labels.len();
+                        self.cf_boundary_labels.push(merge_block);
+                        self.cf_depth = saved_cf + 1;
+                        self.emit_branch_arm(arm_block, Some(merge_block), loop_ctx, switch_ctx)?;
+                        self.pop_cf_arm();
+                        self.cf_depth = saved_cf;
+                        self.cf_boundary_labels.truncate(saved_blen);
+                        self.fb.ins().jump(clif_merge, &[]);
+
+                        self.fb.switch_to_block(clif_merge);
+                        self.maybe_seal(clif_merge);
+                        if self.barriers.len() > bar_start {
+                            self.live_bar_epoch = self.live_bar_epoch.saturating_add(1);
+                        }
+                        let alive = self.fb.use_var(self.alive_mask_var);
+                        let sm_val = self.fb.use_var(saved_mask_var);
+                        let mut restored = self.fb.ins().band(sm_val, alive);
+                        if let Some(lc) = loop_ctx {
+                            let la = self.fb.use_var(lc.loop_active_var);
+                            let lcont = self.fb.use_var(lc.loop_cont_var);
+                            let not_cont = self.fb.ins().bnot(lcont);
+                            let active_not_cont = self.fb.ins().band(la, not_cont);
+                            restored = self.fb.ins().band(restored, active_not_cont);
+                        }
+                        if let Some(sc) = switch_ctx {
+                            let sa = self.fb.use_var(sc.active_var);
+                            restored = self.fb.ins().band(restored, sa);
+                        }
+                        self.fb.def_var(self.exec_mask_var, restored);
+                        self.close_scoped_vars(&[sm_idx], bar_start);
+                        if self.early_exit_events != saved_early_events {
+                            let safe_barrier_exit = !self.has_barrier_coroutine
+                                || (!self.has_cross_strip_subgroup_ops
+                                    && self.barriers.len() >= self.total_barriers_in_func
+                                    && loop_ctx.is_none());
+                            if safe_barrier_exit {
+                                let exit_target = if self.call_depth == 0 {
+                                    self.main_early_exit_blk
+                                } else {
+                                    self.fn_early_exit_stack.last().copied().flatten()
+                                };
+                                if let Some(exit_b) = exit_target {
+                                    let any_alive = self.fb.ins().vany_true(alive);
+                                    let clif_cont = self.fb.create_block();
+                                    self.fb.ins().brif(any_alive, clif_cont, &[], exit_b, &[]);
+                                    self.fb.switch_to_block(clif_cont);
+                                    self.maybe_seal(clif_cont);
+                                }
+                            }
+                        }
+                        cur_label = merge_block;
+                        continue;
+                    }
+
+                    let (saved_mask_var, sm_idx) =
+                        self.new_scoped_tracked_var(types::I32X4, saved_mask, bar_start);
+                    if !self.has_barrier_coroutine && !sync_sel && self.is_uniform(cond_v) {
                         let lane = self.fb.ins().extractlane(cond_v, 0);
                         let clif_then = self.fb.create_block();
                         let clif_else = self.fb.create_block();
@@ -561,6 +987,7 @@ impl<'a> WaveLowerer<'a> {
 
                     self.fb.switch_to_block(clif_then);
                     self.maybe_seal(clif_then);
+                    self.push_cf_arm();
                     let tm_val = match then_mask_var_opt {
                         Some(tmv) => self.fb.use_var(tmv),
                         None => then_mask,
@@ -573,6 +1000,7 @@ impl<'a> WaveLowerer<'a> {
                     self.cf_boundary_labels.push(merge_block);
                     self.cf_depth = saved_cf + 1;
                     self.emit_branch_arm(*true_block, Some(merge_block), loop_ctx, switch_ctx)?;
+                    self.pop_cf_arm();
                     self.fb.ins().jump(clif_check_else, &[]);
 
                     self.fb.switch_to_block(clif_check_else);
@@ -590,16 +1018,21 @@ impl<'a> WaveLowerer<'a> {
 
                     self.fb.switch_to_block(clif_else);
                     self.maybe_seal(clif_else);
+                    self.push_cf_arm();
                     let em_val = self.fb.use_var(else_mask_var);
                     self.fb.def_var(self.exec_mask_var, em_val);
                     self.update_target_phis(cur_label, *false_block)?;
                     self.emit_branch_arm(*false_block, Some(merge_block), loop_ctx, switch_ctx)?;
+                    self.pop_cf_arm();
                     self.cf_depth = saved_cf;
                     self.cf_boundary_labels.truncate(saved_blen);
                     self.fb.ins().jump(clif_merge, &[]);
 
                     self.fb.switch_to_block(clif_merge);
                     self.maybe_seal(clif_merge);
+                    if self.barriers.len() > bar_start {
+                        self.live_bar_epoch = self.live_bar_epoch.saturating_add(1);
+                    }
                     let sm_val = self.fb.use_var(saved_mask_var);
                     let restored = self.mask_after(sm_val, loop_ctx, switch_ctx);
                     self.fb.def_var(self.exec_mask_var, restored);
@@ -850,6 +1283,7 @@ impl<'a> WaveLowerer<'a> {
 
                         self.fb.switch_to_block(clif_case);
                         self.maybe_seal(clif_case);
+                        self.push_cf_arm();
                         // Update `OpPhi` entries from `cur_label` using ONLY the direct-entry
                         // mask `init_masks[&tgt]` so lanes that fell through from a previous case
                         // keep their fallthrough phi values instead of being overwritten!
@@ -870,6 +1304,7 @@ impl<'a> WaveLowerer<'a> {
                             }
                         }
                         self.emit_region(tgt, Some(merge_block), loop_ctx, Some(&inner_sw))?;
+                        self.pop_cf_arm();
                         self.cf_boundary_labels.truncate(saved_blen);
                         self.fb.ins().jump(clif_next, &[]);
 
@@ -877,6 +1312,9 @@ impl<'a> WaveLowerer<'a> {
                         self.maybe_seal(clif_next);
                     }
                     self.cf_depth = saved_cf;
+                    if self.barriers.len() > bar_start {
+                        self.live_bar_epoch = self.live_bar_epoch.saturating_add(1);
+                    }
 
                     let sm_val = self.fb.use_var(saved_mask_var);
                     let restored = self.mask_after(sm_val, loop_ctx, switch_ctx);
@@ -892,6 +1330,19 @@ impl<'a> WaveLowerer<'a> {
                     }),
                     term,
                 ) => {
+                    // Only the outermost loop declares them: an inner loop is entered again on
+                    // every outer iteration, and would reset the reads of lanes that already left.
+                    let is_outermost_loop = self.outer_loop_pre_init_vars.is_none();
+                    let clock_reads = if loop_ctx.is_none() {
+                        self.declare_loop_clock_reads(cur_label, merge_block)
+                    } else {
+                        Vec::new()
+                    };
+                    if is_outermost_loop {
+                        self.outer_loop_pre_init_vars = Some(clock_reads);
+                    } else if let Some(outer_vars) = self.outer_loop_pre_init_vars.as_mut() {
+                        outer_vars.extend(clock_reads);
+                    }
                     let bar_start = self.barriers.len();
                     let sync_loop = self.has_cross_strip_subgroup_ops
                         && self.region_has_subgroup_sync(&[cur_label], &[merge_block]);
@@ -959,7 +1410,7 @@ impl<'a> WaveLowerer<'a> {
                     let alive = self.fb.use_var(self.alive_mask_var);
                     let cur_loop_mask = self.fb.ins().band(la, alive);
                     if let Some(hmv) = hdr_mask_var {
-                        // V5-2: `continue_block` can branch to `merge_block` or `OpReturn`
+                        // `continue_block` can branch to `merge_block` or `OpReturn`
                         // (e.g. `do { ... } while (cond)`), so `cur_loop_mask` may become 0
                         // on the back-edge; sync across the subgroup to avoid a phantom
                         // extra body iteration with `exec_mask == 0`.
@@ -979,6 +1430,10 @@ impl<'a> WaveLowerer<'a> {
 
                     self.fb.switch_to_block(clif_body);
                     self.maybe_seal(clif_body);
+                    if self.cur_func_has_barriers {
+                        self.live_bar_epoch = self.live_bar_epoch.saturating_add(1);
+                    }
+                    self.push_cf_arm();
                     let body_loop_mask = match hdr_mask_var {
                         Some(hmv) => self.fb.use_var(hmv),
                         None => cur_loop_mask,
@@ -987,10 +1442,22 @@ impl<'a> WaveLowerer<'a> {
                     let z = self.splat_i32(0);
                     self.fb.def_var(loop_cont_var, z);
 
+                    // Enter loop cf_depth BEFORE emitting header instructions inside `clif_body`:
+                    // `clif_body` does not dominate `clif_merge`, and iteration 2+ runs with a
+                    // potentially divergent `exec_mask_var`, so header varying pulls must not
+                    // populate `fs_strip_varying_cache` and header stores must stay lane-masked.
+                    self.loop_depth += 1;
+                    let saved_cf = self.cf_depth;
+                    let saved_blen = self.cf_boundary_labels.len();
+                    self.cf_boundary_labels.push(merge_block);
+                    self.cf_boundary_labels.push(continue_block);
+                    self.cf_depth = saved_cf + 1;
+
                     // Emit the loop header's non-Phi instructions ONCE here inside `clif_body`
-                    // (only when at least one lane is active in the loop), zero-initializing any
-                    // newly declared Cranelift variables in `pre_init_blk` so `clif_merge` stays
-                    // strictly dominated and exited lanes preserve their last-active values.
+                    // (only when at least one lane is active in the loop), deferring zero-init of
+                    // newly declared Cranelift variables to the outermost enclosing loop's
+                    // `pre_init_blk` so `clif_merge` stays strictly dominated and nested inner
+                    // loops never wipe exited outer lanes on outer iteration 2+.
                     {
                         let check_skip = self.call_depth == 0
                             && !self.wave_tex_skip_entry.is_empty()
@@ -1012,25 +1479,20 @@ impl<'a> WaveLowerer<'a> {
                         self.in_loop_hdr_emit = saved_in_hdr;
                         let hdr_new_vars = self.hdr_var_recording.pop().unwrap_or_default();
                         hdr_err?;
-                        self.fb.ins().jump(clif_hdr_term, &[]);
-                        self.fb.switch_to_block(pre_init_blk);
-                        for (var, vty) in hdr_new_vars {
-                            let zv = self.zero_vec(vty);
-                            self.fb.def_var(var, zv);
-                            self.record_var_def(var);
+                        if let Some(outer_vars) = self.outer_loop_pre_init_vars.as_mut() {
+                            outer_vars.extend(hdr_new_vars);
                         }
-                        self.fb.ins().jump(pre_guard_blk, &[]);
-                        self.maybe_seal(pre_guard_blk);
+                        self.fb.ins().jump(clif_hdr_term, &[]);
+                        if !is_outermost_loop {
+                            self.fb.switch_to_block(pre_init_blk);
+                            self.fb.ins().jump(pre_guard_blk, &[]);
+                            self.maybe_seal(pre_guard_blk);
+                        }
                         self.fb.switch_to_block(clif_hdr_term);
                         self.maybe_seal(clif_hdr_term);
                     }
 
-                    self.loop_depth += 1;
-                    let saved_cf = self.cf_depth;
-                    let saved_blen = self.cf_boundary_labels.len();
-                    self.cf_boundary_labels.push(merge_block);
-                    self.cf_boundary_labels.push(continue_block);
-                    self.cf_depth = saved_cf + 1;
+
                     match term {
                         BlockTerminator::Branch(target) => {
                             self.update_target_phis(cur_label, *target)?;
@@ -1046,12 +1508,14 @@ impl<'a> WaveLowerer<'a> {
                                 let new_a = self.fb.ins().band(old_a, not_em);
                                 self.fb.def_var(inner_ctx.loop_active_var, new_a);
                             } else {
+                                self.push_cf_arm();
                                 self.emit_region(
                                     *target,
                                     Some(merge_block),
                                     Some(inner_ctx),
                                     None,
                                 )?;
+                                self.pop_cf_arm();
                             }
                         }
                         BlockTerminator::BranchConditional {
@@ -1070,12 +1534,14 @@ impl<'a> WaveLowerer<'a> {
                             } else if *true_block == *false_block {
                                 let _ = self.eval_val(*cond_id)?;
                                 self.update_target_phis(cur_label, *true_block)?;
+                                self.push_cf_arm();
                                 self.emit_branch_arm(
                                     *true_block,
                                     Some(merge_block),
                                     Some(inner_ctx),
                                     None,
                                 )?;
+                                self.pop_cf_arm();
                             } else {
                                 let arm_bar_start = self.barriers.len();
                                 let saved_m = self.fb.use_var(self.exec_mask_var);
@@ -1121,6 +1587,7 @@ impl<'a> WaveLowerer<'a> {
 
                                 self.fb.switch_to_block(clif_then);
                                 self.maybe_seal(clif_then);
+                                self.push_cf_arm();
                                 let tm_val = match then_m_var_opt {
                                     Some(tmv) => self.fb.use_var(tmv),
                                     None => then_m,
@@ -1133,6 +1600,7 @@ impl<'a> WaveLowerer<'a> {
                                     Some(inner_ctx),
                                     None,
                                 )?;
+                                self.pop_cf_arm();
                                 self.fb.ins().jump(clif_chk_else, &[]);
 
                                 self.fb.switch_to_block(clif_chk_else);
@@ -1148,6 +1616,7 @@ impl<'a> WaveLowerer<'a> {
 
                                 self.fb.switch_to_block(clif_else);
                                 self.maybe_seal(clif_else);
+                                self.push_cf_arm();
                                 let em_val = self.fb.use_var(else_m_var);
                                 self.fb.def_var(self.exec_mask_var, em_val);
                                 self.update_target_phis(cur_label, *false_block)?;
@@ -1157,6 +1626,7 @@ impl<'a> WaveLowerer<'a> {
                                     Some(inner_ctx),
                                     None,
                                 )?;
+                                self.pop_cf_arm();
                                 self.fb.ins().jump(clif_done, &[]);
 
                                 self.fb.switch_to_block(clif_done);
@@ -1183,7 +1653,7 @@ impl<'a> WaveLowerer<'a> {
                         let f_next = self.fb.ins().iadd_imm_s(f_cur, -1);
                         self.fb.def_var(self.loop_fuel_var, f_next);
                         if let Some(cav) = cont_alive_var {
-                            // V5-1: Synchronize `(any(cont_alive) && !any(f_next <= 0))` across
+                            // Synchronize `(any(cont_alive) && !any(f_next <= 0))` across
                             // all strips in lockstep so per-strip fuel differences from earlier
                             // divergent loops can never split strips across a `sync_loop` exit.
                             self.fb.def_var(cav, cont_alive);
@@ -1228,19 +1698,37 @@ impl<'a> WaveLowerer<'a> {
                     let z_cont = self.splat_i32(0);
                     self.fb.def_var(loop_cont_var, z_cont);
                     if continue_block != cur_label {
+                        self.push_cf_arm();
                         self.cf_boundary_labels.truncate(saved_blen);
                         self.cf_boundary_labels.push(merge_block);
                         self.cf_boundary_labels.push(cur_label);
                         self.emit_region(continue_block, Some(cur_label), Some(inner_ctx), None)?;
-                        self.cf_boundary_labels.truncate(saved_blen);
+                        self.pop_cf_arm();
                     }
+                    self.cf_boundary_labels.truncate(saved_blen);
+                    self.pop_cf_arm();
                     self.cf_depth = saved_cf;
                     self.loop_depth -= 1;
                     self.fb.ins().jump(clif_hdr, &[]);
+                    if is_outermost_loop {
+                        let pre_init_vars =
+                            self.outer_loop_pre_init_vars.take().unwrap_or_default();
+                        self.fb.switch_to_block(pre_init_blk);
+                        for (var, vty) in pre_init_vars {
+                            let zv = self.zero_vec(vty);
+                            self.fb.def_var(var, zv);
+                            self.record_var_def(var);
+                        }
+                        self.fb.ins().jump(pre_guard_blk, &[]);
+                        self.maybe_seal(pre_guard_blk);
+                    }
                     self.maybe_seal(clif_hdr);
 
                     self.fb.switch_to_block(clif_merge);
                     self.maybe_seal(clif_merge);
+                    if self.barriers.len() > bar_start {
+                        self.live_bar_epoch = self.live_bar_epoch.saturating_add(1);
+                    }
                     let om_val = self.fb.use_var(outer_mask_var);
                     let restored = self.mask_after(om_val, None, switch_ctx);
                     self.fb.def_var(self.exec_mask_var, restored);
@@ -1384,12 +1872,14 @@ impl<'a> WaveLowerer<'a> {
 
                         self.fb.switch_to_block(clif_body);
                         self.maybe_seal(clif_body);
+                        self.push_cf_arm();
                         let bm = self.fb.use_var(body_mask_var);
                         self.fb.def_var(self.exec_mask_var, bm);
                         self.update_target_phis(cur_label, body_blk)?;
                         let saved_cf = self.cf_depth;
                         self.cf_depth = saved_cf + 1;
                         self.emit_branch_arm(body_blk, stop_label, loop_ctx, switch_ctx)?;
+                        self.pop_cf_arm();
                         self.cf_depth = saved_cf;
                         self.fb.ins().jump(clif_done, &[]);
 
@@ -1439,6 +1929,7 @@ impl<'a> WaveLowerer<'a> {
 
                     self.fb.switch_to_block(clif_then);
                     self.maybe_seal(clif_then);
+                    self.push_cf_arm();
                     let tm_val = match then_mask_var_opt {
                         Some(tmv) => self.fb.use_var(tmv),
                         None => then_mask,
@@ -1448,6 +1939,7 @@ impl<'a> WaveLowerer<'a> {
                     let saved_cf = self.cf_depth;
                     self.cf_depth = saved_cf + 1;
                     self.emit_branch_arm(*true_block, stop_label, loop_ctx, switch_ctx)?;
+                    self.pop_cf_arm();
                     self.fb.ins().jump(clif_check_else, &[]);
 
                     self.fb.switch_to_block(clif_check_else);
@@ -1465,15 +1957,20 @@ impl<'a> WaveLowerer<'a> {
 
                     self.fb.switch_to_block(clif_else);
                     self.maybe_seal(clif_else);
+                    self.push_cf_arm();
                     let em_val = self.fb.use_var(else_mask_var);
                     self.fb.def_var(self.exec_mask_var, em_val);
                     self.update_target_phis(cur_label, *false_block)?;
                     self.emit_branch_arm(*false_block, stop_label, loop_ctx, switch_ctx)?;
+                    self.pop_cf_arm();
                     self.cf_depth = saved_cf;
                     self.fb.ins().jump(clif_merge, &[]);
 
                     self.fb.switch_to_block(clif_merge);
                     self.maybe_seal(clif_merge);
+                    if self.barriers.len() > bar_start {
+                        self.live_bar_epoch = self.live_bar_epoch.saturating_add(1);
+                    }
                     let alive = self.fb.use_var(self.alive_mask_var);
                     let sm_val = self.fb.use_var(saved_mask_var);
                     let mut restored = self.fb.ins().band(sm_val, alive);
@@ -1499,12 +1996,16 @@ impl<'a> WaveLowerer<'a> {
                     self.early_exit_events = self.early_exit_events.wrapping_add(1);
                     let em = self.fb.use_var(self.exec_mask_var);
                     let not_em = self.fb.ins().bnot(em);
-                    let live = self.fb.use_var(self.fs_live_mask_var);
-                    let new_live = self.fb.ins().band(live, not_em);
-                    self.fb.def_var(self.fs_live_mask_var, new_live);
-                    let killed = self.fb.use_var(self.fs_killed_mask_var);
-                    let new_killed = self.fb.ins().bor(killed, em);
-                    self.fb.def_var(self.fs_killed_mask_var, new_killed);
+                    if let Some(live_var) = self.fs_live_mask_var {
+                        let live = self.fb.use_var(live_var);
+                        let new_live = self.fb.ins().band(live, not_em);
+                        self.fb.def_var(live_var, new_live);
+                    }
+                    if let Some(killed_var) = self.fs_killed_mask_var {
+                        let killed = self.fb.use_var(killed_var);
+                        let new_killed = self.fb.ins().bor(killed, em);
+                        self.fb.def_var(killed_var, new_killed);
+                    }
                     let alive = self.fb.use_var(self.alive_mask_var);
                     let new_alive = self.fb.ins().band(alive, not_em);
                     self.fb.def_var(self.alive_mask_var, new_alive);
@@ -1709,6 +2210,7 @@ impl<'a> WaveLowerer<'a> {
 
         self.fb.switch_to_block(clif_stay);
         self.maybe_seal(clif_stay);
+        self.push_cf_arm();
         let sm = self.fb.use_var(stay_mask_var);
         self.fb.def_var(self.exec_mask_var, sm);
         self.update_target_phis(from_label, stay_blk)?;
@@ -1722,6 +2224,7 @@ impl<'a> WaveLowerer<'a> {
         } else {
             self.emit_region(stay_blk, Some(lc.merge_label), Some(lc), None)?;
         }
+        self.pop_cf_arm();
         self.fb.ins().jump(clif_done, &[]);
 
         self.fb.switch_to_block(clif_done);
@@ -1756,6 +2259,96 @@ impl<'a> WaveLowerer<'a> {
                 callee.params.len(),
                 arg_ids.len()
             )));
+        }
+
+        // Fast path: direct `CallConv::Tail` call to a pre-compiled outlined pure helper.
+        if let (Some(spec), Some(&func_ref)) = (
+            self.outlined_plan.specs.get(&callee_id).cloned(),
+            self.outlined_func_refs.get(&callee_id),
+        ) {
+            let can_use_outlined = (!spec.has_written_ptr_param
+                || self.outlined_plan.dead_copy_in_calls.contains(&rid))
+                && (ret_ty == spec.ret_ty
+                    || self.type_component_types(ret_ty) == spec.ret_comp_tys);
+            if can_use_outlined {
+                if self.call_depth + spec.max_subdepth >= 16 {
+                    return Err(CompileError::Unsupported(
+                        "OpFunctionCall inlining depth exceeded 16 (recursion not allowed in SPIR-V)"
+                            .into(),
+                    ));
+                }
+                let mut call_args: Vec<Value> = Vec::with_capacity(arg_ids.len() * 4 + 2);
+                call_args.push(self.fb.use_var(self.exec_mask_var));
+                #[cfg(feature = "hardened")]
+                call_args.push(self.fb.use_var(self.loop_fuel_var));
+
+                let mut args_ok = true;
+                for ((param_ty, param_id, kind), &arg_id) in spec.params.iter().zip(arg_ids.iter())
+                {
+                    match kind {
+                        OutlinedParamKind::Value { comp_tys } => {
+                            let comps = self.eval_val(arg_id)?.as_components();
+                            if comps.len() != comp_tys.len()
+                                || comps
+                                    .iter()
+                                    .zip(comp_tys.iter())
+                                    .any(|(&v, &et)| self.fb.func.dfg.value_type(v) != et)
+                            {
+                                args_ok = false;
+                                break;
+                            }
+                            call_args.extend_from_slice(&comps);
+                        }
+                        OutlinedParamKind::FunctionPtrCopyIn {
+                            pointee_ty,
+                            comp_tys,
+                            ..
+                        } => {
+                            self.verify_ptr_storage_class(*param_ty, arg_id, "OpFunctionCall")?;
+                            let p = self.resolve_ptr(arg_id)?;
+                            if *pointee_ty != 0 && Self::ptr_pointee_ty(&p) != *pointee_ty {
+                                return Err(CompileError::Unsupported(format!(
+                                    "OpFunctionCall pointer pointee mismatch for param %{param_id}: expected %{pointee_ty}, got %{}",
+                                    Self::ptr_pointee_ty(&p)
+                                )));
+                            }
+                            let comps = self.load_from_ptr(p, *pointee_ty)?.as_components();
+                            if comps.len() != comp_tys.len()
+                                || comps
+                                    .iter()
+                                    .zip(comp_tys.iter())
+                                    .any(|(&v, &et)| self.fb.func.dfg.value_type(v) != et)
+                            {
+                                args_ok = false;
+                                break;
+                            }
+                            call_args.extend_from_slice(&comps);
+                        }
+                    }
+                }
+                if args_ok {
+                    let call_inst = self.fb.ins().call(func_ref, &call_args);
+                    let results: Vec<Value> = self.fb.inst_results(call_inst).to_vec();
+                    #[cfg(feature = "hardened")]
+                    let ret_slice = {
+                        if let Some(&fuel_out) = results.last() {
+                            self.fb.def_var(self.loop_fuel_var, fuel_out);
+                        }
+                        &results[..results.len().saturating_sub(1)]
+                    };
+                    #[cfg(not(feature = "hardened"))]
+                    let ret_slice = &results[..];
+                    if !spec.ret_comp_tys.is_empty() {
+                        let rv = if ret_slice.len() == 1 {
+                            SimdVal::Scalar(ret_slice[0])
+                        } else {
+                            SimdVal::Vector(ret_slice.to_vec())
+                        };
+                        self.define_ssa(rid, ret_ty, rv);
+                    }
+                    return Ok(());
+                }
+            }
         }
 
         // 1. Evaluate / resolve all arguments in the caller's scope before mutating tables.
@@ -1830,7 +2423,6 @@ impl<'a> WaveLowerer<'a> {
             callee.blocks.iter().map(|b| (b.label_id, b)).collect();
         let saved_blocks = core::mem::replace(&mut self.blocks_by_label, callee_blocks);
         let saved_ssa_vars = core::mem::take(&mut self.ssa_vars);
-        let saved_ssa_vals = core::mem::take(&mut self.ssa_vals);
         let saved_ssa_types = core::mem::take(&mut self.ssa_types);
         let saved_ptrs = core::mem::take(&mut self.ptrs);
         let saved_resources = core::mem::take(&mut self.resources);
@@ -1848,9 +2440,21 @@ impl<'a> WaveLowerer<'a> {
         let caller_alive_var = self.new_tracked_var(types::I32X4, caller_alive);
         let caller_exec = self.fb.use_var(self.exec_mask_var);
         let caller_exec_var = self.new_tracked_var(types::I32X4, caller_exec);
-        let caller_killed = self.fb.use_var(self.fs_killed_mask_var);
-        let caller_killed_var = self.new_tracked_var(types::I32X4, caller_killed);
+        let caller_killed_var = self.fs_killed_mask_var.map(|kv| {
+            let caller_killed = self.fb.use_var(kv);
+            self.new_tracked_var(types::I32X4, caller_killed)
+        });
         self.fb.def_var(self.alive_mask_var, caller_exec);
+
+        let callee_has_barriers = self.has_barrier_coroutine
+            && (count_barriers_in_func(self.spv, callee, 0) > 0
+                || (self.has_cross_strip_subgroup_ops
+                    && func_has_cross_strip_subgroup_ops(self.spv, callee, 0)));
+        let callee_plan = self.get_or_build_ssa_plan(callee);
+        let saved_ssa_plan = core::mem::replace(&mut self.ssa_plan, callee_plan);
+        let saved_cur_func_bar =
+            core::mem::replace(&mut self.cur_func_has_barriers, callee_has_barriers);
+        self.push_cf_arm();
 
         // 3. Bind callee parameters, OpPhis, and function-local variables.
         for (pid, pty, p) in bound_ptrs {
@@ -1903,6 +2507,7 @@ impl<'a> WaveLowerer<'a> {
                 }
             }
         }
+        let callee_dyn_locals = collect_dyn_indexed_locals(self.spv, callee, false);
         for lv in &callee.local_vars {
             if let Some(rq_count) = self.ray_query_elem_count(lv.pointee_ty) {
                 let storage = self.alloc_ray_query_storage(rq_count)?;
@@ -1915,8 +2520,8 @@ impl<'a> WaveLowerer<'a> {
             }
             let has_non_bda_ptr_lv = self.type_contains_non_bda_ptr(lv.pointee_ty);
             let comp_tys = self.type_component_types(lv.pointee_ty);
-            let mut vars = Vec::with_capacity(comp_tys.len());
-            if has_non_bda_ptr_lv {
+            let storage = if has_non_bda_ptr_lv {
+                let mut vars = Vec::with_capacity(comp_tys.len());
                 let z64 = self.fb.ins().iconst(types::I64, 0);
                 if matches!(
                     self.spv.types.get(&lv.pointee_ty),
@@ -1960,18 +2565,21 @@ impl<'a> WaveLowerer<'a> {
                         .collect();
                     self.local_ptr_bounds.insert(lv.id, (bv, ev));
                 }
-            } else if let Some(init_id) = lv.initializer {
-                let init_comps = self.eval_val(init_id)?.as_components();
-                for (&vty, &val) in comp_tys.iter().zip(init_comps.iter()) {
-                    vars.push(self.new_tracked_var(vty, val));
-                }
+                LocalStorage::Vars(vars)
             } else {
-                for &vty in &comp_tys {
-                    let z = self.zero_vec(vty);
-                    vars.push(self.new_tracked_var(vty, z));
+                let is_dyn = callee_dyn_locals.contains(&lv.id);
+                let storage = self.declare_local_storage(lv.pointee_ty, &comp_tys, is_dyn);
+                match &storage {
+                    LocalStorage::Slot { slot, comp_tys } => {
+                        self.init_local_slot(*slot, comp_tys, lv.initializer)?;
+                    }
+                    LocalStorage::Vars(vars) => {
+                        self.init_local_vars(vars, &comp_tys, lv.initializer, false)?;
+                    }
                 }
-            }
-            self.local_vars.insert(lv.id, vars);
+                storage
+            };
+            self.local_vars.insert(lv.id, storage);
             self.local_var_tys.insert(lv.id, lv.pointee_ty);
         }
 
@@ -2029,18 +2637,18 @@ impl<'a> WaveLowerer<'a> {
 
         // 4. Emit callee body inline!
         let fn_done_blk = self.fb.create_block();
-        let callee_has_barriers = self.has_barrier_coroutine
-            && (count_barriers_in_func(self.spv, callee, 0) > 0
-                || (self.has_cross_strip_subgroup_ops
-                    && func_has_cross_strip_subgroup_ops(self.spv, callee, 0)));
         self.fn_early_exit_stack.push(if !callee_has_barriers {
             Some(fn_done_blk)
         } else {
             None
         });
-        let saved_callee_early_ret = core::mem::replace(&mut self.callee_early_returned, false);
+        // Keep `callee_early_returned` monotonic into nested callees: if an outer callee
+        // already executed a divergent `OpReturn`, the nested callee still has inactive lanes
+        // at `cf_depth == 0` and must keep local stores lane-masked.
+        let saved_callee_early_ret = self.callee_early_returned;
         let saved_in_hdr_call = core::mem::replace(&mut self.in_loop_hdr_emit, false);
         let saved_hdr_rec = core::mem::take(&mut self.hdr_var_recording);
+        let saved_outer_loop_pre_init = self.outer_loop_pre_init_vars.take();
         let saved_early_events = self.early_exit_events;
         self.call_depth += 1;
         let emit_res = if let Some(first_blk) = callee.blocks.first() {
@@ -2049,6 +2657,10 @@ impl<'a> WaveLowerer<'a> {
             Ok(())
         };
         self.call_depth -= 1;
+        self.pop_cf_arm();
+        self.ssa_plan = saved_ssa_plan;
+        self.cur_func_has_barriers = saved_cur_func_bar;
+        self.outer_loop_pre_init_vars = saved_outer_loop_pre_init;
         self.hdr_var_recording = saved_hdr_rec;
         self.in_loop_hdr_emit = saved_in_hdr_call;
         self.callee_early_returned = saved_callee_early_ret;
@@ -2072,7 +2684,6 @@ impl<'a> WaveLowerer<'a> {
         // 5. Restore caller scope & masks.
         self.blocks_by_label = saved_blocks;
         self.ssa_vars = saved_ssa_vars;
-        self.ssa_vals = saved_ssa_vals;
         self.ssa_types = saved_ssa_types;
         self.ptrs = saved_ptrs;
         self.resources = saved_resources;
@@ -2098,12 +2709,14 @@ impl<'a> WaveLowerer<'a> {
                 // Only clear lanes permanently killed by `OpKill`/`OpTerminateInvocation` inside
                 // the callee; preserve fragment helper lanes and `OpDemoteToHelperInvocation`
                 // lanes so screen-space derivatives remain valid after returning!
-                let prev_k = self.fb.use_var(caller_killed_var);
-                let cur_k = self.fb.use_var(self.fs_killed_mask_var);
-                let not_prev_k = self.fb.ins().bnot(prev_k);
-                let new_k = self.fb.ins().band(cur_k, not_prev_k);
-                let not_new_k = self.fb.ins().bnot(new_k);
-                ca = self.fb.ins().band(ca, not_new_k);
+                if let (Some(ckv), Some(fkv)) = (caller_killed_var, self.fs_killed_mask_var) {
+                    let prev_k = self.fb.use_var(ckv);
+                    let cur_k = self.fb.use_var(fkv);
+                    let not_prev_k = self.fb.ins().bnot(prev_k);
+                    let new_k = self.fb.ins().band(cur_k, not_prev_k);
+                    let not_new_k = self.fb.ins().bnot(new_k);
+                    ca = self.fb.ins().band(ca, not_new_k);
+                }
             }
             self.fb.def_var(self.alive_mask_var, ca);
             let ce_alive = self.fb.ins().band(ce, ca);
@@ -2185,6 +2798,7 @@ impl<'a> WaveLowerer<'a> {
         let resume_blk = self.fb.create_block();
         self.fb.ins().jump(save_blk, &[]);
         self.barriers.push((phase_id, save_blk, resume_blk));
+        self.live_bar_epoch = self.live_bar_epoch.saturating_add(1);
         self.fb.switch_to_block(resume_blk);
     }
 
@@ -2250,6 +2864,50 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().icmp_imm_u(IntCC::NotEqual, bit0, 0),
             self.fb.ins().icmp_imm_u(IntCC::NotEqual, bit1, 0),
         )
+    }
+
+    /// Declares the result Variables of every `OpReadClockKHR` in the loop from `header` to
+    /// `merge` and marks those reads for lane blending. Returns the Variables, so that the
+    /// caller can zero-initialize them before the loop is entered.
+    fn declare_loop_clock_reads(
+        &mut self,
+        header: u32,
+        merge: u32,
+    ) -> Vec<(Variable, types::Type)> {
+        let mut visited: HashSet<u32> = HashSet::from([merge]);
+        let mut stack = vec![header];
+        let mut targets = Vec::new();
+        let mut reads = Vec::new();
+        while let Some(lbl) = stack.pop() {
+            if !visited.insert(lbl) {
+                continue;
+            }
+            let Some(&blk) = self.blocks_by_label.get(&lbl) else {
+                continue;
+            };
+            for inst in &blk.instructions {
+                let (Op::ReadClockKHR, Some(ty), Some(id)) =
+                    (inst.op, inst.result_type, inst.result_id)
+                else {
+                    continue;
+                };
+                let vars: Vec<_> = self
+                    .type_component_types(ty)
+                    .into_iter()
+                    .map(|vty| (self.declare_tracked_var_opt(vty), vty))
+                    .collect();
+                let binding = SsaBinding::VarVec(vars.iter().map(|v| v.0).collect());
+                self.ssa_vars.insert(id, binding);
+                // `define_ssa` lane-blends only the values its plan lists as escaping a loop.
+                std::sync::Arc::make_mut(&mut self.ssa_plan)
+                    .loop_hdr_escaping_ids
+                    .insert(id);
+                reads.extend(vars);
+            }
+            spirv_terminator_targets(&blk.terminator, &mut targets);
+            stack.append(&mut targets);
+        }
+        reads
     }
 
     /// Returns `true` if any basic block reachable from `start_labels` without crossing

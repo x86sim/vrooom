@@ -1436,18 +1436,20 @@ pub unsafe extern "system" fn vk_queue_signal_release_image_android(
         }
         let q = &*(queue as *const crate::device::VrooomQueue);
         let dev = &*q.device;
-        if wait_semaphore_count > 0 && !p_wait_semaphores.is_null() {
-            let sems =
-                core::slice::from_raw_parts(p_wait_semaphores, wait_semaphore_count as usize);
-            for &sem_h in sems {
-                let h = GenHandle::from_raw_handle(sem_h);
-                if h.matches_kind(HandleKind::Semaphore) {
-                    let sem = {
-                        let guard = dev.pools.semaphores.lock().unpoisoned();
-                        guard.get(h.slot(), h.generation()).cloned()
-                    };
-                    if let Some(s) = sem {
-                        s.wait_and_consume(&dev.cp_shared.shutdown);
+        if wait_semaphore_count > 0 {
+            if let Some(sems) =
+                crate::checked_raw_slice(p_wait_semaphores, wait_semaphore_count as usize)
+            {
+                for &sem_h in sems {
+                    let h = GenHandle::from_raw_handle(sem_h);
+                    if h.matches_kind(HandleKind::Semaphore) {
+                        let sem = {
+                            let guard = dev.pools.semaphores.lock().unpoisoned();
+                            guard.get(h.slot(), h.generation()).cloned()
+                        };
+                        if let Some(s) = sem {
+                            s.wait_and_consume(&dev.cp_shared.shutdown);
+                        }
                     }
                 }
             }

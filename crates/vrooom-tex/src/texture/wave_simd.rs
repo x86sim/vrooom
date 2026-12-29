@@ -2002,34 +2002,55 @@ unsafe fn run_mipmapped_wave<
     let full = ((1u32 << qpv) - 1) as u16;
 
     if plan.uniform {
-        let (Some((bp0, mw0, mh0, st0)), Some((bp1, mw1, mh1, st1))) = (
-            wave_level_info(img, plan.u_m0, layer),
-            wave_level_info(img, plan.u_m1, layer),
-        ) else {
+        let lvl0 = wave_level_info(img, plan.u_m0, layer);
+        let lvl1 = wave_level_info(img, plan.u_m1, layer);
+        if lvl0.is_none() && lvl1.is_none() {
             fill_oob_lanes(img, out_r, out_g, out_b, out_a, valid_qmask);
             return;
+        }
+        let oob_vec = || {
+            let c = robust_oob_texel(img, false);
+            [
+                S::f32s::splat(simd, c[0]),
+                S::f32s::splat(simd, c[1]),
+                S::f32s::splat(simd, c[2]),
+                S::f32s::splat(simd, c[3]),
+            ]
         };
         let pow2 = ADDR == ADDR_REPEAT
-            && (mw0 & (mw0 - 1)) == 0
-            && (mh0 & (mh0 - 1)) == 0
-            && (mw1 & (mw1 - 1)) == 0
-            && (mh1 & (mh1 - 1)) == 0;
+            && lvl0.is_none_or(|(_, mw, mh, _)| (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0)
+            && lvl1.is_none_or(|(_, mw, mh, _)| (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0);
         macro_rules! trilinear_loop {
             ($lin:expr, $addr:expr, $p2:expr) => {{
                 let mut base = 0usize;
                 let mut q = 0usize;
                 let mut rem = valid_qmask;
+                let oob = if lvl0.is_none() || lvl1.is_none() {
+                    Some(oob_vec())
+                } else {
+                    None
+                };
                 while base < n_lanes {
                     let bits = rem & full;
                     rem >>= qpv;
                     if bits != 0 {
                         let (uv, vv) = load_uv_chunk(simd, u_ptr, v_ptr, base, bits, full);
-                        let c0 = sample_level_vec::<S, F, $lin, $addr, $p2>(
-                            simd, bp0, mw0, mh0, st0, au, av, border_u32, uv, vv,
-                        );
-                        let c1 = sample_level_vec::<S, F, $lin, $addr, $p2>(
-                            simd, bp1, mw1, mh1, st1, au, av, border_u32, uv, vv,
-                        );
+                        let c0 = match lvl0 {
+                            Some((bp0, mw0, mh0, st0)) => {
+                                sample_level_vec::<S, F, $lin, $addr, $p2>(
+                                    simd, bp0, mw0, mh0, st0, au, av, border_u32, uv, vv,
+                                )
+                            }
+                            None => oob.unwrap(),
+                        };
+                        let c1 = match lvl1 {
+                            Some((bp1, mw1, mh1, st1)) => {
+                                sample_level_vec::<S, F, $lin, $addr, $p2>(
+                                    simd, bp1, mw1, mh1, st1, au, av, border_u32, uv, vv,
+                                )
+                            }
+                            None => oob.unwrap(),
+                        };
                         let tv = if qpv == 1 {
                             S::f32s::splat(simd, plan.frac[q])
                         } else {
@@ -2067,6 +2088,13 @@ unsafe fn run_mipmapped_wave<
 
     // Divergent mip levels within the 8×8 wave: process each active 2×2 quad.
     if F::HAS_QUAD4_FAST {
+        let oob_c = robust_oob_texel(img, false);
+        let oob4 = [
+            f32x4::splat(simd, oob_c[0]),
+            f32x4::splat(simd, oob_c[1]),
+            f32x4::splat(simd, oob_c[2]),
+            f32x4::splat(simd, oob_c[3]),
+        ];
         let mut rem = valid_qmask;
         while rem != 0 {
             let q = rem.trailing_zeros() as usize;
@@ -2074,32 +2102,45 @@ unsafe fn run_mipmapped_wave<
             let b = q * 4;
             let uv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(b), 4));
             let vv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(b), 4));
-            let Some((bp0, mw0, mh0, st0)) = wave_level_info(img, plan.m0[q], layer) else {
+            let blend_mips = MIP_LINEAR && plan.m0[q] != plan.m1[q];
+            let lvl0 = wave_level_info(img, plan.m0[q], layer);
+            let lvl1 = if blend_mips {
+                wave_level_info(img, plan.m1[q], layer)
+            } else {
+                lvl0
+            };
+            if lvl0.is_none() && lvl1.is_none() {
                 fill_oob_quad(img, out_r, out_g, out_b, out_a, b);
                 continue;
+            }
+            let c0 = match lvl0 {
+                Some((bp0, mw0, mh0, st0)) => {
+                    if plan.lin[q] {
+                        F::sample_quad4::<true, ADDR, false>(
+                            simd, bp0, mw0, mh0, st0, au, av, border_u32, uv4, vv4,
+                        )
+                    } else {
+                        F::sample_quad4::<false, ADDR, false>(
+                            simd, bp0, mw0, mh0, st0, au, av, border_u32, uv4, vv4,
+                        )
+                    }
+                }
+                None => oob4,
             };
-            let c0 = if plan.lin[q] {
-                F::sample_quad4::<true, ADDR, false>(
-                    simd, bp0, mw0, mh0, st0, au, av, border_u32, uv4, vv4,
-                )
-            } else {
-                F::sample_quad4::<false, ADDR, false>(
-                    simd, bp0, mw0, mh0, st0, au, av, border_u32, uv4, vv4,
-                )
-            };
-            let res = if MIP_LINEAR && plan.m0[q] != plan.m1[q] {
-                let Some((bp1, mw1, mh1, st1)) = wave_level_info(img, plan.m1[q], layer) else {
-                    fill_oob_quad(img, out_r, out_g, out_b, out_a, b);
-                    continue;
-                };
-                let c1 = if plan.lin[q] {
-                    F::sample_quad4::<true, ADDR, false>(
-                        simd, bp1, mw1, mh1, st1, au, av, border_u32, uv4, vv4,
-                    )
-                } else {
-                    F::sample_quad4::<false, ADDR, false>(
-                        simd, bp1, mw1, mh1, st1, au, av, border_u32, uv4, vv4,
-                    )
+            let res = if blend_mips {
+                let c1 = match lvl1 {
+                    Some((bp1, mw1, mh1, st1)) => {
+                        if plan.lin[q] {
+                            F::sample_quad4::<true, ADDR, false>(
+                                simd, bp1, mw1, mh1, st1, au, av, border_u32, uv4, vv4,
+                            )
+                        } else {
+                            F::sample_quad4::<false, ADDR, false>(
+                                simd, bp1, mw1, mh1, st1, au, av, border_u32, uv4, vv4,
+                            )
+                        }
+                    }
+                    None => oob4,
                 };
                 let tv = f32x4::splat(simd, plan.frac[q]);
                 [
@@ -2119,6 +2160,13 @@ unsafe fn run_mipmapped_wave<
         return;
     }
 
+    let oob_c = robust_oob_texel(img, false);
+    let oob_v = [
+        S::f32s::splat(simd, oob_c[0]),
+        S::f32s::splat(simd, oob_c[1]),
+        S::f32s::splat(simd, oob_c[2]),
+        S::f32s::splat(simd, oob_c[3]),
+    ];
     let mut u_rep = [0.0f32; 16];
     let mut v_rep = [0.0f32; 16];
     let mut tmp = [[0.0f32; 16]; 4];
@@ -2133,32 +2181,45 @@ unsafe fn run_mipmapped_wave<
         }
         let uv = S::f32s::from_slice(simd, &u_rep[..w]);
         let vv = S::f32s::from_slice(simd, &v_rep[..w]);
-        let Some((bp0, mw0, mh0, st0)) = wave_level_info(img, plan.m0[q], layer) else {
+        let blend_mips = MIP_LINEAR && plan.m0[q] != plan.m1[q];
+        let lvl0 = wave_level_info(img, plan.m0[q], layer);
+        let lvl1 = if blend_mips {
+            wave_level_info(img, plan.m1[q], layer)
+        } else {
+            lvl0
+        };
+        if lvl0.is_none() && lvl1.is_none() {
             fill_oob_quad(img, out_r, out_g, out_b, out_a, b);
             continue;
+        }
+        let c0 = match lvl0 {
+            Some((bp0, mw0, mh0, st0)) => {
+                if plan.lin[q] {
+                    sample_level_vec::<S, F, true, ADDR, false>(
+                        simd, bp0, mw0, mh0, st0, au, av, border_u32, uv, vv,
+                    )
+                } else {
+                    sample_level_vec::<S, F, false, ADDR, false>(
+                        simd, bp0, mw0, mh0, st0, au, av, border_u32, uv, vv,
+                    )
+                }
+            }
+            None => oob_v,
         };
-        let c0 = if plan.lin[q] {
-            sample_level_vec::<S, F, true, ADDR, false>(
-                simd, bp0, mw0, mh0, st0, au, av, border_u32, uv, vv,
-            )
-        } else {
-            sample_level_vec::<S, F, false, ADDR, false>(
-                simd, bp0, mw0, mh0, st0, au, av, border_u32, uv, vv,
-            )
-        };
-        let res = if MIP_LINEAR && plan.m0[q] != plan.m1[q] {
-            let Some((bp1, mw1, mh1, st1)) = wave_level_info(img, plan.m1[q], layer) else {
-                fill_oob_quad(img, out_r, out_g, out_b, out_a, b);
-                continue;
-            };
-            let c1 = if plan.lin[q] {
-                sample_level_vec::<S, F, true, ADDR, false>(
-                    simd, bp1, mw1, mh1, st1, au, av, border_u32, uv, vv,
-                )
-            } else {
-                sample_level_vec::<S, F, false, ADDR, false>(
-                    simd, bp1, mw1, mh1, st1, au, av, border_u32, uv, vv,
-                )
+        let res = if blend_mips {
+            let c1 = match lvl1 {
+                Some((bp1, mw1, mh1, st1)) => {
+                    if plan.lin[q] {
+                        sample_level_vec::<S, F, true, ADDR, false>(
+                            simd, bp1, mw1, mh1, st1, au, av, border_u32, uv, vv,
+                        )
+                    } else {
+                        sample_level_vec::<S, F, false, ADDR, false>(
+                            simd, bp1, mw1, mh1, st1, au, av, border_u32, uv, vv,
+                        )
+                    }
+                }
+                None => oob_v,
             };
             let tv = S::f32s::splat(simd, plan.frac[q]);
             [

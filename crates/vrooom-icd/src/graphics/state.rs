@@ -963,6 +963,13 @@ pub const DYN_COLOR_WRITE_MASK_EXT: u64 = 1 << 32;
 pub const DYN_SAMPLE_MASK_EXT: u64 = 1 << 33;
 pub const DYN_ALPHA_TO_COVERAGE_ENABLE_EXT: u64 = 1 << 34;
 pub const DYN_ALPHA_TO_ONE_ENABLE_EXT: u64 = 1 << 35;
+pub const DYN_COLOR_WRITE_ENABLE_EXT: u64 = 1 << 36;
+pub const DYN_LOGIC_OP_ENABLE_EXT: u64 = 1 << 37;
+pub const DYN_COLOR_BLEND_ENABLE_EXT: u64 = 1 << 38;
+pub const DYN_COLOR_BLEND_EQUATION_EXT: u64 = 1 << 39;
+/// With all of these dynamic, `pAttachments` is ignored and may dangle.
+pub const DYN_BLEND_ATTACHMENT_STATE: u64 =
+    DYN_COLOR_BLEND_ENABLE_EXT | DYN_COLOR_BLEND_EQUATION_EXT | DYN_COLOR_WRITE_MASK_EXT;
 
 #[derive(Clone)]
 pub struct RawStageDesc {
@@ -1035,6 +1042,8 @@ pub struct GraphicsPipelineLibraryPart {
     pub frag_view_index_from_device_index: bool,
     // Fragment output interface subset
     pub color_blend_count: usize,
+    /// Bit `i` set: static `pColorWriteEnables[i]` is `VK_FALSE`.
+    pub color_write_disable: u8,
     pub blends: [ColorBlendState; MAX_COLOR_ATTACHMENTS],
     pub color_attachment_locations: Option<[u32; MAX_COLOR_ATTACHMENTS]>,
     pub logic_op_enable: bool,
@@ -1109,6 +1118,7 @@ impl Default for GraphicsPipelineLibraryPart {
             fs_static_sample_locations: None,
             frag_view_index_from_device_index: false,
             color_blend_count: 0,
+            color_write_disable: 0,
             blends: [ColorBlendState::default(); MAX_COLOR_ATTACHMENTS],
             color_attachment_locations: None,
             logic_op_enable: false,
@@ -1198,6 +1208,9 @@ impl GraphicsPipelineLibraryPart {
             self.stencil_front = other.stencil_front;
             self.stencil_back = other.stencil_back;
             self.frag_view_index_from_device_index = other.frag_view_index_from_device_index;
+            if other.color_attachment_locations.is_some() {
+                self.color_attachment_locations = other.color_attachment_locations;
+            }
             if other.has_fs_multisample {
                 self.has_fs_multisample = true;
                 self.fs_rasterization_samples = other.fs_rasterization_samples;
@@ -1212,7 +1225,10 @@ impl GraphicsPipelineLibraryPart {
         {
             self.color_blend_count = other.color_blend_count;
             self.blends = other.blends;
-            self.color_attachment_locations = other.color_attachment_locations;
+            self.color_write_disable = other.color_write_disable;
+            if other.color_attachment_locations.is_some() {
+                self.color_attachment_locations = other.color_attachment_locations;
+            }
             self.logic_op_enable = other.logic_op_enable;
             self.logic_op = other.logic_op;
             self.static_blend_constants = other.static_blend_constants;
@@ -1275,6 +1291,8 @@ pub struct GraphicsPipelineState {
     pub stencil_back: StencilFaceState,
     #[allow(dead_code)]
     pub color_blend_count: usize,
+    /// Bit `i` set: static `pColorWriteEnables[i]` is `VK_FALSE`.
+    pub color_write_disable: u8,
     pub blends: [ColorBlendState; MAX_COLOR_ATTACHMENTS],
     pub color_attachment_locations: Option<[u32; MAX_COLOR_ATTACHMENTS]>,
     pub logic_op_enable: bool,
@@ -1375,6 +1393,8 @@ pub struct GraphicsDrawState {
     pub line_stipple_enable: bool,
     pub line_stipple_factor: u32,
     pub line_stipple_pattern: u16,
+    /// Effective enable (static or dynamic); tile workers must not read the pipeline value.
+    pub logic_op_enable: bool,
     pub logic_op: sys::VkLogicOp,
     pub depth_test_enable: bool,
     pub depth_write_enable: bool,
@@ -1456,6 +1476,7 @@ impl Default for GraphicsDrawState {
             line_stipple_enable: false,
             line_stipple_factor: 1,
             line_stipple_pattern: 0xFFFF,
+            logic_op_enable: false,
             logic_op: sys::VK_LOGIC_OP_COPY,
             depth_test_enable: false,
             depth_write_enable: false,
@@ -1692,6 +1713,8 @@ pub(super) struct GeomWorkerScratch {
     // Per-worker 2048-entry direct-mapped PostTransformCache for indexed TRIANGLE_LIST shards
     pub(super) vc_pos: Box<[[f32; 4]; GEOM_CACHE_CAP]>,
     pub(super) vc_outcode: Box<[u8; GEOM_CACHE_CAP]>,
+    /// Screen-space `(fx, fy, z, 1/w)`, valid only where `vc_outcode` is 0.
+    pub(super) vc_screen: Box<[(Fixed24_8, Fixed24_8, f32, f32); GEOM_CACHE_CAP]>,
     pub(super) vc_varyings: Box<[[f32; MAX_VARYING_SCALARS]; GEOM_CACHE_CAP]>,
     pub(super) vc_tag_vidx: Box<[i64; GEOM_CACHE_CAP]>,
     pub(super) vc_tag_gen: Box<[u32; GEOM_CACHE_CAP]>,
@@ -1717,6 +1740,10 @@ impl GeomWorkerScratch {
                 .try_into()
                 .unwrap(),
             vc_outcode: vec![0u8; GEOM_CACHE_CAP]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap(),
+            vc_screen: vec![(Fixed24_8(0), Fixed24_8(0), 0.0, 0.0); GEOM_CACHE_CAP]
                 .into_boxed_slice()
                 .try_into()
                 .unwrap(),
@@ -1845,7 +1872,7 @@ pub struct ParallelTransferBatch {
     pub task: UnsafeCell<TransferTask>,
     pub band_rows: UnsafeCell<i32>,
     pub num_bands: UnsafeCell<u32>,
-    pub flush_st_indices: Box<[UnsafeCell<u16>; MAX_SUPER_TILES]>,
+    pub flush_st_indices: ZeroedArray<UnsafeCell<u16>, MAX_SUPER_TILES>,
     pub flush_count: UnsafeCell<u32>,
     pub flush_chunk_size: UnsafeCell<u32>,
     pub active_gen: CachePadded<AtomicU32>,

@@ -41,8 +41,24 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // 1. VK_KHR_pipeline_binary compute + graphics deserializers.
+    // 1. VK_KHR_pipeline_binary compute + graphics deserializers (raw AND magic-prefixed so
+    //    mutations immediately reach the post-header payload decoders without having to guess
+    //    the 8-byte `VROOMBC4`/`VROOMBG7` signature first).
     vulkan_vrooom::fuzz_probes::probe_pipeline_binary(data);
+    if data.len() >= 2 {
+        let magic: &[u8; 8] = if (data[0] & 1) == 0 {
+            b"VROOMBC4"
+        } else {
+            b"VROOMBG7"
+        };
+        let mut prefixed = Vec::with_capacity(8 + data.len() - 1);
+        prefixed.extend_from_slice(magic);
+        prefixed.extend_from_slice(&data[1..]);
+        vulkan_vrooom::fuzz_probes::probe_pipeline_binary(&prefixed);
+    }
+
+    // 1b. VK_EXT_multi_draw payload decoder + VK_EXT_inline_uniform_block layout support.
+    vulkan_vrooom::fuzz_probes::probe_draw_multi_and_inline_ubo(data);
 
     // 2. Perfetto protobuf / IPC wire parsers.
     #[cfg(unix)]

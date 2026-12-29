@@ -75,17 +75,17 @@ use vrooom_jit::{
     MAX_PUSH_CONSTANT_BYTES, VIEW_TYPE_BUFFER, Z_QUAD_F32_LUT,
 };
 use vrooom_rast::{
-    clip_outcode_opts, clip_triangle_vulkan_guard_band, evaluate_supertile_conservative,
-    evaluate_supertile_generic, evaluate_tile_8x8, evaluate_tile_8x8_msaa4,
-    evaluate_tile_8x8_subpixel, precheck_triangle, precheck_triangle_from_wave,
-    pretransform_wave_soa, ClipVertex, CullMode, FrontFace, PixelRect, PretransformedWave,
-    RasterOptions, SampleLocations, SuperTileCover, TileEvalMsaa4, TriangleSetup,
-    TriangleSetupPool, Viewport, MAX_VARYING_SCALARS, Z_ORDER_QUAD_OFFSETS,
+    clip_triangle_vulkan_guard_band, evaluate_supertile_conservative, evaluate_supertile_generic,
+    evaluate_tile_8x8, evaluate_tile_8x8_msaa4, evaluate_tile_8x8_subpixel,
+    precheck_triangle_from_wave, precheck_triangle_pretransformed, pretransform_wave_soa,
+    ClipVertex, CullMode, Fixed24_8, FrontFace, PixelRect, PretransformedWave, RasterOptions,
+    SampleLocations, SuperTileCover, TileEvalMsaa4, TriangleSetup, TriangleSetupPool, Viewport,
+    MAX_VARYING_SCALARS, Z_ORDER_QUAD_OFFSETS,
 };
 use vrooom_sched::{
     box_zeroed_array, morton_st_idx, morton_st_xy, morton_tile_idx, BinTriRef, CachePadded,
-    MagazineIndexPool, SuperTileScheduler, SuperTileSize, BIN_BLOCK_TRIS, CP_WORKER_ID,
-    MAX_SUPER_TILES, NONE_IDX, ST_L1_WORDS, TILE_GRID_DIM,
+    MagazineIndexPool, SuperTileScheduler, SuperTileSize, ZeroedArray, BIN_BLOCK_TRIS,
+    CP_WORKER_ID, MAX_SUPER_TILES, NONE_IDX, ST_L1_WORDS, TILE_GRID_DIM,
 };
 use vrooom_vk::formats::format_info;
 use vrooom_vk::{sys, GenHandle};

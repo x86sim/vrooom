@@ -452,6 +452,7 @@ impl SpirvModule {
                 }
                 Decoration::FPRoundingMode if dec_args.len() >= 2 => {
                     entry.fp_rounding_mode = Some(dec_args[1]);
+                    self.uses_float_controls = true;
                 }
                 Decoration::FPFastMathMode => {
                     self.uses_float_controls = true;
@@ -664,10 +665,7 @@ impl SpirvModule {
                         if let Some(mode) = ExecutionMode::from_u32(ops[1]) {
                             match mode {
                                 ExecutionMode::LocalSize if ops.len() >= 5 => {
-                                    local_sizes.insert(
-                                        ep_id,
-                                        [ops[2].max(1), ops[3].max(1), ops[4].max(1)],
-                                    );
+                                    local_sizes.insert(ep_id, [ops[2], ops[3], ops[4]]);
                                 }
                                 ExecutionMode::LocalSizeId if ops.len() >= 5 => {
                                     local_size_ids.insert(ep_id, [ops[2], ops[3], ops[4]]);
@@ -706,10 +704,10 @@ impl SpirvModule {
                                 ExecutionMode::DerivativeGroupQuadsKHR => {
                                     deriv_group_quads.insert(ep_id);
                                 }
-                                ExecutionMode::RoundingModeRTZ
-                                    if ops.len() >= 3 && ops[2] == 16 =>
-                                {
-                                    rtz_16_eps.insert(ep_id);
+                                ExecutionMode::RoundingModeRTZ => {
+                                    if ops.len() >= 3 && ops[2] == 16 {
+                                        rtz_16_eps.insert(ep_id);
+                                    }
                                     module.uses_float_controls = true;
                                 }
                                 ExecutionMode::SignedZeroInfNanPreserve
@@ -1234,13 +1232,17 @@ impl SpirvModule {
         let mut wg_size_builtin: Option<[u32; 3]> = None;
         for (&cid, dec) in &module.decorations {
             if dec.builtin == Some(BuiltIn::WorkgroupSize) {
-                if let Some(SpirvConst::Composite { constituents, .. }) = module.consts.get(&cid) {
-                    if constituents.len() >= 3 {
-                        let x = module.const_as_u32(constituents[0]).unwrap_or(1).max(1);
-                        let y = module.const_as_u32(constituents[1]).unwrap_or(1).max(1);
-                        let z = module.const_as_u32(constituents[2]).unwrap_or(1).max(1);
+                match module.consts.get(&cid) {
+                    Some(SpirvConst::Composite { constituents, .. }) if constituents.len() >= 3 => {
+                        let x = module.const_as_u32(constituents[0]).unwrap_or(0);
+                        let y = module.const_as_u32(constituents[1]).unwrap_or(0);
+                        let z = module.const_as_u32(constituents[2]).unwrap_or(0);
                         wg_size_builtin = Some([x, y, z]);
                     }
+                    Some(SpirvConst::Null { .. }) => {
+                        wg_size_builtin = Some([0, 0, 0]);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1249,9 +1251,9 @@ impl SpirvModule {
         let resolved_ls_ids: HashMap<u32, [u32; 3]> = local_size_ids
             .into_iter()
             .map(|(ep_id, [x_id, y_id, z_id])| {
-                let x = module.const_as_u32(x_id).unwrap_or(1).max(1);
-                let y = module.const_as_u32(y_id).unwrap_or(1).max(1);
-                let z = module.const_as_u32(z_id).unwrap_or(1).max(1);
+                let x = module.const_as_u32(x_id).unwrap_or(0);
+                let y = module.const_as_u32(y_id).unwrap_or(0);
+                let z = module.const_as_u32(z_id).unwrap_or(0);
                 (ep_id, [x, y, z])
             })
             .collect();
@@ -1266,7 +1268,7 @@ impl SpirvModule {
             }
             if ep.model == ExecutionModel::GLCompute {
                 if let Some(ls) = wg_size_builtin {
-                    ep.local_size = [ls[0].max(1), ls[1].max(1), ls[2].max(1)];
+                    ep.local_size = ls;
                 }
             }
             if let Some(&gi) = geom_inputs.get(&ep.func_id) {
@@ -1655,7 +1657,7 @@ impl SpirvModule {
                     .saturating_mul(len)
             }
             // Count empty `OpTypeStruct {}` as weight 1 so exponential binary diamonds
-            // or huge arrays of empty structs cannot bypass `validate_for_jit()` (V5-10).
+            // or huge arrays of empty structs cannot bypass `validate_for_jit()`.
             Some(SpirvType::Struct { member_tys, .. }) => member_tys
                 .iter()
                 .fold(0u64, |acc, &m| {
@@ -2446,16 +2448,14 @@ impl SpirvModule {
                     // Validate BOTH true and false vector operands upfront regardless of mask bits.
                     let get_vec_lane = |arg_id: u32| -> Option<Option<&[u32]>> {
                         match self.consts.get(&arg_id)? {
-                            SpirvConst::Composite { constituents, .. }
-                                if constituents.len() == count_usize =>
-                            {
+                            SpirvConst::Composite {
+                                ty_id,
+                                constituents,
+                            } if *ty_id == res_ty && constituents.len() == count_usize => {
                                 Some(Some(constituents.as_slice()))
                             }
                             SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id }
-                                if matches!(
-                                    self.types.get(ty_id),
-                                    Some(SpirvType::Vector { count: c, .. }) if *c == count
-                                ) =>
+                                if *ty_id == res_ty =>
                             {
                                 Some(None)
                             }
@@ -2856,6 +2856,68 @@ impl SpirvModule {
                 _ => {}
             }
         }
+        let check_var_initializer = |var_id: u32,
+                                     pointee: u32,
+                                     init_opt: Option<u32>|
+         -> Result<(), SpirvValidationError> {
+            let Some(init_id) = init_opt else {
+                return Ok(());
+            };
+            if let Some(c) = self.consts.get(&init_id) {
+                let c_ty = c.ty_id(bool_ty);
+                let ok = c_ty == Some(pointee)
+                    || matches!(
+                        (
+                            c_ty.and_then(|t| self.types.get(&t)),
+                            self.types.get(&pointee),
+                        ),
+                        (
+                            Some(SpirvType::Pointer {
+                                storage_class: sc1,
+                                pointee_ty: pt1,
+                            }),
+                            Some(SpirvType::Pointer {
+                                storage_class: sc2,
+                                pointee_ty: pt2,
+                            }),
+                        ) if sc1 == sc2 && (pt1 == pt2 || *pt2 == untyped::UNTYPED_POINTEE)
+                    );
+                if !ok {
+                    return Err(SpirvValidationError::TypeMismatch {
+                        op: Op::Variable,
+                        id: var_id,
+                    });
+                }
+                return Ok(());
+            }
+            if let Some(init_gv) = self.global_vars.get(&init_id) {
+                let ok = init_gv.ptr_ty == pointee
+                    || matches!(
+                        (self.types.get(&init_gv.ptr_ty), self.types.get(&pointee)),
+                        (
+                            Some(SpirvType::Pointer {
+                                storage_class: sc1,
+                                pointee_ty: pt1,
+                            }),
+                            Some(SpirvType::Pointer {
+                                storage_class: sc2,
+                                pointee_ty: pt2,
+                            }),
+                        ) if sc1 == sc2 && (pt1 == pt2 || *pt2 == untyped::UNTYPED_POINTEE)
+                    );
+                if !ok {
+                    return Err(SpirvValidationError::TypeMismatch {
+                        op: Op::Variable,
+                        id: var_id,
+                    });
+                }
+                return Ok(());
+            }
+            Err(SpirvValidationError::TypeMismatch {
+                op: Op::Variable,
+                id: var_id,
+            })
+        };
         for (&gid, gv) in &self.global_vars {
             check_id(gid)?;
             // Not the pointee of `ptr_ty`, which an untyped variable does not have.
@@ -2863,6 +2925,7 @@ impl SpirvModule {
                 Some(SpirvType::Pointer { .. }) => gv.pointee_ty,
                 _ => return Err(SpirvValidationError::InvalidType(gv.ptr_ty)),
             };
+            check_var_initializer(gid, pointee, gv.initializer)?;
             match gv.storage_class {
                 StorageClass::Workgroup => {
                     let mut trunc = TypeTrunc::default();
@@ -2925,7 +2988,7 @@ impl SpirvModule {
                 StorageClass::StorageBuffer
                 | StorageClass::Uniform
                 | StorageClass::PushConstant => {
-                    // PR34-8: Unwrap outer descriptor array (bindless StorageBuffer/Uniform array)
+                    // Unwrap outer descriptor array (bindless StorageBuffer/Uniform array)
                     // so large fixed-size descriptor arrays (e.g. up to 500_000 runtime-array blocks)
                     // check the inner block scalar count instead of multiplying by descriptor count.
                     let block_ty = if matches!(
@@ -3038,6 +3101,7 @@ impl SpirvModule {
                     return Err(SpirvValidationError::InvalidType(lv.ptr_ty));
                 }
                 let pointee_ty = lv.pointee_ty;
+                check_var_initializer(lv.id, pointee_ty, lv.initializer)?;
                 {
                     let mut trunc = TypeTrunc::default();
                     let sz = self.type_byte_size_memo(
@@ -3676,6 +3740,34 @@ impl SpirvModule {
                                                 == Some((ScalarKind::Int(wa), la))
                                 );
                                 if !struct_ok {
+                                    return mismatch();
+                                }
+                            }
+                            // VUID-StandaloneSpirv-OpReadClockKHR-04652: Subgroup or Device.
+                            Op::ReadClockKHR => {
+                                // `scalar_kind` drops signedness and flattens matrices, so look
+                                // at the types themselves.
+                                let is_uint = |ty: u32, bits: u32| {
+                                    matches!(
+                                        self.types.get(&ty),
+                                        Some(SpirvType::Int { width, signed: false }) if *width == bits
+                                    )
+                                };
+                                let result_ok = match self.types.get(&rt) {
+                                    Some(SpirvType::Vector { elem_ty, count: 2 }) => {
+                                        is_uint(*elem_ty, 32)
+                                    }
+                                    _ => is_uint(rt, 64),
+                                };
+                                let scope_ok = matches!(
+                                    ops.get(2).and_then(|id| self.consts.get(id)),
+                                    Some(SpirvConst::Scalar { ty_id, bits: 1 | 3 })
+                                        if matches!(
+                                            self.types.get(ty_id),
+                                            Some(SpirvType::Int { width: 32, .. })
+                                        )
+                                );
+                                if ops.len() != 3 || !result_ok || !scope_ok {
                                     return mismatch();
                                 }
                             }
@@ -4948,6 +5040,84 @@ mod tests {
     }
 
     #[test]
+    fn read_clock_requires_subgroup_or_device_scope_and_an_unsigned_64_bit_result() {
+        // `scope_const` is the `OpConstant` operands after the result id 6; `extra` follows Scope.
+        let validate_words = |result_ty: u32, scope_ty: u32, scope_const: &[u32], extra: &[u32]| {
+            let mut w = base_header(20);
+            w.extend(mk_inst(Op::TypeVoid, &[1]));
+            w.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+            w.extend(mk_inst(Op::TypeInt, &[3, 32, 0]));
+            w.extend(mk_inst(Op::TypeInt, &[4, 64, 0]));
+            w.extend(mk_inst(Op::TypeVector, &[5, 3, 2]));
+            w.extend(mk_inst(Op::TypeInt, &[10, 64, 1]));
+            w.extend(mk_inst(Op::TypeInt, &[11, 32, 1]));
+            w.extend(mk_inst(Op::TypeVector, &[12, 11, 2]));
+            w.extend(mk_inst(Op::TypeFloat, &[14, 32]));
+            w.extend(mk_inst(Op::TypeInt, &[15, 16, 0]));
+            w.extend(mk_inst(Op::TypeVector, &[16, 3, 3]));
+            w.extend(mk_inst(Op::TypeFloat, &[17, 64]));
+            if result_ty == 13 {
+                w.extend(mk_inst(Op::TypeMatrix, &[13, 3, 2]));
+            }
+            w.extend(mk_inst(
+                Op::Constant,
+                &[&[scope_ty, 6][..], scope_const].concat(),
+            ));
+            w.extend(mk_inst(Op::Function, &[1, 7, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[8]));
+            w.extend(mk_inst(
+                Op::ReadClockKHR,
+                &[&[result_ty, 9, 6][..], extra].concat(),
+            ));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            SpirvModule::from_words(&w).unwrap().validate_for_jit()
+        };
+        let validate = |result_ty, scope| validate_words(result_ty, 3, &[scope], &[]);
+        // Scope 1 is Device and 3 is Subgroup (VUID-StandaloneSpirv-OpReadClockKHR-04652).
+        for result_ty in [4, 5] {
+            for scope in [1, 3] {
+                assert!(validate(result_ty, scope).is_ok(), "{result_ty} {scope}");
+            }
+            for scope in [0, 2, 4] {
+                assert!(validate(result_ty, scope).is_err(), "{result_ty} {scope}");
+            }
+        }
+        // `OpTypeMatrix %u32 2` never gets as far as the read: its columns must be float vectors.
+        assert_eq!(validate(13, 3), Err(SpirvValidationError::InvalidType(13)));
+        // A signed 32-bit Scope constant is still a 32-bit integer.
+        assert!(validate_words(4, 11, &[3], &[]).is_ok());
+
+        let mut accepted = Vec::new();
+        for (what, ty) in [
+            ("u32", 3),
+            ("i64", 10),
+            ("ivec2", 12),
+            ("uvec3", 16),
+            ("f64", 17),
+        ] {
+            if validate(ty, 3).is_ok() {
+                accepted.push(format!("result type {what}"));
+            }
+        }
+        for scope in [1, 3] {
+            for (what, ty, words) in [
+                ("f32", 14, &[scope][..]),
+                ("u64", 4, &[scope, 0]),
+                ("u16", 15, &[scope]),
+            ] {
+                if validate_words(4, ty, words, &[]).is_ok() {
+                    accepted.push(format!("{what} Scope constant with the bits of {scope}"));
+                }
+            }
+        }
+        if validate_words(4, 3, &[3], &[6]).is_ok() {
+            accepted.push("operand after Scope".into());
+        }
+        assert!(accepted.is_empty(), "accepted: {accepted:#?}");
+    }
+
+    #[test]
     fn specialization_select_handles_null_lanes_and_scalar_conditions() {
         let mut w = base_header(13);
         w.extend(mk_inst(Op::TypeBool, &[1]));
@@ -5646,7 +5816,7 @@ mod tests {
 
     #[test]
     fn v5_empty_struct_diamond_and_composite_dos_rejected() {
-        // V5-10a: 40-level binary diamond over an empty OpTypeStruct {} in a Private global
+        // 40-level binary diamond over an empty OpTypeStruct {} in a Private global
         // must be rejected cleanly by validate_for_jit() without exponential hang.
         let mut w_dia = base_header(60);
         w_dia.extend(mk_inst(Op::TypeStruct, &[1])); // empty struct {}
@@ -5667,7 +5837,7 @@ mod tests {
             Err(SpirvValidationError::LocalMemoryTooLarge(_))
         ));
 
-        // V5-10b: OpTypeArray %EmptyStruct 1_000_000_000 in Private must be rejected.
+        // OpTypeArray %EmptyStruct 1_000_000_000 in Private must be rejected.
         let mut w_arr = base_header(20);
         w_arr.extend(mk_inst(Op::TypeStruct, &[1]));
         w_arr.extend(mk_inst(Op::TypeInt, &[2, 32, 0]));
@@ -5684,7 +5854,7 @@ mod tests {
             Err(SpirvValidationError::LocalMemoryTooLarge(_))
         ));
 
-        // V5-10c: SpirvConst::Composite 32-level binary diamond must be rejected.
+        // SpirvConst::Composite 32-level binary diamond must be rejected.
         let mut w_cmp = base_header(120);
         w_cmp.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
         w_cmp.extend(mk_inst(Op::Constant, &[1, 2, 7]));
@@ -5704,7 +5874,7 @@ mod tests {
             Err(SpirvValidationError::LocalMemoryTooLarge(_))
         ));
 
-        // V5-10d: Huge Input global and huge OpPhi result type must be rejected.
+        // Huge Input global and huge OpPhi result type must be rejected.
         let mut w_io = base_header(20);
         w_io.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
         w_io.extend(mk_inst(Op::Constant, &[1, 2, 500_000]));
@@ -5759,7 +5929,7 @@ mod tests {
             Err(SpirvValidationError::InvalidScalarWidth(1, 128))
         );
 
-        // V5-4: ExecutionMode::RoundingModeRTE and DenormPreserve set uses_float_controls.
+        // ExecutionMode::RoundingModeRTE and DenormPreserve set uses_float_controls.
         for &mode in &[
             crate::ExecutionMode::RoundingModeRTE as u32,
             crate::ExecutionMode::DenormPreserve as u32,
@@ -5774,7 +5944,7 @@ mod tests {
             );
         }
 
-        // PR34-8: Large fixed-size StorageBuffer descriptor array (> MAX_BUFFER_SCALARS) of
+        // Large fixed-size StorageBuffer descriptor array (> MAX_BUFFER_SCALARS) of
         // runtime-array blocks must unwrap the outer descriptor array and pass validate_for_jit().
         let mut w_desc = base_header(20);
         w_desc.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
@@ -6478,7 +6648,15 @@ mod tests {
 
     #[test]
     fn rejects_unbounded_compute_local_size() {
-        for bad_ls in [[65536u32, 65536, 1], [32, 32, 2], [1, 1, 65], [1025, 1, 1]] {
+        for bad_ls in [
+            [0u32, 1, 1],
+            [1, 0, 1],
+            [1, 1, 0],
+            [65536, 65536, 1],
+            [32, 32, 2],
+            [1, 1, 65],
+            [1025, 1, 1],
+        ] {
             let mut w = base_header(16);
             w.extend(mk_inst(Op::EntryPoint, &[5, 3, 0x6e69616d, 0]));
             w.extend(mk_inst(
@@ -6503,6 +6681,80 @@ mod tests {
                 Err(SpirvValidationError::ComputeWorkgroupSizeExceeded { local_size: bad_ls })
             );
         }
+
+        // LocalSizeId with a zero-valued constant must also be rejected (not clamped to 1).
+        let mut w_id = base_header(16);
+        w_id.extend(mk_inst(Op::EntryPoint, &[5, 3, 0x6e69616d, 0]));
+        w_id.extend(mk_inst(
+            Op::ExecutionModeId,
+            &[3, ExecutionMode::LocalSizeId as u32, 6, 7, 7],
+        ));
+        w_id.extend(mk_inst(Op::TypeVoid, &[1]));
+        w_id.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w_id.extend(mk_inst(Op::TypeInt, &[5, 32, 0]));
+        w_id.extend(mk_inst(Op::Constant, &[5, 6, 0]));
+        w_id.extend(mk_inst(Op::Constant, &[5, 7, 1]));
+        w_id.extend(mk_inst(Op::Function, &[1, 3, 0, 2]));
+        w_id.extend(mk_inst(Op::Label, &[4]));
+        w_id.extend(mk_inst(Op::Return, &[]));
+        w_id.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m_id = SpirvModule::from_words(&w_id).unwrap();
+        assert_eq!(
+            m_id.validate_for_jit(),
+            Err(SpirvValidationError::ComputeWorkgroupSizeExceeded {
+                local_size: [0, 1, 1]
+            })
+        );
+
+        // BuiltIn::WorkgroupSize constant with a zero component must also be rejected.
+        let mut w_wg = base_header(16);
+        w_wg.extend(mk_inst(Op::EntryPoint, &[5, 3, 0x6e69616d, 0]));
+        w_wg.extend(mk_inst(
+            Op::Decorate,
+            &[9, Decoration::BuiltIn as u32, BuiltIn::WorkgroupSize as u32],
+        ));
+        w_wg.extend(mk_inst(Op::TypeVoid, &[1]));
+        w_wg.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w_wg.extend(mk_inst(Op::TypeInt, &[5, 32, 0]));
+        w_wg.extend(mk_inst(Op::TypeVector, &[8, 5, 3]));
+        w_wg.extend(mk_inst(Op::Constant, &[5, 6, 0]));
+        w_wg.extend(mk_inst(Op::Constant, &[5, 7, 1]));
+        w_wg.extend(mk_inst(Op::ConstantComposite, &[8, 9, 7, 6, 7]));
+        w_wg.extend(mk_inst(Op::Function, &[1, 3, 0, 2]));
+        w_wg.extend(mk_inst(Op::Label, &[4]));
+        w_wg.extend(mk_inst(Op::Return, &[]));
+        w_wg.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m_wg = SpirvModule::from_words(&w_wg).unwrap();
+        assert_eq!(
+            m_wg.validate_for_jit(),
+            Err(SpirvValidationError::ComputeWorkgroupSizeExceeded {
+                local_size: [1, 0, 1]
+            })
+        );
+
+        // BuiltIn::WorkgroupSize decorated on OpConstantNull %uvec3 must also be rejected.
+        let mut w_wg_null = base_header(16);
+        w_wg_null.extend(mk_inst(Op::EntryPoint, &[5, 3, 0x6e69616d, 0]));
+        w_wg_null.extend(mk_inst(
+            Op::Decorate,
+            &[9, Decoration::BuiltIn as u32, BuiltIn::WorkgroupSize as u32],
+        ));
+        w_wg_null.extend(mk_inst(Op::TypeVoid, &[1]));
+        w_wg_null.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w_wg_null.extend(mk_inst(Op::TypeInt, &[5, 32, 0]));
+        w_wg_null.extend(mk_inst(Op::TypeVector, &[8, 5, 3]));
+        w_wg_null.extend(mk_inst(Op::ConstantNull, &[8, 9]));
+        w_wg_null.extend(mk_inst(Op::Function, &[1, 3, 0, 2]));
+        w_wg_null.extend(mk_inst(Op::Label, &[4]));
+        w_wg_null.extend(mk_inst(Op::Return, &[]));
+        w_wg_null.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m_wg_null = SpirvModule::from_words(&w_wg_null).unwrap();
+        assert_eq!(
+            m_wg_null.validate_for_jit(),
+            Err(SpirvValidationError::ComputeWorkgroupSizeExceeded {
+                local_size: [0, 0, 0]
+            })
+        );
     }
 
     #[test]

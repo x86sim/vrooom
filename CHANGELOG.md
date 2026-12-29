@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Extensions & Dynamic State**: Added `VK_EXT_extended_dynamic_state3` (`sampleMask`, `alphaToCoverageEnable`, `alphaToOneEnable`, `colorWriteMask`), `VK_EXT_color_write_enable`, `VK_EXT_multi_draw`, and `VK_KHR_shader_clock` (`OpReadClockKHR`).
+- **Large-Shader Cranelift Compiler & Benchmarks**: Implemented block-local SSA lowering, `LocalStorage::Slot` stack slots for large/dynamic local arrays, `CallConv::Tail` helper outlining, branchless guarded loads, loop-hoisted constant/splat demotion, `VROOOM_COMPILE_PROFILE=1`, `examples/shadertoy/` compile-scaling benchmarks, and `docs/CONTRIBUTING_MAP.md`.
+- **Portable SIMD Performance**: Added single-projection indexed vertex cache & shared tile depth plane (`vrooom-rast`), `TriangleSetup` packing/prefetch, `ZeroedArray<T, N>` demand-zero allocations, portable `fearless_simd` scaled UNORM8 row blits (`vrooom-rop::blit`), `A8B8G8R8_{UNORM,SRGB}_PACK32` blit fast paths, 4× MSAA Early-Z `w_exec_eff` shrinking, and per-wave compressed texture last-block cache reuse.
+
+### Fixed
+- **Compiler & SPIR-V**: Fixed top-level loop-header `cf_depth == 0` IR dominance and divergent lane-masking, nested `OpFunctionCall` preserving `callee_early_returned`, `demote_loop_hoisted_vconsts` respecting `uses_float_controls` and `OpFRem`/`OpFMod` exact division, nested-loop header `pre_init_blk` routing to the outermost enclosing loop, `SPV_KHR_untyped_pointers` CFG RPO lowering, and checked 64-bit `RawAddr` access chains/loads/stores.
+- **ICD, Sync, Compat Layer & Graphics**: Fixed Android `vkQueueSignalReleaseImageANDROID` raw slice bounds checking, host-OOM abort paths across Vulkan entrypoints, `MagazineIndexPool` safe-`Sync` soundness & `peek_local` overflow, `GraphicsArena::run_one_supertile` unwind safety (preventing `wait_tiles_idle()` deadlocks), GPL + DRLR `color_attachment_locations` merging, non-Android `SYNC_FD` temporary payload export & `EFD_SEMAPHORE`, `vkWaitSemaphores` `WAIT_ANY` invalid-handle hang, GS clipping pipeline statistics on empty scissors, `VK_EXT_host_image_copy` tracking epoch invalidation, `VK_POLYGON_MODE_POINT` depth-bias/depth-clamp ordering, clamped `mipLodBias` handling across implicit and explicit LOD, trilinear `wave_simd` & compressed 4-channel `VK_KHR_robustness2` alpha parity, `vk_icdGetInstanceProcAddr` instance extension filtering, Wayland `wl_buffer` leak, and `vrooom_compat_layer` property/limit/format clamps & OOM/NULL safety.
+- **CI, Testing & Fuzzing**: Added `[profile.ci-test]` to speed up CI unit-test builds, fixed `scripts/run_cts.sh` teardown/skipped-case accounting and `scripts/run_shadertoy_bench.sh` timeout exit codes, updated `.github/CODEOWNERS` / `Android.bp` / `release.yml`, and expanded `fuzz/` targets & seed corpus.
+
 ## [0.1.0] - 2026-12-27
 
 First public release of VROOOM, a 64-bit pure-Rust (+ minimal C Wayland/XCB/Xlib WSI) software Vulkan 1.4 Installable Client Driver (`libvulkan_vrooom.so` on Linux, `vulkan.vrooom.so` on 64-bit Android).

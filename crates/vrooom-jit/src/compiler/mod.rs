@@ -76,15 +76,12 @@ use std::mem::offset_of;
 use std::sync::{Arc, Mutex};
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
-use cranelift_codegen::dominator_tree::DominatorTree;
-use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     types, AbiParam, Block, ConstantData, FuncRef, GlobalValueData, InstBuilder, InstructionData,
     MemFlagsData, Opcode, SigRef, Signature, StackSlot, StackSlotData, StackSlotKind, Value,
     ValueDef,
 };
-use cranelift_codegen::loop_analysis::LoopAnalysis;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, ModuleError, ModuleReloc};
@@ -92,8 +89,9 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, ModuleE
 use crate::texture::{NO_TEX_PLAN, TEX_PLAN_BYTES};
 use crate::code_cache::{blob_struct, Blob, Reader, SavedFunction};
 use crate::jit_arena::{
-    cached_native_isa, dump_asm_enabled, dump_clif_enabled, hash_shader_content,
-    hash_shader_content_with_subgroup_size, perf_map, JitArenaPool, JitCodeLease, JitLeaseReceiver,
+    cached_native_isa, compile_profile_enabled, dump_asm_enabled, dump_clif_enabled,
+    hash_shader_content, hash_shader_content_with_subgroup_size, perf_map, JitArenaPool,
+    JitCodeLease, JitLeaseReceiver,
 };
 
 use vrooom_rast::{
@@ -117,12 +115,12 @@ use crate::sampler_jit::{
     CompiledSamplerHelper, SampleSiteDesc, SamplerCacheKey, SamplerHelperCache,
 };
 use crate::texture::{
-    f16_to_f32_bits, ATOMIC_OP_AND, ATOMIC_OP_COMPARE_EXCHANGE, ATOMIC_OP_EXCHANGE, ATOMIC_OP_IADD,
-    ATOMIC_OP_ISUB, ATOMIC_OP_LOAD, ATOMIC_OP_OR, ATOMIC_OP_SMAX, ATOMIC_OP_SMIN, ATOMIC_OP_STORE,
-    ATOMIC_OP_UMAX, ATOMIC_OP_UMIN, ATOMIC_OP_XOR, SAMPLE_FLAG_ARRAYED, SAMPLE_FLAG_BIAS,
-    SAMPLE_FLAG_CONST_OFFSET, SAMPLE_FLAG_CONST_OFFSETS, SAMPLE_FLAG_DIM_1D, SAMPLE_FLAG_DIM_3D,
-    SAMPLE_FLAG_DIM_BUFFER, SAMPLE_FLAG_DIM_CUBE, SAMPLE_FLAG_DREF, SAMPLE_FLAG_DYN_COMP,
-    SAMPLE_FLAG_DYN_OFFSET, SAMPLE_FLAG_EXPLICIT_LOD, SAMPLE_FLAG_HAS_GRAD,
+    f16_to_f32_bits, ATOMIC_OP_AND, ATOMIC_OP_COMPARE_EXCHANGE, ATOMIC_OP_EXCHANGE, ATOMIC_OP_FADD,
+    ATOMIC_OP_IADD, ATOMIC_OP_ISUB, ATOMIC_OP_LOAD, ATOMIC_OP_OR, ATOMIC_OP_SMAX, ATOMIC_OP_SMIN,
+    ATOMIC_OP_STORE, ATOMIC_OP_UMAX, ATOMIC_OP_UMIN, ATOMIC_OP_XOR, SAMPLE_FLAG_ARRAYED,
+    SAMPLE_FLAG_BIAS, SAMPLE_FLAG_CONST_OFFSET, SAMPLE_FLAG_CONST_OFFSETS, SAMPLE_FLAG_DIM_1D,
+    SAMPLE_FLAG_DIM_3D, SAMPLE_FLAG_DIM_BUFFER, SAMPLE_FLAG_DIM_CUBE, SAMPLE_FLAG_DREF,
+    SAMPLE_FLAG_DYN_COMP, SAMPLE_FLAG_DYN_OFFSET, SAMPLE_FLAG_EXPLICIT_LOD, SAMPLE_FLAG_HAS_GRAD,
     SAMPLE_FLAG_HAS_MIN_LOD, SAMPLE_FLAG_HAS_SAMPLE, SAMPLE_FLAG_TEXEL_64BIT,
     SAMPLE_FLAG_UNIFORM_LOD_OFFSET,
 };
@@ -433,7 +431,7 @@ fn create_jit_module(
     for &(name, ptr) in RUNTIME_SYMBOLS {
         jit_builder.symbol(name, ptr);
     }
-    jit_builder.symbol("vrooom_zero_page", ZERO_UBO_PAGE.0.as_ptr());
+    jit_builder.symbol("vrooom_zero_page", RELOCATED_ZERO_PAGE.0.as_ptr());
     jit_builder.symbol("vrooom_f16_table", crate::texture::f16_table().as_ptr() as *const u8);
     #[cfg(feature = "workload-hist")]
     {
@@ -998,7 +996,66 @@ fn extract_xfb_layout(spv: &SpirvModule, ep: &vrooom_spirv::EntryPoint) -> XfbLa
 /// for uniform read-only UBO and PushConstant loads (robustBufferAccess zero-fill semantics).
 #[repr(align(64))]
 struct AlignedZeroPage([u8; 4096]);
-static ZERO_UBO_PAGE: AlignedZeroPage = AlignedZeroPage([0u8; 4096]);
+// Shader code names it by its symbol, `vrooom_zero_page`: saved code runs in other processes, where an address of
+// this one is wrong. Upstream bakes in the address of `ZERO_UBO_PAGE`; the other name here keeps that from compiling.
+static RELOCATED_ZERO_PAGE: AlignedZeroPage = AlignedZeroPage([0u8; 4096]);
+
+/// Maximum Cranelift SSA value count for which we keep a `(Context, FunctionBuilderContext)`
+/// cached in thread-local storage; compilations exceeding this drop their buffers afterward so
+/// huge shaders never pin `regalloc2::Ctx` RSS.
+const MAX_TLS_CLIF_REUSE_VALUES: usize = 32_768;
+
+thread_local! {
+    static TLS_CLIF_SCRATCH: std::cell::RefCell<
+        Option<(cranelift_codegen::Context, FunctionBuilderContext)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn take_clif_scratch() -> (cranelift_codegen::Context, FunctionBuilderContext) {
+    TLS_CLIF_SCRATCH.with(|cell| {
+        cell.borrow_mut().take().unwrap_or_else(|| {
+            (
+                cranelift_codegen::Context::new(),
+                FunctionBuilderContext::new(),
+            )
+        })
+    })
+}
+
+fn return_clif_scratch(
+    mut ctx: cranelift_codegen::Context,
+    fb_ctx: FunctionBuilderContext,
+    peak_values: usize,
+) {
+    if peak_values > MAX_TLS_CLIF_REUSE_VALUES {
+        drop(ctx);
+        drop(fb_ctx);
+        return;
+    }
+    ctx.clear();
+    TLS_CLIF_SCRATCH.with(|cell| {
+        *cell.borrow_mut() = Some((ctx, fb_ctx));
+    });
+}
+
+fn isa_has_hw_fma(isa: &dyn cranelift_codegen::isa::TargetIsa) -> bool {
+    if cfg!(target_arch = "aarch64") {
+        return true;
+    }
+    if cfg!(target_arch = "x86_64") {
+        let mut has_avx = false;
+        let mut has_fma = false;
+        for f in isa.isa_flags() {
+            if f.name == "has_avx" && f.as_bool() == Some(true) {
+                has_avx = true;
+            } else if f.name == "has_fma" && f.as_bool() == Some(true) {
+                has_fma = true;
+            }
+        }
+        return has_avx && has_fma;
+    }
+    false
+}
 
 /// Cranelift's `remat.isle` does not mark `vconst` as rematerializable, so egraph LICM hoists
 /// every 128-bit vector constant out of the strip loop into `entry_blk`, exhausting vector
@@ -1012,12 +1069,23 @@ fn demote_loop_hoisted_vconsts(
     jit_module: &mut JITModule,
     ctx: &mut cranelift_codegen::Context,
     ptr_ty: types::Type,
+    uses_float_controls: bool,
     saved: &mut SavedFunction,
 ) -> Result<(), CompileError> {
     const MIN_HOISTED_VCONSTS: usize = 5;
 
+    let prof = compile_profile_enabled();
+    let t_opt = prof.then(std::time::Instant::now);
     ctx.optimize(jit_module.isa(), &mut Default::default())
         .map_err(|e| CompileError::Cranelift(format!("optimize failed: {e:?}")))?;
+    if let Some(t0) = t_opt {
+        eprintln!(
+            "[vrooom-prof]   optimize(speed): {:.2} ms | blocks={} vals={}",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            ctx.func.layout.blocks().count(),
+            ctx.func.dfg.num_values(),
+        );
+    }
 
     let Some(entry_blk) = ctx.func.layout.entry_block() else {
         return Ok(());
@@ -1026,12 +1094,10 @@ fn demote_loop_hoisted_vconsts(
         return Ok(());
     };
 
-    let mut cfg = ControlFlowGraph::new();
-    cfg.compute(&ctx.func);
-    let mut domtree = DominatorTree::new();
-    domtree.compute(&ctx.func, &cfg);
-    let mut loops = LoopAnalysis::new();
-    loops.compute(&ctx.func, &cfg, &domtree);
+    // `ctx.optimize` already recomputed `ctx.cfg` and `ctx.domtree` at the end of `egraph_pass`;
+    // reuse them directly and populate `ctx.loop_analysis` in-place (zero extra allocations).
+    ctx.compute_loop_analysis();
+    let loops = &ctx.loop_analysis;
 
     let mut vconst_bytes: HashMap<Value, (usize, types::Type, [u8; 16])> = HashMap::new();
     for blk in ctx.func.layout.blocks() {
@@ -1055,34 +1121,58 @@ fn demote_loop_hoisted_vconsts(
     }
     // Rewrite `fdiv.f32x4(x, vconst_c)` into `fmul.f32x4(x, vconst_(1/c))` whenever all 4 lanes
     // and their reciprocals are normal finite floats (<= 1.0 ULP error vs. Vulkan's 2.5 ULP
-    // OpFDiv bound). Runs post-`ctx.optimize` so constants arriving through inlined helpers or
-    // `OpCompositeConstruct` (e.g. `vec3(PI)`) are caught across all stages.
+    // OpFDiv bound). Skip completely under `VK_KHR_shader_float_controls` (`uses_float_controls`)
+    // and never rewrite an `Fdiv` feeding `Trunc` or `Floor` (`OpFRem`/`OpFMod` require exact
+    // `x / c` so `41.0 / 41.0` never rounds down to `0.99999994` and truncates to `0.0`).
     let mut fdiv_rewrites: Vec<(cranelift_codegen::ir::Inst, Value, [u8; 16])> = Vec::new();
-    for blk in ctx.func.layout.blocks() {
-        for inst in ctx.func.layout.block_insts(blk) {
-            if ctx.func.dfg.insts[inst].opcode() != Opcode::Fdiv {
-                continue;
-            }
-            let args = ctx.func.dfg.inst_args(inst);
-            if args.len() != 2 {
-                continue;
-            }
-            let lhs = args[0];
-            let rhs = ctx.func.dfg.resolve_aliases(args[1]);
-            if let Some(&(_, types::F32X4, bytes)) = vconst_bytes.get(&rhs) {
-                let mut inv_bytes = [0u8; 16];
-                let mut all_ok = true;
-                for lane in 0..4 {
-                    let c = f32::from_le_bytes(bytes[lane * 4..lane * 4 + 4].try_into().unwrap());
-                    let inv = 1.0f32 / c;
-                    if !c.is_normal() || !inv.is_normal() {
-                        all_ok = false;
-                        break;
+    if !uses_float_controls {
+        let mut trunc_or_floor_args: HashSet<Value> = HashSet::new();
+        for blk in ctx.func.layout.blocks() {
+            for inst in ctx.func.layout.block_insts(blk) {
+                if matches!(
+                    ctx.func.dfg.insts[inst].opcode(),
+                    Opcode::Trunc | Opcode::Floor
+                ) {
+                    for &arg in ctx.func.dfg.inst_args(inst) {
+                        trunc_or_floor_args.insert(ctx.func.dfg.resolve_aliases(arg));
                     }
-                    inv_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&inv.to_le_bytes());
                 }
-                if all_ok {
-                    fdiv_rewrites.push((inst, lhs, inv_bytes));
+            }
+        }
+        for blk in ctx.func.layout.blocks() {
+            for inst in ctx.func.layout.block_insts(blk) {
+                if ctx.func.dfg.insts[inst].opcode() != Opcode::Fdiv {
+                    continue;
+                }
+                let res = ctx
+                    .func
+                    .dfg
+                    .resolve_aliases(ctx.func.dfg.first_result(inst));
+                if trunc_or_floor_args.contains(&res) {
+                    continue;
+                }
+                let args = ctx.func.dfg.inst_args(inst);
+                if args.len() != 2 {
+                    continue;
+                }
+                let lhs = args[0];
+                let rhs = ctx.func.dfg.resolve_aliases(args[1]);
+                if let Some(&(_, types::F32X4, bytes)) = vconst_bytes.get(&rhs) {
+                    let mut inv_bytes = [0u8; 16];
+                    let mut all_ok = true;
+                    for lane in 0..4 {
+                        let c =
+                            f32::from_le_bytes(bytes[lane * 4..lane * 4 + 4].try_into().unwrap());
+                        let inv = 1.0f32 / c;
+                        if !c.is_normal() || !inv.is_normal() {
+                            all_ok = false;
+                            break;
+                        }
+                        inv_bytes[lane * 4..lane * 4 + 4].copy_from_slice(&inv.to_le_bytes());
+                    }
+                    if all_ok {
+                        fdiv_rewrites.push((inst, lhs, inv_bytes));
+                    }
                 }
             }
         }
@@ -1108,6 +1198,7 @@ fn demote_loop_hoisted_vconsts(
             args: [lhs, inv_v],
         };
     }
+    let loops = &ctx.loop_analysis;
 
     // Also collect loop-invariant `splat(load(readonly + notrap, base, off))` values (e.g.
     // `TriangleSetup.varyings`, `db1_dx..db2_dy`, UBO uniforms, push constants) that Cranelift's
@@ -1303,7 +1394,12 @@ fn demote_loop_hoisted_vconsts(
                 }
                 let rv = ctx.func.dfg.resolve_aliases(arg);
                 if let Some(&(def_lvl, ty, bytes)) = vconst_bytes.get(&rv) {
+                    // Never demote all-zero (`vxorps`/`movi #0`) or all-ones (`vpcmpeqd`/`movi #-1`)
+                    // constants to memory loads — hardware materializes them in 0-1 cycles with
+                    // zero memory traffic.
                     if def_lvl < use_lvl
+                        && bytes != [0u8; 16]
+                        && bytes != [0xFFu8; 16]
                         && matches!(ctx.func.dfg.value_def(rv), ValueDef::Result(_, 0))
                     {
                         loop_distinct.entry(lp).or_default().insert(rv);
@@ -1470,32 +1566,6 @@ fn build_native_isa(
     cached_native_isa(opt_level)
 }
 
-/// Result ids whose every use is in the block that defines them. A use is any operand word equal to
-/// the id, so a literal that happens to match only keeps that result a variable.
-fn block_local_results(spv: &SpirvModule) -> std::collections::HashSet<u32> {
-    let mut def_block: HashMap<u32, u32> = HashMap::new();
-    for blk in spv.functions.values().flat_map(|f| &f.blocks) {
-        for id in blk.instructions.iter().filter_map(|i| i.result_id) {
-            def_block.insert(id, blk.label_id);
-        }
-    }
-    let mut local: std::collections::HashSet<u32> = def_block.keys().copied().collect();
-    for blk in spv.functions.values().flat_map(|f| &f.blocks) {
-        let end_use = match &blk.terminator {
-            BlockTerminator::BranchConditional { cond_id: id, .. }
-            | BlockTerminator::Switch { selector_id: id, .. }
-            | BlockTerminator::ReturnValue(id) => Some(id),
-            _ => None,
-        };
-        for word in blk.instructions.iter().flat_map(|i| &i.operands).chain(end_use) {
-            if def_block.get(word).is_some_and(|&b| b != blk.label_id) {
-                local.remove(word);
-            }
-        }
-    }
-    local
-}
-
 /// Results of a loop's blocks after its header that a block after the loop uses. A lane that has left the
 /// loop must keep its value while the others go on (a load made again may read what the lane wrote since), so
 /// these are written under the execution mask, as every result of the header is (`in_loop_hdr_emit`).
@@ -1553,11 +1623,22 @@ fn define_optimized_function(
     func_id: FuncId,
     ctx: &mut cranelift_codegen::Context,
     ptr_ty: types::Type,
+    uses_float_controls: bool,
     label: &str,
     saved: &mut Option<Vec<SavedFunction>>,
 ) -> Result<(), CompileError> {
+    let prof = compile_profile_enabled();
+    let t_demote = prof.then(std::time::Instant::now);
     let mut function = SavedFunction::default();
-    demote_loop_hoisted_vconsts(jit_module, ctx, ptr_ty, &mut function)?;
+    demote_loop_hoisted_vconsts(jit_module, ctx, ptr_ty, uses_float_controls, &mut function)?;
+    if let Some(t0) = t_demote {
+        eprintln!(
+            "[vrooom-prof]   demote+opt total ({label}): {:.2} ms",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    #[cfg(test)]
+    tests::shader_clock::record_block_params(&ctx.func);
     if dump_clif_enabled() {
         eprintln!("=== VROOOM CLIF: {label} ===\n{}", ctx.func.display());
     }
@@ -1565,11 +1646,23 @@ fn define_optimized_function(
     let mut ctrl_plane = Default::default();
     #[cfg(target_arch = "x86_64")]
     let roundings = crate::f16c::split(&mut ctx.func);
+    let t_cmp = prof.then(std::time::Instant::now);
     let alignment = ctx
         .compile(emit_isa.as_ref(), &mut ctrl_plane)
         .map_err(|e| CompileError::Cranelift(format!("compile({label}) failed: {e:?}")))?
         .buffer
         .alignment as u64;
+    if let Some(t0) = t_cmp {
+        let code_len = ctx
+            .compiled_code()
+            .map(|c| c.code_buffer().len())
+            .unwrap_or(0);
+        eprintln!(
+            "[vrooom-prof]   compile(isel+ra2+emit) ({label}): {:.2} ms | code={} B",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            code_len
+        );
+    }
     let compiled = ctx.compiled_code().unwrap();
     let align = alignment
         .max(emit_isa.function_alignment().minimum as u64)
@@ -1810,7 +1903,119 @@ fn compile_stage_once(
         .declare_function(export_name, Linkage::Export, &sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
 
-    let mut ctx = jit_module.make_context();
+    let has_hw_fma = isa_has_hw_fma(jit_module.isa());
+    let (mut ctx, mut fb_ctx) = take_clif_scratch();
+    let mut peak_clif_values: usize = 0;
+
+    // Plan and pre-compile pure multi-called helper functions once into the same `JITModule`
+    // using `CallConv::Tail` (up to 8 SIMD register args/returns on both x86-64 and AArch64).
+    let entry_has_barrier_coroutine = stage == CompileStage::Compute
+        && ((spv.has_control_barrier && count_barriers_in_func(&spv, func, 0) > 0)
+            || (subgroup_size > 4 && func_has_cross_strip_subgroup_ops(&spv, func, 0)));
+    let outlined_plan = Arc::new(plan_outlined_helpers(
+        &spv,
+        func_id_spv,
+        entry_has_barrier_coroutine,
+    ));
+    let mut outlined_func_ids: HashMap<u32, cranelift_module::FuncId> =
+        HashMap::with_capacity(outlined_plan.order.len());
+    let dump_asm = dump_asm_enabled();
+    for &hfid in &outlined_plan.order {
+        let Some(spec) = outlined_plan.specs.get(&hfid) else {
+            continue;
+        };
+        let Some(hfunc) = spv.functions.get(&hfid) else {
+            continue;
+        };
+        let mut hsig =
+            cranelift_codegen::ir::Signature::new(cranelift_codegen::isa::CallConv::Tail);
+        hsig.params.push(AbiParam::new(types::I32X4));
+        #[cfg(feature = "hardened")]
+        hsig.params.push(AbiParam::new(types::I32));
+        for (_, _, kind) in &spec.params {
+            let comps = match kind {
+                OutlinedParamKind::Value { comp_tys }
+                | OutlinedParamKind::FunctionPtrCopyIn { comp_tys, .. } => comp_tys,
+            };
+            for &ty in comps {
+                hsig.params.push(AbiParam::new(ty));
+            }
+        }
+        for &ty in &spec.ret_comp_tys {
+            hsig.returns.push(AbiParam::new(ty));
+        }
+        #[cfg(feature = "hardened")]
+        hsig.returns.push(AbiParam::new(types::I32));
+
+        let hname = format!("{export_name}_h{hfid}");
+        let h_clif_id = jit_module
+            .declare_function(&hname, Linkage::Local, &hsig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+        ctx.func.signature = hsig;
+        if dump_asm {
+            ctx.set_disasm(true);
+        }
+        {
+            let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
+            let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
+            for (&prev_spv_id, &prev_clif_id) in &outlined_func_ids {
+                h_refs.insert(
+                    prev_spv_id,
+                    jit_module.declare_func_in_func(prev_clif_id, fb.func),
+                );
+            }
+            let target_cfg = jit_module.target_config();
+            let mut lowerer = WaveLowerer::new(
+                &spv,
+                hfunc,
+                stage,
+                FsVariant::General,
+                FsStaticInfo::default(),
+                local_size,
+                subgroup_size,
+                derivative_group_quads,
+                rounding_mode_rtz_16,
+                ptr_ty,
+                fb,
+                math_refs,
+                outlined_plan.clone(),
+                h_refs,
+                true,
+                has_hw_fma,
+            );
+            let prof = compile_profile_enabled();
+            let t_lower = prof.then(std::time::Instant::now);
+            lowerer.emit_outlined_helper(spec)?;
+            if let Some(t0) = t_lower {
+                eprintln!(
+                    "[vrooom-prof]   lower helper ({hname}): {:.2} ms | blocks={} vals={}",
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    lowerer.fb.func.layout.blocks().count(),
+                    lowerer.fb.func.dfg.num_values(),
+                );
+            }
+            lowerer.fb.finalize(target_cfg);
+        }
+        peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
+        define_optimized_function(
+            &mut jit_module,
+            h_clif_id,
+            &mut ctx,
+            ptr_ty,
+            spv.uses_float_controls,
+            &hname,
+            &mut None,
+        )?;
+        if dump_asm {
+            if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
+                eprintln!("=== VROOOM ASM: {hname} ===\n{vcode}");
+            }
+        }
+        jit_module.clear_context(&mut ctx);
+        outlined_func_ids.insert(hfid, h_clif_id);
+    }
+
     ctx.func.signature = sig.clone();
 
     let (
@@ -1832,9 +2037,12 @@ fn compile_stage_once(
         spill_frame_bytes,
         sample_sites,
     ) = {
-        let mut fb_ctx = FunctionBuilderContext::new();
         let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
         let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
+        let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
+        for (&spv_hid, &clif_hid) in &outlined_func_ids {
+            h_refs.insert(spv_hid, jit_module.declare_func_in_func(clif_hid, fb.func));
+        }
         let target_cfg = jit_module.target_config();
 
         let mut lowerer = WaveLowerer::new(
@@ -1850,12 +2058,38 @@ fn compile_stage_once(
             ptr_ty,
             fb,
             math_refs,
+            outlined_plan.clone(),
+            h_refs,
+            false,
+            has_hw_fma,
         );
         lowerer.reads_only = stage != CompileStage::Compute && !has_mem_writes;
         lowerer.inputs = inputs.filter(|_| lowerer.reads_only);
+        let prof = compile_profile_enabled();
+        let t_lower = prof.then(std::time::Instant::now);
         lowerer.emit_wave_function()?;
         if purpose == Some(Purpose::Look) {
             return Err(CompileError::InputsOnly);
+        }
+        if let Some(t0) = t_lower {
+            let direct_cnt: usize = lowerer
+                .func_ssa_plans
+                .values()
+                .map(|p| p.direct_ok_ids.len())
+                .sum();
+            let esc_cnt: usize = lowerer
+                .func_ssa_plans
+                .values()
+                .map(|p| p.loop_hdr_escaping_ids.len())
+                .sum();
+            eprintln!(
+                "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                lowerer.fb.func.layout.blocks().count(),
+                lowerer.fb.func.dfg.num_values(),
+                direct_cnt,
+                esc_cnt,
+            );
         }
         let spill_bytes = if lowerer.has_barrier_coroutine {
             ((lowerer.spill_next_off as usize) + 15) & !15
@@ -1910,16 +2144,17 @@ fn compile_stage_once(
         stats
     };
 
-    let dump_asm = dump_asm_enabled();
     if dump_asm {
         ctx.set_disasm(true);
     }
-    let mut saved = Some(Vec::new());
+    let mut saved = outlined_func_ids.is_empty().then(Vec::new);
+    peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
     define_optimized_function(
         &mut jit_module,
         clif_func_id,
         &mut ctx,
         ptr_ty,
+        spv.uses_float_controls,
         export_name,
         &mut saved,
     )?;
@@ -1945,9 +2180,12 @@ fn compile_stage_once(
             ctx.set_disasm(true);
         }
         {
-            let mut fb_ctx = FunctionBuilderContext::new();
             let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
+            let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
+            for (&spv_hid, &clif_hid) in &outlined_func_ids {
+                h_refs.insert(spv_hid, jit_module.declare_func_in_func(clif_hid, fb.func));
+            }
             let target_cfg = jit_module.target_config();
             let mut lowerer = WaveLowerer::new(
                 &spv,
@@ -1962,14 +2200,49 @@ fn compile_stage_once(
                 ptr_ty,
                 fb,
                 math_refs,
+                outlined_plan.clone(),
+                h_refs,
+                false,
+                has_hw_fma,
             );
             lowerer.reads_only = stage != CompileStage::Compute && !has_mem_writes;
             lowerer.inputs = inputs.filter(|_| lowerer.reads_only);
+            let prof = compile_profile_enabled();
+            let t_lower = prof.then(std::time::Instant::now);
             lowerer.emit_wave_function()?;
+            if let Some(t0) = t_lower {
+                let direct_cnt: usize = lowerer
+                    .func_ssa_plans
+                    .values()
+                    .map(|p| p.direct_ok_ids.len())
+                    .sum();
+                let esc_cnt: usize = lowerer
+                    .func_ssa_plans
+                    .values()
+                    .map(|p| p.loop_hdr_escaping_ids.len())
+                    .sum();
+                eprintln!(
+                "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                lowerer.fb.func.layout.blocks().count(),
+                lowerer.fb.func.dfg.num_values(),
+                direct_cnt,
+                esc_cnt,
+            );
+            }
             debug_assert_eq!(lowerer.sample_sites.len(), sample_sites.len());
             lowerer.fb.finalize(target_cfg);
         }
-        define_optimized_function(&mut jit_module, fid, &mut ctx, ptr_ty, &fast_name, &mut saved)?;
+        peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
+        define_optimized_function(
+            &mut jit_module,
+            fid,
+            &mut ctx,
+            ptr_ty,
+            spv.uses_float_controls,
+            &fast_name,
+            &mut saved,
+        )?;
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
                 eprintln!("=== VROOOM ASM: {fast_name} ===\n{vcode}");
@@ -1997,9 +2270,12 @@ fn compile_stage_once(
             ctx.set_disasm(true);
         }
         {
-            let mut fb_ctx = FunctionBuilderContext::new();
             let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
+            let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
+            for (&spv_hid, &clif_hid) in &outlined_func_ids {
+                h_refs.insert(spv_hid, jit_module.declare_func_in_func(clif_hid, fb.func));
+            }
             let target_cfg = jit_module.target_config();
             let mut lowerer = WaveLowerer::new(
                 &spv,
@@ -2014,14 +2290,49 @@ fn compile_stage_once(
                 ptr_ty,
                 fb,
                 math_refs,
+                outlined_plan.clone(),
+                h_refs,
+                false,
+                has_hw_fma,
             );
             lowerer.reads_only = stage != CompileStage::Compute && !has_mem_writes;
             lowerer.inputs = inputs.filter(|_| lowerer.reads_only);
+            let prof = compile_profile_enabled();
+            let t_lower = prof.then(std::time::Instant::now);
             lowerer.emit_wave_function()?;
+            if let Some(t0) = t_lower {
+                let direct_cnt: usize = lowerer
+                    .func_ssa_plans
+                    .values()
+                    .map(|p| p.direct_ok_ids.len())
+                    .sum();
+                let esc_cnt: usize = lowerer
+                    .func_ssa_plans
+                    .values()
+                    .map(|p| p.loop_hdr_escaping_ids.len())
+                    .sum();
+                eprintln!(
+                "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                lowerer.fb.func.layout.blocks().count(),
+                lowerer.fb.func.dfg.num_values(),
+                direct_cnt,
+                esc_cnt,
+            );
+            }
             debug_assert_eq!(lowerer.sample_sites.len(), sample_sites.len());
             lowerer.fb.finalize(target_cfg);
         }
-        define_optimized_function(&mut jit_module, fid, &mut ctx, ptr_ty, &fast_name, &mut saved)?;
+        peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
+        define_optimized_function(
+            &mut jit_module,
+            fid,
+            &mut ctx,
+            ptr_ty,
+            spv.uses_float_controls,
+            &fast_name,
+            &mut saved,
+        )?;
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
                 eprintln!("=== VROOOM ASM: {fast_name} ===\n{vcode}");
@@ -2033,6 +2344,7 @@ fn compile_stage_once(
         None
     };
 
+    return_clif_scratch(ctx, fb_ctx, peak_clif_values);
     jit_module.finalize_definitions().map_err(map_module_err)?;
 
     let code_ptr = jit_module.get_finalized_function(clif_func_id);

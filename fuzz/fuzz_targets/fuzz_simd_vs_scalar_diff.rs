@@ -130,7 +130,11 @@ struct DiffInput {
     tex_wave_quad_mask: u8,
     tex_addr_u: u8,
     tex_addr_v: u8,
+    tex_swizzle: [u8; 4],
     tex_pixels: [u32; 16],
+    blit_fy: u8,
+    blit_swap_rb: bool,
+    blit_scale_sel: u8,
 }
 
 const ROP_FORMATS: &[sys::VkFormat] = &[
@@ -337,7 +341,7 @@ unsafe fn invoke_wave_scalar_ref(
 
 fuzz_target!(|input: DiffInput| {
     let surviving_mask = input.surviving_mask.to_u64();
-    match input.case_sel % 3 {
+    match input.case_sel % 4 {
         0 => {
             // Differential oracle 1: SIMD tile ROP vs scalar attachment wave ROP (including
             // unaligned attachment pointers, 12 blend modes, RGBA32F, and sNaN/qNaN/±Inf inputs).
@@ -596,7 +600,7 @@ fuzz_target!(|input: DiffInput| {
                 "is_noop_alpha_over_wave mismatch (got={got}, expected={expected}) fmt={fmt:?} mode_idx={mode_idx} premul={premul} mask={surviving_mask:#018x}"
             );
         }
-        _ => {
+        2 => {
             // Differential oracle 3: Fast SIMD quad & wave samplers vs scalar quad sampler on
             // POT (4x4) and NPOT (3x5) RGBA8/BGRA8/SRGB textures with sparse `active_quad_mask`.
             DESC_TABLE.with(|cell| {
@@ -934,7 +938,196 @@ fuzz_target!(|input: DiffInput| {
                         }
                     }
                 }
+
+                // Also verify non-identity view swizzles (`VkComponentMapping`) against identity
+                // sampling + manual swizzle application so swizzled color views never diverge.
+                let swz = [
+                    input.tex_swizzle[0] % 7,
+                    input.tex_swizzle[1] % 7,
+                    input.tex_swizzle[2] % 7,
+                    input.tex_swizzle[3] % 7,
+                ];
+                desc.images[0][0].swizzle = swz;
+                let mut out_swz = [0.0f32; 16];
+                vrooom_sample_2d_quad(
+                    &**desc,
+                    0,
+                    0,
+                    u4.as_ptr(),
+                    v4.as_ptr(),
+                    zero4.as_ptr(),
+                    0,
+                    out_swz.as_mut_ptr(),
+                );
+                desc.images[0][0].swizzle = [0; 4];
+                for lane in 0..4usize {
+                    let base_rgba = [
+                        out_scalar_wave[lane],
+                        out_scalar_wave[4 + lane],
+                        out_scalar_wave[8 + lane],
+                        out_scalar_wave[12 + lane],
+                    ];
+                    let finite_uv = u4[lane].is_finite()
+                        && v4[lane].is_finite()
+                        && u4[lane].abs() < max_finite_uv
+                        && v4[lane].abs() < max_finite_uv;
+                    for ch in 0..4usize {
+                        let got = out_swz[ch * 4 + lane];
+                        assert!(
+                            !got.is_nan(),
+                            "swizzled sampler produced NaN lane={lane} ch={ch} swz={swz:?}"
+                        );
+                        if finite_uv {
+                            let exp = match swz[ch] {
+                                0 => base_rgba[ch],
+                                1 => 0.0,
+                                2 => 1.0,
+                                3 => base_rgba[0],
+                                4 => base_rgba[1],
+                                5 => base_rgba[2],
+                                _ => base_rgba[3],
+                            };
+                            let tol = if input.tex_linear {
+                                2.0 / 255.0
+                            } else if input.tex_srgb {
+                                3.5e-4
+                            } else {
+                                1e-5
+                            };
+                            assert!(
+                                (got - exp).abs() <= tol,
+                                "swizzled sampler mismatch lane={lane} ch={ch} swz={swz:?}: got={got} exp={exp}"
+                            );
+                        }
+                    }
+                }
             });
+        }
+        _ => {
+            // Differential oracle 4: SIMD `blit_scaled_{linear,nearest}_row_unorm8` vs scalar
+            // across arbitrary row lengths, unaligned offsets, negative/positive scales, and swap_rb.
+            let sw = ((input.fmt_sel as usize) % 16) + 1;
+            let count = ((input.write_mask as usize) % 35) + 1;
+            let pad_s = usize::from(input.unaligned_pad);
+            let pad_d = usize::from((input.blend_mode & 1) != 0);
+            let mut r0_buf = vec![0u8; sw * 4 + 4];
+            let mut r1_buf = vec![0u8; sw * 4 + 4];
+            let mut dst_lin = vec![0xA5u8; count * 4 + 4];
+            let mut dst_near = vec![0x5Au8; count * 4 + 4];
+            for i in 0..sw {
+                let p0 = input.tex_pixels[i % 16].to_ne_bytes();
+                let p1 = input.dst_pixels[i % 64].to_ne_bytes();
+                r0_buf[pad_s + i * 4..pad_s + i * 4 + 4].copy_from_slice(&p0);
+                r1_buf[pad_s + i * 4..pad_s + i * 4 + 4].copy_from_slice(&p1);
+            }
+            let flip = (input.blit_scale_sel & 1) != 0;
+            let inv_dx = if flip {
+                -(sw as f32) / (count as f32)
+            } else {
+                (sw as f32) / (count as f32)
+            };
+            let sx0 = if flip { sw as f32 } else { 0.0 };
+            let fy = (input.blit_fy as u32) + u32::from(input.blit_fy == 255);
+            unsafe {
+                vrooom_rop::blit::blit_scaled_linear_row_unorm8(
+                    r0_buf.as_ptr().add(pad_s),
+                    r1_buf.as_ptr().add(pad_s),
+                    sw,
+                    dst_lin.as_mut_ptr().add(pad_d),
+                    0,
+                    count,
+                    0.0,
+                    sx0,
+                    inv_dx,
+                    fy,
+                    input.blit_swap_rb,
+                );
+                vrooom_rop::blit::blit_scaled_nearest_row_unorm8(
+                    r0_buf.as_ptr().add(pad_s),
+                    sw,
+                    dst_near.as_mut_ptr().add(pad_d),
+                    0,
+                    count,
+                    0.0,
+                    sx0,
+                    inv_dx,
+                    input.blit_swap_rb,
+                );
+            }
+            let max_sx = (sw - 1) as i32;
+            let ify = 256 - fy;
+            for x in 0..count {
+                let u = sx0 + (x as f32 + 0.5) * inv_dx - 0.5;
+                let x0_i = (u as i32).saturating_sub(i32::from(u < (u as i32) as f32));
+                let fx = ((u - x0_i as f32).clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+                let ifx = 256 - fx;
+                let ix0 = (x0_i.clamp(0, max_sx) as usize) * 4;
+                let ix1 = (x0_i.saturating_add(1).clamp(0, max_sx) as usize) * 4;
+                let p00 =
+                    u32::from_ne_bytes(r0_buf[pad_s + ix0..pad_s + ix0 + 4].try_into().unwrap());
+                let p10 =
+                    u32::from_ne_bytes(r0_buf[pad_s + ix1..pad_s + ix1 + 4].try_into().unwrap());
+                let p01 =
+                    u32::from_ne_bytes(r1_buf[pad_s + ix0..pad_s + ix0 + 4].try_into().unwrap());
+                let p11 =
+                    u32::from_ne_bytes(r1_buf[pad_s + ix1..pad_s + ix1 + 4].try_into().unwrap());
+                let w00 = ifx * ify;
+                let w10 = fx * ify;
+                let w01 = ifx * fy;
+                let w11 = fx * fy;
+                let r = ((p00 & 0xFF) * w00
+                    + (p10 & 0xFF) * w10
+                    + (p01 & 0xFF) * w01
+                    + (p11 & 0xFF) * w11
+                    + 0x8000)
+                    >> 16;
+                let g = (((p00 >> 8) & 0xFF) * w00
+                    + ((p10 >> 8) & 0xFF) * w10
+                    + ((p01 >> 8) & 0xFF) * w01
+                    + ((p11 >> 8) & 0xFF) * w11
+                    + 0x8000)
+                    >> 16;
+                let b = (((p00 >> 16) & 0xFF) * w00
+                    + ((p10 >> 16) & 0xFF) * w10
+                    + ((p01 >> 16) & 0xFF) * w01
+                    + ((p11 >> 16) & 0xFF) * w11
+                    + 0x8000)
+                    >> 16;
+                let a = ((p00 >> 24) * w00
+                    + (p10 >> 24) * w10
+                    + (p01 >> 24) * w01
+                    + (p11 >> 24) * w11
+                    + 0x8000)
+                    >> 16;
+                let exp_lin = if input.blit_swap_rb {
+                    b | (g << 8) | (r << 16) | (a << 24)
+                } else {
+                    r | (g << 8) | (b << 16) | (a << 24)
+                };
+                let got_lin = u32::from_ne_bytes(
+                    dst_lin[pad_d + x * 4..pad_d + x * 4 + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(got_lin, exp_lin, "scaled linear blit mismatch at x={x}");
+
+                let sx_f = sx0 + (x as f32 + 0.5) * inv_dx;
+                let sx_i = (sx_f as i32).saturating_sub(i32::from(sx_f < (sx_f as i32) as f32));
+                let sx = (sx_i.clamp(0, max_sx) as usize) * 4;
+                let mut exp_near =
+                    u32::from_ne_bytes(r0_buf[pad_s + sx..pad_s + sx + 4].try_into().unwrap());
+                if input.blit_swap_rb {
+                    exp_near = (exp_near & 0xFF00_FF00)
+                        | ((exp_near & 0x00FF_0000) >> 16)
+                        | ((exp_near & 0x0000_00FF) << 16);
+                }
+                let got_near = u32::from_ne_bytes(
+                    dst_near[pad_d + x * 4..pad_d + x * 4 + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(got_near, exp_near, "scaled nearest blit mismatch at x={x}");
+            }
         }
     }
 });

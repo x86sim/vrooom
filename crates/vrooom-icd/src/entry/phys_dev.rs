@@ -293,6 +293,14 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.shaderDrawParameters = sys::VK_TRUE;
             feat_end!(sys::VkPhysicalDeviceShaderDrawParametersFeatures, shaderDrawParameters)
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceShaderAtomicFloatFeaturesEXT>(node);
+            f.shaderBufferFloat32Atomics = sys::VK_TRUE;
+            f.shaderBufferFloat32AtomicAdd = sys::VK_TRUE;
+            f.shaderSharedFloat32Atomics = sys::VK_TRUE;
+            f.shaderSharedFloat32AtomicAdd = sys::VK_TRUE;
+            feat_end!(sys::VkPhysicalDeviceShaderAtomicFloatFeaturesEXT, sparseImageFloat32AtomicAdd)
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceShaderAtomicInt64Features>(node);
             f.shaderBufferInt64Atomics = sys::VK_TRUE;
@@ -616,6 +624,11 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
                 extendedDynamicState2PatchControlPoints
             )
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceMultiDrawFeaturesEXT>(node);
+            f.multiDraw = sys::VK_TRUE;
+            feat_end!(sys::VkPhysicalDeviceMultiDrawFeaturesEXT, multiDraw)
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT>(node);
             // Only the wired subset is advertised; every other EDS3 bit stays FALSE.
@@ -625,9 +638,20 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.extendedDynamicState3SampleMask = sys::VK_TRUE;
             f.extendedDynamicState3AlphaToCoverageEnable = sys::VK_TRUE;
             f.extendedDynamicState3AlphaToOneEnable = sys::VK_TRUE;
+            f.extendedDynamicState3LogicOpEnable = sys::VK_TRUE;
+            f.extendedDynamicState3ColorBlendEnable = sys::VK_TRUE;
+            f.extendedDynamicState3ColorBlendEquation = sys::VK_TRUE;
             feat_end!(
                 sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
                 extendedDynamicState3ShadingRateImageEnable
+            )
+        }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceColorWriteEnableFeaturesEXT>(node);
+            f.colorWriteEnable = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceColorWriteEnableFeaturesEXT,
+                colorWriteEnable
             )
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT => {
@@ -849,6 +873,12 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             let f = zero_out_struct::<sys::VkPhysicalDeviceShaderExpectAssumeFeatures>(node);
             f.shaderExpectAssume = sys::VK_TRUE;
             feat_end!(sys::VkPhysicalDeviceShaderExpectAssumeFeatures, shaderExpectAssume)
+        }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceShaderClockFeaturesKHR>(node);
+            f.shaderSubgroupClock = sys::VK_TRUE;
+            f.shaderDeviceClock = sys::VK_TRUE;
+            feat_end!(sys::VkPhysicalDeviceShaderClockFeaturesKHR, shaderDeviceClock)
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT_CONTROLS_2_FEATURES => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceShaderFloatControls2Features>(node);
@@ -1941,6 +1971,10 @@ impl VrooomDriver {
                 );
                 p.dynamicPrimitiveTopologyUnrestricted = sys::VK_FALSE;
             }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT => {
+                let p = zero_out_struct::<sys::VkPhysicalDeviceMultiDrawPropertiesEXT>(node);
+                p.maxMultiDrawCount = vrooom_cmd::MAX_MULTI_DRAW_COUNT;
+            }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES => {
                 let _ = zero_out_struct::<sys::VkPhysicalDeviceProtectedMemoryProperties>(node);
             }
@@ -2719,10 +2753,13 @@ impl VrooomDriver {
             *p_image_format_properties = sys::VkImageFormatProperties::default();
             return sys::VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        // YCbCr formats only support 2D non-cube images (and multi-plane is 2D only).
+        // YCbCr formats only support 2D non-cube images (and multi-plane is 2D only),
+        // and never advertise VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT (applies even
+        // when VK_IMAGE_CREATE_EXTENDED_USAGE_BIT is set per VUID 09048).
         if is_ycbcr
             && (type_ != sys::VK_IMAGE_TYPE_2D
-                || (flags & sys::VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0)
+                || (flags & sys::VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0
+                || (usage & sys::VK_IMAGE_USAGE_HOST_TRANSFER_BIT) != 0)
         {
             *p_image_format_properties = sys::VkImageFormatProperties::default();
             return sys::VK_ERROR_FORMAT_NOT_SUPPORTED;

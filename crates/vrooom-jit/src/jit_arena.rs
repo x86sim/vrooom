@@ -398,6 +398,12 @@ pub fn dump_asm_enabled() -> bool {
 }
 
 #[inline]
+pub fn compile_profile_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VROOOM_COMPILE_PROFILE").ok().as_deref() == Some("1"))
+}
+
+#[inline]
 pub fn fast_f16_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VROOOM_FAST_F16").ok().as_deref() == Some("1"))
@@ -441,6 +447,11 @@ pub fn cached_native_isa(opt_level: &str) -> Result<OwnedTargetIsa, CompileError
             .map_err(|e| e.to_string())?;
         flag_builder
             .set("probestack_strategy", "inline")
+            .map_err(|e| e.to_string())?;
+        // VROOOM never unwinds across JIT shader frames (all runtime helpers are `extern "C"`),
+        // so disabling unwind metadata cuts compile work and rodata footprint on x86-64/AArch64.
+        flag_builder
+            .set("unwind_info", "false")
             .map_err(|e| e.to_string())?;
         if !verify_ir_enabled() {
             flag_builder
@@ -857,6 +868,9 @@ pub struct JitArenaStats {
     pub retired_slabs: usize,
     pub standby_slabs: usize,
     pub total_mapped_bytes: usize,
+    pub exec_allocated_bytes: usize,
+    pub rodata_allocated_bytes: usize,
+    pub writable_allocated_bytes: usize,
     pub total_live_allocs: usize,
     pub total_reclaimed_slabs: u64,
     pub total_unmapped_slabs: u64,
@@ -956,6 +970,7 @@ pub struct JitArenaPool {
     /// execute raw function pointers from the previous generation.
     retire_bins: Mutex<[Vec<JitCodeLease>; 2]>,
     retire_epoch: AtomicU64,
+    allocated_bytes: [AtomicUsize; 3],
     shader_cache_hits: AtomicU64,
     shader_cache_misses: AtomicU64,
     /// Compiled shaders as bytes (`code_cache`), by content hash: those compiled here and those of
@@ -997,6 +1012,11 @@ impl JitArenaPool {
             fragment_cache: Mutex::new(StageShaderCache::default()),
             retire_bins: Mutex::new([Vec::new(), Vec::new()]),
             retire_epoch: AtomicU64::new(0),
+            allocated_bytes: [
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ],
             shader_cache_hits: AtomicU64::new(0),
             shader_cache_misses: AtomicU64::new(0),
             saved_code: Mutex::new(HashMap::new()),
@@ -1093,6 +1113,9 @@ impl JitArenaPool {
 
     pub fn stats(&self) -> JitArenaStats {
         let mut s = JitArenaStats {
+            exec_allocated_bytes: self.allocated_bytes[0].load(Ordering::Relaxed),
+            rodata_allocated_bytes: self.allocated_bytes[1].load(Ordering::Relaxed),
+            writable_allocated_bytes: self.allocated_bytes[2].load(Ordering::Relaxed),
             shader_cache_hits: self.shader_cache_hits.load(Ordering::Relaxed),
             shader_cache_misses: self.shader_cache_misses.load(Ordering::Relaxed),
             ..JitArenaStats::default()
@@ -1281,6 +1304,8 @@ impl JITMemoryProvider for JitArenaProvider {
                     if let Some(end) = aligned_pos.checked_add(size) {
                         if end <= run.len {
                             run.pos = end;
+                            self.pool.allocated_bytes[sk.index()]
+                                .fetch_add(size, Ordering::Relaxed);
                             return Ok(unsafe { run.ptr.add(aligned_pos) });
                         }
                     }
@@ -1295,6 +1320,7 @@ impl JITMemoryProvider for JitArenaProvider {
         let (slab, ptr, len) = st.reserve_pages(sk, size)?;
         drop(st);
 
+        self.pool.allocated_bytes[sk.index()].fetch_add(size, Ordering::Relaxed);
         kind_runs.push(OpenRun {
             slab,
             ptr,

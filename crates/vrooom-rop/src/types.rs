@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use vrooom_rast::{PixelRect, Z_ORDER_QUAD_OFFSETS};
 use vrooom_sched::{
     box_zeroed_array, morton_st_idx, morton_st_xy, morton_tile_idx, CachePadded, SuperTileSize,
-    MAX_SUPER_TILES, MAX_TILES, TILE_GRID_DIM,
+    ZeroedArray, MAX_SUPER_TILES, MAX_TILES, TILE_GRID_DIM,
 };
 use vrooom_vk::sys;
 
@@ -200,7 +200,7 @@ unsafe fn fill_rect_u32(
 pub struct FastClearPlane {
     active: AtomicBool,
     meta: UnsafeCell<FastClearMeta>,
-    masks: Box<[CachePadded<UnsafeCell<u64>>; MAX_SUPER_TILES]>,
+    masks: ZeroedArray<CachePadded<UnsafeCell<u64>>, MAX_SUPER_TILES>,
     st_size: SuperTileSize,
 }
 
@@ -955,7 +955,7 @@ impl FastClearTable {
 /// race-free without locks or atomics. Bit `tlane` is `1` iff all 4 samples of pixel `tlane`
 /// are logically equal to sample 0 (`s0`).
 pub struct MsaaPackedTable {
-    tiles: Box<[UnsafeCell<u64>; MAX_TILES]>,
+    tiles: ZeroedArray<UnsafeCell<u64>, MAX_TILES>,
     owner: UnsafeCell<AttachmentTrackKey>,
 }
 

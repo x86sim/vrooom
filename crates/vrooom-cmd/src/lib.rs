@@ -676,6 +676,25 @@ pub struct CmdSetColorWriteMaskPayload {
     pub masks: [u8; 8],
 }
 
+/// `vkCmdSetColorWriteEnableEXT`: replaces the disable bits of the first
+/// `attachment_count` attachments; the recorder clamps the count to 8.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CmdSetColorWriteEnablePayload {
+    pub attachment_count: u32,
+    pub disable_mask: u32,
+}
+
+/// `vkCmdSetColorBlend{Enable,Equation}EXT`, ranged like [`CmdSetColorWriteMaskPayload`].
+/// An equation is `[src, dst, op]` for color, then the same for alpha.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct CmdSetColorBlendPayload<T> {
+    pub first_attachment: u32,
+    pub attachment_count: u32,
+    pub values: [T; 8],
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CmdPushDescriptorSetHeader {
@@ -719,6 +738,45 @@ pub struct CmdDrawIndexedPayload {
     pub vertex_offset: i32,
     pub first_instance: u32,
     pub _pad: u32,
+}
+
+/// `VkPhysicalDeviceMultiDrawPropertiesEXT::maxMultiDrawCount`: what the driver reports, and
+/// the most draws it records for one `vkCmdDrawMulti*EXT`.
+pub const MAX_MULTI_DRAW_COUNT: u32 = 2048;
+
+/// Largest number of `VK_EXT_multi_draw` entries carried by one token.
+pub const MULTI_DRAW_TOKEN_MAX: u32 = 1024;
+
+/// Header of a `DrawMulti*EXT` token, followed by `draw_count` [`CmdMultiDrawEntry`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CmdDrawMultiPayload {
+    pub instance_count: u32,
+    pub first_instance: u32,
+    pub first_draw_index: u32,
+    pub draw_count: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CmdMultiDrawEntry {
+    pub first: u32,
+    pub count: u32,
+    pub vertex_offset: i32,
+}
+
+impl CmdDrawMultiPayload {
+    /// Decode the entries that follow this header, each with its `DrawIndex`. The token length
+    /// is padded to 8 bytes, so the count comes from the header, clamped to the bytes present.
+    pub fn entries(self, tail: &[u8]) -> impl Iterator<Item = (u32, CmdMultiDrawEntry)> + '_ {
+        let (entries, _) = tail.as_chunks::<{ size_of::<CmdMultiDrawEntry>() }>();
+        let entries = entries.iter().take(self.draw_count as usize);
+        entries.enumerate().map(move |(i, bytes)| {
+            // SAFETY: `bytes` holds exactly one entry, and every bit pattern is valid for it.
+            let entry = unsafe { bytes.as_ptr().cast::<CmdMultiDrawEntry>().read_unaligned() };
+            (self.first_draw_index.wrapping_add(i as u32), entry)
+        })
+    }
 }
 
 #[repr(C)]
@@ -1448,5 +1506,53 @@ mod tests {
         assert!(!chunk.oom_or_overflow);
         chunk.reset();
         assert!(!chunk.oom_or_overflow);
+    }
+
+    fn multi_draw_tail(count: u32) -> Vec<u8> {
+        (0..count)
+            .flat_map(|i| [i + 10, i + 20, i + 30])
+            .flat_map(u32::to_ne_bytes)
+            .collect()
+    }
+
+    fn multi_draw_header(first_draw_index: u32, draw_count: u32) -> CmdDrawMultiPayload {
+        CmdDrawMultiPayload {
+            instance_count: 1,
+            first_instance: 0,
+            first_draw_index,
+            draw_count,
+        }
+    }
+
+    #[test]
+    fn multi_draw_entries_stop_at_the_count_and_at_the_bytes_present() {
+        let mut tail = multi_draw_tail(3);
+        tail.extend([0xff; 4]); // Token padding.
+        let entry = |i: u32| CmdMultiDrawEntry {
+            first: i + 10,
+            count: i + 20,
+            vertex_offset: i as i32 + 30,
+        };
+        let all = [(5, entry(0)), (6, entry(1)), (7, entry(2))];
+        for (draw_count, expected) in [(0, 0), (2, 2), (3, 3), (4, 3), (u32::MAX, 3)] {
+            let got: Vec<_> = multi_draw_header(5, draw_count).entries(&tail).collect();
+            assert_eq!(got, all[..expected], "draw_count {draw_count}");
+        }
+    }
+
+    /// `(first_draw_index..).zip(entries)` overflows here in builds with overflow checks.
+    #[test]
+    fn multi_draw_entries_reach_the_last_draw_index() {
+        let tail = multi_draw_tail(3);
+        for (first, expected) in [
+            (u32::MAX - 2, [u32::MAX - 2, u32::MAX - 1, u32::MAX]),
+            (u32::MAX, [u32::MAX, 0, 1]),
+        ] {
+            let got: Vec<u32> = multi_draw_header(first, 3)
+                .entries(&tail)
+                .map(|(draw_index, _)| draw_index)
+                .collect();
+            assert_eq!(got, expected);
+        }
     }
 }

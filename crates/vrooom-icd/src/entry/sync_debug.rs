@@ -154,6 +154,14 @@ impl VrooomDriver {
                 }
             }
         }
+        let target_count = if count <= 8 {
+            stack_len
+        } else {
+            heap_targets.len()
+        };
+        if target_count == 0 {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let check_ready = || -> bool {
             if count <= 8 {
                 if wait_any {
