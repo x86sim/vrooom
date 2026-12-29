@@ -184,6 +184,104 @@ fn uniform_branches_match_scalar_code() {
     }
 }
 
+/// A value and a pointer made in a loop's body and used after the loop are those of the round in which the
+/// lane left it, not of the rounds the other lanes went on for: read again, `round` is one more (LLVM keeps
+/// no phi for them).
+#[test]
+fn loop_results_stay_with_lanes_that_left() {
+    let asm = r#"
+        OpCapability Shader
+        OpMemoryModel Logical GLSL450
+        OpEntryPoint GLCompute %main "main" %gid
+        OpExecutionMode %main LocalSize 64 1 1
+        OpDecorate %gid BuiltIn GlobalInvocationId
+        OpDecorate %arr ArrayStride 4
+        OpDecorate %out Block
+        OpMemberDecorate %out 0 Offset 0
+        OpDecorate %buf DescriptorSet 0
+        OpDecorate %buf Binding 0
+        %void = OpTypeVoid
+        %bool = OpTypeBool
+        %uint = OpTypeInt 32 0
+        %v3 = OpTypeVector %uint 3
+        %in_v3 = OpTypePointer Input %v3
+        %arr = OpTypeRuntimeArray %uint
+        %out = OpTypeStruct %arr
+        %sb_out = OpTypePointer StorageBuffer %out
+        %sb_uint = OpTypePointer StorageBuffer %uint
+        %fn_uint = OpTypePointer Function %uint
+        %fn = OpTypeFunction %void
+        %c0 = OpConstant %uint 0
+        %c1 = OpConstant %uint 1
+        %c3 = OpConstant %uint 3
+        %c64 = OpConstant %uint 64
+        %c100 = OpConstant %uint 100
+        %gid = OpVariable %in_v3 Input
+        %buf = OpVariable %sb_out StorageBuffer
+        %main = OpFunction %void None %fn
+        %entry = OpLabel
+        %round = OpVariable %fn_uint Function %c0
+        %g = OpLoad %v3 %gid
+        %x = OpCompositeExtract %uint %g 0
+        %last = OpBitwiseAnd %uint %x %c3
+        OpBranch %head
+        %head = OpLabel
+        OpLoopMerge %done %cont None
+        OpBranch %body
+        %body = OpLabel
+        %i = OpLoad %uint %round
+        %i1 = OpIAdd %uint %i %c1
+        OpStore %round %i1
+        %tens = OpIMul %uint %i %c100
+        %value = OpIAdd %uint %tens %x
+        %row = OpIMul %uint %i %c64
+        %at = OpIAdd %uint %row %x
+        %slot = OpAccessChain %sb_uint %buf %c0 %at
+        %stop = OpUGreaterThanEqual %bool %i %last
+        OpBranchConditional %stop %done %cont
+        %cont = OpLabel
+        OpBranch %head
+        %done = OpLabel
+        OpStore %slot %value
+        OpReturn
+        OpFunctionEnd
+    "#;
+    let path = format!("/tmp/vrooom_loop_results_{}", std::process::id());
+    std::fs::write(&path, asm).unwrap();
+    let assembled = Command::new("spirv-as")
+        .args(["--target-env", "vulkan1.3", &path, "-o", "-"])
+        .output();
+    let _ = std::fs::remove_file(&path);
+    let assembled = assembled.expect("spirv-as must be installed");
+    assert!(assembled.status.success(), "{assembled:?}");
+    let spv: Vec<u32> = assembled
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect();
+    let shader = compile_compute_shader(&spv, "main").unwrap();
+    let mut out = vec![u32::MAX; 256];
+    let mut desc = DescriptorTable::default();
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr() as *mut u8,
+        size: 1024,
+    };
+    // SAFETY: zero is a valid value of every field.
+    let mut ctx: ComputeWaveContext = unsafe { core::mem::zeroed() };
+    ctx.wave_width = 64;
+    ctx.exec_mask = u64::MAX;
+    ctx.num_workgroups = [1; 3];
+    ctx.local_size = [64, 1, 1];
+    ctx.descriptors = &desc;
+    unsafe { (shader.entry_fn)(&mut ctx) };
+    let want: Vec<u32> = (0..256)
+        .map(|at| if at / 64 == at % 4 { at / 64 * 100 + at % 64 } else { u32::MAX })
+        .collect();
+    assert_eq!(out, want);
+}
+
 /// A fragment shader with settings built in (`FragmentSource`) draws what the shader does, for every
 /// draw that has the values it was compiled for, whatever the others are.
 #[test]

@@ -1496,6 +1496,58 @@ fn block_local_results(spv: &SpirvModule) -> std::collections::HashSet<u32> {
     local
 }
 
+/// Results of a loop's blocks after its header that a block after the loop uses. A lane that has left the
+/// loop must keep its value while the others go on (a load made again may read what the lane wrote since), so
+/// these are written under the execution mask, as every result of the header is (`in_loop_hdr_emit`).
+fn loop_body_escapes(spv: &SpirvModule) -> HashSet<u32> {
+    let mut escapes = HashSet::new();
+    let mut targets = Vec::new();
+    for func in spv.functions.values() {
+        let by_label: HashMap<u32, &SpirvBlock> =
+            func.blocks.iter().map(|b| (b.label_id, b)).collect();
+        for header in &func.blocks {
+            let Some(MergeInfo::Loop { merge_block, .. }) = header.merge else {
+                continue;
+            };
+            let mut inside = HashSet::from([header.label_id]);
+            let mut todo = vec![header.label_id];
+            while let Some(label) = todo.pop() {
+                let Some(blk) = by_label.get(&label) else {
+                    continue;
+                };
+                spirv_terminator_targets(&blk.terminator, &mut targets);
+                for &t in &targets {
+                    if t != merge_block && inside.insert(t) {
+                        todo.push(t);
+                    }
+                }
+            }
+            let defs: HashSet<u32> = func
+                .blocks
+                .iter()
+                .filter(|b| b.label_id != header.label_id && inside.contains(&b.label_id))
+                .flat_map(|b| b.instructions.iter().filter_map(|i| i.result_id))
+                .collect();
+            for blk in func.blocks.iter().filter(|b| !inside.contains(&b.label_id)) {
+                let end_use = match &blk.terminator {
+                    BlockTerminator::BranchConditional { cond_id: id, .. }
+                    | BlockTerminator::Switch { selector_id: id, .. }
+                    | BlockTerminator::ReturnValue(id) => Some(id),
+                    _ => None,
+                };
+                // A phi takes its value as the lane leaves the loop.
+                let words = blk
+                    .instructions
+                    .iter()
+                    .filter(|i| i.op != Op::Phi)
+                    .flat_map(|i| &i.operands);
+                escapes.extend(words.chain(end_use).filter(|w| defs.contains(w)));
+            }
+        }
+    }
+    escapes
+}
+
 fn define_optimized_function(
     jit_module: &mut JITModule,
     func_id: FuncId,

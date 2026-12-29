@@ -485,7 +485,10 @@ impl<'a> WaveLowerer<'a> {
                     {
                         continue;
                     }
+                    self.in_loop_hdr_emit =
+                        inst.result_id.is_some_and(|id| self.loop_escapes.contains(&id));
                     self.emit_inst(inst)?;
+                    self.in_loop_hdr_emit = false;
                 }
             }
 
