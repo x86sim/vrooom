@@ -21,7 +21,7 @@ pub use tile_sched::{
     box_zeroed_array, morton_st_idx, morton_st_xy, morton_tile_idx, morton_tile_xy, super_tile_id,
     try_box_zeroed_array, BinBlock, BinBlockPool, BinTriRef, SuperTileBitmaskTree,
     SuperTileScheduler, SuperTileSize, TileBitmaskTree, TileRunScheduler, TileSchedulerConfig,
-    WaveKind, WaveState, WaveStatePool, BIN_BLOCK_TRIS, MAX_FB_DIM, MAX_SUPER_TILES,
+    WaveKind, WaveState, WaveStatePool, ZeroedArray, BIN_BLOCK_TRIS, MAX_FB_DIM, MAX_SUPER_TILES,
     MAX_SUPER_TILE_GRID_DIM, MAX_TILES, NONE_IDX, ST_L0_WORDS, ST_L1_WORDS, SUPER_TILE_GRID_DIM,
     SUPER_TILE_PX, TILE_GRID_DIM, TILE_PX,
 };
@@ -377,6 +377,39 @@ impl<T> Drop for DynamicBoundedRing<T> {
     }
 }
 
+/// Hint the CPU to load the cache line at `ptr` for reading. Never faults, whatever `ptr` is;
+/// a no-op on targets other than x86-64 and AArch64.
+#[inline(always)]
+pub fn prefetch_read(ptr: *const u8) {
+    // SAFETY: prefetch instructions are hints: they do not fault and have no architectural effect.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ptr.cast());
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = ptr;
+}
+
+/// Like [`prefetch_read`], for a cache line that is about to be written.
+#[inline(always)]
+pub fn prefetch_write(ptr: *const u8) {
+    // SAFETY: see `prefetch_read`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_ET0 }>(ptr.cast());
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("prfm pstl1keep, [{0}]", in(reg) ptr, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = ptr;
+}
+
 /// Magazine block size for per-worker 2-level index pools (64 indices per central transfer).
 pub const MAG_BATCH: usize = 64;
 /// Maximum distinct thread-exclusive worker magazine slots per device pool.
@@ -473,8 +506,12 @@ impl<const CAP: usize> MagazineIndexPool<CAP> {
 
     /// Allocate one slot using thread-exclusive worker magazine `worker_id` (0 atomics on hit;
     /// 1 central CAS per 64 allocations on refill).
+    ///
+    /// # Safety
+    /// When `worker_id < MAX_MAG_WORKERS`, no other thread may concurrently access magazine
+    /// `worker_id` (via `alloc_local`, `peek_local`, `free_local`, or `flush_local`).
     #[inline]
-    pub fn alloc_local(&self, worker_id: usize) -> Option<u32> {
+    pub unsafe fn alloc_local(&self, worker_id: usize) -> Option<u32> {
         if worker_id >= MAX_MAG_WORKERS {
             return self.alloc_central();
         }
@@ -514,10 +551,31 @@ impl<const CAP: usize> MagazineIndexPool<CAP> {
         None
     }
 
+    /// The slot that `alloc_local(worker_id)` will hand out after `ahead` more allocations, when
+    /// it is already in the worker's alloc magazine. Only a prefetch hint.
+    ///
+    /// # Safety
+    /// When `worker_id < MAX_MAG_WORKERS`, no other thread may concurrently access magazine
+    /// `worker_id` (via `alloc_local`, `peek_local`, `free_local`, or `flush_local`).
+    #[inline(always)]
+    pub unsafe fn peek_local(&self, worker_id: usize, ahead: usize) -> Option<u32> {
+        if worker_id >= MAX_MAG_WORKERS {
+            return None;
+        }
+        // SAFETY: caller guarantees exclusive access to magazine `worker_id`.
+        let mag = unsafe { &*self.workers[worker_id].get() };
+        let pos = mag.alloc_len.checked_sub(1)?.checked_sub(ahead)?;
+        mag.alloc_buf.get(pos).copied()
+    }
+
     /// Free one slot into thread-exclusive worker magazine `worker_id` (0 atomics until 64
     /// slots accumulate, then 1 central batch push).
+    ///
+    /// # Safety
+    /// When `worker_id < MAX_MAG_WORKERS`, no other thread may concurrently access magazine
+    /// `worker_id` (via `alloc_local`, `peek_local`, `free_local`, or `flush_local`).
     #[inline]
-    pub fn free_local(&self, worker_id: usize, idx: u32) {
+    pub unsafe fn free_local(&self, worker_id: usize, idx: u32) {
         if worker_id >= MAX_MAG_WORKERS {
             self.free_central(idx);
             return;
@@ -536,8 +594,12 @@ impl<const CAP: usize> MagazineIndexPool<CAP> {
 
     /// Return any locally cached indices in `worker_id`'s magazines back to the central tier
     /// so idle workers never strand slots under high occupancy.
+    ///
+    /// # Safety
+    /// When `worker_id < MAX_MAG_WORKERS`, no other thread may concurrently access magazine
+    /// `worker_id` (via `alloc_local`, `peek_local`, `free_local`, or `flush_local`).
     #[inline]
-    pub fn flush_local(&self, worker_id: usize) {
+    pub unsafe fn flush_local(&self, worker_id: usize) {
         if worker_id >= MAX_MAG_WORKERS {
             return;
         }
@@ -1779,6 +1841,7 @@ impl DeviceScheduler {
                                     job.stage, payload
                                 );
                             }
+                            sched.completed_jobs.fetch_add(1, Ordering::Release);
                             if sched.in_flight_jobs.fetch_sub(1, Ordering::SeqCst) == 1
                                 && sched.drain_waiters.load(Ordering::SeqCst) > 0
                             {
@@ -1825,6 +1888,7 @@ impl DeviceScheduler {
                                     .as_ref()
                                     .is_some_and(|t| (t.has_ready_tiles_relaxed)())
                                 || sched.backend_shader.approx_len() > 0
+                                || sched.tile_raster.approx_len() > 0
                                 || sched.geometry.approx_len() > 0
                                 || sched.transfer.approx_len() > 0
                             {
@@ -2140,6 +2204,31 @@ mod tests {
     }
 
     #[test]
+    fn peek_local_predicts_later_allocations() {
+        let pool = MagazineIndexPool::<256>::new_boxed();
+        // SAFETY: single-threaded test owns worker magazine 0 exclusively.
+        unsafe {
+            assert_eq!(pool.peek_local(0, 0), None); // Empty magazine: nothing known yet.
+            assert_eq!(pool.peek_local(0, usize::MAX), None); // Overflow guard on huge ahead.
+            assert_eq!(pool.peek_local(MAX_MAG_WORKERS, 0), None);
+        }
+        let mut predicted = 0;
+        let mut pending = std::collections::VecDeque::from([None; 3]);
+        while let Some(idx) = unsafe {
+            assert_eq!(pool.peek_local(0, usize::MAX), None);
+            pending.push_back(pool.peek_local(0, 3));
+            pool.alloc_local(0)
+        } {
+            if let Some(expected) = pending.pop_front().unwrap() {
+                assert_eq!(expected, idx);
+                predicted += 1;
+            }
+        }
+        // All but the first three of every 64-entry batch, minus the batch refilled on demand.
+        assert!(predicted >= 256 - 4 * 4, "only {predicted} predicted");
+    }
+
+    #[test]
     fn magazine_index_pool_16_thread_stress_no_loss_or_dup() {
         const CAP: usize = 4096;
         let pool = Arc::new(MagazineIndexPool::<CAP>::new_boxed());
@@ -2158,7 +2247,8 @@ mod tests {
                 let per_p = total_ops / 4;
                 for _ in 0..per_p {
                     let idx = loop {
-                        if let Some(i) = pool.alloc_local(p) {
+                        // SAFETY: each producer thread exclusively owns magazine `p` (0..4).
+                        if let Some(i) = unsafe { pool.alloc_local(p) } {
                             break i;
                         }
                         thread::yield_now();
@@ -2168,7 +2258,8 @@ mod tests {
                     }
                     prod.fetch_add(1, Ordering::Relaxed);
                 }
-                pool.flush_local(p);
+                // SAFETY: producer thread exclusively owns magazine `p`.
+                unsafe { pool.flush_local(p) };
             }));
         }
         for c in 0..12usize {
@@ -2178,10 +2269,11 @@ mod tests {
             let cons = Arc::clone(&consumed);
             handles.push(thread::spawn(move || loop {
                 if let Some(idx) = ring.try_pop() {
-                    pool.free_local(wid, idx);
+                    // SAFETY: each consumer thread exclusively owns magazine `wid` (4..16).
+                    unsafe { pool.free_local(wid, idx) };
                     cons.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    pool.flush_local(wid);
+                    unsafe { pool.flush_local(wid) };
                     if cons.load(Ordering::Acquire) >= total_ops {
                         break;
                     }
@@ -2197,7 +2289,8 @@ mod tests {
         // Drain all CAP indices and confirm every single unique index 0..CAP is intact.
         let mut seen = vec![false; CAP];
         let mut count = 0usize;
-        while let Some(idx) = pool.alloc_local(0) {
+        // SAFETY: all worker threads have joined; main thread owns magazine 0 exclusively.
+        while let Some(idx) = unsafe { pool.alloc_local(0) } {
             assert!(!seen[idx as usize], "duplicate index {idx}");
             seen[idx as usize] = true;
             count += 1;
@@ -2395,5 +2488,33 @@ mod tests {
         g.for_each_live_ref(|v| seen.push(v.clone()));
         seen.sort();
         assert_eq!(seen, vec!["delta", "gamma", "recycled_ok"]);
+    }
+
+    #[test]
+    fn worker_completed_jobs_and_tile_raster_wakeup_are_tracked() {
+        let sched = DeviceScheduler::new(SchedulerConfig {
+            worker_threads: 2,
+            ..Default::default()
+        });
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_c = Arc::clone(&ran);
+        let pool = sched.spawn_workers(Arc::new(move |_wid, _job| {
+            ran_c.fetch_add(1, Ordering::Relaxed);
+        }));
+        for i in 0..8u32 {
+            assert!(sched
+                .enqueue(StageJob {
+                    stage: PipelineStage::TileRaster,
+                    epoch: 0,
+                    payload_index: i,
+                    count: 1,
+                })
+                .is_ok());
+        }
+        sched.wake_all();
+        sched.wait_all_idle();
+        assert_eq!(ran.load(Ordering::Relaxed), 8);
+        assert_eq!(sched.completed_jobs.load(Ordering::Acquire), 8);
+        drop(pool);
     }
 }

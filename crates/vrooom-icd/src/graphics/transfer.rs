@@ -1036,7 +1036,13 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
     {
         return;
     }
-    let same_fmt_exact = src.format == dst.format && count == src.bpp as usize;
+    // On little-endian, `A8B8G8R8_{UNORM,SRGB}_PACK32` is byte-identical to `R8G8B8A8_{UNORM,SRGB}`.
+    let same_fmt_exact = (src.format == dst.format
+        || (cfg!(target_endian = "little")
+            && is_rgba8(src.format)
+            && is_rgba8(dst.format)
+            && is_srgb(src.format) == is_srgb(dst.format)))
+        && count == src.bpp as usize;
     let swap_rb_exact = ((is_rgba8(src.format) && is_bgra8(dst.format))
         || (is_bgra8(src.format) && is_rgba8(dst.format)))
         && is_srgb(src.format) == is_srgb(dst.format);
@@ -1170,11 +1176,15 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
         }
     }
 
-    // Fast path 1b: exact 2×2 box linear downsample for RGBA8/BGRA8 UNORM (e.g. vkQuake mipmaps!)
-    let fast_unorm8 = (src.format == sys::VK_FORMAT_R8G8B8A8_UNORM
-        || src.format == sys::VK_FORMAT_B8G8R8A8_UNORM)
-        && (dst.format == sys::VK_FORMAT_R8G8B8A8_UNORM
-            || dst.format == sys::VK_FORMAT_B8G8R8A8_UNORM);
+    // Fast path 1b: exact 2×2 box linear downsample for RGBA8/BGRA8/A8B8G8R8_PACK32 UNORM
+    let is_unorm8_rgba = |f: sys::VkFormat| {
+        f == sys::VK_FORMAT_R8G8B8A8_UNORM
+            || (cfg!(target_endian = "little") && f == sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32)
+    };
+    let is_unorm8_bgra = |f: sys::VkFormat| f == sys::VK_FORMAT_B8G8R8A8_UNORM;
+    let fast_unorm8 = (is_unorm8_rgba(src.format) || is_unorm8_bgra(src.format))
+        && (is_unorm8_rgba(dst.format) || is_unorm8_bgra(dst.format));
+    let fast_unorm8_swap_rb = is_unorm8_rgba(src.format) != is_unorm8_rgba(dst.format);
     let self_overlap_1b = if !backing_overlaps || layers == 0 {
         false
     } else {
@@ -1230,7 +1240,7 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
         && d_min_y == dy0
         && d_max_y == dy1
     {
-        let swap_rb = src.format != dst.format;
+        let swap_rb = fast_unorm8_swap_rb;
         let sx_base = p.src_offsets[0][0] as usize;
         let sy_base = p.src_offsets[0][1] as usize;
         let out_w = dst_dx as usize;
@@ -1284,19 +1294,22 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
         return;
     }
 
-    // Fast path 2: scaled linear/nearest blit between linear UNORM RGBA8/BGRA8 formats
+    // Fast path 2: scaled linear/nearest blit between linear UNORM RGBA8/BGRA8/A8B8G8R8_PACK32
     if !is_3d && fast_unorm8 {
         #[inline(always)]
         fn fast_floor_i32(x: f32) -> i32 {
             let i = x as i32;
             i.saturating_sub((x < (i as f32)) as i32)
         }
-        let swap_rb = src.format != dst.format;
+        let swap_rb = fast_unorm8_swap_rb;
         // Map each pixel center independently: repeated f32 additions drift across wide rows.
         let inv_dx = (sx1 - sx0) / dst_span_x;
         let inv_dy = (sy1 - sy0) / dst_span_y;
         let max_sx = sw - 1;
         let max_sy = sh - 1;
+        let out_w = (d_max_x - d_min_x) as usize;
+        let out_bytes = out_w * 4;
+        let src_row_bytes = (sw as usize) * 4;
         for l in 0..layers {
             let s_base = src.subresource_offset(src_mip, p.src_base_layer + l) as usize;
             let d_base = dst.subresource_offset(dst_mip, p.dst_base_layer + l) as usize;
@@ -1330,20 +1343,42 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                 let d_ptr = dst.bound_ptr.add(d_base);
                 for dy in d_min_y..d_max_y {
                     let sy_f = sy0 + ((dy as f32 + 0.5) - dy0 as f32) * inv_dy;
-                    let d_row = d_ptr.add((dy as usize) * d_stride) as *mut u32;
+                    let d_row_u8 = d_ptr
+                        .add((dy as usize) * d_stride)
+                        .add((d_min_x as usize) * 4);
+                    let d_lo = d_row_u8 as usize;
+                    let d_hi = d_lo.saturating_add(out_bytes);
                     if !linear {
                         let sy = fast_floor_i32(sy_f).clamp(0, max_sy) as usize;
-                        let s_row = s_ptr.add(sy * s_stride) as *const u32;
-                        for dx in d_min_x..d_max_x {
-                            let sx_f = sx0 + ((dx as f32 + 0.5) - dx0 as f32) * inv_dx;
-                            let sx = fast_floor_i32(sx_f).clamp(0, max_sx) as usize;
-                            let mut px = core::ptr::read_unaligned(s_row.add(sx));
-                            if swap_rb {
-                                px = (px & 0xFF00_FF00)
-                                    | ((px & 0x00FF_0000) >> 16)
-                                    | ((px & 0x0000_00FF) << 16);
+                        let s_row_u8 = s_ptr.add(sy * s_stride);
+                        let s_lo = s_row_u8 as usize;
+                        let s_hi = s_lo.saturating_add(src_row_bytes);
+                        if !backing_overlaps || d_hi <= s_lo || s_hi <= d_lo {
+                            vrooom_rop::blit::blit_scaled_nearest_row_unorm8(
+                                s_row_u8,
+                                sw as usize,
+                                d_row_u8,
+                                d_min_x,
+                                out_w,
+                                dx0 as f32,
+                                sx0,
+                                inv_dx,
+                                swap_rb,
+                            );
+                        } else {
+                            let s_row = s_row_u8 as *const u32;
+                            let d_row = d_ptr.add((dy as usize) * d_stride) as *mut u32;
+                            for dx in d_min_x..d_max_x {
+                                let sx_f = sx0 + ((dx as f32 + 0.5) - dx0 as f32) * inv_dx;
+                                let sx = fast_floor_i32(sx_f).clamp(0, max_sx) as usize;
+                                let mut px = core::ptr::read_unaligned(s_row.add(sx));
+                                if swap_rb {
+                                    px = (px & 0xFF00_FF00)
+                                        | ((px & 0x00FF_0000) >> 16)
+                                        | ((px & 0x0000_00FF) << 16);
+                                }
+                                core::ptr::write_unaligned(d_row.add(dx as usize), px);
                             }
-                            core::ptr::write_unaligned(d_row.add(dx as usize), px);
                         }
                     } else {
                         let v = sy_f - 0.5;
@@ -1351,50 +1386,78 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                         let fy = ((v - y0_i as f32).clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
                         let iy0 = y0_i.clamp(0, max_sy) as usize;
                         let iy1 = y0_i.saturating_add(1).clamp(0, max_sy) as usize;
-                        let s_row0 = s_ptr.add(iy0 * s_stride) as *const u32;
-                        let s_row1 = s_ptr.add(iy1 * s_stride) as *const u32;
-                        let ify = 256 - fy;
-                        for dx in d_min_x..d_max_x {
-                            let u = sx0 + ((dx as f32 + 0.5) - dx0 as f32) * inv_dx - 0.5;
-                            let x0_i = fast_floor_i32(u);
-                            let fx = ((u - x0_i as f32).clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
-                            let ifx = 256 - fx;
-                            let ix0 = x0_i.clamp(0, max_sx) as usize;
-                            let ix1 = x0_i.saturating_add(1).clamp(0, max_sx) as usize;
-                            let p00 = core::ptr::read_unaligned(s_row0.add(ix0));
-                            let p10 = core::ptr::read_unaligned(s_row0.add(ix1));
-                            let p01 = core::ptr::read_unaligned(s_row1.add(ix0));
-                            let p11 = core::ptr::read_unaligned(s_row1.add(ix1));
-                            let w00 = (ifx * ify) as u64;
-                            let w10 = (fx * ify) as u64;
-                            let w01 = (ifx * fy) as u64;
-                            let w11 = (fx * fy) as u64;
-                            let unpack_rb =
-                                |p: u32| ((p & 0xFF) as u64) | ((((p >> 16) & 0xFF) as u64) << 32);
-                            let unpack_ga =
-                                |p: u32| (((p >> 8) & 0xFF) as u64) | (((p >> 24) as u64) << 32);
-                            let rb = (unpack_rb(p00) * w00
-                                + unpack_rb(p10) * w10
-                                + unpack_rb(p01) * w01
-                                + unpack_rb(p11) * w11
-                                + 0x0000_8000_0000_8000)
-                                >> 16;
-                            let ga = (unpack_ga(p00) * w00
-                                + unpack_ga(p10) * w10
-                                + unpack_ga(p01) * w01
-                                + unpack_ga(p11) * w11
-                                + 0x0000_8000_0000_8000)
-                                >> 16;
-                            let mut px = (rb as u32 & 0xFF)
-                                | ((ga as u32 & 0xFF) << 8)
-                                | (((rb >> 32) as u32 & 0xFF) << 16)
-                                | (((ga >> 32) as u32 & 0xFF) << 24);
-                            if swap_rb {
-                                px = (px & 0xFF00_FF00)
-                                    | ((px & 0x00FF_0000) >> 16)
-                                    | ((px & 0x0000_00FF) << 16);
+                        let s_row0_u8 = s_ptr.add(iy0 * s_stride);
+                        let s_row1_u8 = s_ptr.add(iy1 * s_stride);
+                        let s0_lo = s_row0_u8 as usize;
+                        let s0_hi = s0_lo.saturating_add(src_row_bytes);
+                        let s1_lo = s_row1_u8 as usize;
+                        let s1_hi = s1_lo.saturating_add(src_row_bytes);
+                        if !backing_overlaps
+                            || ((d_hi <= s0_lo || s0_hi <= d_lo)
+                                && (d_hi <= s1_lo || s1_hi <= d_lo))
+                        {
+                            vrooom_rop::blit::blit_scaled_linear_row_unorm8(
+                                s_row0_u8,
+                                s_row1_u8,
+                                sw as usize,
+                                d_row_u8,
+                                d_min_x,
+                                out_w,
+                                dx0 as f32,
+                                sx0,
+                                inv_dx,
+                                fy,
+                                swap_rb,
+                            );
+                        } else {
+                            let s_row0 = s_row0_u8 as *const u32;
+                            let s_row1 = s_row1_u8 as *const u32;
+                            let d_row = d_ptr.add((dy as usize) * d_stride) as *mut u32;
+                            let ify = 256 - fy;
+                            for dx in d_min_x..d_max_x {
+                                let u = sx0 + ((dx as f32 + 0.5) - dx0 as f32) * inv_dx - 0.5;
+                                let x0_i = fast_floor_i32(u);
+                                let fx = ((u - x0_i as f32).clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+                                let ifx = 256 - fx;
+                                let ix0 = x0_i.clamp(0, max_sx) as usize;
+                                let ix1 = x0_i.saturating_add(1).clamp(0, max_sx) as usize;
+                                let p00 = core::ptr::read_unaligned(s_row0.add(ix0));
+                                let p10 = core::ptr::read_unaligned(s_row0.add(ix1));
+                                let p01 = core::ptr::read_unaligned(s_row1.add(ix0));
+                                let p11 = core::ptr::read_unaligned(s_row1.add(ix1));
+                                let w00 = (ifx * ify) as u64;
+                                let w10 = (fx * ify) as u64;
+                                let w01 = (ifx * fy) as u64;
+                                let w11 = (fx * fy) as u64;
+                                let unpack_rb = |p: u32| {
+                                    ((p & 0xFF) as u64) | ((((p >> 16) & 0xFF) as u64) << 32)
+                                };
+                                let unpack_ga = |p: u32| {
+                                    (((p >> 8) & 0xFF) as u64) | (((p >> 24) as u64) << 32)
+                                };
+                                let rb = (unpack_rb(p00) * w00
+                                    + unpack_rb(p10) * w10
+                                    + unpack_rb(p01) * w01
+                                    + unpack_rb(p11) * w11
+                                    + 0x0000_8000_0000_8000)
+                                    >> 16;
+                                let ga = (unpack_ga(p00) * w00
+                                    + unpack_ga(p10) * w10
+                                    + unpack_ga(p01) * w01
+                                    + unpack_ga(p11) * w11
+                                    + 0x0000_8000_0000_8000)
+                                    >> 16;
+                                let mut px = (rb as u32 & 0xFF)
+                                    | ((ga as u32 & 0xFF) << 8)
+                                    | (((rb >> 32) as u32 & 0xFF) << 16)
+                                    | (((ga >> 32) as u32 & 0xFF) << 24);
+                                if swap_rb {
+                                    px = (px & 0xFF00_FF00)
+                                        | ((px & 0x00FF_0000) >> 16)
+                                        | ((px & 0x0000_00FF) << 16);
+                                }
+                                core::ptr::write_unaligned(d_row.add(dx as usize), px);
                             }
-                            core::ptr::write_unaligned(d_row.add(dx as usize), px);
                         }
                     }
                 }
@@ -1663,9 +1726,9 @@ pub fn clear_color_image(img: &ImageState, p: &CmdClearColorImagePayload) {
                 else {
                     break;
                 };
-                if !z_off
+                if z_off
                     .checked_add(required_span)
-                    .is_some_and(|end| end <= img.bound_size as usize)
+                    .is_none_or(|end| end > img.bound_size as usize)
                 {
                     break;
                 }
@@ -1744,9 +1807,9 @@ pub fn clear_depth_stencil_image(img: &ImageState, p: &CmdClearDepthStencilImage
                 else {
                     break;
                 };
-                if !z_off
+                if z_off
                     .checked_add(required_span)
-                    .is_some_and(|end| end <= img.bound_size as usize)
+                    .is_none_or(|end| end > img.bound_size as usize)
                 {
                     break;
                 }

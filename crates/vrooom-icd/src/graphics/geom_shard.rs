@@ -29,14 +29,14 @@ fn read_shard_index_raw(params: &GeomBatchParams, elem_idx: u64) -> (u32, bool) 
         (v as u32, params.prim_restart && v == u8::MAX)
     } else if params.ib_type == sys::VK_INDEX_TYPE_UINT16 as u32 {
         let off = elem_idx.saturating_mul(2);
-        if !off.checked_add(2).is_some_and(|e| e <= params.ib_size) {
+        if off.checked_add(2).is_none_or(|e| e > params.ib_size) {
             return (0, false);
         }
         let v = unsafe { core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u16) };
         (v as u32, params.prim_restart && v == u16::MAX)
     } else {
         let off = elem_idx.saturating_mul(4);
-        if !off.checked_add(4).is_some_and(|e| e <= params.ib_size) {
+        if off.checked_add(4).is_none_or(|e| e > params.ib_size) {
             return (0, false);
         }
         let v = unsafe { core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u32) };
@@ -177,7 +177,8 @@ impl GraphicsArena {
                 );
                 *stat_surv += 1;
             } else {
-                self.tri_pool.free_local(worker_id, tri_idx);
+                // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+                unsafe { self.tri_pool.free_local(worker_id, tri_idx) };
                 *stat_cull_empty += 1;
             }
         }
@@ -300,7 +301,8 @@ impl GraphicsArena {
     }
     #[inline]
     pub(super) fn alloc_tri_slot_worker(&self, worker_id: usize) -> u32 {
-        if let Some(idx) = self.tri_pool.alloc_local(worker_id) {
+        // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+        if let Some(idx) = unsafe { self.tri_pool.alloc_local(worker_id) } {
             return idx;
         }
         self.alloc_tri_slot_worker_slow(worker_id)
@@ -316,13 +318,14 @@ impl GraphicsArena {
         }
         let mut stalls = 0u32;
         loop {
-            if let Some(idx) = self.tri_pool.alloc_local(worker_id) {
+            // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+            if let Some(idx) = unsafe { self.tri_pool.alloc_local(worker_id) } {
                 return idx;
             }
             // Return any locally cached bin blocks so sibling workers cannot starve on AB-BA magazines.
-            self.st_sched.blocks.flush_local(worker_id);
+            unsafe { self.st_sched.blocks.flush_local(worker_id) };
             if !self.run_one_supertile(worker_id) {
-                self.tri_pool.flush_local(worker_id);
+                unsafe { self.tri_pool.flush_local(worker_id) };
                 stalls = stalls.wrapping_add(1);
                 if stalls < 64 {
                     core::hint::spin_loop();
@@ -343,12 +346,13 @@ impl GraphicsArena {
         }
         let mut stalls = 0u32;
         loop {
-            if let Some(idx) = self.st_sched.blocks.alloc_local(worker_id) {
+            // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+            if let Some(idx) = unsafe { self.st_sched.blocks.alloc_local(worker_id) } {
                 return idx;
             }
-            self.tri_pool.flush_local(worker_id);
+            unsafe { self.tri_pool.flush_local(worker_id) };
             if !self.run_one_supertile(worker_id) {
-                self.st_sched.blocks.flush_local(worker_id);
+                unsafe { self.st_sched.blocks.flush_local(worker_id) };
                 stalls = stalls.wrapping_add(1);
                 if stalls < 64 {
                     core::hint::spin_loop();
@@ -402,7 +406,8 @@ impl GraphicsArena {
         bucket_mask: &mut u32,
     ) {
         if kill_after_setup {
-            self.tri_pool.free_local(worker_id, tri_idx);
+            // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+            unsafe { self.tri_pool.free_local(worker_id, tri_idx) };
             return;
         }
         let st_shift: u32 = if ST_PX == 32 { 5 } else { 6 };
@@ -417,7 +422,7 @@ impl GraphicsArena {
         let max_refs = nx * ny;
 
         if max_refs == 0 {
-            self.tri_pool.free_local(worker_id, tri_idx);
+            unsafe { self.tri_pool.free_local(worker_id, tri_idx) };
         } else if max_refs == 1 {
             unsafe {
                 self.tri_pool
@@ -450,7 +455,7 @@ impl GraphicsArena {
                 }
             }
             if st_count == 0 {
-                self.tri_pool.free_local(worker_id, tri_idx);
+                unsafe { self.tri_pool.free_local(worker_id, tri_idx) };
             } else {
                 unsafe {
                     self.tri_pool
@@ -496,8 +501,10 @@ impl GraphicsArena {
                 }
             }
             if skipped > 0 {
-                self.tri_pool
-                    .release_refs_local(worker_id, tri_idx, skipped);
+                unsafe {
+                    self.tri_pool
+                        .release_refs_local(worker_id, tri_idx, skipped)
+                };
             }
         }
     }
@@ -580,7 +587,8 @@ impl GraphicsArena {
                 let local = (em.st_idx as usize) >> 5;
                 let mut blk_idx = open_blocks[local];
                 if blk_idx == NONE_IDX {
-                    blk_idx = match self.st_sched.blocks.alloc_local(worker_id) {
+                    // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+                    blk_idx = match unsafe { self.st_sched.blocks.alloc_local(worker_id) } {
                         Some(idx) => idx,
                         None => {
                             // Deadlock-proof stall recovery: publish all privately held blocks in
@@ -593,7 +601,7 @@ impl GraphicsArena {
                                 &mut pending_pub,
                                 &mut pending_pub_len,
                             );
-                            self.st_sched.blocks.flush_local(worker_id);
+                            unsafe { self.st_sched.blocks.flush_local(worker_id) };
                             self.alloc_bin_block_worker_slow(worker_id)
                         }
                     };
@@ -696,7 +704,8 @@ impl GraphicsArena {
             return;
         }
         if self.tri_pool.free_count() < 2048 {
-            self.tri_pool.flush_local(worker_id);
+            // SAFETY: `worker_id` is exclusive to the calling geometry worker/CP thread.
+            unsafe { self.tri_pool.flush_local(worker_id) };
         }
         let t_wait = if prof_on {
             Some(std::time::Instant::now())
@@ -1253,6 +1262,14 @@ impl GraphicsArena {
                             params.first_instance.wrapping_add(params.inst_offset),
                             &mut stat_verts,
                         );
+                        pretransform_wave_soa(
+                            &scratch.out_pos.0,
+                            miss_count,
+                            &params.viewport,
+                            depth_clamp,
+                            neg1_to_1,
+                            &mut scratch.pre_wave,
+                        );
                         for l in 0..miss_count {
                             let s = miss_slots[l] as usize;
                             let p = [
@@ -1262,7 +1279,9 @@ impl GraphicsArena {
                                 scratch.out_pos.0[192 + l],
                             ];
                             scratch.vc_pos[s] = p;
-                            scratch.vc_outcode[s] = clip_outcode_opts(p, depth_clamp, neg1_to_1);
+                            let pw = &scratch.pre_wave;
+                            scratch.vc_outcode[s] = pw.oc[l];
+                            scratch.vc_screen[s] = (pw.fx[l], pw.fy[l], pw.z[l], pw.q[l]);
                             let dst_v = &mut scratch.vc_varyings[s];
                             for c in 0..active_varyings {
                                 dst_v[c] = scratch.out_attrs.0[c * 64 + l];
@@ -1284,15 +1303,23 @@ impl GraphicsArena {
                             stat_clip_out += 1;
                             continue;
                         }
-                        let p0 = scratch.vc_pos[s0];
-                        let p1 = scratch.vc_pos[s1];
-                        let p2 = scratch.vc_pos[s2];
                         if (oc0 | oc1 | oc2) == 0 {
-                            let Some(pre) = precheck_triangle(
-                                p0,
-                                p1,
-                                p2,
-                                &params.viewport,
+                            let (fx0, fy0, z0, q0) = scratch.vc_screen[s0];
+                            let (fx1, fy1, z1, q1) = scratch.vc_screen[s1];
+                            let (fx2, fy2, z2, q2) = scratch.vc_screen[s2];
+                            let Some(pre) = precheck_triangle_pretransformed(
+                                fx0,
+                                fy0,
+                                z0,
+                                q0,
+                                fx1,
+                                fy1,
+                                z1,
+                                q1,
+                                fx2,
+                                fy2,
+                                z2,
+                                q2,
                                 params.clip_rect,
                                 params.cull_mode,
                                 params.front_face,
@@ -1323,15 +1350,15 @@ impl GraphicsArena {
                             stat_surv += 1;
                         } else {
                             let mut c0 = ClipVertex {
-                                pos: p0,
+                                pos: scratch.vc_pos[s0],
                                 ..ClipVertex::default()
                             };
                             let mut c1 = ClipVertex {
-                                pos: p1,
+                                pos: scratch.vc_pos[s1],
                                 ..ClipVertex::default()
                             };
                             let mut c2 = ClipVertex {
-                                pos: p2,
+                                pos: scratch.vc_pos[s2],
                                 ..ClipVertex::default()
                             };
                             c0.varyings[..active_varyings]

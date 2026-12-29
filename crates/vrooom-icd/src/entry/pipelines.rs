@@ -146,6 +146,21 @@ pub(crate) unsafe fn extract_pipeline_create_flags2(
     out
 }
 
+/// Bit `i` set when the chained `VkPipelineColorWriteCreateInfoEXT` disables
+/// color attachment `i`. No struct, or no array, leaves every attachment on.
+unsafe fn static_color_write_disable(cbs: &sys::VkPipelineColorBlendStateCreateInfo) -> u8 {
+    let mut disable = 0;
+    walk_pnext(cbs.pNext, |node| {
+        if (*node).sType == sys::VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT {
+            let info = &*(node as *const sys::VkPipelineColorWriteCreateInfoEXT);
+            let count = (info.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+            let enables = checked_raw_slice(info.pColorWriteEnables, count).unwrap_or_default();
+            disable = color_write_disable_bits(enables);
+        }
+    });
+    disable
+}
+
 /// `DYN_*` bits for one dynamic state, or 0 if the driver does not track it.
 fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
     match state {
@@ -173,6 +188,7 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
         sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE => DYN_DEPTH_BOUNDS_TEST_ENABLE,
         sys::VK_DYNAMIC_STATE_DEPTH_BOUNDS => DYN_DEPTH_BOUNDS,
         sys::VK_DYNAMIC_STATE_LOGIC_OP_EXT => DYN_LOGIC_OP_EXT,
+        sys::VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT => DYN_LOGIC_OP_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT => DYN_PATCH_CONTROL_POINTS_EXT,
         sys::VK_DYNAMIC_STATE_VERTEX_INPUT_EXT => DYN_VERTEX_INPUT_EXT,
         sys::VK_DYNAMIC_STATE_LINE_STIPPLE => DYN_LINE_STIPPLE,
@@ -183,6 +199,9 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
         sys::VK_DYNAMIC_STATE_SAMPLE_MASK_EXT => DYN_SAMPLE_MASK_EXT,
         sys::VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT => DYN_ALPHA_TO_COVERAGE_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT => DYN_ALPHA_TO_ONE_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT => DYN_COLOR_WRITE_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT => DYN_COLOR_BLEND_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT => DYN_COLOR_BLEND_EQUATION_EXT,
         sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT,
         sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT,
         _ => 0,
@@ -261,6 +280,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
 ) -> Result<(GraphicsPipelineLibraryPart, [Option<GenHandle>; 3]), sys::VkResult> {
     let mut gpl_flags: sys::VkGraphicsPipelineLibraryFlagsEXT = 0;
     let mut lib_handles: Vec<GenHandle> = Vec::new();
+    let mut lib_oom = false;
     let mut color_att_locs_ci: Option<[u32; MAX_COLOR_ATTACHMENTS]> = None;
     let mut rendering: Option<&sys::VkPipelineRenderingCreateInfo> = None;
 
@@ -271,9 +291,13 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
         sys::VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR => {
             let pl = &*(node as *const sys::VkPipelineLibraryCreateInfoKHR);
-            if !pl.pLibraries.is_null() {
-                for k in 0..pl.libraryCount as usize {
-                    lib_handles.push(GenHandle::from_raw_handle(*pl.pLibraries.add(k)));
+            if let Some(libs) = checked_raw_slice(pl.pLibraries, pl.libraryCount as usize) {
+                if lib_handles.try_reserve(libs.len()).is_err() {
+                    lib_oom = true;
+                } else {
+                    for &lh in libs {
+                        lib_handles.push(GenHandle::from_raw_handle(lh));
+                    }
                 }
             }
         }
@@ -293,6 +317,9 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
         _ => {}
     });
+    if lib_oom {
+        return Err(sys::VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
 
     let mut part = GraphicsPipelineLibraryPart::default();
     if !lib_handles.is_empty() {
@@ -640,6 +667,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         let dyn_blend_constants = (part.dynamic_state_mask & DYN_BLEND_CONSTANTS) != 0;
         part.blends = [ColorBlendState::default(); MAX_COLOR_ATTACHMENTS];
         part.color_blend_count = 0;
+        part.color_write_disable = 0;
         part.logic_op_enable = false;
         part.logic_op = sys::VK_LOGIC_OP_COPY;
         part.static_blend_constants = if dyn_blend_constants {
@@ -651,10 +679,15 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             let cbs = &*ci.pColorBlendState;
             part.logic_op_enable = cbs.logicOpEnable != 0;
             part.logic_op = cbs.logicOp;
+            if (part.dynamic_state_mask & DYN_COLOR_WRITE_ENABLE_EXT) == 0 {
+                part.color_write_disable = static_color_write_disable(cbs);
+            }
             if !dyn_blend_constants {
                 part.static_blend_constants = Some(cbs.blendConstants);
             }
-            if cbs.attachmentCount > 0 && !cbs.pAttachments.is_null() {
+            let ignored = (part.dynamic_state_mask & DYN_BLEND_ATTACHMENT_STATE)
+                == DYN_BLEND_ATTACHMENT_STATE;
+            if !ignored && cbs.attachmentCount > 0 && !cbs.pAttachments.is_null() {
                 part.color_blend_count = (cbs.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
                 for bi in 0..part.color_blend_count {
                     let att = &*cbs.pAttachments.add(bi);
@@ -1232,8 +1265,10 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
     }
     if fragment_output && !discard && uses_color && !ci.pColorBlendState.is_null() {
         let cb = &*ci.pColorBlendState;
-        fnv1a_update(&mut h, &cb.logicOpEnable.to_le_bytes());
-        if !dynamic(DYN_LOGIC_OP_EXT) && cb.logicOpEnable != 0 {
+        if !dynamic(DYN_LOGIC_OP_ENABLE_EXT) {
+            fnv1a_update(&mut h, &cb.logicOpEnable.to_le_bytes());
+        }
+        if !dynamic(DYN_LOGIC_OP_EXT) && may_enable(cb.logicOpEnable, DYN_LOGIC_OP_ENABLE_EXT) {
             fnv1a_update(&mut h, &cb.logicOp.to_le_bytes());
         }
         if !dynamic(DYN_BLEND_CONSTANTS) {
@@ -1241,17 +1276,30 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
                 fnv1a_update(&mut h, &c.to_le_bytes());
             }
         }
-        // Extraction reads at most MAX_COLOR_ATTACHMENTS attachments.
-        let count = (cb.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+        // Extraction reads at most MAX_COLOR_ATTACHMENTS attachments, and neither the count nor
+        // the array when all per-attachment state is dynamic.
+        let ignored = (effective_dyn & DYN_BLEND_ATTACHMENT_STATE) == DYN_BLEND_ATTACHMENT_STATE;
+        let count = if ignored {
+            0
+        } else {
+            (cb.attachmentCount as usize).min(MAX_COLOR_ATTACHMENTS)
+        };
         fnv1a_update(&mut h, &(count as u32).to_le_bytes());
+        if !dynamic(DYN_COLOR_WRITE_ENABLE_EXT) {
+            fnv1a_update(&mut h, &[static_color_write_disable(cb)]);
+        }
         for a in checked_raw_slice(cb.pAttachments, count).unwrap_or_default() {
-            fnv1a_update(&mut h, &a.blendEnable.to_le_bytes());
-            fnv1a_update(&mut h, &(a.srcColorBlendFactor as u32).to_le_bytes());
-            fnv1a_update(&mut h, &(a.dstColorBlendFactor as u32).to_le_bytes());
-            fnv1a_update(&mut h, &a.colorBlendOp.to_le_bytes());
-            fnv1a_update(&mut h, &a.srcAlphaBlendFactor.to_le_bytes());
-            fnv1a_update(&mut h, &a.dstAlphaBlendFactor.to_le_bytes());
-            fnv1a_update(&mut h, &a.alphaBlendOp.to_le_bytes());
+            if !dynamic(DYN_COLOR_BLEND_ENABLE_EXT) {
+                fnv1a_update(&mut h, &a.blendEnable.to_le_bytes());
+            }
+            if !dynamic(DYN_COLOR_BLEND_EQUATION_EXT) {
+                fnv1a_update(&mut h, &(a.srcColorBlendFactor as u32).to_le_bytes());
+                fnv1a_update(&mut h, &(a.dstColorBlendFactor as u32).to_le_bytes());
+                fnv1a_update(&mut h, &a.colorBlendOp.to_le_bytes());
+                fnv1a_update(&mut h, &a.srcAlphaBlendFactor.to_le_bytes());
+                fnv1a_update(&mut h, &a.dstAlphaBlendFactor.to_le_bytes());
+                fnv1a_update(&mut h, &a.alphaBlendOp.to_le_bytes());
+            }
             if !dynamic(DYN_COLOR_WRITE_MASK_EXT) {
                 fnv1a_update(&mut h, &a.colorWriteMask.to_le_bytes());
             }
@@ -1528,14 +1576,13 @@ impl VrooomDriver {
             let t_pipe = Instant::now();
             let ci = &*p_create_infos.add(i);
             let pipe_flags = extract_pipeline_create_flags2(ci.flags, ci.pNext);
-            let mut bin_handles: Vec<GenHandle> = Vec::new();
+            let mut first_bin: Option<GenHandle> = None;
             walk_pnext(ci.pNext, |node| {
                 if (*node).sType == sys::VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR {
                     let bi = &*(node as *const sys::VkPipelineBinaryInfoKHR);
-                    if !bi.pPipelineBinaries.is_null() {
-                        for k in 0..bi.binaryCount as usize {
-                            bin_handles
-                                .push(GenHandle::from_raw_handle(*bi.pPipelineBinaries.add(k)));
+                    if first_bin.is_none() && bi.binaryCount > 0 {
+                        if let Some(&[raw]) = checked_raw_slice(bi.pPipelineBinaries, 1) {
+                            first_bin = Some(GenHandle::from_raw_handle(raw));
                         }
                     }
                 }
@@ -1550,8 +1597,7 @@ impl VrooomDriver {
                 binding_remap,
                 subgroup_size,
                 from_binary,
-            ) = if !bin_handles.is_empty() {
-                let bh = bin_handles[0];
+            ) = if let Some(bh) = first_bin {
                 let data = {
                     let bins = dev.pools.pipeline_binaries.lock().unpoisoned();
                     bins.get(bh.slot(), bh.generation()).map(|b| b.data.clone())
@@ -1769,22 +1815,20 @@ impl VrooomDriver {
             // valid pipelines have at most the VS, GS and FS stages.
             let stage_count = (ci.stageCount as usize).min(3);
 
-            let mut bin_handles: Vec<GenHandle> = Vec::new();
+            let mut first_bin: Option<GenHandle> = None;
             walk_pnext(ci.pNext, |node| {
                 if (*node).sType == sys::VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR {
                     let bi = &*(node as *const sys::VkPipelineBinaryInfoKHR);
-                    if !bi.pPipelineBinaries.is_null() {
-                        for k in 0..bi.binaryCount as usize {
-                            bin_handles
-                                .push(GenHandle::from_raw_handle(*bi.pPipelineBinaries.add(k)));
+                    if first_bin.is_none() && bi.binaryCount > 0 {
+                        if let Some(&[raw]) = checked_raw_slice(bi.pPipelineBinaries, 1) {
+                            first_bin = Some(GenHandle::from_raw_handle(raw));
                         }
                     }
                 }
             });
 
-            let from_binary = !bin_handles.is_empty();
-            let (mut part, stage_sm_handles) = if from_binary {
-                let bh = bin_handles[0];
+            let from_binary = first_bin.is_some();
+            let (mut part, stage_sm_handles) = if let Some(bh) = first_bin {
                 let data = {
                     let bins = dev.pools.pipeline_binaries.lock().unpoisoned();
                     bins.get(bh.slot(), bh.generation()).map(|b| b.data.clone())
@@ -2103,6 +2147,7 @@ impl VrooomDriver {
                     stencil_front: part.stencil_front,
                     stencil_back: part.stencil_back,
                     color_blend_count: part.color_blend_count,
+                    color_write_disable: part.color_write_disable,
                     blends: part.blends,
                     color_attachment_locations: part.color_attachment_locations,
                     logic_op_enable: part.logic_op_enable,
@@ -2150,7 +2195,7 @@ impl VrooomDriver {
     }
 
     // ------------------------------------------------------------------------
-    // Pipeline Binaries (`VK_KHR_pipeline_binary`) & Device Fault (`VK_KHR/EXT_device_fault`)
+    // Pipeline Binaries (`VK_KHR_pipeline_binary`)
     // ------------------------------------------------------------------------
 
     pub(crate) unsafe fn get_pipeline_key_khr(
@@ -2391,47 +2436,6 @@ impl VrooomDriver {
         let pipes = dev.pools.pipelines.lock().unpoisoned();
         if let Some(ps) = pipes.get(ph.slot(), ph.generation()) {
             *ps.captured_binary.lock().unpoisoned() = None;
-        }
-        sys::VK_SUCCESS
-    }
-
-    pub(crate) unsafe fn get_device_fault_reports_khr(
-        _device: sys::VkDevice,
-        timeout: u64,
-        p_fault_counts: *mut u32,
-        _p_fault_info: *mut sys::VkDeviceFaultInfoKHR,
-    ) -> sys::VkResult {
-        if !p_fault_counts.is_null() {
-            *p_fault_counts = 0;
-        }
-        if timeout > 0 && timeout < u64::MAX {
-            thread::sleep(Duration::from_nanos(timeout.min(10_000_000)));
-        }
-        sys::VK_TIMEOUT
-    }
-
-    pub(crate) unsafe fn get_device_fault_debug_info_khr(
-        _device: sys::VkDevice,
-        p_debug_info: *mut sys::VkDeviceFaultDebugInfoKHR,
-    ) -> sys::VkResult {
-        if !p_debug_info.is_null() {
-            (*p_debug_info).vendorBinarySize = 0;
-        }
-        sys::VK_SUCCESS
-    }
-
-    pub(crate) unsafe fn get_device_fault_info_ext(
-        _device: sys::VkDevice,
-        p_fault_counts: *mut sys::VkDeviceFaultCountsEXT,
-        p_fault_info: *mut sys::VkDeviceFaultInfoEXT,
-    ) -> sys::VkResult {
-        if !p_fault_counts.is_null() {
-            (*p_fault_counts).addressInfoCount = 0;
-            (*p_fault_counts).vendorInfoCount = 0;
-            (*p_fault_counts).vendorBinarySize = 0;
-        }
-        if !p_fault_info.is_null() {
-            write_vk_string(&mut (*p_fault_info).description, "No device faults");
         }
         sys::VK_SUCCESS
     }

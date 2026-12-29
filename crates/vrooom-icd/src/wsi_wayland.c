@@ -261,7 +261,7 @@ static void map_vk_format(
 #ifdef DRM_FORMAT_ABGR16161616F
         *out_drm_fourcc = opaque ? DRM_FORMAT_XBGR16161616F : DRM_FORMAT_ABGR16161616F;
 #else
-        *out_drm_fourcc = 0x48344241u; // 'AB4H'
+        *out_drm_fourcc = opaque ? 0x48344258u : 0x48344241u; // 'XB4H' : 'AB4H'
 #endif
 #ifdef WL_SHM_FORMAT_ABGR16161616F
         *out_shm_fmt = opaque ? WL_SHM_FORMAT_XBGR16161616F : WL_SHM_FORMAT_ABGR16161616F;
@@ -476,6 +476,9 @@ VrooomWlSwapchain *vrooom_wl_swapchain_create(
                         img->dmabuf_fd = dmabuf_fd;
                         img->is_dmabuf = 1;
                     } else {
+                        if (ctx.buffer) {
+                            wl_buffer_destroy(ctx.buffer);
+                        }
                         close(dmabuf_fd);
                         try_dmabuf = 0;
                         all_dmabuf = 0;
@@ -618,10 +621,11 @@ int vrooom_wl_swapchain_present(VrooomWlSwapchain *sc, uint32_t index) {
             uint64_t frame_deadline = mono_now_ns() + 16ULL * 1000000ULL;
             while (sc->frame_pending) {
                 int r = wait_queue_event_until(sc, frame_deadline);
-                if (r <= 0) {
-                    if (r == 0) {
-                        sc->frame_timed_out = 1;
-                    }
+                if (r < 0) {
+                    return -1;
+                }
+                if (r == 0) {
+                    sc->frame_timed_out = 1;
                     break;
                 }
             }

@@ -60,10 +60,20 @@ impl VrooomDriver {
                     Arc::new(cloned)
                 } else {
                     cb.tokens.oom_or_overflow = true;
-                    break;
+                    return;
                 };
+                let Some(mut as_jobs_copy) = try_vec_with_capacity(sec.as_jobs.len()) else {
+                    cb.tokens.oom_or_overflow = true;
+                    return;
+                };
+                as_jobs_copy.extend(sec.as_jobs.iter().cloned());
+                let needed = 1usize.saturating_add(sec.kept_secondaries.len());
+                if cb.kept_secondaries.try_reserve(needed).is_err() {
+                    cb.tokens.oom_or_overflow = true;
+                    return;
+                }
                 let ptr_u64 = Arc::as_ptr(&snap) as u64;
-                cb.kept_secondaries.push((snap, sec.as_jobs.clone()));
+                cb.kept_secondaries.push((snap, as_jobs_copy));
                 if !sec.kept_secondaries.is_empty() {
                     cb.kept_secondaries
                         .extend(sec.kept_secondaries.iter().cloned());

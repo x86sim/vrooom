@@ -50,7 +50,7 @@ impl TrackedCleanColor {
 /// 2. **Dirty-tile-only re-clear**: next frame's `LOAD_OP_CLEAR` with identical clear color
 ///    only clears 8×8 tiles actually dirtied in the previous frame instead of memsetting 27 MiB!
 pub struct SubpassDirtyTracker {
-    pub(super) tiles: Box<[CachePadded<UnsafeCell<u64>>; MAX_SUPER_TILES]>,
+    pub(super) tiles: ZeroedArray<CachePadded<UnsafeCell<u64>>, MAX_SUPER_TILES>,
     pub(super) tracked: UnsafeCell<[TrackedCleanColor; 4]>,
     pub(super) stx0: UnsafeCell<u32>,
     pub(super) sty0: UnsafeCell<u32>,
@@ -347,7 +347,7 @@ impl SubpassDirtyTracker {
 /// be skipped completely (0 DRAM writes!) or restricted to only the tiles actually written with
 /// stencil enabled.
 pub struct StencilDirtyTracker {
-    pub(super) tiles: Box<[CachePadded<UnsafeCell<u64>>; MAX_SUPER_TILES]>,
+    pub(super) tiles: ZeroedArray<CachePadded<UnsafeCell<u64>>, MAX_SUPER_TILES>,
     pub(super) key: UnsafeCell<AttachmentTrackKey>,
     pub(super) clean_s8: UnsafeCell<u8>,
     pub(super) stx0: UnsafeCell<u32>,
@@ -2230,7 +2230,7 @@ impl Drop for SuperTileCache {
 pub struct ScreenTileCacheManager {
     pub(super) slots: Box<[UnsafeCell<Option<Box<SuperTileCache>>>; MAX_SUPER_TILES]>,
     pub(super) quarters: Box<ScreenTileQuarterPool>,
-    pub(super) dirty_words: Box<[CachePadded<AtomicU64>; MAX_SUPER_TILES / 64]>,
+    pub(super) dirty_words: ZeroedArray<CachePadded<AtomicU64>, { MAX_SUPER_TILES / 64 }>,
     pub(super) dirty_summary: [CachePadded<AtomicU64>; ST_L1_WORDS],
     pub(super) any_dirty: AtomicBool,
     pub(super) overflow_flag: AtomicBool,

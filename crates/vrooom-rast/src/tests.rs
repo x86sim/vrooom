@@ -1325,6 +1325,121 @@ mod tests {
     }
 
     #[test]
+    fn small_box_depth_bounds_match_per_corner_evaluation() {
+        fn next(seed: &mut u32) -> u32 {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 17;
+            *seed ^= *seed << 5;
+            *seed
+        }
+        // The bounds as computed from four independent `eval_depth_at` calls.
+        fn reference(tri: &TriangleSetup, [x0, y0, x1, y1]: [f32; 4], res: f32) -> (f32, f32) {
+            let z = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| tri.eval_depth_at(x, y));
+            if z.iter().any(|z| !z.is_finite()) {
+                return (f32::NEG_INFINITY, f32::INFINITY);
+            }
+            let lo = z[0].min(z[1]).min(z[2]).min(z[3]);
+            let hi = z[0].max(z[1]).max(z[2]).max(z[3]);
+            let margin = 1.5 * res.max(1.0 / 16_777_215.0) + lo.abs().max(hi.abs()) * 1e-6;
+            (lo - margin, hi + margin)
+        }
+        let bits = |(lo, hi): (f32, f32)| (lo.to_bits(), hi.to_bits());
+
+        let origins = [
+            0,
+            5,
+            8,
+            4093,
+            8191,
+            -1,
+            -8,
+            -13,
+            8_388_600,
+            -8_388_608,
+            i32::MAX - 40,
+        ];
+        let specials = [
+            f32::NAN,
+            f32::from_bits(0x7f80_0001), // signaling NaN
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            -0.0,
+            1e-42,
+        ];
+        let mut seed = 0x9E37_79B9u32;
+        let mut tri = TriangleSetup::default();
+        for case in 0..60_000usize {
+            let mut f = |scale: f32| (next(&mut seed) as i32 as f32 / i32::MAX as f32) * scale;
+            tri.x0 = f(8192.0);
+            tri.y0 = f(8192.0);
+            (tri.z0, tri.dz10, tri.dz20) = (f(1.0), f(1.0), f(1.0));
+            (tri.db1_dx, tri.db1_dy) = (f(1.0), f(1.0));
+            (tri.db2_dx, tri.db2_dy) = (f(1.0), f(1.0));
+            (tri.z_clamp_min, tri.z_clamp_max) = if case % 3 == 0 {
+                (f32::NEG_INFINITY, f32::INFINITY)
+            } else {
+                (0.0, 1.0)
+            };
+            if case % 7 == 0 {
+                let v = specials[next(&mut seed) as usize % specials.len()];
+                match next(&mut seed) % 4 {
+                    0 => tri.z0 = v,
+                    1 => tri.dz20 = v,
+                    2 => tri.db1_dx = v,
+                    _ => tri.db2_dy = v,
+                }
+            }
+            let mut pick = |n: usize| next(&mut seed) as usize % n;
+            let min_x = origins[pick(origins.len())] + pick(9) as i32;
+            let min_y = origins[pick(origins.len())] + pick(9) as i32;
+            // Empty boxes, boxes inside one 8x8 tile and boxes across tiles.
+            let max_x = min_x + pick(12) as i32;
+            let max_y = min_y + pick(12) as i32;
+            let res = [0.0, 1.0 / 65_535.0][pick(2)];
+
+            let centers = [
+                min_x as f32 + 0.5,
+                min_y as f32 + 0.5,
+                (max_x - 1).max(min_x) as f32 + 0.5,
+                (max_y - 1).max(min_y) as f32 + 0.5,
+            ];
+            assert_eq!(
+                bits(tri.box_depth_bounds(min_x, min_y, max_x, max_y, res)),
+                bits(reference(&tri, centers, res)),
+                "case {case}: [{min_x}, {max_x}) x [{min_y}, {max_y})"
+            );
+            let edges = [min_x as f32, min_y as f32, max_x as f32, max_y as f32];
+            assert_eq!(
+                bits(tri.box_depth_bounds_msaa(min_x, min_y, max_x, max_y, res)),
+                bits(reference(&tri, edges, res)),
+                "msaa case {case}: [{min_x}, {max_x}) x [{min_y}, {max_y})"
+            );
+        }
+    }
+
+    #[test]
+    fn tile_origin_matches_floor() {
+        let check = |v: f32| {
+            assert_eq!(
+                crate::setup::tile_origin_px(v),
+                (v.floor() as i32) & !7,
+                "{v}"
+            );
+        };
+        for i in -40_000i32..=40_000 {
+            let v = i as f32 / 16.0;
+            for v in [v, v.next_up(), v.next_down()] {
+                check(v);
+            }
+        }
+        for v in [8_388_608.0f32, 8_388_607.5, 4_194_303.8, 1e-42, 0.0] {
+            check(v);
+            check(-v);
+        }
+    }
+
+    #[test]
     fn high_slot_u128_flat_and_nopersp_masks_preserved_in_clip() {
         let vp = Viewport::new(100, 100);
         let flat_slot = 80usize; // location 20, component 0 (> 64!)
@@ -1720,5 +1835,53 @@ mod tests {
         // Polygons without area: collinear, and repeating non-adjacent vertices.
         assert_eq!(bias(&[a, at(4.0, 4.0, 0.5), at(8.0, 8.0, 0.9)]), 0.0);
         assert_eq!(bias(&[a, d, a, d]), 0.0);
+    }
+
+    #[test]
+    fn clipped_line_rejects_nan_and_overflow_endpoints() {
+        let vp = Viewport::new(64, 64);
+        let mk = |pos: [f32; 4]| ClipVertex {
+            pos,
+            ..Default::default()
+        };
+        // Non-positive or NaN clip.w must be rejected cleanly.
+        assert!(expand_clipped_line_vulkan(
+            &mk([0.0, 0.0, 0.5, f32::NAN]),
+            &mk([0.5, 0.0, 0.5, 1.0]),
+            &vp,
+            1.0,
+            0,
+            0.0,
+        )
+        .is_none());
+        assert!(expand_clipped_line_vulkan(
+            &mk([0.0, 0.0, 0.5, 0.0]),
+            &mk([0.5, 0.0, 0.5, 1.0]),
+            &vp,
+            1.0,
+            0,
+            0.0,
+        )
+        .is_none());
+        // Huge finite screen deltas whose dx*dx + dy*dy overflows f32 to +inf must return None.
+        assert!(expand_clipped_line_vulkan(
+            &mk([-1.0e20, 0.0, 0.5, 1.0]),
+            &mk([1.0e20, 0.0, 0.5, 1.0]),
+            &vp,
+            1.0,
+            1,
+            0.0,
+        )
+        .is_none());
+        // Valid finite segment still produces a quad.
+        assert!(expand_clipped_line_vulkan(
+            &mk([-0.5, 0.0, 0.5, 1.0]),
+            &mk([0.5, 0.0, 0.5, 1.0]),
+            &vp,
+            1.0,
+            1,
+            0.0,
+        )
+        .is_some());
     }
 }

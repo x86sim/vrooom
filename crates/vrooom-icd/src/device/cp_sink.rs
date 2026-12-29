@@ -16,6 +16,7 @@
 //! and `impl TokenSink for CpTokenSink`.
 
 use super::*;
+use vrooom_cmd::CmdDrawMultiPayload;
 
 // ============================================================================
 // Dispatchable Device / Queue / CommandBuffer & Per-Device CP Thread
@@ -368,8 +369,8 @@ pub(super) struct CpState {
     /// Per-64×64-super-tile currently staging `BinBlock` index (`NONE_IDX` if closed).
     pub(super) cp_open_blocks: Box<[u32; MAX_SUPER_TILES]>,
     /// Compact dirty list of super-tile indices with an open staging block (deduped via `cp_dirty_bits`).
-    pub(super) cp_dirty_sts: Box<[u16; MAX_SUPER_TILES]>,
-    pub(super) cp_dirty_bits: Box<[u64; MAX_SUPER_TILES / 64]>,
+    pub(super) cp_dirty_sts: ZeroedArray<u16, MAX_SUPER_TILES>,
+    pub(super) cp_dirty_bits: ZeroedArray<u64, { MAX_SUPER_TILES / 64 }>,
     pub(super) cp_dirty_count: usize,
     pub(super) cp_published_since_wake: u32,
     pub(super) cp_staged_tris: u32,
@@ -482,9 +483,14 @@ pub(super) struct CpState {
     pub(super) dynamic_sample_mask: Option<u32>,
     pub(super) dynamic_alpha_to_coverage_enable: Option<bool>,
     pub(super) dynamic_alpha_to_one_enable: Option<bool>,
+    /// Bit `i` set: color writes are off for attachment `i`. Unset means on.
+    pub(super) dynamic_color_write_disable: u8,
+    pub(super) dynamic_color_blend_enables: [Option<u8>; MAX_COLOR_ATTACHMENTS],
+    pub(super) dynamic_color_blend_equations: [Option<[u32; 6]>; MAX_COLOR_ATTACHMENTS],
     pub(super) dynamic_depth_bias_enable: Option<bool>,
     pub(super) dynamic_primitive_restart_enable: Option<bool>,
     pub(super) dynamic_logic_op: Option<sys::VkLogicOp>,
+    pub(super) dynamic_logic_op_enable: Option<bool>,
     pub(super) dynamic_depth_bounds_test_enable: Option<bool>,
     pub(super) dynamic_depth_bounds: Option<(f32, f32)>,
     pub(super) dynamic_sample_locations: Option<SampleLocations>,
@@ -578,6 +584,23 @@ impl CpState {
         if self.dynamic_alpha_to_one_enable.take().is_some() {
             self.gfx_state_dirty = true;
         }
+        if self.dynamic_color_write_disable != 0 {
+            self.dynamic_color_write_disable = 0;
+            self.gfx_state_dirty = true;
+        }
+        if self.dynamic_logic_op_enable.take().is_some() {
+            self.gfx_state_dirty = true;
+        }
+        if self.dynamic_color_blend_enables.iter().any(Option::is_some)
+            || self
+                .dynamic_color_blend_equations
+                .iter()
+                .any(Option::is_some)
+        {
+            self.dynamic_color_blend_enables = [None; MAX_COLOR_ATTACHMENTS];
+            self.dynamic_color_blend_equations = [None; MAX_COLOR_ATTACHMENTS];
+            self.gfx_state_dirty = true;
+        }
         self.xfb_active = false;
         self.xfb_ptrs = [core::ptr::null_mut(); 4];
         self.xfb_sizes = [0; 4];
@@ -622,6 +645,21 @@ pub(super) struct CpTokenSink<'a> {
     pub(super) pump_other_queues: Option<&'a mut dyn FnMut() -> bool>,
 }
 
+/// Store `values` from attachment `first` on; true if any attachment changed.
+fn store_attachment_range<T: Copy + PartialEq>(
+    slots: &mut [Option<T>; MAX_COLOR_ATTACHMENTS],
+    first: u32,
+    values: &[T],
+) -> bool {
+    let first = (first as usize).min(MAX_COLOR_ATTACHMENTS);
+    let mut changed = false;
+    for (slot, &value) in slots[first..].iter_mut().zip(values) {
+        changed |= *slot != Some(value);
+        *slot = Some(value);
+    }
+    changed
+}
+
 impl CpTokenSink<'_> {
     /// Resolve static/dynamic depth-bounds state for the current graphics pipeline.
     #[inline]
@@ -653,8 +691,21 @@ impl CpTokenSink<'_> {
         }
     }
 
-    /// Pipeline blend state with the dynamic color write masks applied. Indexed
-    /// by color attachment, before any attachment location remapping.
+    /// Resolve static/dynamic `logicOpEnable` for the current graphics pipeline.
+    #[inline]
+    pub(super) fn effective_logic_op_enable(&self, pipe: &GraphicsPipelineState) -> bool {
+        if (pipe.dynamic_state_mask & DYN_LOGIC_OP_ENABLE_EXT) != 0 {
+            self.state
+                .dynamic_logic_op_enable
+                .unwrap_or(pipe.logic_op_enable)
+        } else {
+            pipe.logic_op_enable
+        }
+    }
+
+    /// Pipeline blend state with the dynamic blend state, color write masks and
+    /// color write enables applied. Indexed by color attachment, before any
+    /// attachment location remapping.
     #[inline]
     pub(super) fn effective_color_blends(
         &self,
@@ -666,6 +717,45 @@ impl CpTokenSink<'_> {
                 if let Some(mask) = mask {
                     blend.write_mask = u32::from(mask);
                 }
+            }
+        }
+        if (pipe.dynamic_state_mask & DYN_COLOR_BLEND_ENABLE_EXT) != 0 {
+            for (blend, enable) in blends
+                .iter_mut()
+                .zip(self.state.dynamic_color_blend_enables)
+            {
+                if let Some(enable) = enable {
+                    blend.enable = enable != 0;
+                }
+            }
+        }
+        if (pipe.dynamic_state_mask & DYN_COLOR_BLEND_EQUATION_EXT) != 0 {
+            let equations = self.state.dynamic_color_blend_equations;
+            for (blend, equation) in blends.iter_mut().zip(equations) {
+                if let Some([src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op]) =
+                    equation
+                {
+                    *blend = crate::graphics::ColorBlendState {
+                        src_color,
+                        dst_color,
+                        color_op,
+                        src_alpha,
+                        dst_alpha,
+                        alpha_op,
+                        ..*blend
+                    };
+                }
+            }
+        }
+        // A disabled attachment writes nothing, whatever its mask says.
+        let disable = if (pipe.dynamic_state_mask & DYN_COLOR_WRITE_ENABLE_EXT) != 0 {
+            self.state.dynamic_color_write_disable
+        } else {
+            pipe.color_write_disable
+        };
+        for (i, blend) in blends.iter_mut().enumerate() {
+            if (disable & (1 << i)) != 0 {
+                blend.write_mask = 0;
             }
         }
         blends
@@ -1164,6 +1254,15 @@ impl CpTokenSink<'_> {
     }
 
     #[inline]
+    pub(super) fn exec_set_color_blend_enable_ext(&mut self, p: CmdSetColorBlendPayload<u8>) {
+        let values = &p.values[..(p.attachment_count as usize).min(MAX_COLOR_ATTACHMENTS)];
+        let slots = &mut self.state.dynamic_color_blend_enables;
+        if store_attachment_range(slots, p.first_attachment, values) {
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
     pub(super) fn exec_set_alpha_to_coverage_enable_ext(&mut self, raw: u32) {
         let nv = Some(raw != 0);
         if self.state.dynamic_alpha_to_coverage_enable != nv {
@@ -1177,6 +1276,38 @@ impl CpTokenSink<'_> {
         let nv = Some(raw != 0);
         if self.state.dynamic_alpha_to_one_enable != nv {
             self.state.dynamic_alpha_to_one_enable = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_color_write_enable_ext(&mut self, p: CmdSetColorWriteEnablePayload) {
+        let covered = ((1u32 << p.attachment_count.min(8)) - 1) as u8;
+        let old = self.state.dynamic_color_write_disable;
+        let new = (old & !covered) | (p.disable_mask as u8 & covered);
+        if old != new {
+            self.state.dynamic_color_write_disable = new;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_logic_op_enable_ext(&mut self, raw: u32) {
+        let nv = Some(raw != 0);
+        if self.state.dynamic_logic_op_enable != nv {
+            self.state.dynamic_logic_op_enable = nv;
+            self.state.gfx_state_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_set_color_blend_equation_ext(
+        &mut self,
+        p: &CmdSetColorBlendPayload<[u32; 6]>,
+    ) {
+        let values = &p.values[..(p.attachment_count as usize).min(MAX_COLOR_ATTACHMENTS)];
+        let slots = &mut self.state.dynamic_color_blend_equations;
+        if store_attachment_range(slots, p.first_attachment, values) {
             self.state.gfx_state_dirty = true;
         }
     }
@@ -2181,23 +2312,48 @@ impl TokenSink for CpTokenSink<'_> {
                 }
             }
             CmdOpcode::SetSampleMaskEXT => {
+                // SAFETY: `SetSampleMaskEXT` records a POD `u32` mask payload.
                 if let Some(mask) = unsafe { packet.read_pod::<u32>() } {
                     self.exec_set_sample_mask_ext(mask);
                 }
             }
             CmdOpcode::SetAlphaToCoverageEnableEXT => {
+                // SAFETY: `SetAlphaToCoverageEnableEXT` records a POD `u32` boolean payload.
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
                     self.exec_set_alpha_to_coverage_enable_ext(raw);
                 }
             }
             CmdOpcode::SetAlphaToOneEnableEXT => {
+                // SAFETY: `SetAlphaToOneEnableEXT` records a POD `u32` boolean payload.
                 if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
                     self.exec_set_alpha_to_one_enable_ext(raw);
                 }
             }
             CmdOpcode::SetColorWriteMaskEXT => {
+                // SAFETY: `SetColorWriteMaskEXT` records a POD `CmdSetColorWriteMaskPayload`.
                 if let Some(p) = unsafe { packet.read_pod::<CmdSetColorWriteMaskPayload>() } {
                     self.exec_set_color_write_mask_ext(p);
+                }
+            }
+            CmdOpcode::SetColorWriteEnableEXT => {
+                // SAFETY: `SetColorWriteEnableEXT` records a POD `CmdSetColorWriteEnablePayload`.
+                if let Some(p) = unsafe { packet.read_pod::<CmdSetColorWriteEnablePayload>() } {
+                    self.exec_set_color_write_enable_ext(p);
+                }
+            }
+            CmdOpcode::SetLogicOpEnableEXT => {
+                if let Some(raw) = unsafe { packet.read_pod::<u32>() } {
+                    self.exec_set_logic_op_enable_ext(raw);
+                }
+            }
+            CmdOpcode::SetColorBlendEnableEXT => {
+                if let Some(p) = unsafe { packet.read_pod() } {
+                    self.exec_set_color_blend_enable_ext(p);
+                }
+            }
+            CmdOpcode::SetColorBlendEquationEXT => {
+                if let Some(p) = unsafe { packet.read_pod() } {
+                    self.exec_set_color_blend_equation_ext(&p);
                 }
             }
             CmdOpcode::SetPrimitiveRestartEnable => {
@@ -2350,6 +2506,24 @@ impl TokenSink for CpTokenSink<'_> {
                         p.first_instance,
                         0,
                     );
+                }
+            }
+            CmdOpcode::DrawMultiEXT | CmdOpcode::DrawMultiIndexedEXT => {
+                // SAFETY: `DrawMulti{,Indexed}EXT` records a POD `CmdDrawMultiPayload` header
+                // followed by packed `CmdMultiDrawEntry` items validated by `p.entries(tail)`.
+                if let Some(p) = unsafe { packet.read_pod::<CmdDrawMultiPayload>() } {
+                    let tail = &packet.payload[core::mem::size_of::<CmdDrawMultiPayload>()..];
+                    for (draw_index, e) in p.entries(tail) {
+                        self.execute_draw(
+                            opcode == CmdOpcode::DrawMultiIndexedEXT,
+                            e.count,
+                            p.instance_count,
+                            e.first,
+                            e.vertex_offset,
+                            p.first_instance,
+                            draw_index,
+                        );
+                    }
                 }
             }
             CmdOpcode::DrawIndirect | CmdOpcode::DrawIndexedIndirect => {

@@ -45,6 +45,9 @@ jobs:
             bash -n "$f"
           done
 
+      - name: Run CTS runner unit tests
+        run: python3 scripts/test_run_cts.py
+
       - name: Check Apache 2.0 license headers
         run: |
           missing=0
@@ -53,11 +56,25 @@ jobs:
               echo "Missing Apache 2.0 license header: $f" >&2
               missing=$((missing + 1))
             fi
-          done < <(git ls-files 'crates/*.rs' 'crates/*.c' 'crates/*.h' 'fuzz/fuzz_targets/*.rs' 'tests/*.c' 'tests/shaders/*.vert' 'tests/shaders/*.geom' 'tests/shaders/*.frag' 'tests/shaders/*.comp' 'tools/*.c' 'scripts/*.sh' 'scripts/*.py' 'scripts/*.h' 'android/*.c' 'android/*.h' 'Android.bp')
+          done < <(git ls-files 'crates/*.rs' 'crates/*.c' 'crates/*.h' 'examples/*.glsl' 'fuzz/fuzz_targets/*.rs' 'tests/*.c' 'tests/shaders/*.vert' 'tests/shaders/*.geom' 'tests/shaders/*.frag' 'tests/shaders/*.comp' 'tools/*.c' 'scripts/*.sh' 'scripts/*.py' 'scripts/*.h' 'android/*.c' 'android/*.h' 'Android.bp')
           if [[ "$missing" -ne 0 ]]; then
             echo "ERROR: $missing source file(s) missing Apache 2.0 license headers." >&2
             exit 1
           fi
+
+      - name: Check for unapproved agent-instruction files
+        run: |
+          bad="$(git ls-files | grep -iE '(^.+/AGENTS\.md$|(^|/)(AGENTS\.override\.md|CLAUDE(\.local)?\.md|GEMINI\.md|\.cursorrules|\.windsurfrules|\.clinerules)$|(^|/)(\.cursor/rules|\.claude|\.github/instructions)/|(^|/)\.github/copilot-instructions\.md$)' || true)"
+          if [[ -n "$bad" ]]; then
+            echo "ERROR: unapproved third-party agent-instruction file(s) detected:" >&2
+            printf '%s\n' "$bad" >&2
+            exit 1
+          fi
+
+      - name: Install pinned Rust toolchain (1.96.0)
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component rustfmt
+          rustup default 1.96.0
 
       - name: Check Rust formatting (cargo fmt --all -- --check)
         run: |
@@ -100,6 +117,11 @@ jobs:
             vulkan-tools \
             wayland-protocols
 
+      - name: Install pinned Rust toolchain (1.96.0)
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component clippy
+          rustup default 1.96.0
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -137,12 +159,12 @@ jobs:
             -o /tmp/libVkLayer_vrooom_compat.so
           rm -f /tmp/libVkLayer_vrooom_compat.so
 
-      - name: Run Rust workspace unit tests (release, default + all-features, verify Cranelift IR)
+      - name: Run Rust workspace unit tests (ci-test, default + all-features, verify Cranelift IR)
         env:
           VROOOM_VERIFY_IR: "1"
         run: |
-          cargo test --locked --release --workspace
-          cargo test --locked --release --workspace --all-features
+          cargo test --locked --profile ci-test --workspace
+          cargo test --locked --profile ci-test --workspace --all-features
 
       - name: Build release ICD, check ELF .dynsym exports & generate manifest
         run: |
@@ -163,6 +185,7 @@ jobs:
 
       - name: Verify Vulkan Loader ICD enumeration
         run: |
+          set -euo pipefail
           VK_DRIVER_FILES="$PWD/vrooom_icd_release.json" vulkaninfo --summary | tee /tmp/vulkaninfo.txt
           grep -q "VROOOM" /tmp/vulkaninfo.txt
 

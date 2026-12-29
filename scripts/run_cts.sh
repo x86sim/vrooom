@@ -347,9 +347,24 @@ def run_batch(args):
         if timed_out:
             counts["Timeout"] += 1
             fails.append((unfinished, "Timeout", f"batch>{batch_timeout}s"))
-        elif rc != 0 and remaining:
+            if unfinished in remaining:
+                remaining[unfinished] -= 1
+                if remaining[unfinished] == 0:
+                    del remaining[unfinished]
+            for tc in remaining.elements():
+                counts["Incomplete"] += 1
+                fails.append((tc, "Incomplete", "skipped after batch timeout"))
+        elif rc < 0 or (rc != 0 and (remaining or not fails)):
             counts["Crash"] += 1
-            fails.append((unfinished, "Crash", f"rc={rc}"))
+            reason = f"rc={rc}" if remaining else f"rc={rc} after all results"
+            fails.append((unfinished, "Crash", reason))
+            if unfinished in remaining:
+                remaining[unfinished] -= 1
+                if remaining[unfinished] == 0:
+                    del remaining[unfinished]
+            for tc in remaining.elements():
+                counts["Incomplete"] += 1
+                fails.append((tc, "Incomplete", "skipped after batch crash"))
         else:
             for tc in remaining.elements():
                 counts["Incomplete"] += 1
@@ -375,9 +390,9 @@ if fail_log:
                 f.write(f"  [{st}] {tc}  {reason}\n")
 
 print(f"\nCompleted in {wall:.1f}s" + (f" | Fail log: {fail_log}" if fail_log else "") + "\n")
-print(f"{'Category':<28} | {'Pass':>6} | {'Fail':>5} | {'Crash':>5} | {'T/O':>4} | {'NotSup':>6} | {'Pass%':>6}")
-print("-" * 80)
-gp = gf = gc = gt = gn = 0
+print(f"{'Category':<28} | {'Pass':>6} | {'Fail':>5} | {'Crash':>5} | {'T/O':>4} | {'NotSup':>6} | {'Waived':>6} | {'Pass%':>6}")
+print("-" * 89)
+gp = gf = gc = gt = gn = gw = 0
 for cat in sorted(cat_totals):
     c = cat_totals[cat]
     ps = sum(c[status] for status in PASS_RESULTS)
@@ -385,15 +400,16 @@ for cat in sorted(cat_totals):
     cr = c["Crash"]
     to = c["Timeout"]
     ns = c["NotSupported"]
-    gp += ps; gf += fl; gc += cr; gt += to; gn += ns
+    wa = c["Waiver"]
+    gp += ps; gf += fl; gc += cr; gt += to; gn += ns; gw += wa
     denom = ps + fl + cr + to
     pct = f"{100.0 * ps / denom:5.1f}%" if denom > 0 else "  n/a "
     mark = "" if (fl + cr + to) == 0 else "  <--"
-    print(f"{cat:<28} | {ps:>6} | {fl:>5} | {cr:>5} | {to:>4} | {ns:>6} | {pct}{mark}")
-print("-" * 80)
+    print(f"{cat:<28} | {ps:>6} | {fl:>5} | {cr:>5} | {to:>4} | {ns:>6} | {wa:>6} | {pct}{mark}")
+print("-" * 89)
 gdenom = gp + gf + gc + gt
 gpct = f"{100.0 * gp / gdenom:5.1f}%" if gdenom > 0 else "  n/a "
-print(f"{'TOTAL':<28} | {gp:>6} | {gf:>5} | {gc:>5} | {gt:>4} | {gn:>6} | {gpct}")
+print(f"{'TOTAL':<28} | {gp:>6} | {gf:>5} | {gc:>5} | {gt:>4} | {gn:>6} | {gw:>6} | {gpct}")
 
 if cat_fails:
     pref_cnt = collections.Counter()

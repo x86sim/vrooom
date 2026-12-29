@@ -1528,8 +1528,8 @@ impl<'a> WaveLowerer<'a> {
         }
 
         let exec = self.fb.use_var(self.exec_mask_var);
-        let eff_mask = if self.stage == CompileStage::Fragment {
-            let live = self.fb.use_var(self.fs_live_mask_var);
+        let eff_mask = if let Some(flv) = self.fs_live_mask_var {
+            let live = self.fb.use_var(flv);
             self.fb.ins().band(exec, live)
         } else {
             exec
@@ -1960,23 +1960,55 @@ impl<'a> WaveLowerer<'a> {
 
         let bl_u64 = self.fb.ins().uextend(types::I64, base_layer);
         let layer_off = self.fb.ins().imul(bl_u64, layer_stride);
+        let layer_hi = self.fb.ins().umulhi(bl_u64, layer_stride);
+        let mut no_ovf = self.fb.ins().icmp_imm_u(IntCC::Equal, layer_hi, 0);
         let base_off = self.fb.ins().iadd(layer_off, mip_off_u64);
+        let base_no_ovf =
+            self.fb
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, base_off, layer_off);
+        no_ovf = self.fb.ins().band(no_ovf, base_no_ovf);
         let base_ptr = self.fb.ins().iadd(ptr, base_off);
 
         // Plane capacity check: base_off + (samples - 1) * sample_stride + (mh - 1) * stride + mw * bpp <= size.
         let mh_m1 = self.fb.ins().iadd_imm_u(mh_i32, -1);
         let mh_m1_u64 = self.fb.ins().uextend(types::I64, mh_m1);
         let rows_span = self.fb.ins().imul(mh_m1_u64, stride_u64);
+        let rows_hi = self.fb.ins().umulhi(mh_m1_u64, stride_u64);
+        let rows_no_ovf = self.fb.ins().icmp_imm_u(IntCC::Equal, rows_hi, 0);
+        no_ovf = self.fb.ins().band(no_ovf, rows_no_ovf);
         let mw_u64 = self.fb.ins().uextend(types::I64, mw_i32);
         let bpp_u64 = self.fb.ins().uextend(types::I64, bpp_i32);
         let last_row = self.fb.ins().imul(mw_u64, bpp_u64);
-        let mut plane_end = self.fb.ins().iadd(base_off, rows_span);
-        plane_end = self.fb.ins().iadd(plane_end, last_row);
+        let last_row_hi = self.fb.ins().umulhi(mw_u64, bpp_u64);
+        let last_row_no_ovf = self.fb.ins().icmp_imm_u(IntCC::Equal, last_row_hi, 0);
+        no_ovf = self.fb.ins().band(no_ovf, last_row_no_ovf);
+        let pe1 = self.fb.ins().iadd(base_off, rows_span);
+        let pe1_no_ovf = self
+            .fb
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, pe1, base_off);
+        no_ovf = self.fb.ins().band(no_ovf, pe1_no_ovf);
+        let mut plane_end = self.fb.ins().iadd(pe1, last_row);
+        let pe2_no_ovf = self
+            .fb
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, plane_end, pe1);
+        no_ovf = self.fb.ins().band(no_ovf, pe2_no_ovf);
         if allow_msaa {
             let sm1 = self.fb.ins().iadd_imm_u(samples_i32, -1);
             let sm1_u64 = self.fb.ins().uextend(types::I64, sm1);
             let s_span = self.fb.ins().imul(sm1_u64, sample_stride_u64);
-            plane_end = self.fb.ins().iadd(plane_end, s_span);
+            let s_hi = self.fb.ins().umulhi(sm1_u64, sample_stride_u64);
+            let s_no_ovf = self.fb.ins().icmp_imm_u(IntCC::Equal, s_hi, 0);
+            no_ovf = self.fb.ins().band(no_ovf, s_no_ovf);
+            let prev_end = plane_end;
+            plane_end = self.fb.ins().iadd(prev_end, s_span);
+            let pe3_no_ovf =
+                self.fb
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, plane_end, prev_end);
+            no_ovf = self.fb.ins().band(no_ovf, pe3_no_ovf);
         }
 
         let ptr_ok = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ptr, 0);
@@ -2009,6 +2041,7 @@ impl<'a> WaveLowerer<'a> {
             .icmp(IntCC::UnsignedGreaterThanOrEqual, stride_u64, last_row);
 
         let mut ok = self.fb.ins().band(valid, ptr_ok);
+        ok = self.fb.ins().band(ok, no_ovf);
         ok = self.fb.ins().band(ok, layout_ok);
         ok = self.fb.ins().band(ok, pixel_stride_ok);
         ok = self.fb.ins().band(ok, cached_ok);
@@ -3000,7 +3033,7 @@ impl<'a> WaveLowerer<'a> {
             let half = this.splat_f32(0.5);
             let c0 = this.fb.ins().fmax(v, z);
             let c = this.fb.ins().fmin(c0, one);
-            let sc = this.fb.ins().fma(c, s255, half);
+            let sc = this.fast_fma(c, s255, half);
             this.fb.ins().fcvt_to_uint_sat(types::I32X4, sc)
         };
 
@@ -3109,7 +3142,7 @@ impl<'a> WaveLowerer<'a> {
                 let cl = |this: &mut Self, v: Value, scale: Value| -> Value {
                     let c0 = this.fb.ins().fmax(v, z);
                     let c = this.fb.ins().fmin(c0, one);
-                    let sc = this.fb.ins().fma(c, scale, half);
+                    let sc = this.fast_fma(c, scale, half);
                     this.fb.ins().fcvt_to_uint_sat(types::I32X4, sc)
                 };
                 let r10 = cl(s, rgba[0], s1023);
@@ -3441,7 +3474,24 @@ impl<'a> WaveLowerer<'a> {
             let max_lod_c = self.fb.ins().fmax(max_lod_0, min_lod_c);
             let min_clamped = self.fb.ins().fmin(min_lod_c, max_lod_c);
 
-            let lod_bias_v = self.fb.ins().splat(types::F32X4, lod_bias_s);
+            // Vulkan §16.7.1: explicit Lod sets lambda_base = Lod, then adds
+            // clamp(sampler.mipLodBias, -maxSamplerLodBias, +maxSamplerLodBias) (NaN -> 0).
+            let is_bias_nan = self
+                .fb
+                .ins()
+                .fcmp(FloatCC::NotEqual, lod_bias_s, lod_bias_s);
+            let finite_bias = self.fb.ins().select(is_bias_nan, zero_f, lod_bias_s);
+            let max_bias_f = self
+                .fb
+                .ins()
+                .f32const(vrooom_tex::texture::MAX_SAMPLER_LOD_BIAS);
+            let neg_max_bias_f = self
+                .fb
+                .ins()
+                .f32const(-vrooom_tex::texture::MAX_SAMPLER_LOD_BIAS);
+            let clamped_bias_hi = self.fb.ins().fmin(finite_bias, max_bias_f);
+            let clamped_bias_s = self.fb.ins().fmax(clamped_bias_hi, neg_max_bias_f);
+            let lod_bias_v = self.fb.ins().splat(types::F32X4, clamped_bias_s);
             let min_cl_v = self.fb.ins().splat(types::F32X4, min_clamped);
             let max_l_v = self.fb.ins().splat(types::F32X4, max_lod_c);
             let biased = self.fb.ins().fadd(lod_v, lod_bias_v);

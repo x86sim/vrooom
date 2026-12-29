@@ -61,6 +61,18 @@ impl<'a> WaveLowerer<'a> {
             .result_type
             .or_else(|| val_id.and_then(|vid| self.value_type_id(vid)))
             .unwrap_or(ptr_pointee_ty);
+        if let Some(SpirvType::Float { width }) = self.spv.types.get(&elem_ty) {
+            if *width != 32 {
+                return Err(CompileError::Unsupported(
+                    "floating-point atomics require a 32-bit scalar".into(),
+                ));
+            }
+            if matches!(ptr_val, PtrVal::RawAddr { is_image: true, .. }) {
+                return Err(CompileError::Unsupported(
+                    "floating-point atomics on image texel pointers are unsupported".into(),
+                ));
+            }
+        }
         let is_u64 = matches!(
             self.spv.types.get(&elem_ty),
             Some(SpirvType::Int { width: 64, .. })
@@ -72,6 +84,7 @@ impl<'a> WaveLowerer<'a> {
                 binding,
                 dyn_binding,
                 is_readonly_ubo,
+                const_offset,
                 byte_offset,
                 ..
             } => {
@@ -81,12 +94,17 @@ impl<'a> WaveLowerer<'a> {
                     ));
                 }
                 if let Some(dv) = dyn_binding {
-                    let raw =
-                        self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, atomic_bytes);
+                    let raw = self.resolve_dyn_buffer_lane_addrs(
+                        set,
+                        dv,
+                        const_offset,
+                        byte_offset,
+                        atomic_bytes,
+                    );
                     AtomicTarget::DynChecked(raw)
                 } else {
                     let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
-                    let bo = self.fb.use_var(byte_offset);
+                    let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                     AtomicTarget::Bounded {
                         base_ptr,
                         size_u64,
@@ -94,14 +112,18 @@ impl<'a> WaveLowerer<'a> {
                     }
                 }
             }
-            PtrVal::Workgroup { byte_offset, .. } => {
+            PtrVal::Workgroup {
+                const_offset,
+                byte_offset,
+                ..
+            } => {
                 if self.stage != CompileStage::Compute {
                     return Err(CompileError::Unsupported(format!(
                         "StorageClass::Workgroup atomic is not valid in {:?} stage",
                         self.stage
                     )));
                 }
-                let bo = self.fb.use_var(byte_offset);
+                let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                 AtomicTarget::Bounded {
                     base_ptr: self.workgroup_mem_ptr,
                     size_u64: self.workgroup_mem_size_u64,
@@ -153,8 +175,8 @@ impl<'a> WaveLowerer<'a> {
         };
 
         let exec = self.fb.use_var(self.exec_mask_var);
-        let eff_mask = if self.stage == CompileStage::Fragment {
-            let live = self.fb.use_var(self.fs_live_mask_var);
+        let eff_mask = if let Some(flv) = self.fs_live_mask_var {
+            let live = self.fb.use_var(flv);
             self.fb.ins().band(exec, live)
         } else {
             exec
@@ -401,16 +423,8 @@ impl<'a> WaveLowerer<'a> {
 
     pub(super) fn emit_active_bitmask_i32(&mut self) -> Value {
         let mask = self.fb.use_var(self.exec_mask_var);
-        let zero = self.fb.ins().iconst(types::I32, 0);
-        let mut bits = zero;
-        for lane in 0..4u8 {
-            let m = self.fb.ins().extractlane(mask, lane);
-            let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m, 0);
-            let b = self.fb.ins().iconst(types::I32, 1i64 << lane);
-            let add = self.fb.ins().select(on, b, zero);
-            bits = self.fb.ins().bor(bits, add);
-        }
-        bits
+        let hb = self.fb.ins().vhigh_bits(types::I8, mask);
+        self.fb.ins().uextend(types::I32, hb)
     }
 
     pub(super) fn emit_first_active_lane_i32(&mut self) -> Value {

@@ -262,6 +262,28 @@ rust_test {
 }
 
 rust_test {
+    name: "vrooom_jit_interpolate_at_offset_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "interpolate_at_offset_operand",
+    srcs: ["crates/vrooom-jit/tests/interpolate_at_offset_operand.rs"],
+    rustlibs: [
+        "libvrooom_jit",
+        "libvrooom_spirv",
+    ],
+}
+
+rust_test {
+    name: "vrooom_jit_stage_block_store_bounds_test",
+    defaults: ["vrooom_rust_defaults"],
+    crate_name: "stage_block_store_bounds",
+    srcs: ["crates/vrooom-jit/tests/stage_block_store_bounds.rs"],
+    rustlibs: [
+        "libvrooom_jit",
+        "libvrooom_spirv",
+    ],
+}
+
+rust_test {
     name: "vrooom_rop_test",
     defaults: ["vrooom_rust_defaults"],
     crate_name: "vrooom_rop",

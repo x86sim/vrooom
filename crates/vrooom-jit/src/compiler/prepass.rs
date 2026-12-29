@@ -877,21 +877,28 @@ pub(super) fn spirv_const_f32_vec(spv: &SpirvModule, id: u32) -> Option<(u32, Ve
     }
 }
 
+#[inline]
+pub(super) fn alloc_spirv_id(next_id: &mut u32) -> Option<u32> {
+    let id = *next_id;
+    let next = id.checked_add(1)?;
+    *next_id = next;
+    Some(id)
+}
+
 pub(super) fn intern_scalar_const(
     spv: &mut SpirvModule,
     intern: &mut HashMap<(u32, u64), u32>,
     next_id: &mut u32,
     ty_id: u32,
     bits: u64,
-) -> u32 {
+) -> Option<u32> {
     if let Some(&id) = intern.get(&(ty_id, bits)) {
-        return id;
+        return Some(id);
     }
-    let id = *next_id;
-    *next_id += 1;
+    let id = alloc_spirv_id(next_id)?;
     spv.consts.insert(id, SpirvConst::Scalar { ty_id, bits });
     intern.insert((ty_id, bits), id);
-    id
+    Some(id)
 }
 
 pub(super) fn try_fold_spirv_const(
@@ -917,13 +924,7 @@ pub(super) fn try_fold_spirv_const(
             } else {
                 v as f32
             };
-            Some(intern_scalar_const(
-                spv,
-                intern,
-                next_id,
-                ty_id,
-                f.to_bits() as u64,
-            ))
+            intern_scalar_const(spv, intern, next_id, ty_id, f.to_bits() as u64)
         }
         Op::SNegate => {
             if !matches!(
@@ -933,13 +934,7 @@ pub(super) fn try_fold_spirv_const(
                 return None;
             }
             let (_, v) = spirv_const_u32(spv, *ops.get(2)?)?;
-            Some(intern_scalar_const(
-                spv,
-                intern,
-                next_id,
-                ty_id,
-                0u32.wrapping_sub(v) as u64,
-            ))
+            intern_scalar_const(spv, intern, next_id, ty_id, 0u32.wrapping_sub(v) as u64)
         }
         Op::IAdd | Op::ISub | Op::IMul => {
             if !matches!(
@@ -955,18 +950,12 @@ pub(super) fn try_fold_spirv_const(
                 Op::ISub => a.wrapping_sub(b),
                 _ => a.wrapping_mul(b),
             };
-            Some(intern_scalar_const(spv, intern, next_id, ty_id, r as u64))
+            intern_scalar_const(spv, intern, next_id, ty_id, r as u64)
         }
         Op::FNegate => {
             if matches!(spv.types.get(&ty_id), Some(SpirvType::Float { width: 32 })) {
                 let a = spirv_const_f32(spv, *ops.get(2)?)?;
-                return Some(intern_scalar_const(
-                    spv,
-                    intern,
-                    next_id,
-                    ty_id,
-                    (-a).to_bits() as u64,
-                ));
+                return intern_scalar_const(spv, intern, next_id, ty_id, (-a).to_bits() as u64);
             }
             None
         }
@@ -982,13 +971,7 @@ pub(super) fn try_fold_spirv_const(
                 if !r.is_finite() {
                     return None;
                 }
-                return Some(intern_scalar_const(
-                    spv,
-                    intern,
-                    next_id,
-                    ty_id,
-                    r.to_bits() as u64,
-                ));
+                return intern_scalar_const(spv, intern, next_id, ty_id, r.to_bits() as u64);
             }
             let (elem_ty, va) = spirv_const_f32_vec(spv, *ops.get(2)?)?;
             let (_, vb) = spirv_const_f32_vec(spv, *ops.get(3)?)?;
@@ -1011,10 +994,9 @@ pub(super) fn try_fold_spirv_const(
                     next_id,
                     elem_ty,
                     r.to_bits() as u64,
-                ));
+                )?);
             }
-            let id = *next_id;
-            *next_id += 1;
+            let id = alloc_spirv_id(next_id)?;
             spv.consts.insert(
                 id,
                 SpirvConst::Composite {
@@ -1039,10 +1021,9 @@ pub(super) fn try_fold_spirv_const(
                     next_id,
                     elem_ty,
                     r.to_bits() as u64,
-                ));
+                )?);
             }
-            let id = *next_id;
-            *next_id += 1;
+            let id = alloc_spirv_id(next_id)?;
             spv.consts.insert(
                 id,
                 SpirvConst::Composite {
@@ -1056,8 +1037,7 @@ pub(super) fn try_fold_spirv_const(
             if ops.len() <= 2 || !ops[2..].iter().all(|id| spv.consts.contains_key(id)) {
                 return None;
             }
-            let id = *next_id;
-            *next_id += 1;
+            let id = alloc_spirv_id(next_id)?;
             spv.consts.insert(
                 id,
                 SpirvConst::Composite {
@@ -1240,16 +1220,15 @@ pub(super) fn intern_bool_const(
     bool_ids: &mut [Option<u32>; 2],
     next_id: &mut u32,
     val: bool,
-) -> u32 {
+) -> Option<u32> {
     let slot = usize::from(val);
     if let Some(id) = bool_ids[slot] {
-        return id;
+        return Some(id);
     }
-    let id = *next_id;
-    *next_id += 1;
+    let id = alloc_spirv_id(next_id)?;
     spv.consts.insert(id, SpirvConst::Bool(val));
     bool_ids[slot] = Some(id);
-    id
+    Some(id)
 }
 
 #[inline]
@@ -1369,7 +1348,7 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                         folded = match inst.op {
                             Op::LogicalNot if is_bool_ty && ops.len() >= 3 => {
                                 if let Some(SpirvConst::Bool(a)) = spv.consts.get(&ops[2]) {
-                                    Some(intern_bool_const(spv, &mut bool_ids, &mut next_id, !*a))
+                                    intern_bool_const(spv, &mut bool_ids, &mut next_id, !*a)
                                 } else {
                                     None
                                 }
@@ -1384,12 +1363,9 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                                     _ => None,
                                 };
                                 match (ca, cb) {
-                                    (Some(false), _) | (_, Some(false)) => Some(intern_bool_const(
-                                        spv,
-                                        &mut bool_ids,
-                                        &mut next_id,
-                                        false,
-                                    )),
+                                    (Some(false), _) | (_, Some(false)) => {
+                                        intern_bool_const(spv, &mut bool_ids, &mut next_id, false)
+                                    }
                                     (Some(true), _) => Some(ops[3]),
                                     (_, Some(true)) => Some(ops[2]),
                                     _ => None,
@@ -1405,12 +1381,9 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                                     _ => None,
                                 };
                                 match (ca, cb) {
-                                    (Some(true), _) | (_, Some(true)) => Some(intern_bool_const(
-                                        spv,
-                                        &mut bool_ids,
-                                        &mut next_id,
-                                        true,
-                                    )),
+                                    (Some(true), _) | (_, Some(true)) => {
+                                        intern_bool_const(spv, &mut bool_ids, &mut next_id, true)
+                                    }
                                     (Some(false), _) => Some(ops[3]),
                                     (_, Some(false)) => Some(ops[2]),
                                     _ => None,
@@ -1426,7 +1399,7 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                                         } else {
                                             *a != *b
                                         };
-                                        Some(intern_bool_const(spv, &mut bool_ids, &mut next_id, r))
+                                        intern_bool_const(spv, &mut bool_ids, &mut next_id, r)
                                     }
                                     _ => None,
                                 }
@@ -1452,7 +1425,7 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                             {
                                 match (spirv_const_u32(spv, ops[2]), spirv_const_u32(spv, ops[3])) {
                                     (Some((_, a)), Some((_, b))) => eval_int_cmp_u32(inst.op, a, b)
-                                        .map(|r| {
+                                        .and_then(|r| {
                                             intern_bool_const(spv, &mut bool_ids, &mut next_id, r)
                                         }),
                                     _ => None,
@@ -1472,13 +1445,13 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                                             Op::BitwiseOr => a | b,
                                             _ => a ^ b,
                                         };
-                                        Some(intern_scalar_const(
+                                        intern_scalar_const(
                                             spv,
                                             &mut const_intern,
                                             &mut next_id,
                                             ty_id,
                                             r as u64,
-                                        ))
+                                        )
                                     }
                                     _ => None,
                                 }
@@ -1801,6 +1774,11 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
     let mut id_slots = Vec::new();
     let mut any_inlined = false;
 
+    // Precompute reachable static call counts so multi-called medium/loopy pure helpers stay
+    // outlined as shared `CallConv::Tail` Cranelift functions instead of being duplicated into
+    // the entry function.
+    let call_counts = count_reachable_call_sites(spv, entry_id);
+
     for _ in 0..MAX_INLINES {
         let Some(entry) = spv.functions.get(&entry_id) else {
             return;
@@ -1823,6 +1801,12 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
                         if let Some(callee) = spv.functions.get(&cid) {
                             let callee_insts: usize =
                                 callee.blocks.iter().map(|b| b.instructions.len()).sum();
+                            let multi_called = call_counts.get(&cid).copied().unwrap_or(0) >= 2;
+                            if multi_called
+                                && callee_should_defer_to_outliner(spv, callee, entry_id)
+                            {
+                                continue;
+                            }
                             if entry_insts + callee_insts <= MAX_ENTRY_INSTS
                                 && callee_can_inline_ir(spv, callee, entry_id, MAX_CALLEE_INSTS)
                             {
@@ -1848,6 +1832,32 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
             break;
         }
 
+        // Ensure enough fresh SPIR-V IDs remain before mutating the caller.
+        let needed_ids = callee
+            .local_vars
+            .len()
+            .saturating_add(callee.blocks.len())
+            .saturating_add(
+                callee
+                    .blocks
+                    .iter()
+                    .map(|b| {
+                        b.instructions
+                            .iter()
+                            .filter(|i| i.result_id.is_some())
+                            .count()
+                    })
+                    .sum::<usize>(),
+            )
+            .saturating_add(1);
+        if u32::try_from(needed_ids)
+            .ok()
+            .and_then(|n| next_id.checked_add(n))
+            .is_none()
+        {
+            break;
+        }
+
         // Build fresh ID and block-label remapping tables for the cloned callee.
         let mut id_map: HashMap<u32, u32> = HashMap::new();
         let mut label_map: HashMap<u32, u32> = HashMap::new();
@@ -1855,21 +1865,18 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
             id_map.insert(param_id, arg_id);
         }
         for lv in &callee.local_vars {
-            let fresh = next_id;
-            next_id += 1;
+            let fresh = alloc_spirv_id(&mut next_id).unwrap();
             id_map.insert(lv.id, fresh);
             let mut cloned_lv = lv.clone();
             cloned_lv.id = fresh;
             entry.local_vars.push(cloned_lv);
         }
         for cblk in &callee.blocks {
-            let fresh_lbl = next_id;
-            next_id += 1;
+            let fresh_lbl = alloc_spirv_id(&mut next_id).unwrap();
             label_map.insert(cblk.label_id, fresh_lbl);
             for cinst in &cblk.instructions {
                 if let Some(old_rid) = cinst.result_id {
-                    let fresh_rid = next_id;
-                    next_id += 1;
+                    let fresh_rid = alloc_spirv_id(&mut next_id).unwrap();
                     id_map.insert(old_rid, fresh_rid);
                     if let Some(mut dec) = spv.decorations.get(&old_rid).cloned() {
                         dec.spec_id = None;
@@ -1879,8 +1886,7 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
             }
         }
 
-        let after_lbl = next_id;
-        next_id += 1;
+        let after_lbl = alloc_spirv_id(&mut next_id).unwrap();
         let caller_lbl = entry.blocks[blk_idx].label_id;
         let tail_insts = entry.blocks[blk_idx].instructions.split_off(call_idx + 1);
         entry.blocks[blk_idx].instructions.pop(); // remove `OpFunctionCall`
@@ -2029,24 +2035,20 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
         return;
     };
     let mut const_intern: HashMap<(u32, u64), u32> = HashMap::new();
-    let mut next_id = spv.header.bound.max(1);
+    let mut next_id = compute_next_spirv_id(spv);
     for (&id, c) in &spv.consts {
-        next_id = next_id.max(id + 1);
         if let SpirvConst::Scalar { ty_id, bits } = *c {
             const_intern.entry((ty_id, bits)).or_insert(id);
         }
     }
-    for &id in spv.types.keys().chain(spv.global_vars.keys()) {
-        next_id = next_id.max(id + 1);
-    }
     for v in &func.local_vars {
-        next_id = next_id.max(v.id + 1);
+        next_id = next_id.max(v.id.saturating_add(1));
     }
     for blk in &func.blocks {
-        next_id = next_id.max(blk.label_id + 1);
+        next_id = next_id.max(blk.label_id.saturating_add(1));
         for inst in &blk.instructions {
             if let Some(rid) = inst.result_id {
-                next_id = next_id.max(rid + 1);
+                next_id = next_id.max(rid.saturating_add(1));
             }
         }
     }
@@ -2350,10 +2352,30 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
             }
             let final_val = cur;
 
-            let added = body_blk
-                .instructions
-                .len()
-                .saturating_mul(iter_vals.len().saturating_sub(1));
+            // Charge transitive callee instruction cost for any `OpFunctionCall` in the loop body
+            // so constant-trip loops calling non-trivial helpers are not multiplied up to 8×.
+            const MAX_UNROLL_CALLEE_INSTS: usize = 24;
+            let mut eff_body_insts = 0usize;
+            let mut has_heavy_call = false;
+            for inst in &body_blk.instructions {
+                if inst.op == Op::FunctionCall {
+                    if let Some(&cid) = inst.operands.get(2) {
+                        let cost = transitive_func_insts(spv, cid, 0);
+                        if cost > MAX_UNROLL_CALLEE_INSTS {
+                            has_heavy_call = true;
+                            break;
+                        }
+                        eff_body_insts = eff_body_insts.saturating_add(cost.max(1));
+                        continue;
+                    }
+                }
+                eff_body_insts = eff_body_insts.saturating_add(1);
+            }
+            if has_heavy_call {
+                continue;
+            }
+
+            let added = eff_body_insts.saturating_mul(iter_vals.len().saturating_sub(1));
             if total_insts.saturating_add(added) > MAX_UNROLLED_FUNC_INSTS {
                 continue;
             }
@@ -2449,14 +2471,50 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                 continue;
             }
 
+            // If `merge_block` has `OpPhi` instructions that already reference `pred_label`,
+            // rewriting `cond_label -> pred_label` would create duplicate PHI predecessor edges;
+            // skip unrolling in that case. Otherwise rewrite `cond_label -> pred_label` below.
+            if let Some(&merge_idx) = label_to_idx.get(&merge_block) {
+                let pred_already_in_merge_phi = func.blocks[merge_idx]
+                    .instructions
+                    .iter()
+                    .take_while(|i| i.op == Op::Phi)
+                    .any(|phi| {
+                        phi.operands
+                            .iter()
+                            .skip(3)
+                            .step_by(2)
+                            .any(|&lbl| lbl == pred_label)
+                    });
+                if pred_already_in_merge_phi {
+                    continue;
+                }
+            }
+
             // Clone and constant-fold each iteration directly into `pred`.
             let body_insts = body_blk.instructions.clone();
+            let worst_case_ids = iter_vals
+                .len()
+                .saturating_mul(body_insts.len().saturating_mul(5).saturating_add(1))
+                .saturating_add(1);
+            if u32::try_from(worst_case_ids)
+                .ok()
+                .and_then(|n| next_id.checked_add(n))
+                .is_none()
+            {
+                break;
+            }
             let mut unrolled = Vec::with_capacity(body_insts.len() * iter_vals.len() + 1);
             let mut id_map: HashMap<u32, u32> = HashMap::new();
-            for iv_val in iter_vals {
+            let mut id_exhausted = false;
+            'unroll_iters: for iv_val in iter_vals {
                 id_map.clear();
-                let iv_const_id =
-                    intern_scalar_const(spv, &mut const_intern, &mut next_id, iv_ty, iv_val as u64);
+                let Some(iv_const_id) =
+                    intern_scalar_const(spv, &mut const_intern, &mut next_id, iv_ty, iv_val as u64)
+                else {
+                    id_exhausted = true;
+                    break;
+                };
                 for inst in &body_insts {
                     if inst.op == Op::Load && inst.operands.len() == 3 && inst.operands[2] == iv_var
                     {
@@ -2479,8 +2537,10 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                             id_map.insert(old_rid, folded_id);
                             continue;
                         }
-                        let new_rid = next_id;
-                        next_id += 1;
+                        let Some(new_rid) = alloc_spirv_id(&mut next_id) else {
+                            id_exhausted = true;
+                            break 'unroll_iters;
+                        };
                         cloned.result_id = Some(new_rid);
                         let id_slot = usize::from(cloned.result_type.is_some());
                         cloned.operands[id_slot] = new_rid;
@@ -2493,14 +2553,19 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                     unrolled.push(cloned);
                 }
             }
+            if id_exhausted {
+                break;
+            }
             if iv_used_outside {
-                let final_const_id = intern_scalar_const(
+                let Some(final_const_id) = intern_scalar_const(
                     spv,
                     &mut const_intern,
                     &mut next_id,
                     iv_ty,
                     final_val as u64,
-                );
+                ) else {
+                    break;
+                };
                 unrolled.push(SpirvInst {
                     op: Op::Store,
                     result_type: None,
@@ -2512,6 +2577,20 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
             }
             func.blocks[pred_idx].instructions.extend(unrolled);
             func.blocks[pred_idx].terminator = BlockTerminator::Branch(merge_block);
+            if let Some(&merge_idx) = label_to_idx.get(&merge_block) {
+                for inst in &mut func.blocks[merge_idx].instructions {
+                    if inst.op != Op::Phi {
+                        break;
+                    }
+                    let mut i = 3;
+                    while i < inst.operands.len() {
+                        if inst.operands[i] == cond_label {
+                            inst.operands[i] = pred_label;
+                        }
+                        i += 2;
+                    }
+                }
+            }
             func.blocks.retain(|b| !loop_labels.contains(&b.label_id));
             coalesce_straight_line_blocks(&mut func);
             did_unroll = true;
@@ -2600,6 +2679,7 @@ pub(super) fn callee_is_side_effect_free(
                 | Op::AtomicIIncrement
                 | Op::AtomicIDecrement
                 | Op::AtomicIAdd
+                | Op::AtomicFAddEXT
                 | Op::AtomicISub
                 | Op::AtomicSMin
                 | Op::AtomicUMin
@@ -2609,7 +2689,8 @@ pub(super) fn callee_is_side_effect_free(
                 | Op::AtomicOr
                 | Op::AtomicXor
                 | Op::ControlBarrier
-                | Op::MemoryBarrier => return false,
+                | Op::MemoryBarrier
+                | Op::ReadClockKHR => return false,
                 Op::ExtInst => {
                     if ext_inst_out_ptr(spv, inst).is_some_and(|p| !local_ptrs.contains(&p)) {
                         return false;
@@ -2707,6 +2788,7 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
             | Op::AtomicIIncrement
             | Op::AtomicIDecrement
             | Op::AtomicIAdd
+            | Op::AtomicFAddEXT
             | Op::AtomicISub
             | Op::AtomicSMin
             | Op::AtomicUMin
@@ -2716,7 +2798,8 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
             | Op::AtomicOr
             | Op::AtomicXor
             | Op::ControlBarrier
-            | Op::MemoryBarrier => break,
+            | Op::MemoryBarrier
+            | Op::ReadClockKHR => break,
             Op::FunctionCall => {
                 let mut vis = HashSet::new();
                 let ok = inst
@@ -3275,13 +3358,22 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
         }
     }
 
-    for gv in spv.global_vars.values() {
-        if matches!(
-            gv.storage_class,
-            StorageClass::StorageBuffer
+    let is_observable_write_sc = |sc: StorageClass| {
+        matches!(
+            sc,
+            StorageClass::PhysicalStorageBuffer
+                | StorageClass::StorageBuffer
                 | StorageClass::Uniform
-                | StorageClass::PhysicalStorageBuffer
-        ) {
+                | StorageClass::Image
+                | StorageClass::AtomicCounter
+                | StorageClass::Workgroup
+                | StorageClass::CrossWorkgroup
+                | StorageClass::Generic
+        )
+    };
+
+    for gv in spv.global_vars.values() {
+        if is_observable_write_sc(gv.storage_class) {
             buf_ptr_ids.insert(gv.id);
         }
     }
@@ -3325,6 +3417,7 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                     | Op::AtomicIIncrement
                     | Op::AtomicIDecrement
                     | Op::AtomicIAdd
+                    | Op::AtomicFAddEXT
                     | Op::AtomicISub
                     | Op::AtomicSMin
                     | Op::AtomicUMin
@@ -3385,17 +3478,8 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                     if let (Some(rid), Some(rt)) = (inst.result_id, inst.result_type) {
                         if matches!(
                             spv.types.get(&rt),
-                            Some(SpirvType::Pointer {
-                                storage_class: StorageClass::PhysicalStorageBuffer
-                                    | StorageClass::StorageBuffer
-                                    | StorageClass::Uniform
-                                    | StorageClass::Image
-                                    | StorageClass::AtomicCounter
-                                    | StorageClass::Workgroup
-                                    | StorageClass::CrossWorkgroup
-                                    | StorageClass::Generic,
-                                ..
-                            })
+                            Some(SpirvType::Pointer { storage_class, .. })
+                                if is_observable_write_sc(*storage_class)
                         ) {
                             buf_ptr_ids.insert(rid);
                         }
@@ -3643,7 +3727,24 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
     pulled.sort_unstable_by_key(|&(slot, _, _)| slot);
     info.pulled_input_slots = pulled;
 
-    info.can_compile_fast_variant = !info.uses_frag_coord
+    // Large ALU-bound fragment shaders gain negligible benefit from specialized
+    // affine/perspective no-depth variants while paying 3x compile time, peak RSS,
+    // and executable slab footprint. Keep 3-variant specialization for small/medium
+    // rasterized shaders (<= 800 reachable SPIR-V instructions).
+    const MAX_FAST_VARIANT_INSTS: usize = 800;
+    let reachable_insts: usize = reachable_funcs
+        .iter()
+        .map(|fid| {
+            spv.functions[fid]
+                .blocks
+                .iter()
+                .map(|b| b.instructions.len())
+                .sum::<usize>()
+        })
+        .sum();
+
+    info.can_compile_fast_variant = reachable_insts <= MAX_FAST_VARIANT_INSTS
+        && !info.uses_frag_coord
         && !info.uses_point_coord
         && !info.uses_subpass_data
         && !info.uses_dynamic_fs_input
@@ -3828,4 +3929,1940 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
         }
     }
     info
+}
+
+/// Per-function SSA lowering plan computed in O(N) before Cranelift IR emission.
+///
+/// `direct_ok_ids` is a **fail-closed allowlist**: any SPIR-V result ID NOT in
+/// `direct_ok_ids` falls back to Cranelift `Variable`s via `SSABuilder`.
+/// `loop_hdr_escaping_ids` tracks the exact subset of loop-header definitions
+/// read outside their enclosing loop (the only defs needing `pre_init_blk`
+/// zero-initialization and `in_loop_hdr_emit` lane-blending).
+#[derive(Default, Clone)]
+pub(super) struct FuncSsaPlan {
+    pub(super) direct_ok_ids: HashSet<u32>,
+    pub(super) loop_hdr_escaping_ids: HashSet<u32>,
+}
+
+/// Classify every SPIR-V SSA definition in `func` as either direct-`Value`-eligible
+/// (strictly dominating every use in VROOOM's predicated SIMD4 Cranelift CFG) or
+/// requiring a Cranelift `Variable`, and identify loop-header defs escaping their loop.
+pub(super) fn classify_func_ssa(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    has_barrier_coroutine: bool,
+    has_cross_strip_subgroup_ops: bool,
+) -> FuncSsaPlan {
+    if func.blocks.is_empty() {
+        return FuncSsaPlan::default();
+    }
+
+    let func_has_barriers = has_barrier_coroutine
+        && (count_barriers_in_func(spv, func, 0) > 0
+            || (has_cross_strip_subgroup_ops && func_has_cross_strip_subgroup_ops(spv, func, 0)));
+
+    let blocks_by_label: HashMap<u32, &SpirvBlock> =
+        func.blocks.iter().map(|b| (b.label_id, b)).collect();
+
+    let mut all_def_ids: HashSet<u32> = HashSet::new();
+    let mut phi_ids: HashSet<u32> = HashSet::new();
+    let mut all_loop_hdr_defs: HashSet<u32> = HashSet::new();
+    for &(_, pid) in &func.params {
+        all_def_ids.insert(pid);
+    }
+    for blk in &func.blocks {
+        let is_lh = matches!(blk.merge, Some(MergeInfo::Loop { .. }));
+        for inst in &blk.instructions {
+            if let Some(rid) = inst.result_id {
+                all_def_ids.insert(rid);
+                if inst.op == Op::Phi {
+                    phi_ids.insert(rid);
+                } else if is_lh {
+                    all_loop_hdr_defs.insert(rid);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct DefSite {
+        path: Vec<(u32, u32)>,
+        seq: u32,
+        bar_epoch: u32,
+        in_loop_hdr: Option<u32>,
+    }
+
+    #[derive(Copy, Clone)]
+    struct WalkLoopCtx {
+        header_label: u32,
+        merge_label: u32,
+        continue_label: u32,
+    }
+
+    struct WalkSwitchCtx {
+        merge_label: u32,
+        targets: HashSet<u32>,
+    }
+
+    struct SsaClassifier<'m> {
+        spv: &'m SpirvModule,
+        blocks_by_label: HashMap<u32, &'m SpirvBlock>,
+        all_def_ids: HashSet<u32>,
+        phi_ids: HashSet<u32>,
+        func_has_barriers: bool,
+        has_cross_strip_subgroup_ops: bool,
+        callee_has_barriers_cache: HashMap<u32, bool>,
+
+        path: Vec<(u32, u32)>,
+        loop_stack: Vec<u32>,
+        bar_epoch: u32,
+        seq: u32,
+        region_depth: u32,
+        emitted_blocks: u32,
+        active: HashSet<u32>,
+        visit_count: HashMap<u32, u32>,
+        visited_phi_edges: HashSet<(u32, u32)>,
+        id_slots: Vec<usize>,
+
+        def_site: HashMap<u32, DefSite>,
+        disqualified: HashSet<u32>,
+        used_before_def: HashSet<u32>,
+        loop_hdr_escaping: HashSet<u32>,
+        aborted: bool,
+    }
+
+    impl<'m> SsaClassifier<'m> {
+        fn callee_has_barriers(&mut self, callee_id: u32) -> bool {
+            if !self.func_has_barriers {
+                return false;
+            }
+            if let Some(&cached) = self.callee_has_barriers_cache.get(&callee_id) {
+                return cached;
+            }
+            let has = self.spv.functions.get(&callee_id).is_some_and(|callee| {
+                count_barriers_in_func(self.spv, callee, 0) > 0
+                    || (self.has_cross_strip_subgroup_ops
+                        && func_has_cross_strip_subgroup_ops(self.spv, callee, 0))
+            });
+            self.callee_has_barriers_cache.insert(callee_id, has);
+            has
+        }
+
+        fn inst_splits_barrier_epoch(&mut self, inst: &SpirvInst) -> bool {
+            if !self.func_has_barriers {
+                return false;
+            }
+            if inst.op == Op::ControlBarrier
+                && is_workgroup_control_barrier(self.spv, &inst.operands)
+            {
+                return true;
+            }
+            if self.has_cross_strip_subgroup_ops && is_cross_strip_subgroup_inst(self.spv, inst) {
+                return true;
+            }
+            if inst.op == Op::FunctionCall && inst.operands.len() >= 3 {
+                return self.callee_has_barriers(inst.operands[2]);
+            }
+            false
+        }
+
+        fn record_use(&mut self, id: u32) {
+            if !self.all_def_ids.contains(&id) || self.phi_ids.contains(&id) {
+                return;
+            }
+            if let Some(ds) = self.def_site.get(&id) {
+                let epoch_ok = !self.func_has_barriers || ds.bar_epoch == self.bar_epoch;
+                let path_ok =
+                    ds.path.len() <= self.path.len() && self.path[..ds.path.len()] == ds.path[..];
+                let seq_ok = ds.path.len() < self.path.len() || ds.seq < self.seq;
+                if !(epoch_ok && path_ok && seq_ok) {
+                    self.disqualified.insert(id);
+                }
+                if let Some(hdr_lbl) = ds.in_loop_hdr {
+                    if !self.loop_stack.contains(&hdr_lbl) {
+                        self.loop_hdr_escaping.insert(id);
+                        self.disqualified.insert(id);
+                    }
+                }
+            } else {
+                self.disqualified.insert(id);
+                self.used_before_def.insert(id);
+            }
+        }
+
+        fn record_inst_uses(&mut self, inst: &SpirvInst) {
+            self.seq = self.seq.saturating_add(1);
+            if spirv_inst_id_operand_indices(inst, &mut self.id_slots) {
+                let n = self.id_slots.len();
+                for i in 0..n {
+                    let slot = self.id_slots[i];
+                    self.record_use(inst.operands[slot]);
+                }
+            } else {
+                let start =
+                    usize::from(inst.result_type.is_some()) + usize::from(inst.result_id.is_some());
+                for &op in &inst.operands[start..] {
+                    self.record_use(op);
+                }
+            }
+        }
+
+        fn record_inst_def(&mut self, inst: &SpirvInst, in_loop_hdr: Option<u32>) {
+            let Some(rid) = inst.result_id else {
+                return;
+            };
+            if self.phi_ids.contains(&rid) {
+                return;
+            }
+            self.seq = self.seq.saturating_add(1);
+            if self.used_before_def.contains(&rid) {
+                self.disqualified.insert(rid);
+                if in_loop_hdr.is_some() {
+                    self.loop_hdr_escaping.insert(rid);
+                }
+            }
+            if self.def_site.contains_key(&rid) {
+                self.disqualified.insert(rid);
+                if in_loop_hdr.is_some() {
+                    self.loop_hdr_escaping.insert(rid);
+                }
+            } else {
+                self.def_site.insert(
+                    rid,
+                    DefSite {
+                        path: self.path.clone(),
+                        seq: self.seq,
+                        bar_epoch: self.bar_epoch,
+                        in_loop_hdr,
+                    },
+                );
+            }
+        }
+
+        fn record_target_phi_uses(&mut self, from_label: u32, target_label: u32) {
+            self.visited_phi_edges.insert((from_label, target_label));
+            let Some(&target_blk) = self.blocks_by_label.get(&target_label) else {
+                return;
+            };
+            self.seq = self.seq.saturating_add(1);
+            for inst in &target_blk.instructions {
+                if inst.op != Op::Phi {
+                    break;
+                }
+                let mut i = 2;
+                while i + 1 < inst.operands.len() {
+                    let val_id = inst.operands[i];
+                    let pred_lbl = inst.operands[i + 1];
+                    if pred_lbl == from_label {
+                        self.record_use(val_id);
+                    }
+                    i += 2;
+                }
+            }
+        }
+
+        fn find_switch_fallthrough(
+            &self,
+            start: u32,
+            merge_block: u32,
+            target_set: &HashSet<u32>,
+        ) -> Option<u32> {
+            let mut cur = start;
+            for _ in 0..256 {
+                let &blk = self.blocks_by_label.get(&cur)?;
+                match blk.merge {
+                    Some(MergeInfo::Selection { merge_block: m })
+                    | Some(MergeInfo::Loop { merge_block: m, .. }) => {
+                        if m == merge_block {
+                            return None;
+                        }
+                        if m != start && target_set.contains(&m) {
+                            return Some(m);
+                        }
+                        cur = m;
+                    }
+                    None => match &blk.terminator {
+                        BlockTerminator::Branch(t) => {
+                            if *t == merge_block {
+                                return None;
+                            }
+                            if *t != start && target_set.contains(t) {
+                                return Some(*t);
+                            }
+                            cur = *t;
+                        }
+                        _ => return None,
+                    },
+                }
+            }
+            None
+        }
+
+        fn walk_branch_arm(
+            &mut self,
+            arm_block: u32,
+            stop_target: Option<u32>,
+            loop_ctx: Option<WalkLoopCtx>,
+            switch_ctx: Option<&WalkSwitchCtx>,
+        ) {
+            if let Some(sc) = switch_ctx {
+                if arm_block == sc.merge_label || sc.targets.contains(&arm_block) {
+                    return;
+                }
+            }
+            if let Some(lc) = loop_ctx {
+                if arm_block == lc.continue_label || arm_block == lc.merge_label {
+                    return;
+                }
+            }
+            if Some(arm_block) == stop_target {
+                return;
+            }
+            self.walk_region(arm_block, stop_target, loop_ctx, switch_ctx);
+        }
+
+        fn walk_loop_branch(
+            &mut self,
+            from_label: u32,
+            cond_id: u32,
+            true_block: u32,
+            false_block: u32,
+            lc: WalkLoopCtx,
+        ) {
+            self.seq = self.seq.saturating_add(1);
+            self.record_use(cond_id);
+            let stay_blk = if false_block == lc.merge_label {
+                true_block
+            } else if true_block == lc.merge_label {
+                false_block
+            } else {
+                self.aborted = true;
+                return;
+            };
+            self.record_target_phi_uses(from_label, lc.merge_label);
+            if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                self.bar_epoch = self.bar_epoch.saturating_add(1);
+            }
+            self.path.push((from_label, 1));
+            self.record_target_phi_uses(from_label, stay_blk);
+            if stay_blk != lc.continue_label && stay_blk != lc.header_label {
+                self.walk_region(stay_blk, Some(lc.merge_label), Some(lc), None);
+            }
+            self.path.pop();
+        }
+
+        fn walk_region(
+            &mut self,
+            start_label: u32,
+            stop_label: Option<u32>,
+            loop_ctx: Option<WalkLoopCtx>,
+            switch_ctx: Option<&WalkSwitchCtx>,
+        ) {
+            const MAX_REGION_DEPTH: u32 = 128;
+            if self.aborted || self.region_depth >= MAX_REGION_DEPTH {
+                self.aborted = true;
+                return;
+            }
+            self.region_depth += 1;
+            let mut entered: Vec<u32> = Vec::new();
+            self.walk_region_inner(start_label, stop_label, loop_ctx, switch_ctx, &mut entered);
+            for lbl in entered {
+                self.active.remove(&lbl);
+            }
+            self.region_depth -= 1;
+        }
+
+        fn walk_region_inner(
+            &mut self,
+            start_label: u32,
+            stop_label: Option<u32>,
+            loop_ctx: Option<WalkLoopCtx>,
+            switch_ctx: Option<&WalkSwitchCtx>,
+            entered: &mut Vec<u32>,
+        ) {
+            let mut cur_label = start_label;
+            loop {
+                if self.aborted || Some(cur_label) == stop_label {
+                    return;
+                }
+                const MAX_EMITTED_BLOCKS: u32 = 16_384;
+                self.emitted_blocks = self.emitted_blocks.saturating_add(1);
+                if self.emitted_blocks > MAX_EMITTED_BLOCKS || !self.active.insert(cur_label) {
+                    self.aborted = true;
+                    return;
+                }
+                entered.push(cur_label);
+                *self.visit_count.entry(cur_label).or_insert(0) += 1;
+                let Some(&blk) = self.blocks_by_label.get(&cur_label) else {
+                    self.aborted = true;
+                    return;
+                };
+
+                let is_loop_hdr = matches!(blk.merge, Some(MergeInfo::Loop { .. }));
+                if !is_loop_hdr {
+                    for inst in &blk.instructions {
+                        if inst.op == Op::Phi {
+                            continue;
+                        }
+                        self.record_inst_uses(inst);
+                        if self.inst_splits_barrier_epoch(inst) {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        self.record_inst_def(inst, None);
+                    }
+                }
+
+                match (blk.merge, &blk.terminator) {
+                    (
+                        Some(MergeInfo::Selection { merge_block }),
+                        BlockTerminator::BranchConditional {
+                            cond_id,
+                            true_block,
+                            false_block,
+                        },
+                    ) => {
+                        let entry_epoch = self.bar_epoch;
+                        self.seq = self.seq.saturating_add(1);
+                        self.record_use(*cond_id);
+                        if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        self.path.push((cur_label, 1));
+                        self.record_target_phi_uses(cur_label, *true_block);
+                        self.walk_branch_arm(*true_block, Some(merge_block), loop_ctx, switch_ctx);
+                        self.path.pop();
+
+                        self.path.push((cur_label, 2));
+                        self.record_target_phi_uses(cur_label, *false_block);
+                        self.walk_branch_arm(*false_block, Some(merge_block), loop_ctx, switch_ctx);
+                        self.path.pop();
+
+                        if self.func_has_barriers && self.bar_epoch > entry_epoch {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        cur_label = merge_block;
+                    }
+                    (
+                        Some(MergeInfo::Selection { merge_block }),
+                        BlockTerminator::Switch {
+                            selector_id,
+                            default_block,
+                            targets,
+                        },
+                    ) => {
+                        let entry_epoch = self.bar_epoch;
+                        self.seq = self.seq.saturating_add(1);
+                        self.record_use(*selector_id);
+                        let mut unique_order: Vec<u32> = Vec::new();
+                        let mut seen: HashSet<u32> = HashSet::new();
+                        for &(_, tgt) in targets {
+                            if tgt != merge_block && seen.insert(tgt) {
+                                unique_order.push(tgt);
+                            }
+                        }
+                        if *default_block != merge_block && seen.insert(*default_block) {
+                            unique_order.push(*default_block);
+                        }
+                        if targets.iter().any(|&(_, t)| t == merge_block)
+                            || *default_block == merge_block
+                        {
+                            self.record_target_phi_uses(cur_label, merge_block);
+                        }
+                        let target_set: HashSet<u32> = unique_order.iter().copied().collect();
+                        let mut indeg: HashMap<u32, usize> =
+                            unique_order.iter().map(|&t| (t, 0usize)).collect();
+                        let mut fall_edge: HashMap<u32, u32> = HashMap::new();
+                        for &t in &unique_order {
+                            if let Some(next_t) =
+                                self.find_switch_fallthrough(t, merge_block, &target_set)
+                            {
+                                fall_edge.insert(t, next_t);
+                                if let Some(d) = indeg.get_mut(&next_t) {
+                                    *d += 1;
+                                }
+                            }
+                        }
+                        let mut ordered: Vec<u32> = Vec::with_capacity(unique_order.len());
+                        let mut emitted_set: HashSet<u32> = HashSet::new();
+                        while ordered.len() < unique_order.len() {
+                            let pick = unique_order
+                                .iter()
+                                .copied()
+                                .find(|t| !emitted_set.contains(t) && indeg[t] == 0)
+                                .or_else(|| {
+                                    unique_order
+                                        .iter()
+                                        .copied()
+                                        .find(|t| !emitted_set.contains(t))
+                                });
+                            let Some(t) = pick else {
+                                break;
+                            };
+                            ordered.push(t);
+                            emitted_set.insert(t);
+                            if let Some(&next_t) = fall_edge.get(&t) {
+                                if let Some(d) = indeg.get_mut(&next_t) {
+                                    *d = d.saturating_sub(1);
+                                }
+                            }
+                        }
+                        let inner_sw = WalkSwitchCtx {
+                            merge_label: merge_block,
+                            targets: target_set,
+                        };
+                        for (idx, &tgt) in ordered.iter().enumerate() {
+                            if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                                self.bar_epoch = self.bar_epoch.saturating_add(1);
+                            }
+                            self.path.push((cur_label, (idx as u32) + 1));
+                            self.record_target_phi_uses(cur_label, tgt);
+                            self.walk_region(tgt, Some(merge_block), loop_ctx, Some(&inner_sw));
+                            self.path.pop();
+                        }
+                        if self.func_has_barriers && self.bar_epoch > entry_epoch {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        cur_label = merge_block;
+                    }
+                    (
+                        Some(MergeInfo::Loop {
+                            merge_block,
+                            continue_block,
+                        }),
+                        term,
+                    ) => {
+                        if self.func_has_barriers {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        let entry_epoch = self.bar_epoch;
+                        let inner_lc = WalkLoopCtx {
+                            header_label: cur_label,
+                            merge_label: merge_block,
+                            continue_label: continue_block,
+                        };
+                        self.loop_stack.push(cur_label);
+                        self.path.push((cur_label, 0));
+                        for inst in &blk.instructions {
+                            if inst.op == Op::Phi {
+                                continue;
+                            }
+                            self.record_inst_uses(inst);
+                            if self.inst_splits_barrier_epoch(inst) {
+                                self.bar_epoch = self.bar_epoch.saturating_add(1);
+                            }
+                            self.record_inst_def(inst, Some(cur_label));
+                        }
+                        match term {
+                            BlockTerminator::Branch(target) => {
+                                self.record_target_phi_uses(cur_label, *target);
+                                if *target != continue_block && *target != merge_block {
+                                    self.path.push((cur_label, 1));
+                                    self.walk_region(
+                                        *target,
+                                        Some(merge_block),
+                                        Some(inner_lc),
+                                        None,
+                                    );
+                                    self.path.pop();
+                                }
+                            }
+                            BlockTerminator::BranchConditional {
+                                cond_id,
+                                true_block,
+                                false_block,
+                            } => {
+                                if *true_block == merge_block || *false_block == merge_block {
+                                    self.walk_loop_branch(
+                                        cur_label,
+                                        *cond_id,
+                                        *true_block,
+                                        *false_block,
+                                        inner_lc,
+                                    );
+                                } else if *true_block == *false_block {
+                                    self.seq = self.seq.saturating_add(1);
+                                    self.record_use(*cond_id);
+                                    self.record_target_phi_uses(cur_label, *true_block);
+                                    self.path.push((cur_label, 1));
+                                    self.walk_branch_arm(
+                                        *true_block,
+                                        Some(merge_block),
+                                        Some(inner_lc),
+                                        None,
+                                    );
+                                    self.path.pop();
+                                } else {
+                                    self.seq = self.seq.saturating_add(1);
+                                    self.record_use(*cond_id);
+                                    if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                                        self.bar_epoch = self.bar_epoch.saturating_add(1);
+                                    }
+                                    self.path.push((cur_label, 1));
+                                    self.record_target_phi_uses(cur_label, *true_block);
+                                    self.walk_branch_arm(
+                                        *true_block,
+                                        Some(merge_block),
+                                        Some(inner_lc),
+                                        None,
+                                    );
+                                    self.path.pop();
+
+                                    self.path.push((cur_label, 2));
+                                    self.record_target_phi_uses(cur_label, *false_block);
+                                    self.walk_branch_arm(
+                                        *false_block,
+                                        Some(merge_block),
+                                        Some(inner_lc),
+                                        None,
+                                    );
+                                    self.path.pop();
+                                }
+                            }
+                            _ => {
+                                self.aborted = true;
+                            }
+                        }
+                        if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        if continue_block != cur_label {
+                            self.path.push((cur_label, 3));
+                            self.walk_region(continue_block, Some(cur_label), Some(inner_lc), None);
+                            self.path.pop();
+                        }
+                        self.path.pop();
+                        self.loop_stack.pop();
+                        if self.func_has_barriers && self.bar_epoch > entry_epoch {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        cur_label = merge_block;
+                    }
+                    (None, BlockTerminator::Branch(target)) => {
+                        self.record_target_phi_uses(cur_label, *target);
+                        if let Some(sc) = switch_ctx {
+                            if *target == sc.merge_label || sc.targets.contains(target) {
+                                return;
+                            }
+                        }
+                        if let Some(lc) = loop_ctx {
+                            if *target == lc.continue_label || *target == lc.merge_label {
+                                return;
+                            }
+                        }
+                        if Some(*target) == stop_label {
+                            return;
+                        }
+                        cur_label = *target;
+                    }
+                    (
+                        None,
+                        BlockTerminator::BranchConditional {
+                            cond_id,
+                            true_block,
+                            false_block,
+                        },
+                    ) => {
+                        if let Some(lc) = loop_ctx {
+                            if *true_block == lc.merge_label || *false_block == lc.merge_label {
+                                self.walk_loop_branch(
+                                    cur_label,
+                                    *cond_id,
+                                    *true_block,
+                                    *false_block,
+                                    lc,
+                                );
+                                return;
+                            }
+                            if *true_block == lc.continue_label || *false_block == lc.continue_label
+                            {
+                                self.seq = self.seq.saturating_add(1);
+                                self.record_use(*cond_id);
+                                self.record_target_phi_uses(cur_label, lc.continue_label);
+                                let body_blk = if *true_block == lc.continue_label {
+                                    *false_block
+                                } else {
+                                    *true_block
+                                };
+                                if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                                    self.bar_epoch = self.bar_epoch.saturating_add(1);
+                                }
+                                self.path.push((cur_label, 1));
+                                self.record_target_phi_uses(cur_label, body_blk);
+                                self.walk_branch_arm(body_blk, stop_label, loop_ctx, switch_ctx);
+                                self.path.pop();
+                                return;
+                            }
+                        }
+                        let entry_epoch = self.bar_epoch;
+                        self.seq = self.seq.saturating_add(1);
+                        self.record_use(*cond_id);
+                        if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        self.path.push((cur_label, 1));
+                        self.record_target_phi_uses(cur_label, *true_block);
+                        self.walk_branch_arm(*true_block, stop_label, loop_ctx, switch_ctx);
+                        self.path.pop();
+
+                        self.path.push((cur_label, 2));
+                        self.record_target_phi_uses(cur_label, *false_block);
+                        self.walk_branch_arm(*false_block, stop_label, loop_ctx, switch_ctx);
+                        self.path.pop();
+
+                        if self.func_has_barriers && self.bar_epoch > entry_epoch {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        return;
+                    }
+                    (_, BlockTerminator::ReturnValue(val_id)) => {
+                        self.seq = self.seq.saturating_add(1);
+                        self.record_use(*val_id);
+                        return;
+                    }
+                    (
+                        _,
+                        BlockTerminator::Return
+                        | BlockTerminator::Kill
+                        | BlockTerminator::Unreachable,
+                    ) => {
+                        return;
+                    }
+                    _ => {
+                        self.aborted = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cls = SsaClassifier {
+        spv,
+        blocks_by_label,
+        all_def_ids: all_def_ids.clone(),
+        phi_ids: phi_ids.clone(),
+        func_has_barriers,
+        has_cross_strip_subgroup_ops,
+        callee_has_barriers_cache: HashMap::new(),
+        path: Vec::new(),
+        loop_stack: Vec::new(),
+        bar_epoch: 0,
+        seq: 0,
+        region_depth: 0,
+        emitted_blocks: 0,
+        active: HashSet::new(),
+        visit_count: HashMap::new(),
+        visited_phi_edges: HashSet::new(),
+        id_slots: Vec::new(),
+        def_site: HashMap::new(),
+        disqualified: phi_ids,
+        used_before_def: HashSet::new(),
+        loop_hdr_escaping: HashSet::new(),
+        aborted: false,
+    };
+
+    for &(_, pid) in &func.params {
+        cls.def_site.insert(
+            pid,
+            DefSite {
+                path: Vec::new(),
+                seq: 0,
+                bar_epoch: 0,
+                in_loop_hdr: None,
+            },
+        );
+    }
+
+    let start_label = func.blocks[0].label_id;
+    cls.walk_region(start_label, None, None, None);
+
+    if cls.aborted {
+        return FuncSsaPlan {
+            direct_ok_ids: HashSet::new(),
+            loop_hdr_escaping_ids: all_loop_hdr_defs,
+        };
+    }
+
+    // Fail-closed post-walk audit: any block visited != 1 time or any unvisited OpPhi edge
+    // disqualifies all affected IDs (and conservatively marks loop-header defs as escaping).
+    for blk in &func.blocks {
+        let visits = cls.visit_count.get(&blk.label_id).copied().unwrap_or(0);
+        if visits != 1 {
+            for inst in &blk.instructions {
+                if let Some(rid) = inst.result_id {
+                    cls.disqualified.insert(rid);
+                    if all_loop_hdr_defs.contains(&rid) {
+                        cls.loop_hdr_escaping.insert(rid);
+                    }
+                }
+                let start =
+                    usize::from(inst.result_type.is_some()) + usize::from(inst.result_id.is_some());
+                for &op in &inst.operands[start..] {
+                    if all_def_ids.contains(&op) {
+                        cls.disqualified.insert(op);
+                        if all_loop_hdr_defs.contains(&op) {
+                            cls.loop_hdr_escaping.insert(op);
+                        }
+                    }
+                }
+            }
+            match blk.terminator {
+                BlockTerminator::BranchConditional { cond_id: id, .. }
+                | BlockTerminator::Switch {
+                    selector_id: id, ..
+                }
+                | BlockTerminator::ReturnValue(id)
+                    if all_def_ids.contains(&id) =>
+                {
+                    cls.disqualified.insert(id);
+                    if all_loop_hdr_defs.contains(&id) {
+                        cls.loop_hdr_escaping.insert(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for inst in &blk.instructions {
+            if inst.op != Op::Phi {
+                break;
+            }
+            let mut i = 2;
+            while i + 1 < inst.operands.len() {
+                let val_id = inst.operands[i];
+                let pred_lbl = inst.operands[i + 1];
+                if !cls.visited_phi_edges.contains(&(pred_lbl, blk.label_id))
+                    && all_def_ids.contains(&val_id)
+                {
+                    cls.disqualified.insert(val_id);
+                    if all_loop_hdr_defs.contains(&val_id) {
+                        cls.loop_hdr_escaping.insert(val_id);
+                    }
+                }
+                i += 2;
+            }
+        }
+    }
+
+    let direct_ok_ids: HashSet<u32> = all_def_ids
+        .into_iter()
+        .filter(|id| cls.def_site.contains_key(id) && !cls.disqualified.contains(id))
+        .collect();
+
+    FuncSsaPlan {
+        direct_ok_ids,
+        loop_hdr_escaping_ids: cls.loop_hdr_escaping,
+    }
+}
+
+// ============================================================================
+// Selective Cranelift Helper Outlining & Local StackSlot Classification
+// ============================================================================
+
+/// How a single SPIR-V parameter of an outlined `CallConv::Tail` Cranelift helper is passed.
+#[derive(Clone, Debug)]
+pub(super) enum OutlinedParamKind {
+    /// Pure value parameter passed directly as flattened SIMD4 (`F32X4`/`I32X4`) components.
+    Value { comp_tys: Vec<types::Type> },
+    /// `Pointer<Function, T>` parameter copied into the callee by value.
+    /// When `written_by_callee` is `false`, any valid `Pointer<Function, T>` argument is sound;
+    /// when `written_by_callee` is `true`, callers may only call the outlined helper at sites in
+    /// `OutlinedHelperPlan::dead_copy_in_calls` where mutations are provably unobservable.
+    FunctionPtrCopyIn {
+        pointee_ty: u32,
+        comp_tys: Vec<types::Type>,
+        written_by_callee: bool,
+    },
+}
+
+/// Compilation spec for one outlined pure SPIR-V helper function.
+#[derive(Clone, Debug)]
+pub(super) struct OutlinedHelperSpec {
+    pub(super) params: Vec<(u32, u32, OutlinedParamKind)>, // (param_ty, param_id, kind)
+    pub(super) ret_ty: u32,
+    pub(super) ret_comp_tys: Vec<types::Type>,
+    pub(super) has_written_ptr_param: bool,
+    /// Maximum call-chain depth rooted at this helper (0 = leaf), used to enforce the
+    /// global call-depth < 16 guard even across outlined calls.
+    pub(super) max_subdepth: usize,
+}
+
+/// Module-wide outlining plan built once per shader stage compilation.
+#[derive(Clone, Debug, Default)]
+pub(super) struct OutlinedHelperPlan {
+    /// Helper SPIR-V function IDs in topological post-order (callees compiled before callers).
+    pub(super) order: Vec<u32>,
+    /// Per-helper specs keyed by SPIR-V function ID.
+    pub(super) specs: HashMap<u32, OutlinedHelperSpec>,
+    /// Globally unique `OpFunctionCall` result IDs where every `written_by_callee`
+    /// `Pointer<Function, T>` argument is a caller-local dead copy-in temporary overwritten
+    /// in the same basic block before the call, never aliased within the call, and never
+    /// read anywhere else in the caller.
+    pub(super) dead_copy_in_calls: HashSet<u32>,
+}
+
+/// Compute transitive instruction count of `func_id` (capped to avoid exponential blowup).
+pub(super) fn transitive_func_insts(spv: &SpirvModule, func_id: u32, depth: usize) -> usize {
+    const CAP: usize = 10_000;
+    if depth >= 16 {
+        return CAP;
+    }
+    let Some(f) = spv.functions.get(&func_id) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for blk in &f.blocks {
+        for inst in &blk.instructions {
+            if inst.op == Op::FunctionCall {
+                if let Some(&cid) = inst.operands.get(2) {
+                    total = total.saturating_add(transitive_func_insts(spv, cid, depth + 1));
+                    if total >= CAP {
+                        return CAP;
+                    }
+                    continue;
+                }
+            }
+            total = total.saturating_add(1);
+            if total >= CAP {
+                return CAP;
+            }
+        }
+    }
+    total
+}
+
+/// Count static `OpFunctionCall` sites targeting each callee across all functions reachable
+/// from `entry_id`.
+fn count_reachable_call_sites(spv: &SpirvModule, entry_id: u32) -> HashMap<u32, usize> {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<u32> = vec![entry_id];
+    while let Some(fid) = stack.pop() {
+        if !visited.insert(fid) {
+            continue;
+        }
+        let Some(f) = spv.functions.get(&fid) else {
+            continue;
+        };
+        for blk in &f.blocks {
+            for inst in &blk.instructions {
+                if inst.op == Op::FunctionCall {
+                    if let Some(&cid) = inst.operands.get(2) {
+                        *counts.entry(cid).or_insert(0) += 1;
+                        stack.push(cid);
+                    }
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// Flatten a pure SPIR-V value type into SIMD4 (`F32X4` / `I32X4`) Cranelift component types.
+/// Returns `None` for any pointer, 64-bit scalar, resource, ray query, opaque, or oversized type.
+fn spirv_pure_simd4_components(
+    spv: &SpirvModule,
+    ty_id: u32,
+    depth: usize,
+    max_comps: usize,
+    out: &mut Vec<types::Type>,
+) -> bool {
+    if depth >= 32 || out.len() > max_comps {
+        return false;
+    }
+    match spv.types.get(&ty_id) {
+        Some(SpirvType::Float { width: 16 | 32 }) => {
+            if out.len() + 1 > max_comps {
+                return false;
+            }
+            out.push(types::F32X4);
+            true
+        }
+        Some(
+            SpirvType::Bool
+            | SpirvType::Int {
+                width: 8 | 16 | 32, ..
+            },
+        ) => {
+            if out.len() + 1 > max_comps {
+                return false;
+            }
+            out.push(types::I32X4);
+            true
+        }
+        Some(SpirvType::Vector { elem_ty, count }) => {
+            if *count == 0 || *count > 16 {
+                return false;
+            }
+            for _ in 0..*count {
+                if !spirv_pure_simd4_components(spv, *elem_ty, depth + 1, max_comps, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Some(SpirvType::Matrix { col_ty, col_count }) => {
+            if *col_count == 0 || *col_count > 16 {
+                return false;
+            }
+            for _ in 0..*col_count {
+                if !spirv_pure_simd4_components(spv, *col_ty, depth + 1, max_comps, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Some(SpirvType::Array {
+            elem_ty,
+            len_const_id,
+            ..
+        }) => {
+            let Some(len) = spv.const_as_u32(*len_const_id) else {
+                return false;
+            };
+            if len == 0 || (len as usize) > max_comps {
+                return false;
+            }
+            for _ in 0..len {
+                if !spirv_pure_simd4_components(spv, *elem_ty, depth + 1, max_comps, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Some(SpirvType::Struct { member_tys, .. }) => {
+            if member_tys.is_empty() {
+                return false;
+            }
+            for &m in member_tys {
+                if !spirv_pure_simd4_components(spv, m, depth + 1, max_comps, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn spirv_type_contains_any_ptr_or_opaque(spv: &SpirvModule, ty_id: u32, depth: usize) -> bool {
+    if depth >= 32 {
+        return true;
+    }
+    match spv.types.get(&ty_id) {
+        Some(
+            SpirvType::Bool | SpirvType::Int { .. } | SpirvType::Float { .. } | SpirvType::Void,
+        ) => false,
+        Some(SpirvType::Vector { elem_ty, .. })
+        | Some(SpirvType::Matrix {
+            col_ty: elem_ty, ..
+        })
+        | Some(SpirvType::Array { elem_ty, .. }) => {
+            spirv_type_contains_any_ptr_or_opaque(spv, *elem_ty, depth + 1)
+        }
+        Some(SpirvType::Struct { member_tys, .. }) => member_tys
+            .iter()
+            .any(|&m| spirv_type_contains_any_ptr_or_opaque(spv, m, depth + 1)),
+        _ => true,
+    }
+}
+
+/// Strict allowlist of pure SPIR-V opcodes safe inside standalone outlined helpers (no stage I/O,
+/// no descriptors/globals/push-constants/LDS, no barriers, no kill/demote, no atomics, no images,
+/// no ray queries, no pointer casts/comparisons/copies).
+fn is_outlined_pure_op(spv: &SpirvModule, inst: &SpirvInst) -> bool {
+    match inst.op {
+        Op::Nop
+        | Op::Undef
+        | Op::Phi
+        | Op::CopyObject
+        | Op::Load
+        | Op::Store
+        | Op::AccessChain
+        | Op::InBoundsAccessChain
+        | Op::FunctionCall
+        | Op::CompositeConstruct
+        | Op::CompositeExtract
+        | Op::CompositeInsert
+        | Op::VectorShuffle
+        | Op::VectorExtractDynamic
+        | Op::VectorInsertDynamic
+        | Op::Transpose
+        | Op::VectorTimesScalar
+        | Op::MatrixTimesScalar
+        | Op::VectorTimesMatrix
+        | Op::MatrixTimesVector
+        | Op::MatrixTimesMatrix
+        | Op::OuterProduct
+        | Op::Dot
+        | Op::SDot
+        | Op::UDot
+        | Op::SUDot
+        | Op::SDotAccSat
+        | Op::UDotAccSat
+        | Op::SUDotAccSat
+        | Op::DPdx
+        | Op::DPdy
+        | Op::Fwidth
+        | Op::DPdxFine
+        | Op::DPdyFine
+        | Op::FwidthFine
+        | Op::DPdxCoarse
+        | Op::DPdyCoarse
+        | Op::FwidthCoarse
+        | Op::FNegate
+        | Op::FAdd
+        | Op::FSub
+        | Op::FMul
+        | Op::FDiv
+        | Op::FRem
+        | Op::FMod
+        | Op::SNegate
+        | Op::IAdd
+        | Op::ISub
+        | Op::IMul
+        | Op::UDiv
+        | Op::SDiv
+        | Op::UMod
+        | Op::SRem
+        | Op::SMod
+        | Op::IAddCarry
+        | Op::ISubBorrow
+        | Op::UMulExtended
+        | Op::SMulExtended
+        | Op::ShiftRightLogical
+        | Op::ShiftRightArithmetic
+        | Op::ShiftLeftLogical
+        | Op::BitwiseOr
+        | Op::BitwiseXor
+        | Op::BitwiseAnd
+        | Op::Not
+        | Op::BitFieldInsert
+        | Op::BitFieldSExtract
+        | Op::BitFieldUExtract
+        | Op::BitReverse
+        | Op::BitCount
+        | Op::LogicalEqual
+        | Op::LogicalNotEqual
+        | Op::LogicalOr
+        | Op::LogicalAnd
+        | Op::LogicalNot
+        | Op::Select
+        | Op::Any
+        | Op::All
+        | Op::IsNan
+        | Op::IsInf
+        | Op::IsFinite
+        | Op::IsNormal
+        | Op::SignBitSet
+        | Op::LessOrGreater
+        | Op::Ordered
+        | Op::Unordered
+        | Op::IEqual
+        | Op::INotEqual
+        | Op::UGreaterThan
+        | Op::SGreaterThan
+        | Op::UGreaterThanEqual
+        | Op::SGreaterThanEqual
+        | Op::ULessThan
+        | Op::SLessThan
+        | Op::ULessThanEqual
+        | Op::SLessThanEqual
+        | Op::FOrdEqual
+        | Op::FUnordEqual
+        | Op::FOrdNotEqual
+        | Op::FUnordNotEqual
+        | Op::FOrdLessThan
+        | Op::FUnordLessThan
+        | Op::FOrdGreaterThan
+        | Op::FUnordGreaterThan
+        | Op::FOrdLessThanEqual
+        | Op::FUnordLessThanEqual
+        | Op::FOrdGreaterThanEqual
+        | Op::FUnordGreaterThanEqual
+        | Op::ConvertFToU
+        | Op::ConvertFToS
+        | Op::ConvertSToF
+        | Op::ConvertUToF
+        | Op::UConvert
+        | Op::SConvert
+        | Op::FConvert
+        | Op::QuantizeToF16 => true,
+        Op::Bitcast => {
+            // Only value-to-value bitcasts (never pointer bitcasts).
+            inst.result_type
+                .is_some_and(|rt| !matches!(spv.types.get(&rt), Some(SpirvType::Pointer { .. })))
+        }
+        Op::ExtInst => {
+            // Allow pure GLSL.std.450 math ops; forbid stage-dependent InterpolateAt*,
+            // pointer-writing Modf/Frexp, and unknown opcodes (matching `is_pure_wave_tex_op`).
+            if inst.operands.len() < 4 || Some(inst.operands[2]) != spv.glsl_std_450_id {
+                return false;
+            }
+            !matches!(
+                GlslStd450Op::from_u32(inst.operands[3]),
+                Some(
+                    GlslStd450Op::Modf
+                        | GlslStd450Op::Frexp
+                        | GlslStd450Op::InterpolateAtCentroid
+                        | GlslStd450Op::InterpolateAtSample
+                        | GlslStd450Op::InterpolateAtOffset
+                ) | None
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Check if a single function's own body/locals/terminators are self-contained pure (ignoring
+/// transitive callees, which are checked separately in topological order).
+fn func_own_body_is_pure(spv: &SpirvModule, func: &SpirvFunction) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    for lv in &func.local_vars {
+        if lv.storage_class != StorageClass::Function {
+            return false;
+        }
+        if spirv_type_contains_any_ptr_or_opaque(spv, lv.pointee_ty, 0) {
+            return false;
+        }
+        if let Some(init_id) = lv.initializer {
+            if spv.global_vars.contains_key(&init_id) {
+                return false;
+            }
+        }
+    }
+    let mut id_slots = Vec::new();
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            if !is_outlined_pure_op(spv, inst) {
+                return false;
+            }
+            if let Some(rt) = inst.result_type {
+                if let Some(SpirvType::Pointer { storage_class, .. }) = spv.types.get(&rt) {
+                    if *storage_class != StorageClass::Function {
+                        return false;
+                    }
+                }
+            }
+            // Reject any reference to module-scope global variables (UBO/SSBO/PC/Input/Output/
+            // Private/Workgroup/UniformConstant/RayQuery).
+            if inst.op == Op::Phi {
+                let mut i = 2;
+                while i + 1 < inst.operands.len() {
+                    if spv.global_vars.contains_key(&inst.operands[i]) {
+                        return false;
+                    }
+                    i += 2;
+                }
+            } else {
+                if !spirv_inst_id_operand_indices(inst, &mut id_slots) {
+                    return false;
+                }
+                for &slot in &id_slots {
+                    if spv.global_vars.contains_key(&inst.operands[slot]) {
+                        return false;
+                    }
+                }
+            }
+        }
+        match blk.terminator {
+            BlockTerminator::Branch(_) => {}
+            BlockTerminator::BranchConditional { cond_id, .. } => {
+                if spv.global_vars.contains_key(&cond_id) {
+                    return false;
+                }
+            }
+            BlockTerminator::Switch { selector_id, .. } => {
+                if spv.global_vars.contains_key(&selector_id) {
+                    return false;
+                }
+            }
+            BlockTerminator::Return | BlockTerminator::Unreachable => {}
+            BlockTerminator::ReturnValue(val_id) => {
+                if spv.global_vars.contains_key(&val_id) {
+                    return false;
+                }
+            }
+            BlockTerminator::Kill => return false,
+        }
+    }
+    true
+}
+
+/// Analyze parameter ABI + pointer-param write flags for a pure candidate function.
+/// Returns `None` if parameters or return type exceed the `CallConv::Tail` SIMD4 ABI envelope
+/// or if a pointer parameter is used in an unrecognized way.
+fn analyze_outlined_signature(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    written_callee_params: &HashMap<u32, Vec<bool>>,
+) -> Option<(Vec<(u32, u32, OutlinedParamKind)>, Vec<types::Type>)> {
+    const MAX_OUTLINED_PARAM_COMPS: usize = 24;
+    const MAX_OUTLINED_RET_COMPS: usize = 7;
+
+    let mut ret_comp_tys = Vec::new();
+    if !matches!(spv.types.get(&func.ret_ty), Some(SpirvType::Void)) {
+        if !spirv_pure_simd4_components(
+            spv,
+            func.ret_ty,
+            0,
+            MAX_OUTLINED_RET_COMPS,
+            &mut ret_comp_tys,
+        ) || ret_comp_tys.is_empty()
+        {
+            return None;
+        }
+    }
+
+    // Map each derived pointer SSA ID back to its root parameter index (if rooted at a ptr param).
+    let mut ptr_param_root: HashMap<u32, usize> = HashMap::new();
+    let mut param_kinds: Vec<(u32, u32, OutlinedParamKind)> = Vec::with_capacity(func.params.len());
+    let mut total_param_comps = 0usize;
+
+    for (idx, &(param_ty, param_id)) in func.params.iter().enumerate() {
+        if let Some(&SpirvType::Pointer {
+            storage_class: StorageClass::Function,
+            pointee_ty,
+        }) = spv.types.get(&param_ty)
+        {
+            let mut comp_tys = Vec::new();
+            let rem = MAX_OUTLINED_PARAM_COMPS.saturating_sub(total_param_comps);
+            if !spirv_pure_simd4_components(spv, pointee_ty, 0, rem, &mut comp_tys)
+                || comp_tys.is_empty()
+            {
+                return None;
+            }
+            total_param_comps += comp_tys.len();
+            ptr_param_root.insert(param_id, idx);
+            param_kinds.push((
+                param_ty,
+                param_id,
+                OutlinedParamKind::FunctionPtrCopyIn {
+                    pointee_ty,
+                    comp_tys,
+                    written_by_callee: false,
+                },
+            ));
+        } else {
+            let mut comp_tys = Vec::new();
+            let rem = MAX_OUTLINED_PARAM_COMPS.saturating_sub(total_param_comps);
+            if !spirv_pure_simd4_components(spv, param_ty, 0, rem, &mut comp_tys)
+                || comp_tys.is_empty()
+            {
+                return None;
+            }
+            total_param_comps += comp_tys.len();
+            param_kinds.push((param_ty, param_id, OutlinedParamKind::Value { comp_tys }));
+        }
+    }
+
+    // Track all derived pointers from `Function` pointer params (fixed point over blocks in case
+    // blocks are not in RPO) and detect whether any derived pointer is written.
+    if !ptr_param_root.is_empty() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for blk in &func.blocks {
+                for inst in &blk.instructions {
+                    if matches!(
+                        inst.op,
+                        Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject
+                    ) {
+                        if let (Some(rid), Some(&base_id)) = (inst.result_id, inst.operands.get(2))
+                        {
+                            if let Some(&root_idx) = ptr_param_root.get(&base_id) {
+                                if ptr_param_root.insert(rid, root_idx).is_none() {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut written_flags = vec![false; func.params.len()];
+        let mut id_slots = Vec::new();
+        for blk in &func.blocks {
+            for inst in &blk.instructions {
+                match inst.op {
+                    Op::Load => {
+                        // Reading from a pointer param is read-only.
+                    }
+                    Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject => {
+                        // Already propagated above; verify index operands don't reference ptrs.
+                    }
+                    Op::Store => {
+                        if let Some(&dst) = inst.operands.first() {
+                            if let Some(&root_idx) = ptr_param_root.get(&dst) {
+                                written_flags[root_idx] = true;
+                            }
+                        }
+                    }
+                    Op::FunctionCall => {
+                        let callee_id = inst.operands.get(2).copied().unwrap_or(0);
+                        let callee_w = written_callee_params.get(&callee_id);
+                        for (arg_pos, &arg_id) in inst.operands.iter().skip(3).enumerate() {
+                            if let Some(&root_idx) = ptr_param_root.get(&arg_id) {
+                                let nested_writes = callee_w
+                                    .and_then(|v| v.get(arg_pos).copied())
+                                    .unwrap_or(true);
+                                if nested_writes {
+                                    written_flags[root_idx] = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // Any other use of a pointer param (e.g., OpPhi/OpSelect on ptrs) -> bail out.
+                        if inst.op == Op::Phi {
+                            let mut i = 2;
+                            while i + 1 < inst.operands.len() {
+                                if ptr_param_root.contains_key(&inst.operands[i]) {
+                                    return None;
+                                }
+                                i += 2;
+                            }
+                        } else if spirv_inst_id_operand_indices(inst, &mut id_slots) {
+                            for &slot in &id_slots {
+                                if ptr_param_root.contains_key(&inst.operands[slot]) {
+                                    return None;
+                                }
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, &w) in written_flags.iter().enumerate() {
+            if let OutlinedParamKind::FunctionPtrCopyIn {
+                written_by_callee, ..
+            } = &mut param_kinds[idx].2
+            {
+                *written_by_callee = w;
+            }
+        }
+    }
+
+    Some((param_kinds, ret_comp_tys))
+}
+
+/// Quick check used by `inline_single_exit_helpers` to avoid duplicating multi-called pure
+/// helpers that the Cranelift outliner will compile once into `CallConv::Tail`.
+fn callee_should_defer_to_outliner(
+    spv: &SpirvModule,
+    callee: &SpirvFunction,
+    entry_id: u32,
+) -> bool {
+    if callee.id == entry_id || callee.blocks.is_empty() {
+        return false;
+    }
+    let eff = transitive_func_insts(spv, callee.id, 0);
+    let has_loop = callee
+        .blocks
+        .iter()
+        .any(|b| matches!(b.merge, Some(MergeInfo::Loop { .. })));
+    if eff < 160 && !(has_loop && eff >= 50) {
+        return false;
+    }
+    if !func_own_body_is_pure(spv, callee) {
+        return false;
+    }
+    let empty = HashMap::new();
+    analyze_outlined_signature(spv, callee, &empty).is_some()
+}
+
+/// Check if an `OpFunctionCall` site inside `caller` satisfies the strict dead-copy-in contract
+/// for every `written_by_callee` `Pointer<Function, T>` parameter of `callee_spec`.
+fn call_site_is_dead_copy_in(
+    caller: &SpirvFunction,
+    blk_idx: usize,
+    call_idx: usize,
+    callee_spec: &OutlinedHelperSpec,
+    caller_local_ids: &HashSet<u32>,
+    caller_var_uses: &HashMap<u32, (usize, usize)>, // id -> (store_dst_count, other_use_count)
+) -> bool {
+    if !callee_spec.has_written_ptr_param {
+        return true;
+    }
+    let blk = &caller.blocks[blk_idx];
+    let call_inst = &blk.instructions[call_idx];
+    let args = &call_inst.operands[3..];
+    if args.len() != callee_spec.params.len() {
+        return false;
+    }
+    for (p_idx, (_, _, kind)) in callee_spec.params.iter().enumerate() {
+        let OutlinedParamKind::FunctionPtrCopyIn {
+            written_by_callee: true,
+            ..
+        } = kind
+        else {
+            continue;
+        };
+        let arg_id = args[p_idx];
+        // 1. Must be directly a caller Function local variable (never a param, global, or AccessChain).
+        if !caller_local_ids.contains(&arg_id) {
+            return false;
+        }
+        // 2. Must appear strictly once in this call's argument list (no same-call aliasing).
+        if args.iter().filter(|&&a| a == arg_id).count() != 1 {
+            return false;
+        }
+        // 3. Across the ENTIRE caller function, `arg_id` must have zero non-store uses other
+        //    than this exact `OpFunctionCall` (so `caller` can never observe callee mutations).
+        let (_, other_uses) = caller_var_uses.get(&arg_id).copied().unwrap_or((0, 0));
+        if other_uses != 1 {
+            return false;
+        }
+        // 4. Must be unconditionally overwritten by a full `OpStore %arg_id %val` earlier in
+        //    the SAME basic block so repeated loop iterations never observe a prior mutation.
+        let has_same_blk_store = blk.instructions[..call_idx]
+            .iter()
+            .any(|pi| pi.op == Op::Store && pi.operands.first() == Some(&arg_id));
+        if !has_same_blk_store {
+            return false;
+        }
+    }
+    true
+}
+
+/// Build the module-wide `OutlinedHelperPlan` for `entry_func_id`.
+pub(super) fn plan_outlined_helpers(
+    spv: &SpirvModule,
+    entry_func_id: u32,
+    has_barrier_coroutine: bool,
+) -> OutlinedHelperPlan {
+    if has_barrier_coroutine || spv.functions.len() <= 1 {
+        return OutlinedHelperPlan::default();
+    }
+
+    // 1. Discover reachable functions and compute topological post-order (callees before callers)
+    //    while rejecting any function participating in a call cycle or reaching `entry_func_id`.
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut on_stack: HashSet<u32> = HashSet::new();
+    let mut cyclic: HashSet<u32> = HashSet::new();
+    let mut postorder: Vec<u32> = Vec::new();
+    let mut call_counts: HashMap<u32, usize> = HashMap::new();
+
+    fn dfs(
+        spv: &SpirvModule,
+        fid: u32,
+        visited: &mut HashSet<u32>,
+        on_stack: &mut HashSet<u32>,
+        cyclic: &mut HashSet<u32>,
+        postorder: &mut Vec<u32>,
+        call_counts: &mut HashMap<u32, usize>,
+    ) {
+        if on_stack.contains(&fid) {
+            cyclic.insert(fid);
+            return;
+        }
+        if !visited.insert(fid) {
+            return;
+        }
+        on_stack.insert(fid);
+        if let Some(f) = spv.functions.get(&fid) {
+            let mut callees: Vec<u32> = Vec::new();
+            for blk in &f.blocks {
+                for inst in &blk.instructions {
+                    if inst.op == Op::FunctionCall {
+                        if let Some(&cid) = inst.operands.get(2) {
+                            *call_counts.entry(cid).or_insert(0) += 1;
+                            callees.push(cid);
+                        }
+                    }
+                }
+            }
+            for cid in callees {
+                if on_stack.contains(&cid) {
+                    cyclic.insert(fid);
+                    cyclic.insert(cid);
+                } else {
+                    dfs(spv, cid, visited, on_stack, cyclic, postorder, call_counts);
+                    if cyclic.contains(&cid) {
+                        cyclic.insert(fid);
+                    }
+                }
+            }
+        }
+        on_stack.remove(&fid);
+        postorder.push(fid);
+    }
+
+    dfs(
+        spv,
+        entry_func_id,
+        &mut visited,
+        &mut on_stack,
+        &mut cyclic,
+        &mut postorder,
+        &mut call_counts,
+    );
+
+    // 2. Bottom-up purity, loop, depth, and effective-size analysis (callees before callers).
+    let mut is_pure: HashMap<u32, bool> = HashMap::new();
+    let mut written_callee_params: HashMap<u32, Vec<bool>> = HashMap::new();
+    let mut eff_insts: HashMap<u32, usize> = HashMap::new();
+    let mut has_loop_map: HashMap<u32, bool> = HashMap::new();
+    let mut max_subdepth: HashMap<u32, usize> = HashMap::new();
+    let mut candidate_specs: HashMap<u32, OutlinedHelperSpec> = HashMap::new();
+    let mut selected_set: HashSet<u32> = HashSet::new();
+    let mut selected_order: Vec<u32> = Vec::new();
+
+    for &fid in &postorder {
+        let Some(f) = spv.functions.get(&fid) else {
+            continue;
+        };
+        let mut own_pure = !cyclic.contains(&fid) && func_own_body_is_pure(spv, f);
+        let mut own_insts = 0usize;
+        let mut cur_eff = 0usize;
+        let mut cur_has_loop = false;
+        let mut cur_subdepth = 0usize;
+
+        for blk in &f.blocks {
+            if matches!(blk.merge, Some(MergeInfo::Loop { .. })) {
+                cur_has_loop = true;
+            }
+            for inst in &blk.instructions {
+                own_insts = own_insts.saturating_add(1);
+                if inst.op == Op::FunctionCall {
+                    if let Some(&cid) = inst.operands.get(2) {
+                        if cid == entry_func_id || !is_pure.get(&cid).copied().unwrap_or(false) {
+                            own_pure = false;
+                        }
+                        let cd = max_subdepth.get(&cid).copied().unwrap_or(16);
+                        cur_subdepth = cur_subdepth.max(cd.saturating_add(1));
+                        if selected_set.contains(&cid) {
+                            cur_eff = cur_eff.saturating_add(1);
+                        } else {
+                            cur_eff =
+                                cur_eff.saturating_add(eff_insts.get(&cid).copied().unwrap_or(1));
+                            if has_loop_map.get(&cid).copied().unwrap_or(false) {
+                                cur_has_loop = true;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                cur_eff = cur_eff.saturating_add(1);
+            }
+        }
+        let _ = own_insts;
+        eff_insts.insert(fid, cur_eff);
+        has_loop_map.insert(fid, cur_has_loop);
+        max_subdepth.insert(fid, cur_subdepth);
+
+        if fid == entry_func_id || !own_pure || cur_subdepth >= 15 {
+            is_pure.insert(fid, false);
+            continue;
+        }
+        is_pure.insert(fid, true);
+
+        let Some((params, ret_comp_tys)) =
+            analyze_outlined_signature(spv, f, &written_callee_params)
+        else {
+            continue;
+        };
+        let w_vec: Vec<bool> = params
+            .iter()
+            .map(|(_, _, k)| {
+                matches!(
+                    k,
+                    OutlinedParamKind::FunctionPtrCopyIn {
+                        written_by_callee: true,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        let has_written = w_vec.iter().any(|&w| w);
+        written_callee_params.insert(fid, w_vec);
+
+        let cc = call_counts.get(&fid).copied().unwrap_or(0);
+        let worth_outlining = cc >= 2 && (cur_eff >= 160 || (cur_has_loop && cur_eff >= 50));
+        if worth_outlining {
+            candidate_specs.insert(
+                fid,
+                OutlinedHelperSpec {
+                    params,
+                    ret_ty: f.ret_ty,
+                    ret_comp_tys,
+                    has_written_ptr_param: has_written,
+                    max_subdepth: cur_subdepth,
+                },
+            );
+            selected_set.insert(fid);
+            selected_order.push(fid);
+        }
+    }
+
+    if selected_order.is_empty() {
+        return OutlinedHelperPlan::default();
+    }
+
+    // 3. Audit all call sites across reachable functions for `dead_copy_in_calls`, and drop
+    //    any `has_written_ptr_param` helper that ended up with < 2 qualifying call sites.
+    let mut dead_copy_in_calls: HashSet<u32> = HashSet::new();
+    let mut qualifying_counts: HashMap<u32, usize> = HashMap::new();
+    let mut id_slots = Vec::new();
+
+    for &caller_fid in &postorder {
+        let Some(caller) = spv.functions.get(&caller_fid) else {
+            continue;
+        };
+        let caller_local_ids: HashSet<u32> = caller
+            .local_vars
+            .iter()
+            .filter(|lv| lv.storage_class == StorageClass::Function)
+            .map(|lv| lv.id)
+            .collect();
+        let mut var_uses: HashMap<u32, (usize, usize)> = HashMap::new();
+        for blk in &caller.blocks {
+            for inst in &blk.instructions {
+                if inst.op == Op::Store {
+                    if let Some(&dst) = inst.operands.first() {
+                        if caller_local_ids.contains(&dst) {
+                            var_uses.entry(dst).or_default().0 += 1;
+                        }
+                    }
+                    if let Some(&val) = inst.operands.get(1) {
+                        if caller_local_ids.contains(&val) {
+                            var_uses.entry(val).or_default().1 += 1;
+                        }
+                    }
+                } else if inst.op == Op::Phi {
+                    let mut i = 2;
+                    while i + 1 < inst.operands.len() {
+                        let id = inst.operands[i];
+                        if caller_local_ids.contains(&id) {
+                            var_uses.entry(id).or_default().1 += 1;
+                        }
+                        i += 2;
+                    }
+                } else if spirv_inst_id_operand_indices(inst, &mut id_slots) {
+                    for &slot in &id_slots {
+                        let id = inst.operands[slot];
+                        if caller_local_ids.contains(&id) {
+                            var_uses.entry(id).or_default().1 += 1;
+                        }
+                    }
+                } else {
+                    for &op in &inst.operands {
+                        if caller_local_ids.contains(&op) {
+                            var_uses.entry(op).or_default().1 += 1;
+                        }
+                    }
+                }
+            }
+            match blk.terminator {
+                BlockTerminator::BranchConditional { cond_id: id, .. }
+                | BlockTerminator::Switch {
+                    selector_id: id, ..
+                }
+                | BlockTerminator::ReturnValue(id)
+                    if caller_local_ids.contains(&id) =>
+                {
+                    var_uses.entry(id).or_default().1 += 1;
+                }
+                _ => {}
+            }
+        }
+
+        for (blk_idx, blk) in caller.blocks.iter().enumerate() {
+            for (call_idx, inst) in blk.instructions.iter().enumerate() {
+                if inst.op != Op::FunctionCall {
+                    continue;
+                }
+                let Some(call_rid) = inst.result_id else {
+                    continue;
+                };
+                let Some(&callee_id) = inst.operands.get(2) else {
+                    continue;
+                };
+                let Some(spec) = candidate_specs.get(&callee_id) else {
+                    continue;
+                };
+                if call_site_is_dead_copy_in(
+                    caller,
+                    blk_idx,
+                    call_idx,
+                    spec,
+                    &caller_local_ids,
+                    &var_uses,
+                ) {
+                    dead_copy_in_calls.insert(call_rid);
+                    *qualifying_counts.entry(callee_id).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    // Keep only helpers with at least 2 qualifying call sites (avoid compiling dead helpers
+    // whose only call sites require in-place `inout` mutation).
+    let mut final_order = Vec::with_capacity(selected_order.len());
+    let mut final_specs = HashMap::with_capacity(candidate_specs.len());
+    for fid in selected_order {
+        if qualifying_counts.get(&fid).copied().unwrap_or(0) >= 2 {
+            if let Some(spec) = candidate_specs.remove(&fid) {
+                final_specs.insert(fid, spec);
+                final_order.push(fid);
+            }
+        }
+    }
+
+    OutlinedHelperPlan {
+        order: final_order,
+        specs: final_specs,
+        dead_copy_in_calls,
+    }
+}
+
+/// Collect `Function` local variable IDs (and optionally `Private` global IDs) within `func`
+/// (and any transitively-inlined callees) that are indexed dynamically via `OpAccessChain` /
+/// `OpInBoundsAccessChain`.
+pub(super) fn collect_dyn_indexed_locals(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    include_private: bool,
+) -> HashSet<u32> {
+    let mut dyn_roots: HashSet<u32> = HashSet::new();
+    let mut roots: HashMap<u32, u32> = HashMap::new();
+    for lv in &func.local_vars {
+        roots.insert(lv.id, lv.id);
+    }
+    if include_private {
+        for gv in spv.global_vars.values() {
+            if gv.storage_class == StorageClass::Private {
+                roots.insert(gv.id, gv.id);
+            }
+        }
+    }
+    if roots.is_empty() {
+        return dyn_roots;
+    }
+
+    // Propagate pointer-root aliases through AccessChain/CopyObject within `func`.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for blk in &func.blocks {
+            for inst in &blk.instructions {
+                if matches!(
+                    inst.op,
+                    Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject
+                ) {
+                    if let (Some(rid), Some(&base)) = (inst.result_id, inst.operands.get(2)) {
+                        if let Some(&root) = roots.get(&base) {
+                            if roots.insert(rid, root).is_none() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check dynamic indices in `func` itself and in callees receiving a rooted pointer arg.
+    let mut callee_param_dyn: HashMap<(u32, usize), bool> = HashMap::new();
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            if matches!(inst.op, Op::AccessChain | Op::InBoundsAccessChain) {
+                if let Some(&base) = inst.operands.get(2) {
+                    if let Some(&root) = roots.get(&base) {
+                        if inst
+                            .operands
+                            .iter()
+                            .skip(3)
+                            .any(|&idx| spv.const_as_u32(idx).is_none())
+                        {
+                            dyn_roots.insert(root);
+                        }
+                    }
+                }
+            } else if inst.op == Op::FunctionCall {
+                if let Some(&cid) = inst.operands.get(2) {
+                    for (arg_pos, &arg_id) in inst.operands.iter().skip(3).enumerate() {
+                        if let Some(&root) = roots.get(&arg_id) {
+                            let is_dyn =
+                                *callee_param_dyn.entry((cid, arg_pos)).or_insert_with(|| {
+                                    callee_param_is_dyn_indexed(spv, cid, arg_pos, 0)
+                                });
+                            if is_dyn {
+                                dyn_roots.insert(root);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dyn_roots
+}
+
+fn callee_param_is_dyn_indexed(
+    spv: &SpirvModule,
+    func_id: u32,
+    param_idx: usize,
+    depth: usize,
+) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let Some(f) = spv.functions.get(&func_id) else {
+        return false;
+    };
+    let Some(&(_, pid)) = f.params.get(param_idx) else {
+        return false;
+    };
+    let mut derived: HashSet<u32> = HashSet::new();
+    derived.insert(pid);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for blk in &f.blocks {
+            for inst in &blk.instructions {
+                if matches!(
+                    inst.op,
+                    Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject
+                ) {
+                    if let (Some(rid), Some(&base)) = (inst.result_id, inst.operands.get(2)) {
+                        if derived.contains(&base) && derived.insert(rid) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for blk in &f.blocks {
+        for inst in &blk.instructions {
+            if matches!(inst.op, Op::AccessChain | Op::InBoundsAccessChain) {
+                if let Some(&base) = inst.operands.get(2) {
+                    if derived.contains(&base)
+                        && inst
+                            .operands
+                            .iter()
+                            .skip(3)
+                            .any(|&idx| spv.const_as_u32(idx).is_none())
+                    {
+                        return true;
+                    }
+                }
+            } else if inst.op == Op::FunctionCall {
+                if let Some(&cid) = inst.operands.get(2) {
+                    for (ap, &aid) in inst.operands.iter().skip(3).enumerate() {
+                        if derived.contains(&aid)
+                            && callee_param_is_dyn_indexed(spv, cid, ap, depth + 1)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }

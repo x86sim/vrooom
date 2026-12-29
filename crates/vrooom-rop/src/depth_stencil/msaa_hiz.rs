@@ -21,8 +21,8 @@ use fearless_simd::prelude::*;
 
 use vrooom_rast::{PixelRect, SampleLocations, TriangleSetup, Z_ORDER_QUAD_OFFSETS};
 use vrooom_sched::{
-    box_zeroed_array, morton_st_idx, morton_tile_idx, CachePadded, SuperTileSize, MAX_SUPER_TILES,
-    MAX_TILES, TILE_GRID_DIM,
+    box_zeroed_array, morton_st_idx, morton_tile_idx, CachePadded, SuperTileSize, ZeroedArray,
+    MAX_SUPER_TILES, MAX_TILES, TILE_GRID_DIM,
 };
 use vrooom_vk::sys;
 
@@ -2215,8 +2215,8 @@ impl AttachmentTrackKey {
 }
 
 pub struct HiZTable {
-    tiles: Box<[UnsafeCell<HiZTile>; MAX_TILES]>,
-    super_tiles: Box<[CachePadded<UnsafeCell<HiZTile>>; MAX_SUPER_TILES]>,
+    tiles: ZeroedArray<UnsafeCell<HiZTile>, MAX_TILES>,
+    super_tiles: ZeroedArray<CachePadded<UnsafeCell<HiZTile>>, MAX_SUPER_TILES>,
     owner: UnsafeCell<AttachmentTrackKey>,
     st_size: SuperTileSize,
 }
