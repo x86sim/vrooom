@@ -36,7 +36,6 @@ mod graphics;
 mod perfetto;
 mod fs_versions;
 mod pipeline_bin;
-mod sparse_slots;
 pub use vrooom_rop::rop;
 mod state_ring;
 mod stats;
@@ -46,6 +45,11 @@ mod wsi;
 /// Entrypoints for out-of-workspace fuzzing harnesses (`fuzz/`).
 #[doc(hidden)]
 pub mod fuzz_probes {
+    /// Current `VK_KHR_pipeline_binary` compute & graphics binary header magics (exported so
+    /// `fuzz_binary_deserializers` stays locked in sync across format bumps).
+    pub const PIPELINE_BINARY_MAGIC_COMPUTE: &[u8; 8] = crate::pipeline_bin::MAGIC_COMPUTE;
+    pub const PIPELINE_BINARY_MAGIC_GRAPHICS: &[u8; 8] = crate::pipeline_bin::MAGIC_GRAPHICS;
+
     /// Exercise `VK_KHR_pipeline_binary` compute and graphics deserializers on arbitrary bytes.
     pub fn probe_pipeline_binary(data: &[u8]) {
         let _ = crate::pipeline_bin::deserialize_compute_binary(data);
@@ -207,14 +211,12 @@ use vrooom_cmd::{
     CmdSetSampleLocationsPayload, CmdSetScissorPayload, CmdSetStencilFaceValPayload,
     CmdSetStencilOpPayload, CmdSetVertexInputPayload, CmdSetViewportPayload,
     CmdTransformFeedbackCounterPayload, CmdUpdateBufferHeader, CmdUpdateMemoryHeader,
-    CmdWaitEventsPayload, DynVertexAttr, DynVertexBinding, PushDescriptorWriteEntry, TokenChunk,
+    CmdWaitEventsPayload, DynVertexAttr, DynVertexBinding, TokenChunk,
 };
 use vrooom_jit::{
-    astc, bc, compile_compute_shader_in_arena, compile_fragment_shader_in_arena,
-    compile_geometry_shader_in_arena, compile_vertex_shader_in_arena, etc2, ycbcr, CompileError,
-    DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding,
-    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET,
-    MAX_PUSH_CONSTANT_BYTES,
+    astc, bc, etc2, ycbcr, CompileError, DescriptorBufferBinding, DescriptorImageBinding,
+    DescriptorSamplerBinding, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS,
+    MAX_DYNAMIC_BUFFERS_PER_SET, MAX_PUSH_CONSTANT_BYTES,
 };
 use vrooom_rast::{PixelRect, SampleLocations, Viewport};
 pub(crate) use vrooom_sched::PoisonExt;
@@ -273,7 +275,7 @@ pub const VROOOM_PIPELINE_CACHE_UUID: [u8; 16] = [
     VROOOM_DRIVER_VERSION_PATCH as u8,
     b'B',
     b'0',
-    b'8',
+    b'9',
 ];
 /// Google PCI-SIG vendor ID (distinct from SwiftShader's 0xC0DE deviceID and Mesa's 0x10005,
 /// preventing Chromium from matching ancient Mesa `< 19.3.5` GPU driver bug workarounds against
@@ -474,6 +476,8 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_transform_feedback",
     "VK_EXT_shader_viewport_index_layer",
     "VK_EXT_descriptor_indexing",
+    "VK_EXT_mutable_descriptor_type",
+    "VK_EXT_descriptor_buffer",
     "VK_KHR_deferred_host_operations",
     "VK_KHR_acceleration_structure",
     "VK_KHR_ray_query",
@@ -888,6 +892,14 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     destroy_sampler,
     create_descriptor_set_layout,
     get_descriptor_set_layout_support,
+    get_descriptor_set_layout_size_ext,
+    get_descriptor_set_layout_binding_offset_ext,
+    get_descriptor_ext,
+    get_buffer_opaque_capture_descriptor_data_ext,
+    get_image_opaque_capture_descriptor_data_ext,
+    get_image_view_opaque_capture_descriptor_data_ext,
+    get_sampler_opaque_capture_descriptor_data_ext,
+    get_acceleration_structure_opaque_capture_descriptor_data_ext,
     destroy_descriptor_set_layout,
     create_pipeline_layout,
     destroy_pipeline_layout,
@@ -928,6 +940,11 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     cmd_bind_descriptor_sets,
     cmd_push_constants,
     cmd_bind_descriptor_sets2,
+    cmd_bind_descriptor_buffers_ext,
+    cmd_set_descriptor_buffer_offsets_ext,
+    cmd_set_descriptor_buffer_offsets2_ext,
+    cmd_bind_descriptor_buffer_embedded_samplers_ext,
+    cmd_bind_descriptor_buffer_embedded_samplers2_ext,
     cmd_push_constants2,
     cmd_push_descriptor_set,
     cmd_push_descriptor_set2,
@@ -3135,7 +3152,8 @@ mod tests {
             "core 1.1 proc must remain queryable"
         );
         assert!(
-            unsafe { vk_icdGetInstanceProcAddr(inst, c"vkCreateSwapchainKHR".as_ptr()) }.is_some(),
+            unsafe { vk_icdGetInstanceProcAddr(inst, c"vkCmdSetPolygonModeEXT".as_ptr()) }
+                .is_some(),
             "device extension proc must remain queryable via vkGetInstanceProcAddr"
         );
 

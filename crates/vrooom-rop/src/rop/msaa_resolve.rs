@@ -273,7 +273,7 @@ pub(super) unsafe fn apply_rop_pixel_generic(
                     dst[3]
                 },
             ];
-            write_color_pixel_fast(dst_ptr, format, out);
+            write_color_pixel_fast_masked(dst_ptr, format, out, write_mask);
         }
         MODE_LOGIC_OP => match format {
             sys::VK_FORMAT_R8_UNORM => apply_logic_op_pixel_const::<{ sys::VK_FORMAT_R8_UNORM }>(
@@ -477,7 +477,7 @@ pub(super) unsafe fn apply_rop_pixel_generic(
                         dst[3]
                     },
                 ];
-                write_color_pixel_fast(dst_ptr, format, out);
+                write_color_pixel_fast_masked(dst_ptr, format, out, write_mask);
             }
         },
         _ => {
@@ -514,7 +514,7 @@ pub(super) unsafe fn apply_rop_pixel_generic(
                     out[c] = dst[c];
                 }
             }
-            write_color_pixel_fast(dst_ptr, format, out);
+            write_color_pixel_fast_masked(dst_ptr, format, out, write_mask);
         }
     }
 }

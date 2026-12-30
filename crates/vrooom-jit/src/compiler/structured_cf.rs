@@ -685,10 +685,7 @@ impl<'a> WaveLowerer<'a> {
                     {
                         continue;
                     }
-                    self.in_loop_hdr_emit =
-                        inst.result_id.is_some_and(|id| self.loop_escapes.contains(&id));
                     self.emit_inst(inst)?;
-                    self.in_loop_hdr_emit = false;
                 }
             }
 
@@ -1463,7 +1460,6 @@ impl<'a> WaveLowerer<'a> {
                             && !self.wave_tex_skip_entry.is_empty()
                             && cur_label == self.wave_tex_entry_label;
                         self.hdr_var_recording.push(Vec::new());
-                        let saved_in_hdr = core::mem::replace(&mut self.in_loop_hdr_emit, true);
                         let mut hdr_err = Ok(());
                         for (inst_idx, inst) in blk.instructions.iter().enumerate() {
                             if inst.op == Op::Phi
@@ -1476,7 +1472,6 @@ impl<'a> WaveLowerer<'a> {
                                 break;
                             }
                         }
-                        self.in_loop_hdr_emit = saved_in_hdr;
                         let hdr_new_vars = self.hdr_var_recording.pop().unwrap_or_default();
                         hdr_err?;
                         if let Some(outer_vars) = self.outer_loop_pre_init_vars.as_mut() {
@@ -1530,6 +1525,7 @@ impl<'a> WaveLowerer<'a> {
                                     *true_block,
                                     *false_block,
                                     inner_ctx,
+                                    None,
                                 )?;
                             } else if *true_block == *false_block {
                                 let _ = self.eval_val(*cond_id)?;
@@ -1821,6 +1817,7 @@ impl<'a> WaveLowerer<'a> {
                             *true_block,
                             *false_block,
                             loop_ctx.unwrap(),
+                            switch_ctx,
                         )?;
                         return Ok(());
                     }
@@ -2159,6 +2156,7 @@ impl<'a> WaveLowerer<'a> {
         true_block: u32,
         false_block: u32,
         lc: LoopCtx,
+        switch_ctx: Option<&SwitchCtx>,
     ) -> Result<(), CompileError> {
         let cur_mask = self.fb.use_var(self.exec_mask_var);
         let cond_v = self.eval_val(cond_id)?.as_scalar()?;
@@ -2184,6 +2182,11 @@ impl<'a> WaveLowerer<'a> {
         let la = self.fb.use_var(lc.loop_active_var);
         let new_la = self.fb.ins().band(la, not_exit);
         self.fb.def_var(lc.loop_active_var, new_la);
+        if let Some(sc) = switch_ctx {
+            let old_sa = self.fb.use_var(sc.active_var);
+            let new_sa = self.fb.ins().band(old_sa, not_exit);
+            self.fb.def_var(sc.active_var, new_sa);
+        }
 
         // Update any OpPhi nodes in the loop merge block for lanes taking the exit edge.
         self.fb.def_var(self.exec_mask_var, exit_mask);
@@ -2380,6 +2383,7 @@ impl<'a> WaveLowerer<'a> {
                     } else if let Ok(PtrVal::UniformConstant {
                         set,
                         binding,
+                        arr_elem,
                         dyn_binding,
                         pointee_ty,
                     }) = self.resolve_ptr(arg_id)
@@ -2389,21 +2393,26 @@ impl<'a> WaveLowerer<'a> {
                                 ResourceVal::SampledImage {
                                     img_set: set,
                                     img_binding: binding,
+                                    img_arr_elem: arr_elem,
                                     img_dyn_binding: dyn_binding,
                                     samp_set: set,
                                     samp_binding: binding,
+                                    samp_arr_elem: arr_elem,
                                     samp_dyn_binding: dyn_binding,
+                                    samp_is_combined: true,
                                     image_ty: *image_ty,
                                 }
                             }
                             Some(SpirvType::Sampler) => ResourceVal::Sampler {
                                 set,
                                 binding,
+                                arr_elem,
                                 dyn_binding,
                             },
                             _ => ResourceVal::Image {
                                 set,
                                 binding,
+                                arr_elem,
                                 dyn_binding,
                                 image_ty: pointee_ty,
                             },
@@ -2646,7 +2655,6 @@ impl<'a> WaveLowerer<'a> {
         // already executed a divergent `OpReturn`, the nested callee still has inactive lanes
         // at `cf_depth == 0` and must keep local stores lane-masked.
         let saved_callee_early_ret = self.callee_early_returned;
-        let saved_in_hdr_call = core::mem::replace(&mut self.in_loop_hdr_emit, false);
         let saved_hdr_rec = core::mem::take(&mut self.hdr_var_recording);
         let saved_outer_loop_pre_init = self.outer_loop_pre_init_vars.take();
         let saved_early_events = self.early_exit_events;
@@ -2662,7 +2670,6 @@ impl<'a> WaveLowerer<'a> {
         self.cur_func_has_barriers = saved_cur_func_bar;
         self.outer_loop_pre_init_vars = saved_outer_loop_pre_init;
         self.hdr_var_recording = saved_hdr_rec;
-        self.in_loop_hdr_emit = saved_in_hdr_call;
         self.callee_early_returned = saved_callee_early_ret;
         self.fn_early_exit_stack.pop();
         // Propagate only Kill events to caller; callee Return stays scoped to callee!
@@ -2900,7 +2907,7 @@ impl<'a> WaveLowerer<'a> {
                 self.ssa_vars.insert(id, binding);
                 // `define_ssa` lane-blends only the values its plan lists as escaping a loop.
                 std::sync::Arc::make_mut(&mut self.ssa_plan)
-                    .loop_hdr_escaping_ids
+                    .loop_escaping_ids
                     .insert(id);
                 reads.extend(vars);
             }

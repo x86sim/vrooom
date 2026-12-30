@@ -27,12 +27,12 @@ use crate::graphics::{
 /// Global key encoding target architecture and serialization format version so cached
 /// binaries never silently mismatch across ISA/ABI/format upgrades.
 pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
-    *b"VROOOM-PIPEBIN-AARCH64-CL136-V08"
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V09"
 } else {
-    *b"VROOOM-PIPEBIN-X86_64--CL136-V08"
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V09"
 };
-const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC4";
-const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG7";
+pub(crate) const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC5";
+pub(crate) const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG8";
 
 pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
     vrooom_jit::sha256_tagged(tag, payload)
@@ -107,6 +107,61 @@ impl BinWriter {
                 for i in 0..4 {
                     self.f32(s.offsets_f32[i].0);
                     self.f32(s.offsets_f32[i].1);
+                }
+            }
+        }
+    }
+    fn db_layout(&mut self, dl: Option<&vrooom_jit::DbPipelineLayoutDesc>) {
+        match dl {
+            None => self.bool(false),
+            Some(d) => {
+                self.bool(true);
+                for set_opt in &d.sets {
+                    match set_opt {
+                        None => self.bool(false),
+                        Some(ds) => {
+                            self.bool(true);
+                            self.bool(ds.is_push_descriptor);
+                            self.bool(ds.is_embedded_samplers);
+                            self.u32(ds.bindings.len() as u32);
+                            for b in &ds.bindings {
+                                self.u32(b.vk_binding);
+                                self.u64(b.byte_offset);
+                                self.u32(b.stride);
+                                self.u32(b.count);
+                                let flags = u8::from(b.is_inline_ubo)
+                                    | (u8::from(b.is_combined) << 1)
+                                    | (u8::from(b.is_accel_struct) << 2)
+                                    | (u8::from(b.has_imm_samplers) << 3);
+                                self.u8(flags);
+                                self.u32(b.imm_sampler_base);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn db_imm_samplers(
+        &mut self,
+        samps: &[Option<std::sync::Arc<[vrooom_jit::DescriptorSamplerBinding]>>;
+             vrooom_jit::MAX_DESCRIPTOR_SETS],
+    ) {
+        const SAMP_SZ: usize = core::mem::size_of::<vrooom_jit::DescriptorSamplerBinding>();
+        for opt in samps {
+            match opt {
+                None => self.u32(0),
+                Some(arr) => {
+                    self.u32(arr.len() as u32);
+                    for s in arr.iter() {
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts(
+                                (s as *const vrooom_jit::DescriptorSamplerBinding) as *const u8,
+                                SAMP_SZ,
+                            )
+                        };
+                        self.0.extend_from_slice(bytes);
+                    }
                 }
             }
         }
@@ -225,14 +280,179 @@ impl<'a> BinReader<'a> {
             &coords[..count as usize],
         )))
     }
+    fn db_layout(&mut self) -> Option<Option<std::sync::Arc<vrooom_jit::DbPipelineLayoutDesc>>> {
+        if !self.bool()? {
+            return Some(None);
+        }
+        let mut dl = vrooom_jit::DbPipelineLayoutDesc::default();
+        for set_slot in &mut dl.sets {
+            if !self.bool()? {
+                *set_slot = None;
+                continue;
+            }
+            let is_push_descriptor = self.bool()?;
+            let is_embedded_samplers = self.bool()?;
+            let nb = self.u32()? as usize;
+            // Each binding encodes 25 bytes (u32 + u64 + u32 + u32 + u8 + u32).
+            if nb.checked_mul(25).is_none_or(|b| b > self.remaining()) {
+                return None;
+            }
+            let mut bindings = Vec::with_capacity(nb);
+            let mut prev_vk_binding: Option<u32> = None;
+            for _ in 0..nb {
+                let vk_binding = self.u32()?;
+                if prev_vk_binding.is_some_and(|prev| vk_binding <= prev) {
+                    return None;
+                }
+                prev_vk_binding = Some(vk_binding);
+                let byte_offset = self.u64()?;
+                let stride = self.u32()?;
+                let count = self.u32()?;
+                let flags = self.u8()?;
+                if (flags & !0x0F) != 0 {
+                    return None;
+                }
+                let imm_sampler_base = self.u32()?;
+                let is_inline_ubo = (flags & 1) != 0;
+                if !byte_offset.is_multiple_of(vrooom_jit::DB_OFFSET_ALIGNMENT)
+                    || !(stride as u64).is_multiple_of(8)
+                {
+                    return None;
+                }
+                if is_inline_ubo {
+                    byte_offset.checked_add(count as u64)?;
+                } else {
+                    let span = (count as u64).checked_mul(stride as u64)?;
+                    byte_offset.checked_add(span)?;
+                }
+                bindings.push(vrooom_jit::DbBindingDesc {
+                    vk_binding,
+                    byte_offset,
+                    stride,
+                    count,
+                    is_inline_ubo,
+                    is_combined: (flags & 2) != 0,
+                    is_accel_struct: (flags & 4) != 0,
+                    has_imm_samplers: (flags & 8) != 0,
+                    imm_sampler_base,
+                });
+            }
+            *set_slot = Some(vrooom_jit::DbSetLayoutDesc {
+                is_push_descriptor,
+                is_embedded_samplers,
+                bindings,
+            });
+        }
+        Some(Some(std::sync::Arc::new(dl)))
+    }
+    fn db_imm_samplers(
+        &mut self,
+    ) -> Option<
+        [Option<std::sync::Arc<[vrooom_jit::DescriptorSamplerBinding]>>;
+            vrooom_jit::MAX_DESCRIPTOR_SETS],
+    > {
+        const SAMP_SZ: usize = core::mem::size_of::<vrooom_jit::DescriptorSamplerBinding>();
+        let mut out: [Option<std::sync::Arc<[vrooom_jit::DescriptorSamplerBinding]>>;
+            vrooom_jit::MAX_DESCRIPTOR_SETS] = core::array::from_fn(|_| None);
+        for slot in &mut out {
+            let n = self.u32()? as usize;
+            if n == 0 {
+                continue;
+            }
+            if n.checked_mul(SAMP_SZ).is_none_or(|b| b > self.remaining()) {
+                return None;
+            }
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                let bytes = self.take(SAMP_SZ)?;
+                let mut sb = vrooom_jit::DescriptorSamplerBinding::default();
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        (&mut sb as *mut vrooom_jit::DescriptorSamplerBinding) as *mut u8,
+                        SAMP_SZ,
+                    );
+                }
+                // Sanitize float fields so crafted pipeline binaries can never trigger NaN
+                // clamp panics on sampler LOD or anisotropy bounds.
+                sb.max_anisotropy = if sb.max_anisotropy.is_finite() {
+                    sb.max_anisotropy.clamp(1.0, 16.0)
+                } else {
+                    1.0
+                };
+                if !sb.mip_lod_bias.is_finite() {
+                    sb.mip_lod_bias = 0.0;
+                }
+                if !sb.min_lod.is_finite() {
+                    sb.min_lod = 0.0;
+                }
+                if !sb.max_lod.is_finite() {
+                    sb.max_lod = 1000.0;
+                }
+                if sb.max_lod < sb.min_lod {
+                    sb.max_lod = sb.min_lod;
+                }
+                v.push(sb);
+            }
+            *slot = Some(std::sync::Arc::from(v));
+        }
+        Some(out)
+    }
 }
 
+/// Cross-check that every non-embedded DB binding declaring `has_imm_samplers` has its
+/// `[imm_sampler_base, imm_sampler_base + count)` slice inside `db_imm[set]`.
+fn validate_db_layout_imm_samplers(
+    db_layout: Option<&vrooom_jit::DbPipelineLayoutDesc>,
+    db_imm: &[Option<std::sync::Arc<[vrooom_jit::DescriptorSamplerBinding]>>;
+         vrooom_jit::MAX_DESCRIPTOR_SETS],
+) -> bool {
+    let Some(dl) = db_layout else {
+        return true;
+    };
+    for (s, set_opt) in dl.sets.iter().enumerate() {
+        let Some(set) = set_opt else {
+            continue;
+        };
+        if set.is_embedded_samplers {
+            continue;
+        }
+        let imm_len = db_imm[s].as_ref().map_or(0usize, |a| a.len());
+        for b in &set.bindings {
+            if b.has_imm_samplers {
+                let end = (b.imm_sampler_base as usize).checked_add(b.count as usize);
+                if end.is_none_or(|e| e > imm_len) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub type ComputeBinaryData = (
+    Vec<u32>,
+    String,
+    Vec<(u32, u64)>,
+    Vec<(u32, u32, u32)>,
+    u32,
+    bool,
+    Option<std::sync::Arc<vrooom_jit::DbPipelineLayoutDesc>>,
+    [Option<std::sync::Arc<[vrooom_jit::DescriptorSamplerBinding]>>;
+        vrooom_jit::MAX_DESCRIPTOR_SETS],
+);
+
+#[allow(clippy::too_many_arguments)]
 pub fn serialize_compute_binary(
     words: &[u32],
     entry_name: &str,
     spec_key: &[(u32, u64)],
     binding_remap: &[(u32, u32, u32)],
     subgroup_size: u32,
+    is_descriptor_buffer: bool,
+    db_layout: Option<&vrooom_jit::DbPipelineLayoutDesc>,
+    db_imm_samplers: &[Option<std::sync::Arc<[vrooom_jit::DescriptorSamplerBinding]>>;
+         vrooom_jit::MAX_DESCRIPTOR_SETS],
 ) -> Vec<u8> {
     let mut w = BinWriter::new(MAGIC_COMPUTE);
     w.str(entry_name);
@@ -252,12 +472,13 @@ pub fn serialize_compute_binary(
         w.u32(b);
         w.u32(d);
     }
+    w.bool(is_descriptor_buffer);
+    w.db_layout(db_layout);
+    w.db_imm_samplers(db_imm_samplers);
     w.0
 }
 
-pub fn deserialize_compute_binary(
-    data: &[u8],
-) -> Option<(Vec<u32>, String, Vec<(u32, u64)>, Vec<(u32, u32, u32)>, u32)> {
+pub fn deserialize_compute_binary(data: &[u8]) -> Option<ComputeBinaryData> {
     let mut r = BinReader::new(data, MAGIC_COMPUTE)?;
     let entry_name = r.str()?;
     let subgroup_size = r.u32()?;
@@ -288,8 +509,23 @@ pub fn deserialize_compute_binary(
     for _ in 0..nr {
         remap.push((r.u32()?, r.u32()?, r.u32()?));
     }
+    let is_db = r.bool()?;
+    let db_layout = r.db_layout()?;
+    let db_imm = r.db_imm_samplers()?;
     r.finish()?;
-    Some((words, entry_name, spec, remap, subgroup_size))
+    if !validate_db_layout_imm_samplers(db_layout.as_deref(), &db_imm) {
+        return None;
+    }
+    Some((
+        words,
+        entry_name,
+        spec,
+        remap,
+        subgroup_size,
+        is_db,
+        db_layout,
+        db_imm,
+    ))
 }
 
 pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> {
@@ -444,6 +680,9 @@ pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> 
     w.bool(part.sample_locations_enable);
     w.sample_locs(&part.static_sample_locations);
     w.u64(part.dynamic_state_mask);
+    w.bool(part.is_descriptor_buffer);
+    w.db_layout(part.db_layout.as_deref());
+    w.db_imm_samplers(&part.db_immutable_samplers);
     w.0
 }
 
@@ -606,7 +845,13 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.sample_locations_enable = r.bool()?;
     part.static_sample_locations = r.sample_locs()?;
     part.dynamic_state_mask = r.u64()?;
+    part.is_descriptor_buffer = r.bool()?;
+    part.db_layout = r.db_layout()?;
+    part.db_immutable_samplers = r.db_imm_samplers()?;
     r.finish()?;
+    if !validate_db_layout_imm_samplers(part.db_layout.as_deref(), &part.db_immutable_samplers) {
+        return None;
+    }
     Some(part)
 }
 

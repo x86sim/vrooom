@@ -97,6 +97,8 @@ const FEATURE_STRUCTS: &[FeatureStruct] = &[
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES, &["VK_KHR_sampler_ycbcr_conversion"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES, &["VK_KHR_variable_pointers"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES, &["VK_EXT_descriptor_indexing"]),
+    ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT, &["VK_EXT_mutable_descriptor_type"]),
+    ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT, &["VK_EXT_descriptor_buffer"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES, &["VK_KHR_imageless_framebuffer"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES, &["VK_KHR_separate_depth_stencil_layouts"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, &["VK_KHR_timeline_semaphore"]),
@@ -154,6 +156,7 @@ const FEATURE_STRUCTS: &[FeatureStruct] = &[
     wsi_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, &["VK_KHR_present_id2"]),
     wsi_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, &["VK_KHR_present_wait"]),
     wsi_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR, &["VK_KHR_present_wait2"]),
+    #[cfg(not(target_os = "android"))]
     wsi_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT, &["VK_EXT_present_timing"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES, &["VK_KHR_shader_expect_assume"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR, &["VK_KHR_shader_clock"]),

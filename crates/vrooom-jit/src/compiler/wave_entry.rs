@@ -2839,8 +2839,14 @@ impl<'a> WaveLowerer<'a> {
         let mut site_ids = Vec::with_capacity(plan.samples.len());
         let mut inst_to_sample = HashMap::with_capacity(plan.samples.len());
         for (i, s) in plan.samples.iter().enumerate() {
-            let Some(sid) = self.register_sample_site(s.site_desc) else {
-                return Ok(());
+            let is_db_site = self.is_db_set(s.img_set as u32) || self.is_db_set(s.samp_set as u32);
+            let sid = if is_db_site {
+                usize::MAX
+            } else {
+                let Some(sid) = self.register_sample_site(s.site_desc) else {
+                    return Ok(());
+                };
+                sid
             };
             let slot = self.fb.create_sized_stack_slot(StackSlotData::new(
                 StackSlotKind::ExplicitSlot,
@@ -2893,20 +2899,24 @@ impl<'a> WaveLowerer<'a> {
                         let s = &plan.samples[s_idx];
                         let slot = slots[s_idx];
                         let req_ptr = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
-                        let iset = (s.img_set as usize).min(MAX_DESCRIPTOR_SETS - 1);
-                        let ibind = (s.img_binding as usize).min(MAX_BINDINGS_PER_SET - 1);
-                        let sset = (s.samp_set as usize).min(MAX_DESCRIPTOR_SETS - 1);
-                        let sbind = (s.samp_binding as usize).min(MAX_BINDINGS_PER_SET - 1);
-                        let img_off = (offset_of!(DescriptorTable, images)
-                            + (iset * MAX_BINDINGS_PER_SET + ibind)
-                                * core::mem::size_of::<DescriptorImageBinding>())
-                            as i64;
-                        let samp_off = (offset_of!(DescriptorTable, samplers)
-                            + (sset * MAX_BINDINGS_PER_SET + sbind)
-                                * core::mem::size_of::<DescriptorSamplerBinding>())
-                            as i64;
-                        let img_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, img_off);
-                        let samp_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, samp_off);
+                        let is_db_site = site_ids[s_idx] == usize::MAX;
+                        let (img_ptr, samp_ptr) = if is_db_site {
+                            (
+                                self.emit_any_img_ptr_static(s.img_set as u32, s.img_binding, 0),
+                                self.emit_any_samp_ptr_static(
+                                    s.samp_set as u32,
+                                    s.samp_binding,
+                                    0,
+                                    s.samp_is_combined,
+                                ),
+                            )
+                        } else {
+                            (
+                                self.emit_static_img_ptr(s.img_set as u32, s.img_binding).0,
+                                self.emit_static_samp_ptr(s.samp_set as u32, s.samp_binding)
+                                    .0,
+                            )
+                        };
                         let flags_v = self.fb.ins().iconst(types::I32, s.flags as i64);
                         let lod_off_v = self.fb.ins().f32const(s.uniform_lod_offset.unwrap_or(0.0));
                         self.fb.ins().store(
@@ -2945,18 +2955,24 @@ impl<'a> WaveLowerer<'a> {
                             req_ptr,
                             offset_of!(TexWaveRequest, active_quad_mask) as i32,
                         );
-                        let fn_off = (offset_of!(DescriptorTable, site_wave_fns)
-                            + site_ids[s_idx] * core::mem::size_of::<usize>())
-                            as i32;
-                        let fn_ptr = self.fb.ins().load(
-                            self.ptr_ty,
-                            mf.with_readonly(),
-                            self.desc_table_ptr,
-                            fn_off,
-                        );
-                        self.fb
-                            .ins()
-                            .call_indirect(self.math.sample_wave_sig, fn_ptr, &[req_ptr]);
+                        if is_db_site {
+                            self.fb.ins().call(self.math.sample_wave_db, &[req_ptr]);
+                        } else {
+                            let fn_off = (offset_of!(DescriptorTable, site_wave_fns)
+                                + site_ids[s_idx] * core::mem::size_of::<usize>())
+                                as i32;
+                            let fn_ptr = self.fb.ins().load(
+                                self.ptr_ty,
+                                mf.with_readonly(),
+                                self.desc_table_ptr,
+                                fn_off,
+                            );
+                            self.fb.ins().call_indirect(
+                                self.math.sample_wave_sig,
+                                fn_ptr,
+                                &[req_ptr],
+                            );
+                        }
                         self.wave_tex_ready.insert(
                             s.result_id,
                             WaveTexSlotInfo {
@@ -3240,20 +3256,24 @@ impl<'a> WaveLowerer<'a> {
                 let s = &plan.samples[s_idx];
                 let slot = slots[s_idx];
                 let req_ptr = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
-                let iset = (s.img_set as usize).min(MAX_DESCRIPTOR_SETS - 1);
-                let ibind = (s.img_binding as usize).min(MAX_BINDINGS_PER_SET - 1);
-                let sset = (s.samp_set as usize).min(MAX_DESCRIPTOR_SETS - 1);
-                let sbind = (s.samp_binding as usize).min(MAX_BINDINGS_PER_SET - 1);
-                let img_off = (offset_of!(DescriptorTable, images)
-                    + (iset * MAX_BINDINGS_PER_SET + ibind)
-                        * core::mem::size_of::<DescriptorImageBinding>())
-                    as i64;
-                let samp_off = (offset_of!(DescriptorTable, samplers)
-                    + (sset * MAX_BINDINGS_PER_SET + sbind)
-                        * core::mem::size_of::<DescriptorSamplerBinding>())
-                    as i64;
-                let img_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, img_off);
-                let samp_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, samp_off);
+                let is_db_site = site_ids[s_idx] == usize::MAX;
+                let (img_ptr, samp_ptr) = if is_db_site {
+                    (
+                        self.emit_any_img_ptr_static(s.img_set as u32, s.img_binding, 0),
+                        self.emit_any_samp_ptr_static(
+                            s.samp_set as u32,
+                            s.samp_binding,
+                            0,
+                            s.samp_is_combined,
+                        ),
+                    )
+                } else {
+                    (
+                        self.emit_static_img_ptr(s.img_set as u32, s.img_binding).0,
+                        self.emit_static_samp_ptr(s.samp_set as u32, s.samp_binding)
+                            .0,
+                    )
+                };
                 let flags_v = self.fb.ins().iconst(types::I32, s.flags as i64);
                 let lod_off_v = self.fb.ins().f32const(s.uniform_lod_offset.unwrap_or(0.0));
                 self.fb
@@ -3290,18 +3310,22 @@ impl<'a> WaveLowerer<'a> {
                     offset_of!(TexWaveRequest, active_quad_mask) as i32,
                 );
 
-                let fn_off = (offset_of!(DescriptorTable, site_wave_fns)
-                    + site_ids[s_idx] * core::mem::size_of::<usize>())
-                    as i32;
-                let fn_ptr = self.fb.ins().load(
-                    self.ptr_ty,
-                    mf.with_readonly(),
-                    self.desc_table_ptr,
-                    fn_off,
-                );
-                self.fb
-                    .ins()
-                    .call_indirect(self.math.sample_wave_sig, fn_ptr, &[req_ptr]);
+                if is_db_site {
+                    self.fb.ins().call(self.math.sample_wave_db, &[req_ptr]);
+                } else {
+                    let fn_off = (offset_of!(DescriptorTable, site_wave_fns)
+                        + site_ids[s_idx] * core::mem::size_of::<usize>())
+                        as i32;
+                    let fn_ptr = self.fb.ins().load(
+                        self.ptr_ty,
+                        mf.with_readonly(),
+                        self.desc_table_ptr,
+                        fn_off,
+                    );
+                    self.fb
+                        .ins()
+                        .call_indirect(self.math.sample_wave_sig, fn_ptr, &[req_ptr]);
+                }
 
                 self.wave_tex_ready.insert(
                     s.result_id,

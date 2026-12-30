@@ -46,6 +46,7 @@ fn enumerant(name: &str) -> u32 {
         "PhysicalStorageBufferAddresses" => 5347,
         // Models and modes
         "PhysicalStorageBuffer64" => 5348,
+        "Logical" => 0,
         "GLSL450" => 1,
         "GLCompute" => 5,
         "Fragment" => 4,
@@ -84,7 +85,7 @@ fn enumerant(name: &str) -> u32 {
     }
 }
 
-fn assemble(text: &str) -> Vec<u32> {
+pub(super) fn assemble(text: &str) -> Vec<u32> {
     static OPS: OnceLock<HashMap<&'static str, Op>> = OnceLock::new();
     let ops = OPS.get_or_init(|| {
         (0..8192)
@@ -287,7 +288,7 @@ impl Shader<'_> {
     }
 }
 
-fn run_compiled(
+pub(super) fn run_compiled(
     cs: &CompiledComputeShader,
     buffers: &mut [&mut [u8]],
     push: &[u64],
@@ -324,11 +325,11 @@ fn run_compiled(
     }
 }
 
-fn bytes(words: &[u32]) -> Vec<u8> {
+pub(super) fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-fn words(bytes: &[u8]) -> Vec<u32> {
+pub(super) fn words(bytes: &[u8]) -> Vec<u32> {
     bytes
         .as_chunks::<4>()
         .0

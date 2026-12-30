@@ -211,7 +211,11 @@ pub(super) enum PtrVal {
     Buffer {
         set: u32,
         binding: u32,
-        dyn_binding: Option<Variable>, // I32 dynamic descriptor binding index
+        /// For `VK_EXT_descriptor_buffer` sets, the 0-based constant array element index within
+        /// `binding` (keeping `binding` as the exact `vk_binding` for layout lookup). Always `0`
+        /// for traditional descriptor sets where array indices are folded into `binding`.
+        arr_elem: u32,
+        dyn_binding: Option<Variable>, // I32 dynamic descriptor binding / element index
         is_desc_array: bool,
         is_readonly_ubo: bool,
         const_offset: Option<u32>,
@@ -238,7 +242,10 @@ pub(super) enum PtrVal {
     UniformConstant {
         set: u32,
         binding: u32,
-        dyn_binding: Option<Variable>, // I32 dynamic descriptor binding index
+        /// For `VK_EXT_descriptor_buffer` sets, the 0-based constant array element index within
+        /// `binding` (keeping `binding` as the exact `vk_binding`). Always `0` for traditional sets.
+        arr_elem: u32,
+        dyn_binding: Option<Variable>, // I32 dynamic descriptor binding / element index
         pointee_ty: u32,
     },
     /// 64-bit per-lane raw device address (`VK_KHR_buffer_device_address` / `PhysicalStorageBuffer`,
@@ -487,21 +494,26 @@ pub(super) enum ResourceVal {
     Image {
         set: u32,
         binding: u32,
+        arr_elem: u32,
         dyn_binding: Option<Variable>,
         image_ty: u32,
     },
     Sampler {
         set: u32,
         binding: u32,
+        arr_elem: u32,
         dyn_binding: Option<Variable>,
     },
     SampledImage {
         img_set: u32,
         img_binding: u32,
+        img_arr_elem: u32,
         img_dyn_binding: Option<Variable>,
         samp_set: u32,
         samp_binding: u32,
+        samp_arr_elem: u32,
         samp_dyn_binding: Option<Variable>,
+        samp_is_combined: bool,
         image_ty: u32,
     },
 }
@@ -698,6 +710,8 @@ pub(super) struct WaveLowerer<'a> {
     /// Sampling plans, handed out in turn to the samples of images picked at run time.
     pub(super) tex_plans: Option<StackSlot>,
     pub(super) next_tex_plan: usize,
+    #[cfg(feature = "hardened")]
+    pub(super) db_buf_out_slot: StackSlot,
     pub(super) wave_tex_ready: HashMap<u32, WaveTexSlotInfo>,
     pub(super) wave_tex_skip_entry: HashSet<usize>,
     pub(super) wave_tex_entry_label: u32,
@@ -707,8 +721,6 @@ pub(super) struct WaveLowerer<'a> {
 
     // SSA / local / pointer / descriptor resource tables & inlined call stack
     pub(super) ssa_vars: HashMap<u32, SsaBinding>,
-    /// `loop_body_escapes`.
-    pub(super) loop_escapes: std::collections::HashSet<u32>,
     /// The shader writes no memory, so what it reads can't change under it.
     pub(super) reads_only: bool,
     /// The search for the shader's inputs, or their values to build in.
@@ -764,9 +776,9 @@ pub(super) struct WaveLowerer<'a> {
     /// Deferred zero-init variables for the outermost enclosing loop's `pre_init_blk` (so inner
     /// loops never wipe exited outer lanes on outer iteration 2+).
     pub(super) outer_loop_pre_init_vars: Option<Vec<(Variable, types::Type)>>,
-    /// True while emitting a loop header's non-Phi instructions inside `clif_body` so `define_ssa`
-    /// lane-blends by `exec_mask_var` (preserving exited lanes' last-active values).
-    pub(super) in_loop_hdr_emit: bool,
+    /// Optional `VK_EXT_descriptor_buffer` pipeline layout for specialized descriptor-buffer
+    /// lowering (`None` for traditional descriptor-set pipelines).
+    pub(super) db_layout: Option<&'a DbPipelineLayoutDesc>,
 }
 
 /// Returns `true` if `OpControlBarrier` has execution scope <= `Scope::Workgroup` (2),
@@ -1002,6 +1014,7 @@ impl<'a> WaveLowerer<'a> {
         outlined_func_refs: HashMap<u32, cranelift_codegen::ir::FuncRef>,
         is_outlined_helper: bool,
         has_hw_fma: bool,
+        db_layout: Option<&'a DbPipelineLayoutDesc>,
     ) -> Self {
         let blocks_by_label = func.blocks.iter().map(|b| (b.label_id, b)).collect();
         let subgroup_size = if stage == CompileStage::Compute {
@@ -1080,9 +1093,13 @@ impl<'a> WaveLowerer<'a> {
         }
         let workgroup_mem_bytes = lds_cur.saturating_add(15) & !15;
 
-        // 320-byte, 16-byte aligned scratch slot for 4-lane texture/image/grad/gather + non-uniform ABI.
+        // 400-byte, 16-byte aligned scratch slot for 4-lane texture/image/grad/gather + non-uniform
+        // ABI (bytes 0..320) plus descriptor-buffer 4-lane pointer/mask arrays (bytes 320..400).
         let tex_scratch_slot =
-            fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 320, 4));
+            fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 400, 4));
+        #[cfg(feature = "hardened")]
+        let db_buf_out_slot =
+            fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
         let dummy = Value::from_u32(0);
         Self {
             spv,
@@ -1232,6 +1249,8 @@ impl<'a> WaveLowerer<'a> {
             tex_scratch_slot,
             tex_plans: None,
             next_tex_plan: 0,
+            #[cfg(feature = "hardened")]
+            db_buf_out_slot,
             wave_tex_ready: HashMap::new(),
             wave_tex_skip_entry: HashSet::new(),
             wave_tex_entry_label: 0,
@@ -1239,7 +1258,6 @@ impl<'a> WaveLowerer<'a> {
             wave_tex_saved_pj_slot: None,
             wave_tex_skip_main_bary: false,
             ssa_vars: HashMap::new(),
-            loop_escapes: loop_body_escapes(spv),
             reads_only: false,
             inputs: None,
             push_load: None,
@@ -1280,7 +1298,7 @@ impl<'a> WaveLowerer<'a> {
             emitted_blocks: 0,
             hdr_var_recording: Vec::new(),
             outer_loop_pre_init_vars: None,
-            in_loop_hdr_emit: false,
+            db_layout,
         }
     }
 
@@ -2490,10 +2508,8 @@ impl<'a> WaveLowerer<'a> {
     }
 
     #[inline(always)]
-    pub(super) fn is_escaping_loop_hdr_def(&self, id: u32) -> bool {
-        self.in_loop_hdr_emit
-            && (self.ssa_plan.loop_hdr_escaping_ids.contains(&id)
-                || self.loop_escapes.contains(&id))
+    pub(super) fn is_escaping_loop_def(&self, id: u32) -> bool {
+        self.outer_loop_pre_init_vars.is_some() && self.ssa_plan.loop_escaping_ids.contains(&id)
     }
 
     pub(super) fn get_or_build_ssa_plan(&mut self, func: &SpirvFunction) -> Arc<FuncSsaPlan> {
@@ -2581,10 +2597,7 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn define_ssa(&mut self, id: u32, ty_id: u32, val: SimdVal) {
-        if !self.loop_escapes.contains(&id)
-            && self.ssa_plan.direct_ok_ids.contains(&id)
-            && !self.ssa_vars.contains_key(&id)
-        {
+        if self.ssa_plan.direct_ok_ids.contains(&id) && !self.ssa_vars.contains_key(&id) {
             if let Some(def_blk) = self.fb.current_block() {
                 let arm = self.live_cf_stack.last().copied().unwrap_or(0);
                 let epoch = self.live_bar_epoch;
@@ -2608,7 +2621,7 @@ impl<'a> WaveLowerer<'a> {
             }
         }
 
-        let escaping_hdr = self.is_escaping_loop_hdr_def(id);
+        let escaping_loop = self.is_escaping_loop_def(id);
         let comps = val.as_components();
         let vars: Vec<Variable> = match self.ssa_vars.get(&id) {
             Some(SsaBinding::VarScalar(v)) => vec![*v],
@@ -2617,7 +2630,7 @@ impl<'a> WaveLowerer<'a> {
                 let mut declared = Vec::with_capacity(comps.len());
                 for &v in &comps {
                     let vty = self.fb.func.dfg.value_type(v);
-                    declared.push(self.declare_tracked_var_opt_hdr(vty, escaping_hdr));
+                    declared.push(self.declare_tracked_var_opt_hdr(vty, escaping_loop));
                 }
                 let binding = if declared.len() == 1 {
                     SsaBinding::VarScalar(declared[0])
@@ -2628,7 +2641,7 @@ impl<'a> WaveLowerer<'a> {
                 declared
             }
         };
-        if escaping_hdr && vars.len() == comps.len() && !comps.is_empty() {
+        if escaping_loop && vars.len() == comps.len() && !comps.is_empty() {
             let em = self.fb.use_var(self.exec_mask_var);
             let old_vals: Vec<Value> = vars
                 .iter()
@@ -2654,10 +2667,10 @@ impl<'a> WaveLowerer<'a> {
     pub(super) fn declare_tracked_var_opt_hdr(
         &mut self,
         vty: types::Type,
-        record_for_hdr: bool,
+        record_for_loop: bool,
     ) -> Variable {
         let var = self.fb.declare_var(vty);
-        if record_for_hdr {
+        if record_for_loop {
             if let Some(rec) = self.hdr_var_recording.last_mut() {
                 rec.push((var, vty));
             } else if let Some(outer_vars) = self.outer_loop_pre_init_vars.as_mut() {
@@ -2750,7 +2763,7 @@ impl<'a> WaveLowerer<'a> {
     /// Cranelift SSA builds valid loop phis, and lane-blending by `exec_mask_var` during
     /// `in_loop_hdr_emit` so exited lanes preserve their last-active pointers.
     pub(super) fn define_ptr(&mut self, res_id: u32, res_ty: u32, ptr: PtrVal) {
-        let blend = self.is_escaping_loop_hdr_def(res_id);
+        let blend = self.is_escaping_loop_def(res_id);
         let is_bda = matches!(
             self.spv.types.get(&res_ty),
             Some(SpirvType::Pointer {
@@ -2881,6 +2894,7 @@ impl<'a> WaveLowerer<'a> {
             PtrVal::Buffer {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 is_desc_array,
                 is_readonly_ubo,
@@ -2891,6 +2905,7 @@ impl<'a> WaveLowerer<'a> {
                 row_major,
             } => {
                 if let Some(PtrVal::Buffer {
+                    arr_elem: prev_ae,
                     const_offset: prev_co,
                     byte_offset: prev_bo,
                     dyn_binding: prev_db,
@@ -2906,7 +2921,10 @@ impl<'a> WaveLowerer<'a> {
                         (None, None) => prev_co == const_offset,
                         (None, Some(_)) => false,
                     };
-                    if bo_ok && update_opt_var(self, prev_db, dyn_binding, blend) {
+                    if prev_ae == arr_elem
+                        && bo_ok
+                        && update_opt_var(self, prev_db, dyn_binding, blend)
+                    {
                         self.ssa_types.insert(res_id, res_ty);
                         return;
                     }
@@ -2919,6 +2937,7 @@ impl<'a> WaveLowerer<'a> {
                     PtrVal::Buffer {
                         set,
                         binding,
+                        arr_elem,
                         dyn_binding: db,
                         is_desc_array,
                         is_readonly_ubo,
@@ -3053,15 +3072,17 @@ impl<'a> WaveLowerer<'a> {
             PtrVal::UniformConstant {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 pointee_ty,
             } => {
                 if let Some(PtrVal::UniformConstant {
+                    arr_elem: prev_ae,
                     dyn_binding: prev_db,
                     ..
                 }) = self.ptrs.get(&res_id).cloned()
                 {
-                    if update_opt_var(self, prev_db, dyn_binding, blend) {
+                    if prev_ae == arr_elem && update_opt_var(self, prev_db, dyn_binding, blend) {
                         self.ssa_types.insert(res_id, res_ty);
                         return;
                     }
@@ -3073,6 +3094,7 @@ impl<'a> WaveLowerer<'a> {
                     PtrVal::UniformConstant {
                         set,
                         binding,
+                        arr_elem,
                         dyn_binding: db,
                         pointee_ty,
                     },
@@ -3390,7 +3412,7 @@ impl<'a> WaveLowerer<'a> {
         is_image: bool,
         is_readonly: bool,
     ) {
-        let blend = self.is_escaping_loop_hdr_def(res_id);
+        let blend = self.is_escaping_loop_def(res_id);
         if let Some(PtrVal::RawAddr {
             addrs: prev_a,
             bounds: prev_b,
@@ -3659,6 +3681,7 @@ impl<'a> WaveLowerer<'a> {
             PtrVal::Buffer {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 const_offset,
                 byte_offset,
@@ -3674,7 +3697,7 @@ impl<'a> WaveLowerer<'a> {
                     for lane in 0..4u8 {
                         let b_lane = self.fb.ins().extractlane(b_v, lane);
                         let (base_ptr, size_u64) =
-                            self.load_buffer_base_and_size_for_idx(*set, b_lane);
+                            self.load_buffer_base_and_size_for_binding_idx(*set, *binding, b_lane);
                         let not_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
                         let off32 = self.fb.ins().extractlane(off_v, lane);
                         let not_sentinel = self.fb.ins().icmp_imm_u(IntCC::NotEqual, off32, -1);
@@ -3692,7 +3715,8 @@ impl<'a> WaveLowerer<'a> {
                         ends[lane as usize] = self.fb.ins().select(valid, end_ptr, zero64);
                     }
                 } else {
-                    let (base_ptr, size_u64) = self.load_buffer_base_and_size(*set, *binding, None);
+                    let (base_ptr, size_u64) =
+                        self.load_buffer_base_and_size_elem(*set, *binding, *arr_elem, None);
                     let not_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
                     let end_ptr = self.fb.ins().iadd(base_ptr, size_u64);
                     for lane in 0..4u8 {

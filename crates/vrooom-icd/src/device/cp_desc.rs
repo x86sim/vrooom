@@ -17,8 +17,88 @@
 
 use super::*;
 
+/// Clear any populated traditional/push descriptor slots, extended table pointers,
+/// and retained `Arc` snapshots in `out` (O(1) with zero table writes when already clean).
+#[inline]
+pub(crate) fn clear_populated_traditional_descriptors(
+    out: &mut DescriptorTable,
+    pop_buf: &mut [u16; MAX_DESCRIPTOR_SETS],
+    pop_img: &mut [u16; MAX_DESCRIPTOR_SETS],
+    pop_samp: &mut [u16; MAX_DESCRIPTOR_SETS],
+    ext_refs: &mut [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
+    inline_refs: &mut [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
+) {
+    for s in 0..MAX_DESCRIPTOR_SETS {
+        let mut bm = pop_buf[s];
+        if bm != 0 {
+            while bm != 0 {
+                let b = bm.trailing_zeros() as usize;
+                bm &= bm - 1;
+                out.buffers[s][b] = DescriptorBufferBinding::default();
+            }
+            pop_buf[s] = 0;
+        }
+        let mut im = pop_img[s];
+        if im != 0 {
+            while im != 0 {
+                let b = im.trailing_zeros() as usize;
+                im &= im - 1;
+                out.images[s][b] = DescriptorImageBinding::default();
+            }
+            pop_img[s] = 0;
+        }
+        let mut sm = pop_samp[s];
+        if sm != 0 {
+            while sm != 0 {
+                let b = sm.trailing_zeros() as usize;
+                sm &= sm - 1;
+                out.samplers[s][b] = DescriptorSamplerBinding::default();
+            }
+            pop_samp[s] = 0;
+        }
+        if ext_refs[s].is_some()
+            || !out.set_ext[s].buffers_dir.is_null()
+            || !out.set_ext[s].buffers_page0.is_null()
+            || !out.set_ext[s].images_dir.is_null()
+            || !out.set_ext[s].samplers_dir.is_null()
+            || out.set_ext[s].buffers_len != 0
+            || out.set_ext[s].images_len != 0
+            || out.set_ext[s].samplers_len != 0
+        {
+            ext_refs[s] = None;
+            out.set_ext[s] = DescriptorSetExt::default();
+        }
+        if inline_refs[s].is_some() {
+            inline_refs[s] = None;
+        }
+    }
+}
+
+/// Clear `VK_EXT_descriptor_buffer` set pointers, driver-owned immutable/embedded sampler
+/// pointers, and retained `Arc` references in `out` (O(1) when already clean).
+#[inline]
+pub(crate) fn clear_db_descriptors(
+    out: &mut DescriptorTable,
+    db_embedded_refs: &mut [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
+) {
+    for s in 0..MAX_DESCRIPTOR_SETS {
+        if !out.db_sets[s].base_ptr.is_null() || out.db_sets[s].range_bytes != 0 {
+            out.db_sets[s] = DescriptorBufferSetBinding::default();
+        }
+        if db_embedded_refs[s].is_some()
+            || !out.db_embedded_samplers[s].is_null()
+            || out.db_embedded_sampler_lens[s] != 0
+        {
+            db_embedded_refs[s] = None;
+            out.db_embedded_samplers[s] = core::ptr::null();
+            out.db_embedded_sampler_lens[s] = 0;
+        }
+    }
+}
+
 impl CpTokenSink<'_> {
-    /// Execute `vkCmdPushDescriptorSet{,2}` / `vkCmdPushDescriptorSetWithTemplate{,2}` token.
+    /// Execute `vkCmdPushDescriptorSet{,2}` / `vkCmdPushDescriptorSetWithTemplate{,2}` token
+    /// using record-time resolved descriptor snapshots (Vulkan §14.2.7; zero CP slab derefs).
     pub(super) fn execute_push_descriptor_set(&mut self, packet: TokenPacket<'_>) {
         let Some(hdr) = (unsafe { packet.read_pod::<CmdPushDescriptorSetHeader>() }) else {
             return;
@@ -28,99 +108,58 @@ impl CpTokenSink<'_> {
             return;
         }
         let hdr_sz = core::mem::size_of::<CmdPushDescriptorSetHeader>();
-        let entry_sz = core::mem::size_of::<PushDescriptorWriteEntry>();
-        let n_entries = hdr.entry_count as usize;
-        let entries_end = hdr_sz.saturating_add(n_entries.saturating_mul(entry_sz));
-        if packet.payload.len() < entries_end {
+        if packet.payload.len() < hdr_sz {
             return;
         }
-        if hdr.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32 {
+        let is_gfx = hdr.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32;
+        if is_gfx {
             self.state.gfx_state_dirty = true;
+        } else {
+            self.state.comp_state_dirty = true;
         }
 
-        // Check if any entry writes inline UBO bytes; flush in-flight async draws before mutating slab.
-        let mut has_inline = false;
-        for i in 0..n_entries {
-            let e = unsafe {
-                core::ptr::read_unaligned(packet.payload.as_ptr().add(hdr_sz + i * entry_sz)
-                    as *const PushDescriptorWriteEntry)
-            };
-            if e.kind == 3 {
-                has_inline = true;
-                break;
-            }
-        }
-        if has_inline && self.state.gpu_work_dirty {
-            self.flush_and_wait_idle();
-        }
-
-        let dsl_opt = if hdr.layout != 0 {
-            self.shared
-                .pools
-                .retained_push_layouts
-                .lock()
-                .unpoisoned()
-                .get(&hdr.layout)
-                .cloned()
+        // SAFETY: `layout_ptr` points to a `DescriptorSetLayoutState` pinned by
+        // `VrooomCommandBuffer::kept_push_layouts` (or `kept_secondaries`) for the entire submit.
+        let dsl_opt: Option<&DescriptorSetLayoutState> = if hdr.layout_ptr != 0 {
+            Some(unsafe { &*(hdr.layout_ptr as *const DescriptorSetLayoutState) })
         } else {
             None
         };
 
-        let is_gfx = hdr.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32;
-        let layout_changed = {
-            let (push_layouts, push_mask) = if is_gfx {
-                (
-                    &self.state.push_desc_layout_gfx,
-                    self.state.push_desc_mask_gfx,
-                )
-            } else {
-                (
-                    &self.state.push_desc_layout_comp,
-                    self.state.push_desc_mask_comp,
-                )
-            };
-            let set_bit = 1u8 << set_idx;
-            (push_mask & set_bit) == 0 || push_layouts[set_idx] != hdr.layout
-        };
-        if !has_inline
-            && layout_changed
-            && dsl_opt.as_ref().is_some_and(|d| d.inline_mask != 0)
-            && self.state.gpu_work_dirty
-        {
-            self.flush_and_wait_idle();
-        }
-        let (push_sets, push_layouts, push_mask, push_inline) = if is_gfx {
+        let (push_sets, push_layouts, push_mask) = if is_gfx {
             (
                 &mut self.state.push_desc_gfx,
                 &mut self.state.push_desc_layout_gfx,
                 &mut self.state.push_desc_mask_gfx,
-                &mut self.state.push_inline_gfx,
             )
         } else {
             (
                 &mut self.state.push_desc_comp,
                 &mut self.state.push_desc_layout_comp,
                 &mut self.state.push_desc_mask_comp,
-                &mut self.state.push_inline_comp,
             )
         };
 
         let set_bit = 1u8 << set_idx;
         let ds = &mut push_sets[set_idx];
-        let slab_ptr = push_inline[set_idx].as_mut_ptr();
-        if (*push_mask & set_bit) == 0 || push_layouts[set_idx] != hdr.layout {
+        if (*push_mask & set_bit) == 0 || push_layouts[set_idx] != hdr.layout_id {
             *ds = DescriptorSetState::default();
-            push_layouts[set_idx] = hdr.layout;
+            push_layouts[set_idx] = hdr.layout_id;
             *push_mask |= set_bit;
-            if let Some(ref dsl) = dsl_opt {
+            if let Some(dsl) = dsl_opt {
                 ds.dynamic_bindings = dsl.dynamic_bindings;
                 ds.dynamic_count = dsl.dynamic_count as u8;
                 ds.sparse_bindings = dsl.sparse_bindings;
                 ds.sparse_count = dsl.sparse_count;
                 ds.ext_bindings = dsl.ext_bindings.clone();
-                ds.total_slots = dsl.total_slots;
-                if (dsl.total_slots as usize) > MAX_BINDINGS_PER_SET {
-                    ds.ext = Some(Arc::new(DescriptorSetExtStorage::new(dsl.total_slots as usize)));
+                ds.total_buf_slots = dsl.total_buf_slots;
+                ds.total_img_slots = dsl.total_img_slots;
+                ds.total_samp_slots = dsl.total_samp_slots;
+                if (dsl.total_buf_slots as usize) > MAX_BINDINGS_PER_SET
+                    || (dsl.total_img_slots as usize) > MAX_BINDINGS_PER_SET
+                    || (dsl.total_samp_slots as usize) > MAX_BINDINGS_PER_SET
+                {
+                    ds.ext = Some(Arc::new(DescriptorSetExtStorage::default()));
                 }
                 ds.inline_offsets = dsl.inline_offsets;
                 ds.inline_sizes = dsl.inline_sizes;
@@ -137,291 +176,289 @@ impl CpTokenSink<'_> {
                         }
                     }
                 }
-                for b in 0..MAX_BINDINGS_PER_SET {
-                    if (dsl.inline_mask & (1u16 << b)) != 0 {
-                        let off = dsl.inline_offsets[b] as usize;
-                        let sz = dsl.inline_sizes[b] as usize;
-                        if off + sz <= MAX_INLINE_UBO_SLAB_BYTES {
-                            let b_bind = unsafe {
-                                core::ptr::write_bytes(slab_ptr.add(off), 0, sz);
-                                DescriptorBufferBinding {
-                                    ptr: slab_ptr.add(off),
-                                    size: sz as u64,
-                                }
-                            };
-                            ds.write_buffer(b, b_bind, sz as u64, false);
-                        }
-                    }
+                if ds.inline_mask != 0 {
+                    ds.init_inline_ubo();
                 }
             }
         }
 
-        let pools = &self.shared.pools;
-        let mut inline_cursor = entries_end;
-        let cap = ds.slot_capacity();
+        #[cfg(feature = "hardened")]
+        let needs_mem_reval =
+            hdr.record_mem_free_epoch != self.shared.mem_free_epoch.load(Ordering::Acquire);
 
-        for i in 0..n_entries {
-            let e = unsafe {
-                core::ptr::read_unaligned(packet.payload.as_ptr().add(hdr_sz + i * entry_sz)
-                    as *const PushDescriptorWriteEntry)
+        let rec_hdr_sz = core::mem::size_of::<PushWriteRecordHeader>();
+        let buf_pl_sz = core::mem::size_of::<PushBufferPayload>();
+        let acc_pl_sz = core::mem::size_of::<PushAccelPayload>();
+        let img_sz = core::mem::size_of::<DescriptorImageBinding>();
+        let samp_sz = core::mem::size_of::<DescriptorSamplerBinding>();
+        let buf_cap = ds.slot_capacity_for_kind(DESC_KIND_BUF);
+        let img_cap = ds.slot_capacity_for_kind(DESC_KIND_IMG);
+        let samp_cap = ds.slot_capacity_for_kind(DESC_KIND_SAMP);
+        let mut cursor = hdr_sz;
+
+        for _ in 0..hdr.entry_count {
+            let Some(rec_end) = cursor.checked_add(rec_hdr_sz) else {
+                break;
             };
-            match e.kind {
-                0 => {
-                    // Buffer write (locked under `--features hardened` so concurrent `scrub_freed_memory_range`
-                    // / `bind_buffer_memory` cannot create `&mut`/`&` aliasing; lock-free otherwise).
-                    let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
-                    if binding_idx >= cap {
+            if rec_end > packet.payload.len() {
+                break;
+            }
+            let rec = unsafe {
+                core::ptr::read_unaligned(
+                    packet.payload.as_ptr().add(cursor) as *const PushWriteRecordHeader
+                )
+            };
+            let byte_len = rec.byte_len as usize;
+            let padded_len = (byte_len.saturating_add(7)) & !7;
+            let Some(data_end) = rec_end.checked_add(byte_len) else {
+                break;
+            };
+            let Some(next_cursor) = rec_end.checked_add(padded_len) else {
+                break;
+            };
+            if next_cursor > packet.payload.len() {
+                break;
+            }
+            let data = &packet.payload[rec_end..data_end];
+            cursor = next_cursor;
+
+            match rec.kind {
+                PUSH_WRITE_BUFFER => {
+                    let binding_idx = ds.map_binding(rec.dst_binding, rec.dst_array_elem);
+                    if binding_idx >= buf_cap || data.len() < buf_pl_sz {
                         continue;
                     }
-                    let mut wrote = false;
-                    if e.handle_a != 0 {
-                        let buf_h = GenHandle(e.handle_a);
-                        #[cfg(feature = "hardened")]
-                        let bufs_guard = pools.buffers.lock().unpoisoned();
-                        #[cfg(feature = "hardened")]
-                        let buf_opt = bufs_guard.get(buf_h.slot(), buf_h.generation());
-                        #[cfg(not(feature = "hardened"))]
-                        let buf_opt = unsafe {
-                            pools
-                                .buffers
-                                .get_ref_lockfree(buf_h.slot(), buf_h.generation())
-                        };
-                        if let Some(buf) = buf_opt {
-                            if !buf.bound_ptr.is_null() && e.offset <= buf.bound_size {
-                                let avail = buf.bound_size - e.offset;
-                                let whole = e.range == u64::MAX;
-                                let range = if whole { avail } else { e.range.min(avail) };
-                                ds.write_buffer(
-                                    binding_idx,
-                                    DescriptorBufferBinding {
-                                        ptr: unsafe { buf.bound_ptr.add(e.offset as usize) },
-                                        size: range,
-                                    },
-                                    avail,
-                                    whole,
-                                );
-                                wrote = true;
-                            }
-                        }
-                    }
-                    if !wrote {
-                        ds.write_buffer(binding_idx, DescriptorBufferBinding::default(), 0, false);
-                    }
-                }
-                1 => {
-                    // Image / sampler write.
-                    let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
-                    if binding_idx >= cap {
-                        continue;
-                    }
-                    let dt = e.desc_type as sys::VkDescriptorType;
-                    let wants_img = dt != sys::VK_DESCRIPTOR_TYPE_SAMPLER;
-                    let wants_samp = dt == sys::VK_DESCRIPTOR_TYPE_SAMPLER
-                        || dt == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                    if wants_img {
-                        let mut wrote_img = false;
-                        if e.handle_a != 0 {
-                            let vh = GenHandle(e.handle_a);
-                            #[cfg(feature = "hardened")]
-                            {
-                                let view_opt = pools
-                                    .image_views
-                                    .lock()
-                                    .unpoisoned()
-                                    .get(vh.slot(), vh.generation())
-                                    .cloned();
-                                if let Some(view) = view_opt {
-                                    if let Some(ref binding) = view.cached_desc_binding {
-                                        ds.write_image_ref(binding_idx, binding);
-                                        wrote_img = true;
-                                    } else {
-                                        let imgs = pools.images.lock().unpoisoned();
-                                        if let Some(img) =
-                                            imgs.get(view.image.slot(), view.image.generation())
-                                        {
-                                            let b = img.to_descriptor_binding(&view);
-                                            ds.write_image_ref(binding_idx, &b);
-                                            wrote_img = true;
-                                        }
-                                    }
-                                }
-                            }
-                            #[cfg(not(feature = "hardened"))]
-                            if let Some(view) = unsafe {
-                                pools
-                                    .image_views
-                                    .get_ref_lockfree(vh.slot(), vh.generation())
-                            } {
-                                if let Some(ref binding) = view.cached_desc_binding {
-                                    ds.write_image_ref(binding_idx, binding);
-                                    wrote_img = true;
-                                } else {
-                                    let imgs = pools.images.lock().unpoisoned();
-                                    if let Some(img) =
-                                        imgs.get(view.image.slot(), view.image.generation())
-                                    {
-                                        let b = img.to_descriptor_binding(view);
-                                        ds.write_image_ref(binding_idx, &b);
-                                        wrote_img = true;
-                                    }
-                                }
-                            }
-                        }
-                        if !wrote_img {
-                            ds.write_image(binding_idx, DescriptorImageBinding::default());
-                        }
-                    }
-                    if wants_samp {
-                        let mut wrote_samp = false;
-                        if e.handle_b != 0 {
-                            let sh = GenHandle(e.handle_b);
-                            #[cfg(feature = "hardened")]
-                            let samps_guard = pools.samplers.lock().unpoisoned();
-                            #[cfg(feature = "hardened")]
-                            let samp_opt = samps_guard.get(sh.slot(), sh.generation());
-                            #[cfg(not(feature = "hardened"))]
-                            let samp_opt = unsafe {
-                                pools.samplers.get_ref_lockfree(sh.slot(), sh.generation())
-                            };
-                            if let Some(samp) = samp_opt {
-                                ds.write_sampler_ref(binding_idx, &samp.0);
-                                wrote_samp = true;
-                            }
-                        }
-                        if !wrote_samp {
-                            ds.write_sampler_ref(binding_idx, &DescriptorSamplerBinding::default());
-                        }
-                    }
-                }
-                2 => {
-                    // Texel buffer view write.
-                    let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
-                    if binding_idx >= cap {
-                        continue;
-                    }
-                    let mut wrote_bv = false;
-                    if e.handle_a != 0 {
-                        let bvh = GenHandle(e.handle_a);
+                    let bp = unsafe {
+                        core::ptr::read_unaligned(data.as_ptr() as *const PushBufferPayload)
+                    };
+                    let (ptr, size, avail) = {
                         #[cfg(feature = "hardened")]
                         {
-                            let bv_opt = pools
-                                .buffer_views
-                                .lock()
-                                .unpoisoned()
-                                .get(bvh.slot(), bvh.generation())
-                                .cloned();
-                            if let Some(bv) = bv_opt {
-                                if let Some(ref binding) = bv.cached_desc_binding {
-                                    ds.write_image_ref(binding_idx, binding);
-                                    wrote_bv = true;
+                            let p = bp.ptr as *mut u8;
+                            if needs_mem_reval && !p.is_null() {
+                                let check_sz = bp.avail.max(bp.size).max(1);
+                                if !vrooom_jit::validate_device_addr_range(bp.ptr, check_sz) {
+                                    (core::ptr::null_mut(), 0u64, 0u64)
                                 } else {
-                                    let bufs = pools.buffers.lock().unpoisoned();
-                                    if let Some(buf) =
-                                        bufs.get(bv.buffer.slot(), bv.buffer.generation())
-                                    {
-                                        let b = bv.to_descriptor_binding(buf);
-                                        ds.write_image_ref(binding_idx, &b);
-                                        wrote_bv = true;
-                                    }
+                                    (p, bp.size, bp.avail)
                                 }
+                            } else {
+                                (p, bp.size, bp.avail)
                             }
                         }
                         #[cfg(not(feature = "hardened"))]
-                        if let Some(bv) = unsafe {
-                            pools
-                                .buffer_views
-                                .get_ref_lockfree(bvh.slot(), bvh.generation())
-                        } {
-                            if let Some(ref binding) = bv.cached_desc_binding {
-                                ds.write_image_ref(binding_idx, binding);
-                                wrote_bv = true;
-                            } else if let Some(buf) = unsafe {
-                                pools
-                                    .buffers
-                                    .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
-                            } {
-                                let b = bv.to_descriptor_binding(buf);
-                                ds.write_image_ref(binding_idx, &b);
-                                wrote_bv = true;
-                            }
+                        {
+                            (bp.ptr as *mut u8, bp.size, bp.avail)
                         }
+                    };
+                    ds.write_buffer(
+                        binding_idx,
+                        DescriptorBufferBinding { ptr, size },
+                        avail,
+                        bp.whole != 0,
+                    );
+                }
+                PUSH_WRITE_IMAGE => {
+                    let binding_idx = ds.map_binding(rec.dst_binding, rec.dst_array_elem);
+                    if binding_idx >= img_cap {
+                        continue;
                     }
-                    if !wrote_bv {
+                    if (rec.flags & PUSH_FLAG_HAS_IMAGE) != 0 && data.len() >= img_sz {
+                        let raw_img = unsafe {
+                            core::ptr::read_unaligned(data.as_ptr() as *const DescriptorImageBinding)
+                        };
+                        let img = {
+                            #[cfg(feature = "hardened")]
+                            {
+                                if needs_mem_reval {
+                                    let bad_primary = !raw_img.ptr.is_null()
+                                        && !vrooom_jit::validate_device_addr_range(
+                                            raw_img.ptr as u64,
+                                            raw_img.size.max(1),
+                                        );
+                                    let bad_planes = (0..2).any(|p| {
+                                        !raw_img.plane_ptr(p).is_null()
+                                            && !vrooom_jit::validate_device_addr_range(
+                                                raw_img.plane_ptr(p) as u64,
+                                                raw_img.plane_size(p).max(1),
+                                            )
+                                    });
+                                    if bad_primary || bad_planes {
+                                        DescriptorImageBinding::default()
+                                    } else {
+                                        raw_img
+                                    }
+                                } else {
+                                    raw_img
+                                }
+                            }
+                            #[cfg(not(feature = "hardened"))]
+                            {
+                                raw_img
+                            }
+                        };
+                        ds.write_image_ref(binding_idx, &img);
+                    } else {
                         ds.write_image(binding_idx, DescriptorImageBinding::default());
                     }
                 }
-                3 => {
-                    // Inline uniform block write: `dst_array_elem` = byte offset, `range` = byte len.
-                    let byte_len = e.range as usize;
-                    let src_end = inline_cursor.saturating_add(byte_len);
-                    let src_slice = if src_end <= packet.payload.len() {
-                        &packet.payload[inline_cursor..src_end]
+                PUSH_WRITE_SAMPLER => {
+                    let binding_idx = ds.map_binding(rec.dst_binding, rec.dst_array_elem);
+                    if binding_idx >= samp_cap {
+                        continue;
+                    }
+                    if (rec.flags & PUSH_FLAG_HAS_SAMPLER) != 0 && data.len() >= samp_sz {
+                        let samp = unsafe {
+                            core::ptr::read_unaligned(
+                                data.as_ptr() as *const DescriptorSamplerBinding
+                            )
+                        };
+                        ds.write_sampler_ref(binding_idx, &samp);
                     } else {
-                        &[]
-                    };
-                    inline_cursor = src_end;
-                    let binding_idx = ds.map_binding(e.dst_binding, 0);
-                    if binding_idx < MAX_BINDINGS_PER_SET
-                        && (ds.inline_mask & (1u16 << binding_idx)) != 0
-                        && !ds.buffers[binding_idx].ptr.is_null()
-                    {
-                        let byte_off = e.dst_array_elem as usize;
-                        let max_sz = ds.inline_sizes[binding_idx] as usize;
-                        if byte_off < max_sz {
-                            let copy_n = src_slice.len().min(max_sz - byte_off);
-                            if copy_n > 0 {
-                                unsafe {
-                                    core::ptr::copy_nonoverlapping(
-                                        src_slice.as_ptr(),
-                                        ds.buffers[binding_idx].ptr.add(byte_off),
-                                        copy_n,
-                                    );
-                                }
-                            }
-                        }
+                        ds.clear_sampler(binding_idx);
                     }
                 }
-                4 => {
-                    // Acceleration structure write
-                    let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
-                    if binding_idx >= cap {
+                PUSH_WRITE_COMBINED_IMAGE_SAMPLER => {
+                    let binding_idx = ds.map_binding(rec.dst_binding, rec.dst_array_elem);
+                    if binding_idx >= img_cap.min(samp_cap) {
                         continue;
                     }
-                    if e.handle_a == 0 {
-                        ds.write_buffer(binding_idx, DescriptorBufferBinding::default(), 0, false);
-                        continue;
-                    }
-                    let ash = GenHandle(e.handle_a);
-                    let a_opt = {
-                        let accel_structs = pools.accel_structs.lock().unpoisoned();
-                        accel_structs.get(ash.slot(), ash.generation()).copied()
-                    };
-                    if let Some(a) = a_opt {
-                        #[cfg(feature = "hardened")]
-                        let (a_ptr, a_size) = resolve_as_ptr_size(pools, &a);
-                        #[cfg(not(feature = "hardened"))]
-                        let (a_ptr, a_size) = unsafe { resolve_as_ptr_size_lockfree(pools, &a) };
-                        ds.write_buffer(
-                            binding_idx,
-                            DescriptorBufferBinding {
-                                ptr: a_ptr,
-                                size: a_size,
-                            },
-                            a_size,
-                            false,
-                        );
+                    let mut off = 0usize;
+                    if (rec.flags & PUSH_FLAG_HAS_IMAGE) != 0 && data.len() >= img_sz {
+                        let raw_img = unsafe {
+                            core::ptr::read_unaligned(data.as_ptr() as *const DescriptorImageBinding)
+                        };
+                        off = img_sz;
+                        let img = {
+                            #[cfg(feature = "hardened")]
+                            {
+                                if needs_mem_reval {
+                                    let bad_primary = !raw_img.ptr.is_null()
+                                        && !vrooom_jit::validate_device_addr_range(
+                                            raw_img.ptr as u64,
+                                            raw_img.size.max(1),
+                                        );
+                                    let bad_planes = (0..2).any(|p| {
+                                        !raw_img.plane_ptr(p).is_null()
+                                            && !vrooom_jit::validate_device_addr_range(
+                                                raw_img.plane_ptr(p) as u64,
+                                                raw_img.plane_size(p).max(1),
+                                            )
+                                    });
+                                    if bad_primary || bad_planes {
+                                        DescriptorImageBinding::default()
+                                    } else {
+                                        raw_img
+                                    }
+                                } else {
+                                    raw_img
+                                }
+                            }
+                            #[cfg(not(feature = "hardened"))]
+                            {
+                                raw_img
+                            }
+                        };
+                        ds.write_image_ref(binding_idx, &img);
                     } else {
-                        ds.write_buffer(binding_idx, DescriptorBufferBinding::default(), 0, false);
+                        ds.write_image(binding_idx, DescriptorImageBinding::default());
                     }
+                    if (rec.flags & PUSH_FLAG_HAS_SAMPLER) != 0 && data.len() >= off + samp_sz {
+                        let samp = unsafe {
+                            core::ptr::read_unaligned(
+                                data.as_ptr().add(off) as *const DescriptorSamplerBinding
+                            )
+                        };
+                        ds.write_sampler_ref(binding_idx, &samp);
+                    } else {
+                        ds.clear_sampler(binding_idx);
+                    }
+                }
+                PUSH_WRITE_INLINE_UBO => {
+                    let binding_idx = ds.map_binding(rec.dst_binding, 0);
+                    if binding_idx < MAX_BINDINGS_PER_SET
+                        && (ds.inline_mask & (1u16 << binding_idx)) != 0
+                        && !data.is_empty()
+                    {
+                        ds.write_inline_ubo(binding_idx, rec.dst_array_elem as usize, data);
+                    }
+                }
+                PUSH_WRITE_ACCEL_STRUCT => {
+                    let binding_idx = ds.map_binding(rec.dst_binding, rec.dst_array_elem);
+                    if binding_idx >= buf_cap || data.len() < acc_pl_sz {
+                        continue;
+                    }
+                    let ap = unsafe {
+                        core::ptr::read_unaligned(data.as_ptr() as *const PushAccelPayload)
+                    };
+                    let (ptr, size) = {
+                        #[cfg(feature = "hardened")]
+                        {
+                            let p = ap.ptr as *mut u8;
+                            if needs_mem_reval
+                                && !p.is_null()
+                                && vrooom_jit::validate_as_ptr(ap.ptr).is_none()
+                            {
+                                (core::ptr::null_mut(), 0u64)
+                            } else {
+                                (p, ap.size)
+                            }
+                        }
+                        #[cfg(not(feature = "hardened"))]
+                        {
+                            (ap.ptr as *mut u8, ap.size)
+                        }
+                    };
+                    ds.write_buffer(
+                        binding_idx,
+                        DescriptorBufferBinding { ptr, size },
+                        size,
+                        false,
+                    );
                 }
                 _ => {}
             }
         }
     }
 
+    /// Populate `DescriptorTable::db_sets` and driver-owned `db_embedded_samplers` for a
+    /// `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT` draw or compute dispatch (O(1), lock-free).
+    #[inline]
+    pub(super) fn populate_db_descriptor_table(
+        &self,
+        db_sets: &[DescriptorBufferSetBinding; MAX_DESCRIPTOR_SETS],
+        bound_embedded: &[Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
+        pipe_immutable: &[Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
+        out: &mut DescriptorTable,
+        out_embedded_refs: &mut [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
+    ) -> bool {
+        out.db_sets = *db_sets;
+        let mut any_refs = false;
+        for s in 0..MAX_DESCRIPTOR_SETS {
+            // Non-embedded DB sets with `pImmutableSamplers` populate `pipe_immutable[s]`
+            // (and leave `bound_embedded[s]` irrelevant); embedded sampler sets leave
+            // `pipe_immutable[s] = None` and supply `bound_embedded[s]` via
+            // `vkCmdBindDescriptorBufferEmbeddedSamplers*EXT`.
+            if let Some(arc) = pipe_immutable[s].as_ref().or(bound_embedded[s].as_ref()) {
+                out.db_embedded_samplers[s] = arc.as_ptr();
+                out.db_embedded_sampler_lens[s] = arc.len().min(u32::MAX as usize) as u32;
+                out_embedded_refs[s] = Some(Arc::clone(arc));
+                any_refs = true;
+            } else {
+                out.db_embedded_samplers[s] = core::ptr::null();
+                out.db_embedded_sampler_lens[s] = 0;
+                out_embedded_refs[s] = None;
+            }
+        }
+        any_refs
+    }
+
     /// Populate `out` in-place from bound descriptor sets (and/or pushed descriptor sets) + dynamic
-    /// buffer offsets (zero stack copies of the ~41 KiB `DescriptorTable`, and skips zeroing sets
+    /// buffer offsets (zero stack copies of the ~27 KiB `DescriptorTable`, and skips zeroing sets
     /// that were already empty via `populated_mask`!).
+    ///
+    /// Returns `true` if any set retains an `ext_desc_refs`, `ext_dyn_page0`, or `inline_ubo_refs`
+    /// snapshot that must be released on submit quiescence.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn populate_descriptor_table(
         &self,
@@ -434,9 +471,11 @@ impl CpTokenSink<'_> {
         pop_img: &mut [u16; MAX_DESCRIPTOR_SETS],
         pop_samp: &mut [u16; MAX_DESCRIPTOR_SETS],
         ext_refs: &mut [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
-        ext_dyn_buffers: &mut [Vec<DescriptorBufferBinding>; MAX_DESCRIPTOR_SETS],
+        ext_dyn_page0: &mut [Option<Box<[DescriptorBufferBinding; DESC_PAGE_SIZE]>>;
+                 MAX_DESCRIPTOR_SETS],
         inline_refs: &mut [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
-    ) {
+    ) -> bool {
+        let mut any_retained_refs = false;
         for set_idx in 0..MAX_DESCRIPTOR_SETS {
             let old_bm = pop_buf[set_idx];
             let old_im = pop_img[set_idx];
@@ -463,7 +502,6 @@ impl CpTokenSink<'_> {
             } else {
                 ds_guard.as_deref()
             };
-            ext_dyn_buffers[set_idx].clear();
             if let Some(ds) = ds_opt {
                 let bm = ds.buffers_mask;
                 let mut m = bm;
@@ -519,35 +557,37 @@ impl CpTokenSink<'_> {
                     let mut any_ext_dyn = false;
                     if !ext_arc.buffers.is_empty() {
                         for k in 0..dyn_cnt {
+                            let b = ds.dynamic_bindings[k] as usize;
                             if dyn_offsets[set_idx][k] != 0
-                                && (ds.dynamic_bindings[k] as usize) < ext_arc.buffers.len()
+                                && b < (ext_arc.buffers.len as usize).min(DESC_PAGE_SIZE)
                             {
                                 any_ext_dyn = true;
                                 break;
                             }
                         }
                     }
-                    let buffers_ptr = if any_ext_dyn {
-                        let buf_scratch = &mut ext_dyn_buffers[set_idx];
-                        buf_scratch.extend_from_slice(ext_arc.buffers.as_slice());
+                    let buffers_page0 = if any_ext_dyn {
+                        // O(1) Page-0 overlay (4 KiB): all `*_DYNAMIC` buffers live on Page 0
+                        // (`slot < 48 < 256`), so dynamic offsets never clone multi-MB arrays!
+                        let page0 = ext_dyn_page0[set_idx].get_or_insert_with(|| {
+                            Box::new([DescriptorBufferBinding::default(); DESC_PAGE_SIZE])
+                        });
+                        page0.copy_from_slice(ext_arc.buffers.page0_slice());
                         for k in 0..dyn_cnt {
                             let dyn_off = dyn_offsets[set_idx][k] as u64;
                             if dyn_off == 0 {
                                 continue;
                             }
                             let b = ds.dynamic_bindings[k] as usize;
-                            if b < buf_scratch.len() {
-                                let binding = &mut buf_scratch[b];
+                            if b < DESC_PAGE_SIZE {
+                                let binding = &mut page0[b];
                                 if !binding.ptr.is_null() {
-                                    let avail = ext_arc.buffer_avail_sizes.get(b).unwrap_or(0);
+                                    let (avail, whole) = ext_arc.page0_dyn_meta(b);
                                     if dyn_off < avail {
                                         binding.ptr = unsafe { binding.ptr.add(dyn_off as usize) };
                                         let rem = avail - dyn_off;
-                                        binding.size = if ext_arc.buffer_whole_size.get(b) == Some(true) {
-                                            rem
-                                        } else {
-                                            binding.size.min(rem)
-                                        };
+                                        binding.size =
+                                            if whole { rem } else { binding.size.min(rem) };
                                     } else {
                                         binding.ptr = core::ptr::null_mut();
                                         binding.size = 0;
@@ -558,7 +598,7 @@ impl CpTokenSink<'_> {
                                 }
                             }
                         }
-                        buf_scratch.as_ptr()
+                        page0.as_ptr()
                     } else {
                         // Still apply dynamic offsets to inline table slots `0..MAX_BINDINGS_PER_SET`
                         // if `ext_arc.buffers` is empty (e.g. bindless images + inline dynamic UBO).
@@ -590,22 +630,20 @@ impl CpTokenSink<'_> {
                                 }
                             }
                         }
-                        if ext_arc.buffers.is_empty() {
-                            core::ptr::null()
-                        } else {
-                            ext_arc.buffers.as_ptr()
-                        }
+                        core::ptr::null()
                     };
                     out.set_ext[set_idx] = DescriptorSetExt {
-                        buffers_ptr,
-                        images_ptr: ext_arc.images.as_ptr(),
-                        samplers_ptr: ext_arc.samplers.as_ptr(),
-                        buffers_len: ext_arc.buffers.len() as u32,
-                        images_len: ext_arc.images.len() as u32,
-                        samplers_len: ext_arc.samplers.len() as u32,
+                        buffers_dir: ext_arc.buffers.dir_ptr(),
+                        buffers_page0,
+                        images_dir: ext_arc.images.dir_ptr(),
+                        samplers_dir: ext_arc.samplers.dir_ptr(),
+                        buffers_len: ext_arc.buffers.len,
+                        images_len: ext_arc.images.len,
+                        samplers_len: ext_arc.samplers.len,
                         _pad: 0,
                     };
                     ext_refs[set_idx] = Some(Arc::clone(ext_arc));
+                    any_retained_refs = true;
                 } else {
                     if dyn_cnt > 0 {
                         for k in 0..dyn_cnt {
@@ -641,6 +679,9 @@ impl CpTokenSink<'_> {
                 }
                 if ds.inline_ubo.is_some() || inline_refs[set_idx].is_some() {
                     inline_refs[set_idx] = ds.inline_ubo.clone();
+                    if inline_refs[set_idx].is_some() {
+                        any_retained_refs = true;
+                    }
                 }
                 continue;
             }
@@ -673,6 +714,7 @@ impl CpTokenSink<'_> {
                 inline_refs[set_idx] = None;
             }
         }
+        any_retained_refs
     }
 
     #[inline(always)]
@@ -1419,6 +1461,7 @@ impl CpTokenSink<'_> {
 mod dynamic_offsets {
     use super::*;
     use crate::VrooomDriver as Driver;
+    use crate::VrooomDriver;
     use core::ptr::{null, null_mut};
 
     // Empty compute shader, local size 1x1x1. Dispatch to capture the real CP descriptor
@@ -1517,10 +1560,51 @@ mod dynamic_offsets {
         check_entries(&entries, rebind, false);
     }
 
+    struct CapturedDispatch {
+        inline_ptrs: [[*mut u8; MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS],
+        ext_ptrs: [Vec<*mut u8>; MAX_DESCRIPTOR_SETS],
+    }
+
+    unsafe impl Send for CapturedDispatch {}
+
+    static DISPATCH_CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+    static CAPTURED_DISPATCHES: Mutex<Vec<CapturedDispatch>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn capture_dispatch_descriptors(ctx: *mut ComputeWaveContext) -> u32 {
+        let dt = &*(*ctx).descriptors;
+        let mut inline_ptrs = [[core::ptr::null_mut(); MAX_BINDINGS_PER_SET]; MAX_DESCRIPTOR_SETS];
+        let mut ext_ptrs: [Vec<*mut u8>; MAX_DESCRIPTOR_SETS] =
+            core::array::from_fn(|_| Vec::new());
+        for s in 0..MAX_DESCRIPTOR_SETS {
+            for b in 0..MAX_BINDINGS_PER_SET {
+                inline_ptrs[s][b] = dt.buffers[s][b].ptr;
+            }
+            let se = &dt.set_ext[s];
+            if !se.buffers_dir.is_null() && se.buffers_len > 0 {
+                let mut v = Vec::with_capacity(se.buffers_len as usize);
+                for k in 0..se.buffers_len as usize {
+                    v.push(
+                        dt.lookup_buffer(s, k)
+                            .map_or(core::ptr::null_mut(), |b| b.ptr),
+                    );
+                }
+                ext_ptrs[s] = v;
+            }
+        }
+        CAPTURED_DISPATCHES
+            .lock()
+            .unpoisoned()
+            .push(CapturedDispatch {
+                inline_ptrs,
+                ext_ptrs,
+            });
+        0
+    }
+
     fn check_entries(entries: &[Entry], rebind: bool, overflow_probe: bool) {
         // Serialize these full-device fixtures to avoid spawning multiple worker pools at once.
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _guard = LOCK.lock().unpoisoned();
+        let _guard = DISPATCH_CAPTURE_LOCK.lock().unpoisoned();
+        CAPTURED_DISPATCHES.lock().unpoisoned().clear();
         let mut bytes = vec![0u8; 257 * 64];
         let buffer = DescriptorBufferBinding {
             ptr: bytes.as_mut_ptr(),
@@ -1529,10 +1613,12 @@ mod dynamic_offsets {
         let mut dev = VrooomDevice::create(null());
         let device = core::ptr::from_mut(&mut *dev).cast();
         let queue = core::ptr::from_mut(&mut *dev.queue).cast();
+        let mut compiled = vrooom_jit::compile_compute_shader(NOOP, "main").unwrap();
+        compiled.entry_fn = capture_dispatch_descriptors;
         let pipeline = PipelineState {
-            compute: Some(Arc::new(
-                vrooom_jit::compile_compute_shader(NOOP, "main").unwrap(),
-            )),
+            compute: Some(Arc::new(compiled)),
+            compute_is_descriptor_buffer: false,
+            compute_db_immutable_samplers: core::array::from_fn(|_| None),
             graphics: None,
             graphics_library: None,
             captured_binary: Mutex::new(None),
@@ -1653,18 +1739,29 @@ mod dynamic_offsets {
             );
             assert_eq!(Driver::queue_wait_idle(queue), sys::VK_SUCCESS);
 
-            // The queue is idle and there are no other submitters. Inspect each snapshot
-            // before the next submission can recycle its state ring slot.
+            // Verify captured descriptor pointers observed during execution AND verify submit
+            // quiescence released retained `ext_desc_refs` so idle updates avoid CoW clones.
+            let captured = core::mem::take(&mut *CAPTURED_DISPATCHES.lock().unpoisoned());
             let dispatches = lengths.len() + usize::from(overflow_probe);
+            assert_eq!(captured.len(), dispatches);
+            assert!(dev.cp_shared.arena.state_mut(0).shader.is_some());
             for dispatch in 0..dispatches {
-                // The overflow probe dispatch must observe the previous bind unchanged.
+                // The overflow probe dispatch must observe the previous bind unchanged (and may
+                // legitimately reuse the previous idle compute state-ring slot).
                 let n = lengths.get(dispatch).copied().unwrap_or(total);
+                let cap = &captured[dispatch];
                 let state = dev.cp_shared.arena.state_mut(dispatch);
-                assert!(state.shader.is_some());
+                if dispatch < lengths.len() {
+                    assert!(state.shader.is_some());
+                }
                 let mut ordinal = 0;
                 for (i, &entry) in entries.iter().enumerate() {
                     let Entry::Real(u, s) = entry else { continue };
                     let set = first + i;
+                    assert!(
+                        state.ext_desc_refs[set].is_none(),
+                        "submit quiescence must release StateRing ext_desc_refs"
+                    );
                     for k in 0..u + s {
                         ordinal += 1;
                         let off = if ordinal <= n && k < 32 {
@@ -1675,20 +1772,17 @@ mod dynamic_offsets {
                         let expected = buffer.ptr.add(off as usize);
                         if k < 16 {
                             assert_eq!(
-                                state.descriptors.buffers[set][k as usize].ptr, expected,
+                                cap.inline_ptrs[set][k as usize], expected,
                                 "dispatch {dispatch}, set {set}, inline {k}"
                             );
                         }
                         if u + s > 16 {
-                            assert!(state.ext_desc_refs[set].is_some());
-                            let set_ext = &state.descriptors.set_ext[set];
                             assert!(
-                                (k as u32) < set_ext.buffers_len && !set_ext.buffers_ptr.is_null(),
+                                (k as usize) < cap.ext_ptrs[set].len(),
                                 "dispatch {dispatch}, set {set}, extended {k}"
                             );
-                            let actual = (*set_ext.buffers_ptr.add(k as usize)).ptr;
                             assert_eq!(
-                                actual, expected,
+                                cap.ext_ptrs[set][k as usize], expected,
                                 "dispatch {dispatch}, set {set}, extended {k}"
                             );
                         }
@@ -1752,5 +1846,352 @@ mod dynamic_offsets {
     #[test]
     fn split_first_set_u32_max_is_ignored() {
         check_entries(&[Entry::Real(16, 16), Entry::Real(0, 1)], false, true);
+    }
+
+    #[test]
+    fn phase0_primary_cb_resets_bound_sets_and_releases_ext_arc_on_quiescence() {
+        let _guard = DISPATCH_CAPTURE_LOCK.lock().unpoisoned();
+        CAPTURED_DISPATCHES.lock().unpoisoned().clear();
+        let mut bytes = vec![0u8; 4096];
+        let buffer = DescriptorBufferBinding {
+            ptr: bytes.as_mut_ptr(),
+            size: 64,
+        };
+        let mut dev = VrooomDevice::create(null());
+        let device = core::ptr::from_mut(&mut *dev).cast();
+        let queue = core::ptr::from_mut(&mut *dev.queue).cast();
+        let mut compiled = vrooom_jit::compile_compute_shader(NOOP, "main").unwrap();
+        compiled.entry_fn = capture_dispatch_descriptors;
+        let pipeline = PipelineState {
+            compute: Some(Arc::new(compiled)),
+            compute_is_descriptor_buffer: false,
+            compute_db_immutable_samplers: core::array::from_fn(|_| None),
+            graphics: None,
+            graphics_library: None,
+            captured_binary: Mutex::new(None),
+        };
+        let (slot, generation) = dev
+            .pools
+            .pipelines
+            .lock()
+            .unpoisoned()
+            .insert(pipeline)
+            .unwrap();
+        let pipe = GenHandle::pack(HandleKind::Pipeline, slot, generation).into_raw_handle();
+        unsafe {
+            // Allocate an extended (>16) set and bind it in submit 1.
+            let set = make_set(device, 16, 2, buffer);
+            let set_h = GenHandle::from_raw_handle(set);
+            let mut cb_pool = null_mut();
+            let cp_info = sys::VkCommandPoolCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                ..core::mem::zeroed()
+            };
+            assert_eq!(
+                VrooomDriver::create_command_pool(device, &cp_info, null(), &mut cb_pool),
+                sys::VK_SUCCESS
+            );
+            let alloc_info = sys::VkCommandBufferAllocateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                commandPool: cb_pool,
+                level: sys::VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                commandBufferCount: 2,
+                ..core::mem::zeroed()
+            };
+            let mut cbs = [null_mut(); 2];
+            assert_eq!(
+                VrooomDriver::allocate_command_buffers(device, &alloc_info, cbs.as_mut_ptr()),
+                sys::VK_SUCCESS
+            );
+            let begin = sys::VkCommandBufferBeginInfo {
+                sType: sys::VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                ..core::mem::zeroed()
+            };
+
+            // CB 0 binds `set` at set 0 and dispatches.
+            assert_eq!(
+                VrooomDriver::begin_command_buffer(cbs[0], &begin),
+                sys::VK_SUCCESS
+            );
+            VrooomDriver::cmd_bind_pipeline(cbs[0], sys::VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            let zeros = [0u32; 18];
+            VrooomDriver::cmd_bind_descriptor_sets(
+                cbs[0],
+                sys::VK_PIPELINE_BIND_POINT_COMPUTE,
+                null_mut(),
+                0,
+                1,
+                &set,
+                zeros.len() as u32,
+                zeros.as_ptr(),
+            );
+            VrooomDriver::cmd_dispatch(cbs[0], 1, 1, 1);
+            assert_eq!(VrooomDriver::end_command_buffer(cbs[0]), sys::VK_SUCCESS);
+
+            // CB 1 does NOT bind any descriptor set and dispatches.
+            assert_eq!(
+                VrooomDriver::begin_command_buffer(cbs[1], &begin),
+                sys::VK_SUCCESS
+            );
+            VrooomDriver::cmd_bind_pipeline(cbs[1], sys::VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            VrooomDriver::cmd_dispatch(cbs[1], 1, 1, 1);
+            assert_eq!(VrooomDriver::end_command_buffer(cbs[1]), sys::VK_SUCCESS);
+
+            let submit0 = sys::VkSubmitInfo {
+                sType: sys::VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                commandBufferCount: 1,
+                pCommandBuffers: &cbs[0],
+                ..core::mem::zeroed()
+            };
+            assert_eq!(
+                VrooomDriver::queue_submit(queue, 1, &submit0, null_mut()),
+                sys::VK_SUCCESS
+            );
+            assert_eq!(VrooomDriver::queue_wait_idle(queue), sys::VK_SUCCESS);
+
+            // After submit quiescence, `DescriptorSetExtStorage` must have strong_count == 1
+            // so the next-frame update mutates in place instead of cloning the full bindless array.
+            {
+                let ds_slot = dev
+                    .pools
+                    .desc_sets
+                    .get_ref_lockfree(set_h.slot(), set_h.generation())
+                    .expect("set still live");
+                let guard = ds_slot.inner.read().unpoisoned();
+                let ext = guard.ext.as_ref().expect("extended set");
+                assert_eq!(
+                    Arc::strong_count(ext),
+                    1,
+                    "submit quiescence must drop StateRing Arc<DescriptorSetExtStorage> refs"
+                );
+            }
+
+            // Submit CB 1 (which never bound set 0): must NOT inherit CB 0's stale bound set!
+            let submit1 = sys::VkSubmitInfo {
+                sType: sys::VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                commandBufferCount: 1,
+                pCommandBuffers: &cbs[1],
+                ..core::mem::zeroed()
+            };
+            assert_eq!(
+                VrooomDriver::queue_submit(queue, 1, &submit1, null_mut()),
+                sys::VK_SUCCESS
+            );
+            assert_eq!(VrooomDriver::queue_wait_idle(queue), sys::VK_SUCCESS);
+
+            let captured = core::mem::take(&mut *CAPTURED_DISPATCHES.lock().unpoisoned());
+            assert_eq!(captured.len(), 2);
+            assert_eq!(captured[0].inline_ptrs[0][0], buffer.ptr);
+            assert!(
+                captured[1].inline_ptrs[0][0].is_null(),
+                "primary CB 1 must not see stale bound_compute_sets from CB 0"
+            );
+            assert!(captured[1].ext_ptrs[0].is_empty());
+        }
+    }
+
+    #[test]
+    fn phase0_push_descriptor_snapshots_at_record_time_and_pins_layout_past_2048() {
+        let _guard = DISPATCH_CAPTURE_LOCK.lock().unpoisoned();
+        CAPTURED_DISPATCHES.lock().unpoisoned().clear();
+        let mut dev = VrooomDevice::create(null());
+        let device = core::ptr::from_mut(&mut *dev).cast();
+        let queue = core::ptr::from_mut(&mut *dev.queue).cast();
+        let mut compiled = vrooom_jit::compile_compute_shader(NOOP, "main").unwrap();
+        compiled.entry_fn = capture_dispatch_descriptors;
+        let pipeline = PipelineState {
+            compute: Some(Arc::new(compiled)),
+            compute_is_descriptor_buffer: false,
+            compute_db_immutable_samplers: core::array::from_fn(|_| None),
+            graphics: None,
+            graphics_library: None,
+            captured_binary: Mutex::new(None),
+        };
+        let (slot, generation) = dev
+            .pools
+            .pipelines
+            .lock()
+            .unpoisoned()
+            .insert(pipeline)
+            .unwrap();
+        let pipe = GenHandle::pack(HandleKind::Pipeline, slot, generation).into_raw_handle();
+        unsafe {
+            // Allocate backing device memory + buffer.
+            let mem_info = sys::VkMemoryAllocateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                allocationSize: 256,
+                memoryTypeIndex: 0,
+                ..core::mem::zeroed()
+            };
+            let mut mem = null_mut();
+            assert_eq!(
+                VrooomDriver::allocate_memory(device, &mem_info, null(), &mut mem),
+                sys::VK_SUCCESS
+            );
+            let buf_info = sys::VkBufferCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                size: 256,
+                usage: sys::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                ..core::mem::zeroed()
+            };
+            let mut buf = null_mut();
+            assert_eq!(
+                VrooomDriver::create_buffer(device, &buf_info, null(), &mut buf),
+                sys::VK_SUCCESS
+            );
+            assert_eq!(
+                VrooomDriver::bind_buffer_memory(device, buf, mem, 0),
+                sys::VK_SUCCESS
+            );
+            let buf_ptr = {
+                let bh = GenHandle::from_raw_handle(buf);
+                dev.pools
+                    .buffers
+                    .get_ref_lockfree(bh.slot(), bh.generation())
+                    .unwrap()
+                    .bound_ptr
+            };
+            assert!(!buf_ptr.is_null());
+
+            // Create a push descriptor layout with a sparse binding (binding 25 >= 16 -> remapped to dense slot 0).
+            let dsl_binding = sys::VkDescriptorSetLayoutBinding {
+                binding: 25,
+                descriptorType: sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptorCount: 1,
+                stageFlags: sys::VK_SHADER_STAGE_COMPUTE_BIT,
+                pImmutableSamplers: null(),
+            };
+            let dsl_info = sys::VkDescriptorSetLayoutCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                flags: sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
+                bindingCount: 1,
+                pBindings: &dsl_binding,
+                ..core::mem::zeroed()
+            };
+            let mut dsl = null_mut();
+            assert_eq!(
+                VrooomDriver::create_descriptor_set_layout(device, &dsl_info, null(), &mut dsl),
+                sys::VK_SUCCESS
+            );
+            let pl_info = sys::VkPipelineLayoutCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                setLayoutCount: 1,
+                pSetLayouts: &dsl,
+                ..core::mem::zeroed()
+            };
+            let mut pl = null_mut();
+            assert_eq!(
+                VrooomDriver::create_pipeline_layout(device, &pl_info, null(), &mut pl),
+                sys::VK_SUCCESS
+            );
+
+            let mut cb_pool = null_mut();
+            let cp_info = sys::VkCommandPoolCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                ..core::mem::zeroed()
+            };
+            assert_eq!(
+                VrooomDriver::create_command_pool(device, &cp_info, null(), &mut cb_pool),
+                sys::VK_SUCCESS
+            );
+            let alloc_info = sys::VkCommandBufferAllocateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                commandPool: cb_pool,
+                level: sys::VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                commandBufferCount: 1,
+                ..core::mem::zeroed()
+            };
+            let mut cb = null_mut();
+            assert_eq!(
+                VrooomDriver::allocate_command_buffers(device, &alloc_info, &mut cb),
+                sys::VK_SUCCESS
+            );
+            let begin = sys::VkCommandBufferBeginInfo {
+                sType: sys::VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                ..core::mem::zeroed()
+            };
+            assert_eq!(
+                VrooomDriver::begin_command_buffer(cb, &begin),
+                sys::VK_SUCCESS
+            );
+            VrooomDriver::cmd_bind_pipeline(cb, sys::VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            let dbi = sys::VkDescriptorBufferInfo {
+                buffer: buf,
+                offset: 64,
+                range: 128,
+            };
+            let write = sys::VkWriteDescriptorSet {
+                sType: sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                dstBinding: 25,
+                dstArrayElement: 0,
+                descriptorCount: 1,
+                descriptorType: sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                pBufferInfo: &dbi,
+                ..core::mem::zeroed()
+            };
+            VrooomDriver::cmd_push_descriptor_set(
+                cb,
+                sys::VK_PIPELINE_BIND_POINT_COMPUTE,
+                pl,
+                0,
+                1,
+                &write,
+            );
+            VrooomDriver::cmd_dispatch(cb, 1, 1, 1);
+            assert_eq!(VrooomDriver::end_command_buffer(cb), sys::VK_SUCCESS);
+
+            // Destroy the VkBuffer, VkPipelineLayout, and VkDescriptorSetLayout AND create/destroy
+            // >2,100 unrelated layouts BEFORE submitting — record-time snapshot & CB-pinned layout
+            // must survive intact without touching slab handles or evicting the layout!
+            VrooomDriver::destroy_buffer(device, buf, null());
+            VrooomDriver::destroy_pipeline_layout(device, pl, null());
+            VrooomDriver::destroy_descriptor_set_layout(device, dsl, null());
+            for _ in 0..2100 {
+                let mut tmp = null_mut();
+                assert_eq!(
+                    VrooomDriver::create_descriptor_set_layout(device, &dsl_info, null(), &mut tmp),
+                    sys::VK_SUCCESS
+                );
+                VrooomDriver::destroy_descriptor_set_layout(device, tmp, null());
+            }
+
+            let submit = sys::VkSubmitInfo {
+                sType: sys::VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                commandBufferCount: 1,
+                pCommandBuffers: &cb,
+                ..core::mem::zeroed()
+            };
+            assert_eq!(
+                VrooomDriver::queue_submit(queue, 1, &submit, null_mut()),
+                sys::VK_SUCCESS
+            );
+            assert_eq!(VrooomDriver::queue_wait_idle(queue), sys::VK_SUCCESS);
+
+            let captured = core::mem::take(&mut *CAPTURED_DISPATCHES.lock().unpoisoned());
+            assert_eq!(captured.len(), 1);
+            // Binding 5 remaps to dense slot 0 via the CB-pinned sparse layout; offset 64 survived
+            // `vkDestroyBuffer` because the descriptor was resolved at record time.
+            assert_eq!(captured[0].inline_ptrs[0][0], buf_ptr.add(64));
+
+            // Under `--features hardened`, freeing backing memory before re-submitting the same CB
+            // must trigger `mem_free_epoch` revalidation and zero out the stale device pointer.
+            #[cfg(feature = "hardened")]
+            {
+                VrooomDriver::free_memory(device, mem, null());
+                assert_eq!(
+                    VrooomDriver::queue_submit(queue, 1, &submit, null_mut()),
+                    sys::VK_SUCCESS
+                );
+                assert_eq!(VrooomDriver::queue_wait_idle(queue), sys::VK_SUCCESS);
+                let captured2 = core::mem::take(&mut *CAPTURED_DISPATCHES.lock().unpoisoned());
+                assert_eq!(captured2.len(), 1);
+                assert!(
+                    captured2[0].inline_ptrs[0][0].is_null(),
+                    "hardened mem_free_epoch must zero freed push-descriptor buffer pointers"
+                );
+            }
+            #[cfg(not(feature = "hardened"))]
+            VrooomDriver::free_memory(device, mem, null());
+        }
     }
 }

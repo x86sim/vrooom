@@ -45,17 +45,19 @@ pub use vrooom_vk::{
 
 pub use formats::f16_table;
 pub use formats::{
-    border_color_for_image, resolve_texel_read_fn, resolve_texel_read_fn_with_aspect,
-    resolve_texel_write_fn, swizzle_source, vrooom_f16_to_f32, vrooom_f32_to_f16,
-    vrooom_f32_to_f16_rtz, SwizzleSource,
+    border_color_for_image, has_write_texel, resolve_fmt_codec_id, resolve_texel_read_fn,
+    resolve_texel_read_fn_with_aspect, resolve_texel_write_fn, swizzle_source, vrooom_f16_to_f32,
+    vrooom_f32_to_f16, vrooom_f32_to_f16_rtz, SwizzleSource, TexelCodecEntry, CODEC_ID_UNRESOLVED,
+    CODEC_ID_UNSUPPORTED, CODEC_TABLE,
 };
 pub use quad_fast::{
-    select_wave_compressed_8bit, select_wave_compressed_bc_8bit, select_wave_rgba8_aniso,
-    vrooom_sample_2d_mip_rgba8_fast, vrooom_sample_2d_mip_rgba8_swizzled,
-    vrooom_sample_2d_single_mip_cached, vrooom_sample_2d_single_mip_fast,
-    vrooom_sample_2d_single_mip_swizzled, vrooom_sample_wave_astc_unorm,
-    vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_fallback, vrooom_sample_wave_kill,
-    vrooom_sample_wave_rgba8_aniso,
+    sample_2d_quad_fast_resolved, select_wave_compressed_8bit, select_wave_compressed_bc_8bit,
+    select_wave_rgba8_aniso, select_wave_sampler_for_binding, vrooom_sample_2d_mip_rgba8_fast,
+    vrooom_sample_2d_mip_rgba8_swizzled, vrooom_sample_2d_quad_fast_ptr,
+    vrooom_sample_2d_quad_uniform_dyn, vrooom_sample_2d_single_mip_cached,
+    vrooom_sample_2d_single_mip_fast, vrooom_sample_2d_single_mip_swizzled,
+    vrooom_sample_wave_astc_unorm, vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_dynamic,
+    vrooom_sample_wave_fallback, vrooom_sample_wave_kill, vrooom_sample_wave_rgba8_aniso,
 };
 #[cfg(target_arch = "x86_64")]
 pub use scalar_ops::{has_avx2_fma_f16c, vrooom_sample_2d_quad_planned, TEX_SCRATCH_OUT};
@@ -64,14 +66,19 @@ pub use scalar_ops::{
     TEX_PLAN_BYTES,
 };
 pub use scalar_ops::{
-    kill_tex_enabled, vrooom_atomic_u32, vrooom_atomic_u64, vrooom_image_fetch_quad,
-    vrooom_image_fetch_quad_nu, vrooom_image_gather_quad, vrooom_image_gather_quad_nu,
-    vrooom_image_query_lod_quad, vrooom_image_query_lod_quad_nu, vrooom_image_query_samples,
-    vrooom_image_query_size, vrooom_image_texel_ptr, vrooom_image_write_quad,
-    vrooom_image_write_quad_nu, vrooom_sample_2d_quad, vrooom_sample_2d_quad_nu, ATOMIC_OP_AND,
-    ATOMIC_OP_COMPARE_EXCHANGE, ATOMIC_OP_EXCHANGE, ATOMIC_OP_FADD, ATOMIC_OP_IADD, ATOMIC_OP_ISUB,
-    ATOMIC_OP_LOAD, ATOMIC_OP_OR, ATOMIC_OP_SMAX, ATOMIC_OP_SMIN, ATOMIC_OP_STORE, ATOMIC_OP_UMAX,
-    ATOMIC_OP_UMIN, ATOMIC_OP_XOR,
+    kill_tex_enabled, sanitize_db_image_copy, sanitize_db_sampler_copy, vrooom_atomic_u32,
+    vrooom_atomic_u64, vrooom_image_fetch_quad, vrooom_image_fetch_quad_nu,
+    vrooom_image_fetch_quad_nu_ptr, vrooom_image_fetch_quad_ptr, vrooom_image_gather_quad,
+    vrooom_image_gather_quad_nu, vrooom_image_gather_quad_nu_ptr, vrooom_image_gather_quad_ptr,
+    vrooom_image_query_lod_quad, vrooom_image_query_lod_quad_nu,
+    vrooom_image_query_lod_quad_nu_ptr, vrooom_image_query_lod_quad_ptr,
+    vrooom_image_query_samples, vrooom_image_query_samples_ptr, vrooom_image_query_size,
+    vrooom_image_query_size_ptr, vrooom_image_texel_ptr, vrooom_image_texel_ptr_raw,
+    vrooom_image_write_quad, vrooom_image_write_quad_nu, vrooom_image_write_quad_nu_ptr,
+    vrooom_image_write_quad_ptr, vrooom_sample_2d_quad, vrooom_sample_2d_quad_nu,
+    vrooom_sample_2d_quad_nu_ptr, ATOMIC_OP_AND, ATOMIC_OP_COMPARE_EXCHANGE, ATOMIC_OP_EXCHANGE,
+    ATOMIC_OP_FADD, ATOMIC_OP_IADD, ATOMIC_OP_ISUB, ATOMIC_OP_LOAD, ATOMIC_OP_OR, ATOMIC_OP_SMAX,
+    ATOMIC_OP_SMIN, ATOMIC_OP_STORE, ATOMIC_OP_UMAX, ATOMIC_OP_UMIN, ATOMIC_OP_XOR,
 };
 pub use wave_simd::{
     select_sample_2d_single_mip_fast, select_wave_2d_generic_fmt, select_wave_2d_mip,
@@ -159,23 +166,23 @@ pub(super) const VK_IMAGE_ASPECT_DEPTH_BIT: u32 = 0x0000_0002;
 pub(super) const VK_IMAGE_ASPECT_STENCIL_BIT: u32 = 0x0000_0004;
 
 // VkImageViewType constants
-pub(super) const VK_IMAGE_VIEW_TYPE_1D: u32 = 0;
-pub(super) const VK_IMAGE_VIEW_TYPE_3D: u32 = 2;
-pub(super) const VK_IMAGE_VIEW_TYPE_CUBE: u32 = 3;
-pub(super) const VK_IMAGE_VIEW_TYPE_1D_ARRAY: u32 = 4;
-pub(super) const VK_IMAGE_VIEW_TYPE_2D_ARRAY: u32 = 5;
-pub(super) const VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: u32 = 6;
+pub(super) const VK_IMAGE_VIEW_TYPE_1D: u8 = 0;
+pub(super) const VK_IMAGE_VIEW_TYPE_3D: u8 = 2;
+pub(super) const VK_IMAGE_VIEW_TYPE_CUBE: u8 = 3;
+pub(super) const VK_IMAGE_VIEW_TYPE_1D_ARRAY: u8 = 4;
+pub(super) const VK_IMAGE_VIEW_TYPE_2D_ARRAY: u8 = 5;
+pub(super) const VK_IMAGE_VIEW_TYPE_CUBE_ARRAY: u8 = 6;
 
 // VkFilter / VkSamplerMipmapMode
-pub(super) const VK_FILTER_LINEAR: u32 = 1;
-pub(super) const VK_SAMPLER_MIPMAP_MODE_LINEAR: u32 = 1;
+pub(super) const VK_FILTER_LINEAR: u8 = 1;
+pub(super) const VK_SAMPLER_MIPMAP_MODE_LINEAR: u8 = 1;
 
 // VkSamplerAddressMode
-pub(super) const VK_SAMPLER_ADDRESS_MODE_REPEAT: u32 = 0;
-pub(super) const VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT: u32 = 1;
-pub(super) const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 2;
-pub(super) const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER: u32 = 3;
-pub(super) const VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: u32 = 4;
+pub(super) const VK_SAMPLER_ADDRESS_MODE_REPEAT: u8 = 0;
+pub(super) const VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT: u8 = 1;
+pub(super) const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u8 = 2;
+pub(super) const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER: u8 = 3;
+pub(super) const VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: u8 = 4;
 
 /// Maximum magnitude of combined sampler + shader LOD bias (`VkPhysicalDeviceLimits::maxSamplerLodBias`).
 pub const MAX_SAMPLER_LOD_BIAS: f32 = 16.0;
@@ -279,7 +286,7 @@ mod non_finite_coord_tests {
         img.layer_count = 1;
         img.bpp = 4;
         img.format = VK_FORMAT_R8G8B8A8_UNORM;
-        img.mip_strides[0] = 16;
+        img.mip0_stride = 16;
 
         let mut samp = DescriptorSamplerBinding::default();
         samp.mag_filter = VK_FILTER_LINEAR;
@@ -419,15 +426,14 @@ mod non_finite_coord_tests {
         }
 
         // Mipmapped trilinear sampling with explicit Lod = NaN and Bias = NaN must not yield NaN.
-        let mut mip_pixels = [0xFF80_4020u32; 20]; // mip0: 4x4 (16 px), mip1: 2x2 (4 px)
+        // mip0: 4x4 RGBA8 (stride 16 = 64 B), mip1: 2x2 RGBA8 (canonical 64 B stride -> 128 B).
+        let mut mip_pixels = [0xFF80_4020u32; 48];
         let mut mip_img = img;
         mip_img.ptr = mip_pixels.as_mut_ptr() as *mut u8;
         mip_img.size = (mip_pixels.len() * 4) as u64;
         mip_img.mip_count = 2;
-        mip_img.mip_offsets[0] = 0;
-        mip_img.mip_offsets[1] = 16 * 4;
-        mip_img.mip_strides[0] = 4 * 4;
-        mip_img.mip_strides[1] = 2 * 4;
+        mip_img.mip0_stride = 4 * 4;
+        mip_img.set_mip_offset(1, 64);
         let mut mip_samp = samp;
         mip_samp.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
         desc.images[0][0] = mip_img;
@@ -520,7 +526,7 @@ mod non_finite_coord_tests {
         y_img.layer_count = 1;
         y_img.format = 1000156000; // G8B8G8R8_422_UNORM
         y_img.bpp = 4;
-        y_img.mip_strides[0] = 8;
+        y_img.mip0_stride = 8;
         y_img.layout_kind = crate::abi::IMG_LAYOUT_YCBCR_PACKED422;
         y_img.chroma_flags = (1 << 2) | 1;
         let mut y_samp = samp;

@@ -184,17 +184,24 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
-    fn emit_subgroup_combine(
-        fb: &mut FunctionBuilder<'a>,
-        op_kind: Op,
-        a: Value,
-        b: Value,
-    ) -> Value {
+    /// Combine two lanes (or strip partials) of one reduction. Every float16 sum or product is
+    /// rounded to binary16 here (RTE/RTZ), so the result matches a binary16 evaluation order.
+    fn emit_subgroup_combine(&mut self, op_kind: Op, rt: u32, a: Value, b: Value) -> Value {
+        match op_kind {
+            Op::GroupNonUniformFAdd => {
+                let sum = self.fb.ins().fadd(a, b);
+                return self.maybe_round_f16_lane(sum, rt);
+            }
+            Op::GroupNonUniformFMul => {
+                let product = self.fb.ins().fmul(a, b);
+                return self.maybe_round_f16_lane(product, rt);
+            }
+            _ => {}
+        }
+        let fb = &mut self.fb;
         match op_kind {
             Op::GroupNonUniformIAdd => fb.ins().iadd(a, b),
-            Op::GroupNonUniformFAdd => fb.ins().fadd(a, b),
             Op::GroupNonUniformIMul => fb.ins().imul(a, b),
-            Op::GroupNonUniformFMul => fb.ins().fmul(a, b),
             Op::GroupNonUniformSMin => {
                 let c = fb.ins().icmp(IntCC::SignedLessThan, a, b);
                 fb.ins().select(c, a, b)
@@ -229,6 +236,18 @@ impl<'a> WaveLowerer<'a> {
             Op::GroupNonUniformBitwiseOr | Op::GroupNonUniformLogicalOr => fb.ins().bor(a, b),
             _ => fb.ins().bxor(a, b),
         }
+    }
+
+    /// `maybe_round_f16` for one scalar lane; a no-op unless `ty_id` is f16 under float controls.
+    fn maybe_round_f16_lane(&mut self, v: Value, ty_id: u32) -> Value {
+        if !self.spv.uses_float_controls || self.float_scalar_width(ty_id) != Some(16) {
+            return v;
+        }
+        let splat = self.fb.ins().splat(types::F32X4, v);
+        self.maybe_round_f16(SimdVal::Scalar(splat), ty_id)
+            .as_components()
+            .first()
+            .map_or(v, |&r| self.fb.ins().extractlane(r, 0))
     }
 
     pub(super) fn emit_subgroup_op(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
@@ -861,6 +880,11 @@ impl<'a> WaveLowerer<'a> {
                             .map_unary(&val, |s, v| s.normalize_small_int_vec(v, int_bits, signed));
                     }
                 }
+                // Operands must be binary16 values too: a lane that is never combined is
+                // returned as is.
+                if matches!(op_kind, Op::GroupNonUniformFAdd | Op::GroupNonUniformFMul) {
+                    val = self.maybe_round_f16(val, rt);
+                }
                 let comps = val.as_components();
                 let cluster_size = ops
                     .get(5)
@@ -915,8 +939,7 @@ impl<'a> WaveLowerer<'a> {
                         let mut has_acc = self.fb.ins().iconst(types::I8, 0);
                         let mut acc = id_val;
                         for lane in 0..4 {
-                            let comb =
-                                Self::emit_subgroup_combine(&mut self.fb, op_kind, acc, raw[lane]);
+                            let comb = self.emit_subgroup_combine(op_kind, rt, acc, raw[lane]);
                             let next = self.fb.ins().select(has_acc, comb, raw[lane]);
                             acc = self.fb.ins().select(active_b[lane], next, acc);
                             has_acc = self.fb.ins().bor(has_acc, active_b[lane]);
@@ -1035,7 +1058,7 @@ impl<'a> WaveLowerer<'a> {
                         };
                         let cur_acc = self.fb.use_var(acc_var);
                         let cur_has = self.fb.use_var(has_var);
-                        let comb = Self::emit_subgroup_combine(&mut self.fb, op_kind, cur_acc, sv);
+                        let comb = self.emit_subgroup_combine(op_kind, rt, cur_acc, sv);
                         let next_acc = self.fb.ins().select(cur_has, comb, sv);
                         self.fb.def_var(acc_var, next_acc);
                         let one8 = self.fb.ins().iconst(types::I8, 1);
@@ -1059,12 +1082,7 @@ impl<'a> WaveLowerer<'a> {
                                 if group_op == 2 {
                                     out_l[lane] = acc;
                                 }
-                                let comb = Self::emit_subgroup_combine(
-                                    &mut self.fb,
-                                    op_kind,
-                                    acc,
-                                    raw[lane],
-                                );
+                                let comb = self.emit_subgroup_combine(op_kind, rt, acc, raw[lane]);
                                 let next = self.fb.ins().select(has_acc, comb, raw[lane]);
                                 acc = self.fb.ins().select(resumed_active_b[lane], next, acc);
                                 has_acc = self.fb.ins().bor(has_acc, resumed_active_b[lane]);
@@ -1096,12 +1114,8 @@ impl<'a> WaveLowerer<'a> {
                                 let mut has_acc = z8;
                                 let mut out_l = [id_val; 4];
                                 for lane in 0..4 {
-                                    let comb = Self::emit_subgroup_combine(
-                                        &mut self.fb,
-                                        op_kind,
-                                        acc,
-                                        raw[lane],
-                                    );
+                                    let comb =
+                                        self.emit_subgroup_combine(op_kind, rt, acc, raw[lane]);
                                     let next = self.fb.ins().select(has_acc, comb, raw[lane]);
                                     acc = self.fb.ins().select(active_b[lane], next, acc);
                                     has_acc = self.fb.ins().bor(has_acc, active_b[lane]);
@@ -1115,12 +1129,8 @@ impl<'a> WaveLowerer<'a> {
                                 let mut out_l = [id_val; 4];
                                 for lane in 0..4 {
                                     out_l[lane] = acc;
-                                    let comb = Self::emit_subgroup_combine(
-                                        &mut self.fb,
-                                        op_kind,
-                                        acc,
-                                        raw[lane],
-                                    );
+                                    let comb =
+                                        self.emit_subgroup_combine(op_kind, rt, acc, raw[lane]);
                                     let next = self.fb.ins().select(has_acc, comb, raw[lane]);
                                     acc = self.fb.ins().select(active_b[lane], next, acc);
                                     has_acc = self.fb.ins().bor(has_acc, active_b[lane]);
@@ -1136,23 +1146,13 @@ impl<'a> WaveLowerer<'a> {
                                 out_l
                             }
                             3 if cluster_size == 2 => {
-                                let c01 = Self::emit_subgroup_combine(
-                                    &mut self.fb,
-                                    op_kind,
-                                    raw[0],
-                                    raw[1],
-                                );
+                                let c01 = self.emit_subgroup_combine(op_kind, rt, raw[0], raw[1]);
                                 let both01 = self.fb.ins().band(active_b[0], active_b[1]);
                                 let only0 = self.fb.ins().select(active_b[0], raw[0], id_val);
                                 let one01 = self.fb.ins().select(active_b[1], raw[1], only0);
                                 let a = self.fb.ins().select(both01, c01, one01);
 
-                                let c23 = Self::emit_subgroup_combine(
-                                    &mut self.fb,
-                                    op_kind,
-                                    raw[2],
-                                    raw[3],
-                                );
+                                let c23 = self.emit_subgroup_combine(op_kind, rt, raw[2], raw[3]);
                                 let both23 = self.fb.ins().band(active_b[2], active_b[3]);
                                 let only2 = self.fb.ins().select(active_b[2], raw[2], id_val);
                                 let one23 = self.fb.ins().select(active_b[3], raw[3], only2);
@@ -1163,12 +1163,8 @@ impl<'a> WaveLowerer<'a> {
                                 let mut acc = id_val;
                                 let mut has_acc = z8;
                                 for lane in 0..4 {
-                                    let comb = Self::emit_subgroup_combine(
-                                        &mut self.fb,
-                                        op_kind,
-                                        acc,
-                                        raw[lane],
-                                    );
+                                    let comb =
+                                        self.emit_subgroup_combine(op_kind, rt, acc, raw[lane]);
                                     let next = self.fb.ins().select(has_acc, comb, raw[lane]);
                                     acc = self.fb.ins().select(active_b[lane], next, acc);
                                     has_acc = self.fb.ins().bor(has_acc, active_b[lane]);

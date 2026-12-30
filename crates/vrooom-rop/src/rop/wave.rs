@@ -404,7 +404,7 @@ unsafe fn apply_rt_pixel_const<const FMT: u32, const MODE: u8>(
                     dst[3]
                 },
             ];
-            write_rt_const::<FMT>(dst_ptr, out);
+            write_rt_const_masked::<FMT>(dst_ptr, out, write_mask);
         }
         MODE_ALPHA_OVER => {
             let src = clamp_blend_rgba::<FMT>(src);
@@ -462,7 +462,7 @@ unsafe fn apply_rt_pixel_const<const FMT: u32, const MODE: u8>(
             if (write_mask & 8) == 0 {
                 out[3] = dst[3];
             }
-            write_rt_const::<FMT>(dst_ptr, out);
+            write_rt_const_masked::<FMT>(dst_ptr, out, write_mask);
         }
         MODE_LOGIC_OP => {
             apply_logic_op_pixel_const::<FMT>(dst_ptr, src, logic_op, write_mask);
@@ -2597,5 +2597,405 @@ mod tests {
 
         let level = Level::new();
         fearless_simd::dispatch!(level, simd => check_clamp_unit_simd(simd));
+    }
+}
+
+#[cfg(test)]
+mod snorm_masked_channel_tests {
+    use super::super::msaa_resolve::{apply_rop_pixel_generic, write_rt_attachment_msaa4_generic};
+    use super::*;
+
+    /// Masked-out channels of SNORM attachments must keep their original bytes.
+    /// Byte 0x80 (-128) decodes to -1.0 and re-encodes to 0x81 (-127), so a
+    /// decode/re-encode round trip corrupts it.
+    fn run<const FMT: u32, const MODE: u8>(
+        init: &[u8],
+        src: [f32; 4],
+        blend: ColorBlendState,
+        write_mask: u32,
+    ) -> Vec<u8> {
+        let mut px = init.to_vec();
+        let soa = [0.0f32; 256];
+        unsafe {
+            apply_rt_pixel_const::<FMT, MODE>(
+                px.as_mut_ptr(),
+                src,
+                soa.as_ptr(),
+                0,
+                &blend,
+                [0.0; 4],
+                sys::VK_LOGIC_OP_COPY,
+                write_mask,
+            );
+        }
+        px
+    }
+
+    fn blend_pass_through(write_mask: u32) -> ColorBlendState {
+        ColorBlendState {
+            enable: true,
+            src_color: sys::VK_BLEND_FACTOR_ONE,
+            dst_color: sys::VK_BLEND_FACTOR_ZERO,
+            color_op: sys::VK_BLEND_OP_ADD,
+            src_alpha: sys::VK_BLEND_FACTOR_ONE,
+            dst_alpha: sys::VK_BLEND_FACTOR_ZERO,
+            alpha_op: sys::VK_BLEND_OP_ADD,
+            write_mask,
+        }
+    }
+
+    #[test]
+    fn snorm8_rgba_masked_keeps_unmasked_bytes() {
+        let src = [0.3f32, -0.5, 0.25, 0.9];
+        let enc = |v: f32| f32_to_i8_snorm(v);
+        let expect = vec![0x80, enc(-0.5), enc(0.25), 0x80];
+        let got = run::<{ sys::VK_FORMAT_R8G8B8A8_SNORM }, MODE_OPAQUE_MASKED>(
+            &[0x80; 4],
+            src,
+            ColorBlendState::default(),
+            0x6,
+        );
+        assert_eq!(got, expect, "R8G8B8A8_SNORM opaque masked 0x6");
+        let got = run::<{ sys::VK_FORMAT_R8G8B8A8_SNORM }, MODE_GENERIC_BLEND>(
+            &[0x80; 4],
+            src,
+            blend_pass_through(0x6),
+            0x6,
+        );
+        assert_eq!(got, expect, "R8G8B8A8_SNORM generic blend mask 0x6");
+    }
+
+    #[test]
+    fn snorm8_rg_masked_keeps_unmasked_bytes() {
+        let got = run::<{ sys::VK_FORMAT_R8G8_SNORM }, MODE_OPAQUE_MASKED>(
+            &[0x80; 2],
+            [0.3, -0.5, 0.0, 1.0],
+            ColorBlendState::default(),
+            0x2,
+        );
+        assert_eq!(
+            got,
+            vec![0x80, f32_to_i8_snorm(-0.5)],
+            "R8G8_SNORM mask 0x2"
+        );
+    }
+
+    #[test]
+    fn snorm16_rg_masked_keeps_unmasked_bytes() {
+        let got = run::<{ sys::VK_FORMAT_R16G16_SNORM }, MODE_OPAQUE_MASKED>(
+            &[0x00, 0x80, 0x00, 0x80],
+            [0.3, -0.5, 0.0, 1.0],
+            ColorBlendState::default(),
+            0x2,
+        );
+        let g = f32_to_i16_snorm(-0.5).to_le_bytes();
+        assert_eq!(got, vec![0x00, 0x80, g[0], g[1]], "R16G16_SNORM mask 0x2");
+    }
+
+    #[test]
+    fn snorm_single_channel_fully_masked_keeps_bytes() {
+        let got = run::<{ sys::VK_FORMAT_R16_SNORM }, MODE_OPAQUE_MASKED>(
+            &[0x00, 0x80],
+            [0.3, 0.0, 0.0, 1.0],
+            ColorBlendState::default(),
+            0x0,
+        );
+        assert_eq!(got, vec![0x00, 0x80], "R16_SNORM mask 0x0");
+        let got = run::<{ sys::VK_FORMAT_R8_SNORM }, MODE_GENERIC_BLEND>(
+            &[0x80],
+            [0.3, 0.0, 0.0, 1.0],
+            blend_pass_through(0x0),
+            0x0,
+        );
+        assert_eq!(got, vec![0x80], "R8_SNORM generic blend mask 0x0");
+    }
+
+    /// Independent description of each SNORM layout, so the tests do not reuse the table under test.
+    struct Layout {
+        format: sys::VkFormat,
+        /// Channel slot in memory for R, G, B, A.
+        slots: [usize; 4],
+        channels: usize,
+        /// Bytes per channel.
+        width: usize,
+    }
+
+    #[rustfmt::skip]
+    const LAYOUTS: [Layout; 8] = [
+        Layout { format: sys::VK_FORMAT_R8_SNORM, slots: [0, 0, 0, 0], channels: 1, width: 1 },
+        Layout { format: sys::VK_FORMAT_R8G8_SNORM, slots: [0, 1, 0, 0], channels: 2, width: 1 },
+        Layout { format: sys::VK_FORMAT_R8G8B8A8_SNORM, slots: [0, 1, 2, 3], channels: 4, width: 1 },
+        Layout { format: sys::VK_FORMAT_A8B8G8R8_SNORM_PACK32, slots: [0, 1, 2, 3], channels: 4, width: 1 },
+        Layout { format: sys::VK_FORMAT_B8G8R8A8_SNORM, slots: [2, 1, 0, 3], channels: 4, width: 1 },
+        Layout { format: sys::VK_FORMAT_R16_SNORM, slots: [0, 0, 0, 0], channels: 1, width: 2 },
+        Layout { format: sys::VK_FORMAT_R16G16_SNORM, slots: [0, 1, 0, 0], channels: 2, width: 2 },
+        Layout { format: sys::VK_FORMAT_R16G16B16A16_SNORM, slots: [0, 1, 2, 3], channels: 4, width: 2 },
+    ];
+
+    const SRC: [f32; 4] = [0.3, -0.5, 0.25, 1.0];
+    const GUARD: u8 = 0xA5;
+
+    impl Layout {
+        fn bytes(&self) -> usize {
+            self.channels * self.width
+        }
+
+        /// Every channel holds the non-canonical -1.0 (`0x80` / `0x8000`).
+        fn init(&self) -> Vec<u8> {
+            let channel: &[u8] = if self.width == 1 {
+                &[0x80]
+            } else {
+                &[0x00, 0x80]
+            };
+            channel.repeat(self.channels)
+        }
+
+        fn expected(&self, write_mask: u32) -> Vec<u8> {
+            let mut px = self.init();
+            for (c, &slot) in self.slots.iter().enumerate().take(self.channels) {
+                if (write_mask & (1 << c)) == 0 {
+                    continue;
+                }
+                let off = slot * self.width;
+                if self.width == 1 {
+                    px[off] = f32_to_i8_snorm(SRC[c]);
+                } else {
+                    px[off..off + 2].copy_from_slice(&f32_to_i16_snorm(SRC[c]).to_le_bytes());
+                }
+            }
+            px
+        }
+    }
+
+    /// Blend states whose output equals the source (`SRC` alpha is 1.0), so `Layout::expected`
+    /// applies. `None` is the unblended masked write.
+    fn pass_through_states(write_mask: u32) -> [(&'static str, Option<ColorBlendState>); 3] {
+        let mut alpha_over = blend_pass_through(write_mask);
+        alpha_over.src_color = sys::VK_BLEND_FACTOR_SRC_ALPHA;
+        alpha_over.dst_color = sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        [
+            ("masked", None),
+            ("blend one/zero", Some(blend_pass_through(write_mask))),
+            ("blend src-alpha-over", Some(alpha_over)),
+        ]
+    }
+
+    fn unblended(write_mask: u32) -> ColorBlendState {
+        ColorBlendState {
+            write_mask,
+            ..ColorBlendState::default()
+        }
+    }
+
+    /// 1x const-generic path, with the same format canonicalization as `resolve_rt_wave_fn`.
+    unsafe fn run_const(
+        format: sys::VkFormat,
+        dst: *mut u8,
+        state: Option<ColorBlendState>,
+        write_mask: u32,
+    ) {
+        let soa = [0.0f32; 256];
+        let blend = state.unwrap_or_else(|| unblended(write_mask));
+        macro_rules! go {
+            ($fmt:ident) => {
+                if state.is_some() {
+                    apply_rt_pixel_const::<{ sys::$fmt }, MODE_GENERIC_BLEND>(
+                        dst,
+                        SRC,
+                        soa.as_ptr(),
+                        0,
+                        &blend,
+                        [0.0; 4],
+                        sys::VK_LOGIC_OP_COPY,
+                        write_mask,
+                    )
+                } else {
+                    apply_rt_pixel_const::<{ sys::$fmt }, MODE_OPAQUE_MASKED>(
+                        dst,
+                        SRC,
+                        soa.as_ptr(),
+                        0,
+                        &blend,
+                        [0.0; 4],
+                        sys::VK_LOGIC_OP_COPY,
+                        write_mask,
+                    )
+                }
+            };
+        }
+        match format {
+            sys::VK_FORMAT_R8_SNORM => go!(VK_FORMAT_R8_SNORM),
+            sys::VK_FORMAT_R8G8_SNORM => go!(VK_FORMAT_R8G8_SNORM),
+            sys::VK_FORMAT_R8G8B8A8_SNORM | sys::VK_FORMAT_A8B8G8R8_SNORM_PACK32 => {
+                go!(VK_FORMAT_R8G8B8A8_SNORM)
+            }
+            sys::VK_FORMAT_B8G8R8A8_SNORM => go!(VK_FORMAT_B8G8R8A8_SNORM),
+            sys::VK_FORMAT_R16_SNORM => go!(VK_FORMAT_R16_SNORM),
+            sys::VK_FORMAT_R16G16_SNORM => go!(VK_FORMAT_R16G16_SNORM),
+            sys::VK_FORMAT_R16G16B16A16_SNORM => go!(VK_FORMAT_R16G16B16A16_SNORM),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Generic fallback used by MSAA; receives the raw attachment format.
+    unsafe fn run_generic(
+        format: sys::VkFormat,
+        dst: *mut u8,
+        state: Option<ColorBlendState>,
+        write_mask: u32,
+    ) {
+        let mode = if state.is_some() {
+            MODE_GENERIC_BLEND
+        } else {
+            MODE_OPAQUE_MASKED
+        };
+        apply_rop_pixel_generic(
+            dst,
+            format,
+            mode,
+            SRC,
+            [0.0; 4],
+            &state.unwrap_or_else(|| unblended(write_mask)),
+            [0.0; 4],
+            sys::VK_LOGIC_OP_COPY,
+        );
+    }
+
+    /// Runs `write` on a 1-byte misaligned pixel with guard bytes on both sides.
+    fn on_misaligned_pixel(layout: &Layout, write: impl FnOnce(*mut u8)) -> Vec<u8> {
+        #[repr(align(16))]
+        struct Aligned([u8; 32]);
+        let mut buf = Aligned([GUARD; 32]);
+        let n = layout.bytes();
+        buf.0[1..1 + n].copy_from_slice(&layout.init());
+        write(buf.0.as_mut_ptr().wrapping_add(1));
+        assert_eq!(buf.0[0], GUARD, "format {} wrote before", layout.format);
+        assert!(
+            buf.0[1 + n..].iter().all(|&b| b == GUARD),
+            "format {} wrote past the pixel",
+            layout.format
+        );
+        buf.0[1..1 + n].to_vec()
+    }
+
+    type PixelRop = unsafe fn(sys::VkFormat, *mut u8, Option<ColorBlendState>, u32);
+
+    fn check_all_layouts_and_masks(path: &str, rop: PixelRop) {
+        for layout in &LAYOUTS {
+            // 0x0..=0xF includes masks that only enable channels the format does not have
+            // (e.g. 0xE on R8 / R16).
+            for write_mask in 0..=0xF {
+                for (name, state) in pass_through_states(write_mask) {
+                    let got = on_misaligned_pixel(layout, |p| unsafe {
+                        rop(layout.format, p, state, write_mask)
+                    });
+                    assert_eq!(
+                        got,
+                        layout.expected(write_mask),
+                        "{path}: format {} mask {write_mask:#x} {name}",
+                        layout.format
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snorm_const_path_masked_all_formats_and_masks() {
+        check_all_layouts_and_masks("const", run_const);
+    }
+
+    #[test]
+    fn snorm_generic_path_masked_all_formats_and_masks() {
+        check_all_layouts_and_masks("generic", run_generic);
+    }
+
+    #[test]
+    fn snorm_generic_path_matches_const_path_when_blending_with_dst() {
+        for layout in &LAYOUTS {
+            for write_mask in 0..=0xF {
+                let mut additive = blend_pass_through(write_mask);
+                additive.dst_color = sys::VK_BLEND_FACTOR_ONE;
+                additive.dst_alpha = sys::VK_BLEND_FACTOR_ONE;
+                let scalar = on_misaligned_pixel(layout, |p| unsafe {
+                    run_const(layout.format, p, Some(additive), write_mask)
+                });
+                let generic = on_misaligned_pixel(layout, |p| unsafe {
+                    run_generic(layout.format, p, Some(additive), write_mask)
+                });
+                assert_eq!(
+                    generic, scalar,
+                    "format {} mask {write_mask:#x}",
+                    layout.format
+                );
+            }
+        }
+    }
+
+    /// 2x / 4x attachment writeback through `write_rt_attachment_msaa4_generic`.
+    #[test]
+    fn snorm_msaa_attachment_masked_keeps_unmasked_bytes() {
+        const WIDTH: usize = 2;
+        const HEIGHT: usize = 2;
+        const PLANES: usize = 4;
+        let mut soa = [0.0f32; 256];
+        for (c, &v) in SRC.iter().enumerate() {
+            soa[c * 64] = v;
+        }
+        let mut sample_cov = [0u8; 64];
+        sample_cov[0] = 0xF;
+        for layout in &LAYOUTS {
+            let bpp = layout.bytes();
+            let plane = WIDTH * HEIGHT * bpp;
+            for samples in [2usize, 4] {
+                for write_mask in 0..=0xF {
+                    for (name, state) in pass_through_states(write_mask) {
+                        let init = layout.init().repeat(WIDTH * HEIGHT * PLANES);
+                        let mut buf = vec![GUARD; init.len() + 2];
+                        buf[1..1 + init.len()].copy_from_slice(&init);
+                        let att = ActiveAttachment {
+                            ptr: buf.as_mut_ptr().wrapping_add(1),
+                            width: WIDTH as u32,
+                            height: HEIGHT as u32,
+                            row_stride: (WIDTH * bpp) as u32,
+                            bpp: bpp as u32,
+                            format: layout.format,
+                            samples: samples as u32,
+                            sample_stride: plane as u64,
+                            ..ActiveAttachment::default()
+                        };
+                        unsafe {
+                            write_rt_attachment_msaa4_generic(
+                                &att,
+                                0,
+                                0,
+                                0,
+                                1,
+                                &sample_cov,
+                                &soa,
+                                core::ptr::null(),
+                                &state.unwrap_or_else(|| unblended(write_mask)),
+                                [0.0; 4],
+                                false,
+                                sys::VK_LOGIC_OP_COPY,
+                                false,
+                            );
+                        }
+                        let mut expected = init.clone();
+                        for s in 0..samples {
+                            expected[s * plane..s * plane + bpp]
+                                .copy_from_slice(&layout.expected(write_mask));
+                        }
+                        assert_eq!(
+                            buf[1..1 + init.len()],
+                            expected[..],
+                            "format {} {samples}x mask {write_mask:#x} {name}",
+                            layout.format
+                        );
+                        assert_eq!((buf[0], buf[init.len() + 1]), (GUARD, GUARD));
+                    }
+                }
+            }
+        }
     }
 }

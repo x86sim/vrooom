@@ -68,8 +68,10 @@ pub struct ComputeDispatchState {
     pub populated_img_masks: [u16; MAX_DESCRIPTOR_SETS],
     pub populated_samp_masks: [u16; MAX_DESCRIPTOR_SETS],
     pub ext_desc_refs: [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
-    pub ext_dyn_buffers: [Vec<DescriptorBufferBinding>; MAX_DESCRIPTOR_SETS],
+    pub ext_dyn_page0:
+        [Option<Box<[DescriptorBufferBinding; DESC_PAGE_SIZE]>>; MAX_DESCRIPTOR_SETS],
     pub inline_ubo_refs: [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
+    pub db_embedded_refs: [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
     pub push_constants: [u8; MAX_PUSH_CONSTANT_BYTES],
     pub push_constants_size: u32,
     pub base_workgroups: [u32; 3],
@@ -82,6 +84,25 @@ pub struct ComputeDispatchState {
     pub active_jobs: CachePadded<AtomicU32>,
 }
 
+impl ComputeDispatchState {
+    /// Release retained descriptor `Arc`s and clear populated inline/extended/DB descriptor
+    /// bindings at a quiescent CP point so idle-GPU `vkUpdateDescriptorSets` sees
+    /// `Arc::strong_count == 1` and reused slots never carry dangling pointers.
+    #[inline]
+    pub fn clear_desc_refs(&mut self) {
+        // Keep `ext_dyn_page0` POD scratch buffers warm across submits to avoid 4 KiB heap churn.
+        clear_populated_traditional_descriptors(
+            &mut self.descriptors,
+            &mut self.populated_buf_masks,
+            &mut self.populated_img_masks,
+            &mut self.populated_samp_masks,
+            &mut self.ext_desc_refs,
+            &mut self.inline_ubo_refs,
+        );
+        clear_db_descriptors(&mut self.descriptors, &mut self.db_embedded_refs);
+    }
+}
+
 impl Default for ComputeDispatchState {
     fn default() -> Self {
         Self {
@@ -91,8 +112,9 @@ impl Default for ComputeDispatchState {
             populated_img_masks: [0; MAX_DESCRIPTOR_SETS],
             populated_samp_masks: [0; MAX_DESCRIPTOR_SETS],
             ext_desc_refs: core::array::from_fn(|_| None),
-            ext_dyn_buffers: core::array::from_fn(|_| Vec::new()),
+            ext_dyn_page0: core::array::from_fn(|_| None),
             inline_ubo_refs: core::array::from_fn(|_| None),
+            db_embedded_refs: core::array::from_fn(|_| None),
             push_constants: [0u8; MAX_PUSH_CONSTANT_BYTES],
             push_constants_size: 0,
             base_workgroups: [0, 0, 0],
@@ -194,6 +216,15 @@ impl ComputeArena {
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn state_mut(&self, slot: usize) -> &mut ComputeDispatchState {
         self.states.prepare(slot)
+    }
+
+    /// Release retained descriptor references across `0..count` at a quiescent CP point.
+    ///
+    /// # Safety
+    /// Caller must be the CP thread with zero in-flight compute jobs reading `0..count`.
+    #[inline]
+    pub unsafe fn clear_desc_refs_prefix(&self, count: usize) {
+        self.states.clear_prefix(count, |st| st.clear_desc_refs());
     }
 
     /// Acquire a free wave slot, populate it, and return its index.
@@ -597,7 +628,7 @@ pub struct DevicePools {
     pub memories: Mutex<SlotPool<DeviceMemoryState, MAX_MEMORIES>>,
     pub buffers: ConcurrentSlab<BufferState, 8, 512>,
     pub buffer_views: ConcurrentSlab<BufferViewState, 8, 512>,
-    pub images: Mutex<SlotPool<ImageState, MAX_IMAGES>>,
+    pub images: ConcurrentSlab<ImageState, 8, 512>,
     pub image_views: ConcurrentSlab<ImageViewState, 8, 512>,
     pub render_passes: Mutex<SlotPool<Arc<RenderPassState>, MAX_RENDER_PASSES>>,
     pub framebuffers: Mutex<SlotPool<Arc<FramebufferState>, MAX_FRAMEBUFFERS>>,
@@ -607,7 +638,6 @@ pub struct DevicePools {
     pub desc_pools: Mutex<SlotPool<DescriptorPoolState, MAX_DESC_POOLS>>,
     pub desc_sets: ConcurrentSlab<DescriptorSetSlot, 6, 2048>,
     pub next_dsl_id: AtomicU64,
-    pub retained_push_layouts: Mutex<HashMap<u64, Arc<DescriptorSetLayoutState>>>,
     pub desc_update_templates: ConcurrentSlab<DescriptorUpdateTemplateState, 6, 64>,
     pub samplers: ConcurrentSlab<SamplerState, 8, 512>,
     pub pipelines: Mutex<SlotPool<PipelineState, MAX_PIPELINES>>,
@@ -621,6 +651,10 @@ pub struct DevicePools {
     pub private_data_slots: Mutex<SlotPool<PrivateDataSlotState, MAX_PRIVATE_DATA_SLOTS>>,
     pub deferred_ops: Mutex<SlotPool<Arc<DeferredOperationState>, MAX_DEFERRED_OPS>>,
     pub accel_structs: Mutex<SlotPool<AccelerationStructureState, MAX_ACCEL_STRUCTS>>,
+    /// Live `(buf_raw_handle, bound_ptr, bound_size)` entries for buffers created with
+    /// `VK_BUFFER_USAGE_{RESOURCE,SAMPLER}_DESCRIPTOR_BUFFER_BIT_EXT`, queried once per
+    /// `vkCmdBindDescriptorBuffersEXT` to resolve exact bounds without per-draw locks.
+    pub desc_buffer_ranges: Mutex<Vec<(u64, u64, u64)>>,
     /// Bounded `VK_EXT_debug_utils` object names (`(object_type, handle) -> name`, max 4096 entries).
     pub object_names: Mutex<HashMap<(u32, u64), String>>,
     /// Fast flag so `vkDestroy*` paths skip locking `object_names` when no names were ever set.
@@ -643,9 +677,9 @@ pub struct DevicePools {
     /// exclusive `.write()` guard to guarantee no host reader holds a `&T` across drop/mutation.
     ///
     /// Lock order (strictly acyclic):
-    /// `hardened_host_read_lock` -> `{desc_pools, desc_sets, buffers, image_views, buffer_views,
-    /// samplers, desc_update_templates}` -> `slot.inner` -> `{images, pipeline_layouts,
-    /// retained_push_layouts, accel_structs}`.
+    /// `hardened_host_read_lock` -> `{memories, desc_pools, desc_sets, buffers, desc_buffer_ranges,
+    /// image_views, buffer_views, samplers, desc_update_templates}` -> `slot.inner` -> `{images,
+    /// pipeline_layouts, accel_structs}`.
     #[cfg(feature = "hardened")]
     pub hardened_host_read_lock: std::sync::RwLock<()>,
 }
@@ -1182,7 +1216,7 @@ impl DevicePools {
             memories: Mutex::new(SlotPool::new_boxed()),
             buffers: ConcurrentSlab::new_boxed(),
             buffer_views: ConcurrentSlab::new_boxed(),
-            images: Mutex::new(SlotPool::new_boxed()),
+            images: ConcurrentSlab::new_boxed(),
             image_views: ConcurrentSlab::new_boxed(),
             render_passes: Mutex::new(SlotPool::new_boxed()),
             framebuffers: Mutex::new(SlotPool::new_boxed()),
@@ -1192,7 +1226,6 @@ impl DevicePools {
             desc_pools: Mutex::new(SlotPool::new_boxed()),
             desc_sets: ConcurrentSlab::new_boxed(),
             next_dsl_id: AtomicU64::new(1),
-            retained_push_layouts: Mutex::new(HashMap::new()),
             desc_update_templates: ConcurrentSlab::new_boxed(),
             samplers: ConcurrentSlab::new_boxed(),
             pipelines: Mutex::new(SlotPool::new_boxed()),
@@ -1206,6 +1239,7 @@ impl DevicePools {
             private_data_slots: Mutex::new(SlotPool::new_boxed()),
             deferred_ops: Mutex::new(SlotPool::new_boxed()),
             accel_structs: Mutex::new(SlotPool::new_boxed()),
+            desc_buffer_ranges: Mutex::new(Vec::new()),
             object_names: Mutex::new(HashMap::new()),
             has_object_names: AtomicBool::new(false),
             buffer_epoch: AtomicU64::new(1),

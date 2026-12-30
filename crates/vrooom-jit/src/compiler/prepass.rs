@@ -353,9 +353,10 @@ pub(super) struct WaveTexSamplePlan {
     pub(super) result_id: u32,
     pub(super) level: usize,
     pub(super) img_set: u8,
-    pub(super) img_binding: u8,
+    pub(super) img_binding: u32,
     pub(super) samp_set: u8,
-    pub(super) samp_binding: u8,
+    pub(super) samp_binding: u32,
+    pub(super) samp_is_combined: bool,
     pub(super) site_desc: SampleSiteDesc,
     pub(super) flags: u32,
     pub(super) uniform_lod_offset: Option<f32>,
@@ -2721,7 +2722,7 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
     };
     let func_vars: HashSet<u32> = func.local_vars.iter().map(|v| v.id).collect();
     let mut ro_ptrs: HashSet<u32> = HashSet::new();
-    let mut uc_var_binding: HashMap<u32, (u8, u8, u32)> = HashMap::new();
+    let mut uc_var_binding: HashMap<u32, (u8, u32, u32)> = HashMap::new();
     for gv in spv.global_vars.values() {
         let is_ro_sc = match gv.storage_class {
             StorageClass::Input | StorageClass::UniformConstant | StorageClass::PushConstant => {
@@ -2744,16 +2745,13 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                 spv.types.get(&gv.pointee_ty),
                 Some(SpirvType::Array { .. } | SpirvType::RuntimeArray { .. })
             );
-            if !is_arr
-                && (set_raw as usize) < MAX_DESCRIPTOR_SETS
-                && (binding_raw as usize) < MAX_BINDINGS_PER_SET
-            {
-                uc_var_binding.insert(gv.id, (set_raw as u8, binding_raw as u8, gv.pointee_ty));
+            if !is_arr && (set_raw as usize) < MAX_DESCRIPTOR_SETS {
+                uc_var_binding.insert(gv.id, (set_raw as u8, binding_raw, gv.pointee_ty));
             }
         }
     }
 
-    let mut static_res: HashMap<u32, (u8, u8, u8, u8, u32)> = HashMap::new();
+    let mut static_res: HashMap<u32, (u8, u32, u8, u32, u32, bool)> = HashMap::new();
     let mut id_to_inst: HashMap<u32, usize> = HashMap::new();
     let mut pure_level: HashMap<u32, usize> = HashMap::new();
     let mut func_var_val: HashMap<u32, u32> = HashMap::new();
@@ -2878,11 +2876,11 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                     continue;
                 };
                 if let Some(&(s, b, pty)) = uc_var_binding.get(&ptr_id) {
-                    let img_ty = match spv.types.get(&pty) {
-                        Some(SpirvType::SampledImage { image_ty }) => *image_ty,
-                        _ => pty,
+                    let (img_ty, samp_is_combined) = match spv.types.get(&pty) {
+                        Some(SpirvType::SampledImage { image_ty }) => (*image_ty, true),
+                        _ => (pty, false),
                     };
-                    static_res.insert(rid, (s, b, s, b, img_ty));
+                    static_res.insert(rid, (s, b, s, b, img_ty, samp_is_combined));
                     pure_level.insert(rid, 0);
                     dep_ids.insert(idx, vec![]);
                 } else if ro_ptrs.contains(&ptr_id) {
@@ -2905,10 +2903,10 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                 else {
                     continue;
                 };
-                if let (Some(&(is, ib, _, _, img_ty)), Some(&(_, _, ss, sb, _))) =
+                if let (Some(&(is, ib, _, _, img_ty, _)), Some(&(_, _, ss, sb, _, samp_is_comb))) =
                     (static_res.get(&img_id), static_res.get(&samp_id))
                 {
-                    static_res.insert(rid, (is, ib, ss, sb, img_ty));
+                    static_res.insert(rid, (is, ib, ss, sb, img_ty, samp_is_comb));
                     pure_level.insert(rid, 0);
                     dep_ids.insert(idx, vec![img_id, samp_id]);
                 }
@@ -2935,7 +2933,7 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
             let (Some(rid), Some(&si_id)) = (inst.result_id, inst.operands.get(2)) else {
                 continue;
             };
-            let Some(&(img_set, img_binding, samp_set, samp_binding, image_ty)) =
+            let Some(&(img_set, img_binding, samp_set, samp_binding, image_ty, samp_is_combined)) =
                 static_res.get(&si_id)
             else {
                 continue;
@@ -3068,6 +3066,7 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                 img_binding,
                 samp_set,
                 samp_binding,
+                samp_is_combined,
                 site_desc,
                 flags,
                 uniform_lod_offset,
@@ -3935,13 +3934,14 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
 ///
 /// `direct_ok_ids` is a **fail-closed allowlist**: any SPIR-V result ID NOT in
 /// `direct_ok_ids` falls back to Cranelift `Variable`s via `SSABuilder`.
-/// `loop_hdr_escaping_ids` tracks the exact subset of loop-header definitions
-/// read outside their enclosing loop (the only defs needing `pre_init_blk`
-/// zero-initialization and `in_loop_hdr_emit` lane-blending).
+/// `loop_escaping_ids` tracks the exact subset of non-Phi definitions inside any
+/// loop (header, body, or continue block) read outside their enclosing loop —
+/// the defs needing outermost `pre_init_blk` zero-initialization and
+/// `exec_mask_var` lane-blending so exited lanes preserve their last-active values.
 #[derive(Default, Clone)]
 pub(super) struct FuncSsaPlan {
     pub(super) direct_ok_ids: HashSet<u32>,
-    pub(super) loop_hdr_escaping_ids: HashSet<u32>,
+    pub(super) loop_escaping_ids: HashSet<u32>,
 }
 
 /// Classify every SPIR-V SSA definition in `func` as either direct-`Value`-eligible
@@ -3966,19 +3966,15 @@ pub(super) fn classify_func_ssa(
 
     let mut all_def_ids: HashSet<u32> = HashSet::new();
     let mut phi_ids: HashSet<u32> = HashSet::new();
-    let mut all_loop_hdr_defs: HashSet<u32> = HashSet::new();
     for &(_, pid) in &func.params {
         all_def_ids.insert(pid);
     }
     for blk in &func.blocks {
-        let is_lh = matches!(blk.merge, Some(MergeInfo::Loop { .. }));
         for inst in &blk.instructions {
             if let Some(rid) = inst.result_id {
                 all_def_ids.insert(rid);
                 if inst.op == Op::Phi {
                     phi_ids.insert(rid);
-                } else if is_lh {
-                    all_loop_hdr_defs.insert(rid);
                 }
             }
         }
@@ -3989,7 +3985,7 @@ pub(super) fn classify_func_ssa(
         path: Vec<(u32, u32)>,
         seq: u32,
         bar_epoch: u32,
-        in_loop_hdr: Option<u32>,
+        enclosing_loop: Option<u32>,
     }
 
     #[derive(Copy, Clone)]
@@ -4027,7 +4023,8 @@ pub(super) fn classify_func_ssa(
         def_site: HashMap<u32, DefSite>,
         disqualified: HashSet<u32>,
         used_before_def: HashSet<u32>,
-        loop_hdr_escaping: HashSet<u32>,
+        all_loop_defs: HashSet<u32>,
+        loop_escaping: HashSet<u32>,
         aborted: bool,
     }
 
@@ -4078,9 +4075,9 @@ pub(super) fn classify_func_ssa(
                 if !(epoch_ok && path_ok && seq_ok) {
                     self.disqualified.insert(id);
                 }
-                if let Some(hdr_lbl) = ds.in_loop_hdr {
+                if let Some(hdr_lbl) = ds.enclosing_loop {
                     if !self.loop_stack.contains(&hdr_lbl) {
-                        self.loop_hdr_escaping.insert(id);
+                        self.loop_escaping.insert(id);
                         self.disqualified.insert(id);
                     }
                 }
@@ -4107,7 +4104,7 @@ pub(super) fn classify_func_ssa(
             }
         }
 
-        fn record_inst_def(&mut self, inst: &SpirvInst, in_loop_hdr: Option<u32>) {
+        fn record_inst_def(&mut self, inst: &SpirvInst, enclosing_loop: Option<u32>) {
             let Some(rid) = inst.result_id else {
                 return;
             };
@@ -4115,16 +4112,19 @@ pub(super) fn classify_func_ssa(
                 return;
             }
             self.seq = self.seq.saturating_add(1);
+            if enclosing_loop.is_some() {
+                self.all_loop_defs.insert(rid);
+            }
             if self.used_before_def.contains(&rid) {
                 self.disqualified.insert(rid);
-                if in_loop_hdr.is_some() {
-                    self.loop_hdr_escaping.insert(rid);
+                if enclosing_loop.is_some() {
+                    self.loop_escaping.insert(rid);
                 }
             }
             if self.def_site.contains_key(&rid) {
                 self.disqualified.insert(rid);
-                if in_loop_hdr.is_some() {
-                    self.loop_hdr_escaping.insert(rid);
+                if enclosing_loop.is_some() {
+                    self.loop_escaping.insert(rid);
                 }
             } else {
                 self.def_site.insert(
@@ -4133,7 +4133,7 @@ pub(super) fn classify_func_ssa(
                         path: self.path.clone(),
                         seq: self.seq,
                         bar_epoch: self.bar_epoch,
-                        in_loop_hdr,
+                        enclosing_loop,
                     },
                 );
             }
@@ -4300,6 +4300,7 @@ pub(super) fn classify_func_ssa(
 
                 let is_loop_hdr = matches!(blk.merge, Some(MergeInfo::Loop { .. }));
                 if !is_loop_hdr {
+                    let enclosing_loop = self.loop_stack.last().copied();
                     for inst in &blk.instructions {
                         if inst.op == Op::Phi {
                             continue;
@@ -4308,7 +4309,7 @@ pub(super) fn classify_func_ssa(
                         if self.inst_splits_barrier_epoch(inst) {
                             self.bar_epoch = self.bar_epoch.saturating_add(1);
                         }
-                        self.record_inst_def(inst, None);
+                        self.record_inst_def(inst, enclosing_loop);
                     }
                 }
 
@@ -4655,9 +4656,10 @@ pub(super) fn classify_func_ssa(
         visited_phi_edges: HashSet::new(),
         id_slots: Vec::new(),
         def_site: HashMap::new(),
-        disqualified: phi_ids,
+        disqualified: phi_ids.clone(),
         used_before_def: HashSet::new(),
-        loop_hdr_escaping: HashSet::new(),
+        all_loop_defs: HashSet::new(),
+        loop_escaping: HashSet::new(),
         aborted: false,
     };
 
@@ -4668,7 +4670,7 @@ pub(super) fn classify_func_ssa(
                 path: Vec::new(),
                 seq: 0,
                 bar_epoch: 0,
-                in_loop_hdr: None,
+                enclosing_loop: None,
             },
         );
     }
@@ -4677,22 +4679,26 @@ pub(super) fn classify_func_ssa(
     cls.walk_region(start_label, None, None, None);
 
     if cls.aborted {
+        let all_non_phi_defs: HashSet<u32> = all_def_ids
+            .into_iter()
+            .filter(|id| !phi_ids.contains(id))
+            .collect();
         return FuncSsaPlan {
             direct_ok_ids: HashSet::new(),
-            loop_hdr_escaping_ids: all_loop_hdr_defs,
+            loop_escaping_ids: all_non_phi_defs,
         };
     }
 
     // Fail-closed post-walk audit: any block visited != 1 time or any unvisited OpPhi edge
-    // disqualifies all affected IDs (and conservatively marks loop-header defs as escaping).
+    // disqualifies all affected IDs (and conservatively marks loop defs as escaping).
     for blk in &func.blocks {
         let visits = cls.visit_count.get(&blk.label_id).copied().unwrap_or(0);
         if visits != 1 {
             for inst in &blk.instructions {
                 if let Some(rid) = inst.result_id {
                     cls.disqualified.insert(rid);
-                    if all_loop_hdr_defs.contains(&rid) {
-                        cls.loop_hdr_escaping.insert(rid);
+                    if cls.all_loop_defs.contains(&rid) {
+                        cls.loop_escaping.insert(rid);
                     }
                 }
                 let start =
@@ -4700,8 +4706,8 @@ pub(super) fn classify_func_ssa(
                 for &op in &inst.operands[start..] {
                     if all_def_ids.contains(&op) {
                         cls.disqualified.insert(op);
-                        if all_loop_hdr_defs.contains(&op) {
-                            cls.loop_hdr_escaping.insert(op);
+                        if cls.all_loop_defs.contains(&op) {
+                            cls.loop_escaping.insert(op);
                         }
                     }
                 }
@@ -4715,8 +4721,8 @@ pub(super) fn classify_func_ssa(
                     if all_def_ids.contains(&id) =>
                 {
                     cls.disqualified.insert(id);
-                    if all_loop_hdr_defs.contains(&id) {
-                        cls.loop_hdr_escaping.insert(id);
+                    if cls.all_loop_defs.contains(&id) {
+                        cls.loop_escaping.insert(id);
                     }
                 }
                 _ => {}
@@ -4734,8 +4740,8 @@ pub(super) fn classify_func_ssa(
                     && all_def_ids.contains(&val_id)
                 {
                     cls.disqualified.insert(val_id);
-                    if all_loop_hdr_defs.contains(&val_id) {
-                        cls.loop_hdr_escaping.insert(val_id);
+                    if cls.all_loop_defs.contains(&val_id) {
+                        cls.loop_escaping.insert(val_id);
                     }
                 }
                 i += 2;
@@ -4750,7 +4756,7 @@ pub(super) fn classify_func_ssa(
 
     FuncSsaPlan {
         direct_ok_ids,
-        loop_hdr_escaping_ids: cls.loop_hdr_escaping,
+        loop_escaping_ids: cls.loop_escaping,
     }
 }
 
