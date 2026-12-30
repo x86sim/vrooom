@@ -796,6 +796,91 @@ pub(super) unsafe fn read_rt_const<const FMT: u32>(ptr: *const u8) -> [f32; 4] {
     }
 }
 
+/// Byte layout of the SNORM formats: (memory slot of each RGBA channel, channel count,
+/// bytes per channel).
+///
+/// SNORM decode/encode is not an exact round trip (byte 0x80 -> -1.0 -> 0x81), so masked-out
+/// channels must not be re-encoded from floats (Vulkan leaves them unmodified).
+const fn snorm_masked_layout(format: sys::VkFormat) -> Option<([usize; 4], usize, usize)> {
+    match format {
+        sys::VK_FORMAT_R8_SNORM => Some(([0, 0, 0, 0], 1, 1)),
+        sys::VK_FORMAT_R8G8_SNORM => Some(([0, 1, 0, 0], 2, 1)),
+        sys::VK_FORMAT_R8G8B8A8_SNORM | sys::VK_FORMAT_A8B8G8R8_SNORM_PACK32 => {
+            Some(([0, 1, 2, 3], 4, 1))
+        }
+        sys::VK_FORMAT_B8G8R8A8_SNORM => Some(([2, 1, 0, 3], 4, 1)),
+        sys::VK_FORMAT_R16_SNORM => Some(([0, 0, 0, 0], 1, 2)),
+        sys::VK_FORMAT_R16G16_SNORM => Some(([0, 1, 0, 0], 2, 2)),
+        sys::VK_FORMAT_R16G16B16A16_SNORM => Some(([0, 1, 2, 3], 4, 2)),
+        _ => None,
+    }
+}
+
+/// Returns the layout only when `write_mask` leaves at least one channel of an SNORM format
+/// untouched. A full mask (or any other format) can take the plain whole-pixel write.
+#[inline(always)]
+const fn snorm_partial_write_layout(
+    format: sys::VkFormat,
+    write_mask: u32,
+) -> Option<([usize; 4], usize, usize)> {
+    match snorm_masked_layout(format) {
+        Some(layout) if write_mask & ((1 << layout.1) - 1) != (1 << layout.1) - 1 => Some(layout),
+        _ => None,
+    }
+}
+
+/// Stores the channels enabled in `write_mask` from the `encoded` pixel. `dst` is never read,
+/// and the bytes of masked-out channels are never written.
+#[inline(always)]
+unsafe fn store_enabled_channels(
+    dst: *mut u8,
+    encoded: &[u8; 8],
+    (slots, channels, width): ([usize; 4], usize, usize),
+    write_mask: u32,
+) {
+    for (c, &slot) in slots.iter().enumerate().take(channels) {
+        if (write_mask & (1 << c)) != 0 {
+            let off = slot * width;
+            core::ptr::copy_nonoverlapping(encoded.as_ptr().add(off), dst.add(off), width);
+        }
+    }
+}
+
+/// [`write_rt_const`] honoring `write_mask` on the raw bytes of SNORM formats.
+/// For other formats `rgba` must already hold the destination value of masked-out channels.
+#[inline(always)]
+pub(super) unsafe fn write_rt_const_masked<const FMT: u32>(
+    ptr: *mut u8,
+    rgba: [f32; 4],
+    write_mask: u32,
+) {
+    if let Some(layout) = snorm_partial_write_layout(FMT, write_mask) {
+        let mut encoded = [0u8; 8];
+        write_rt_const::<FMT>(encoded.as_mut_ptr(), rgba);
+        store_enabled_channels(ptr, &encoded, layout, write_mask);
+    } else {
+        write_rt_const::<FMT>(ptr, rgba);
+    }
+}
+
+/// Runtime-format counterpart of [`write_rt_const_masked`] for the generic ROP path.
+/// `format` may be a packed alias such as `A8B8G8R8_SNORM_PACK32`.
+#[inline(always)]
+pub(super) unsafe fn write_color_pixel_fast_masked(
+    ptr: *mut u8,
+    format: sys::VkFormat,
+    rgba: [f32; 4],
+    write_mask: u32,
+) {
+    if let Some(layout) = snorm_partial_write_layout(format, write_mask) {
+        let mut encoded = [0u8; 8];
+        write_color_pixel_fast(encoded.as_mut_ptr(), format, rgba);
+        store_enabled_channels(ptr, &encoded, layout, write_mask);
+    } else {
+        write_color_pixel_fast(ptr, format, rgba);
+    }
+}
+
 #[inline(always)]
 pub(super) unsafe fn write_rt_const<const FMT: u32>(ptr: *mut u8, rgba: [f32; 4]) {
     match FMT {

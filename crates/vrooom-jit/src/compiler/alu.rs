@@ -1622,7 +1622,24 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     SimdVal::Vector(exp_raw)
                 };
-                self.map_binary(&x, &exp, |s, xv, ev| s.emit_lane_ldexp(xv, ev))
+                // Under float controls keep `x * 2^exp` finite in f32: RTZ must saturate to
+                // 65504, but an f32 overflow reaches the f16 rounding as Inf. +-48 still
+                // overflows or underflows every finite non-zero binary16 `x`.
+                let exp = if self.spv.uses_float_controls
+                    && self.float_scalar_width(res_ty) == Some(16)
+                {
+                    self.map_unary(&exp, |s, v| {
+                        let lo = s.splat_i32(-48);
+                        let hi = s.splat_i32(48);
+                        let at_least_lo = s.fb.ins().smax(v, lo);
+                        s.fb.ins().smin(at_least_lo, hi)
+                    })
+                } else {
+                    exp
+                };
+                let r = self.map_binary(&x, &exp, |s, xv, ev| s.emit_lane_ldexp(xv, ev));
+                // Table 4 requires ldexp to be correctly rounded: binary16 results round too.
+                self.maybe_round_f16(r, res_ty)
             }
             GlslStd450Op::PackUnorm2x16 => {
                 let v = self.eval_val(args[0])?.as_components();
@@ -3335,6 +3352,7 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().band(x, y));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -3342,6 +3360,7 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().bor(x, y));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -3349,6 +3368,7 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().bxor(x, y));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -3356,6 +3376,7 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
                 let r = self.map_unary(&a, |s, x| s.fb.ins().bnot(x));
+                let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -4262,13 +4283,17 @@ impl<'a> WaveLowerer<'a> {
                     } else {
                         SimdVal::Vector(src)
                     };
-                    self.map_unary(&av, |s, x| {
+                    let same_width = self.map_unary(&av, |s, x| {
                         if s.fb.func.dfg.value_type(x) == dst_ty {
                             x
                         } else {
                             s.fb.ins().bitcast(dst_ty, MemFlagsData::new(), x)
                         }
-                    })
+                    });
+                    // A same-width int<->int bitcast keeps the bits but not the 8/16-bit
+                    // extension: re-normalize to the result signedness, so that e.g. u8 0x80
+                    // bitcast to i8 is -128 for OpSwitch, not 128.
+                    self.normalize_int_result(same_width, dst_elem_ty)
                 };
                 self.define_ssa(rid, rt, r);
                 Ok(())
@@ -4312,11 +4337,9 @@ impl<'a> WaveLowerer<'a> {
                 };
                 // A loop runs this again for the lanes still inside, so only active lanes may
                 // take the new value: a lane that left keeps its own last read. `define_ssa`
-                // blends only the reads that `declare_loop_clock_reads` marked; any other read
-                // is a plain SSA definition.
-                let outer = core::mem::replace(&mut self.in_loop_hdr_emit, true);
+                // blends whenever inside a loop and listed in `loop_escaping_ids` (populated by
+                // `declare_loop_clock_reads`); outside a loop it is a plain SSA definition.
                 self.define_ssa(rid, rt, SimdVal::Vector(comps));
-                self.in_loop_hdr_emit = outer;
                 Ok(())
             }
             Op::AssumeTrueKHR => Ok(()),
@@ -4872,53 +4895,74 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let img = self.resolve_resource(ops[2])?;
                 let samp = self.resolve_resource(ops[3])?;
-                let (img_set, img_binding, img_dyn_binding, image_ty) = match img {
+                let (img_set, img_binding, img_arr_elem, img_dyn_binding, image_ty) = match img {
                     ResourceVal::Image {
                         set,
                         binding,
+                        arr_elem,
                         dyn_binding,
                         image_ty,
-                    } => (set, binding, dyn_binding, image_ty),
+                    } => (set, binding, arr_elem, dyn_binding, image_ty),
                     ResourceVal::SampledImage {
                         img_set,
                         img_binding,
+                        img_arr_elem,
                         img_dyn_binding,
                         image_ty,
                         ..
-                    } => (img_set, img_binding, img_dyn_binding, image_ty),
+                    } => (
+                        img_set,
+                        img_binding,
+                        img_arr_elem,
+                        img_dyn_binding,
+                        image_ty,
+                    ),
                     _ => {
                         return Err(CompileError::Unsupported(
                             "OpSampledImage image operand is not an image".into(),
                         ))
                     }
                 };
-                let (samp_set, samp_binding, samp_dyn_binding) = match samp {
-                    ResourceVal::Sampler {
-                        set,
-                        binding,
-                        dyn_binding,
-                    } => (set, binding, dyn_binding),
-                    ResourceVal::SampledImage {
-                        samp_set,
-                        samp_binding,
-                        samp_dyn_binding,
-                        ..
-                    } => (samp_set, samp_binding, samp_dyn_binding),
-                    _ => {
-                        return Err(CompileError::Unsupported(
-                            "OpSampledImage sampler operand is not a sampler".into(),
-                        ))
-                    }
-                };
+                let (samp_set, samp_binding, samp_arr_elem, samp_dyn_binding, samp_is_combined) =
+                    match samp {
+                        ResourceVal::Sampler {
+                            set,
+                            binding,
+                            arr_elem,
+                            dyn_binding,
+                        } => (set, binding, arr_elem, dyn_binding, false),
+                        ResourceVal::SampledImage {
+                            samp_set,
+                            samp_binding,
+                            samp_arr_elem,
+                            samp_dyn_binding,
+                            samp_is_combined,
+                            ..
+                        } => (
+                            samp_set,
+                            samp_binding,
+                            samp_arr_elem,
+                            samp_dyn_binding,
+                            samp_is_combined,
+                        ),
+                        _ => {
+                            return Err(CompileError::Unsupported(
+                                "OpSampledImage sampler operand is not a sampler".into(),
+                            ))
+                        }
+                    };
                 self.resources.insert(
                     rid,
                     ResourceVal::SampledImage {
                         img_set,
                         img_binding,
+                        img_arr_elem,
                         img_dyn_binding,
                         samp_set,
                         samp_binding,
+                        samp_arr_elem,
                         samp_dyn_binding,
+                        samp_is_combined,
                         image_ty,
                     },
                 );
@@ -4932,12 +4976,14 @@ impl<'a> WaveLowerer<'a> {
                     ResourceVal::SampledImage {
                         img_set,
                         img_binding,
+                        img_arr_elem,
                         img_dyn_binding,
                         image_ty,
                         ..
                     } => ResourceVal::Image {
                         set: img_set,
                         binding: img_binding,
+                        arr_elem: img_arr_elem,
                         dyn_binding: img_dyn_binding,
                         image_ty,
                     },

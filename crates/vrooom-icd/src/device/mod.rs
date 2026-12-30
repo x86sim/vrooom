@@ -46,6 +46,7 @@ mod resources;
 mod sync;
 
 pub use self::compute_rt::*;
+pub(crate) use self::cp_desc::{clear_db_descriptors, clear_populated_traditional_descriptors};
 pub use self::cp_sink::*;
 use self::cp_threaded::*;
 pub use self::cp_threaded::{
@@ -65,6 +66,7 @@ use std::time::{Duration, Instant};
 
 use vrooom_cmd::{
     interpret_chunk, CmdAsJobPayload, CmdBeginRenderPassPayload, CmdBeginRenderingPayload,
+    CmdBindDescriptorBufferEmbeddedSamplersPayload, CmdBindDescriptorBuffersPayload,
     CmdBindDescriptorSetsPayload, CmdBindIndexBuffer3Payload, CmdBindIndexBufferPayload,
     CmdBindPipelinePayload, CmdBindTransformFeedbackBuffersPayload, CmdBindVertexBuffers2Payload,
     CmdBindVertexBuffers3Payload, CmdBindVertexBuffersPayload, CmdBlitImagePayload,
@@ -79,25 +81,29 @@ use vrooom_cmd::{
     CmdFillBufferPayload, CmdFillMemoryPayload, CmdFnPtr, CmdPipelineBarrierPayload,
     CmdPushConstantsPayload, CmdPushDescriptorSetHeader, CmdQueryPayload, CmdResolveImagePayload,
     CmdSetColorBlendPayload, CmdSetColorWriteEnablePayload, CmdSetColorWriteMaskPayload,
-    CmdSetDepthBiasPayload, CmdSetDepthBoundsPayload, CmdSetLineStipplePayload,
-    CmdSetRenderingAttachmentLocationsPayload, CmdSetSampleLocationsPayload, CmdSetScissorPayload,
-    CmdSetStencilFaceValPayload, CmdSetStencilOpPayload, CmdSetVertexInputPayload,
-    CmdSetViewportPayload, CmdTransformFeedbackCounterPayload, CmdUpdateBufferHeader,
-    CmdUpdateMemoryHeader, CmdWaitEventsPayload, PushDescriptorWriteEntry, TokenChunk, TokenHeader,
-    TokenPacket, TokenSink,
+    CmdSetDepthBiasPayload, CmdSetDepthBoundsPayload, CmdSetDescriptorBufferOffsetsPayload,
+    CmdSetLineStipplePayload, CmdSetRenderingAttachmentLocationsPayload,
+    CmdSetSampleLocationsPayload, CmdSetScissorPayload, CmdSetStencilFaceValPayload,
+    CmdSetStencilOpPayload, CmdSetVertexInputPayload, CmdSetViewportPayload,
+    CmdTransformFeedbackCounterPayload, CmdUpdateBufferHeader, CmdUpdateMemoryHeader,
+    CmdWaitEventsPayload, PushAccelPayload, PushBufferPayload, PushWriteRecordHeader, TokenChunk,
+    TokenHeader, TokenPacket, TokenSink, PUSH_FLAG_HAS_IMAGE, PUSH_FLAG_HAS_SAMPLER,
+    PUSH_WRITE_ACCEL_STRUCT, PUSH_WRITE_BUFFER, PUSH_WRITE_COMBINED_IMAGE_SAMPLER,
+    PUSH_WRITE_IMAGE, PUSH_WRITE_INLINE_UBO, PUSH_WRITE_SAMPLER,
 };
 use vrooom_jit::{
     CompiledComputeShader, CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader,
-    ComputeWaveContext, DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding,
-    DescriptorSetExt, DescriptorTable, GeometryWaveContext, GsInVertex, GsOutVertex, JitArenaPool,
-    SamplerHelperCache, SubgroupScratch, VertexWaveContext, XfbLayout, XfbSource,
-    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET,
-    MAX_PUSH_CONSTANT_BYTES, SG_PHASE_BIT,
+    ComputeWaveContext, DbBindingDesc, DbPipelineLayoutDesc, DbSetLayoutDesc,
+    DescriptorBufferBinding, DescriptorBufferSetBinding, DescriptorImageBinding,
+    DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, GeometryWaveContext, GsInVertex,
+    GsOutVertex, JitArenaPool, SamplerHelperCache, SubgroupScratch, VertexWaveContext, XfbLayout,
+    XfbSource, DESC_PAGE_MASK, DESC_PAGE_SHIFT, DESC_PAGE_SIZE, MAX_BINDINGS_PER_SET,
+    MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET, MAX_PUSH_CONSTANT_BYTES, SG_PHASE_BIT,
 };
 use vrooom_rast::{
     clip_and_expand_line_vulkan_with_interp, clip_outcode_opts, clip_polygon_outline_vulkan,
     clip_triangle_vulkan_guard_band, clipped_polygon_depth_bias, clipped_polygon_edge_count,
-    evaluate_supertile_conservative, expand_clipped_line_vulkan, expand_clipped_point_vulkan,
+    evaluate_supertile_conservative, expand_outline_edge_vulkan, expand_outline_point_vulkan,
     expand_point_vulkan, precheck_triangle, precheck_triangle_from_wave,
     precheck_triangle_pretransformed, pretransform_wave_soa, triangle_is_front_facing, ClipVertex,
     CullMode, ExpandedQuadVerts, Fixed24_8, FrontFace, PixelRect, PretransformedWave,
@@ -123,25 +129,25 @@ use crate::depth_stencil::{
 use crate::graphics::{
     blit_image, clear_color_attachment, clear_color_image, clear_depth_stencil_image,
     copy_buffer_to_image, copy_image, copy_image_to_buffer, gather_vertex_inputs_soa_descs,
-    gather_vertex_inputs_soa_descs_multi_inst, plan_subpass_color_cache, ActiveAttachment,
-    AlignedF32, AlignedI32, AlignedU32, BufferViewState, ColorCachePlan, DescriptorSetExtStorage,
-    FramebufferState, GeomBatchParams, GraphicsArena, GraphicsPipelineLibraryPart,
-    GraphicsPipelineState, ImageState, ImageViewState, MsaaPackedTable, RenderPassState,
-    ResolvedVertexBuffer, ScreenCacheFlushOpts, TrackedCleanColor, TransferTask, VertexAttrDesc,
-    VertexBindingDesc, DYN_ALPHA_TO_COVERAGE_ENABLE_EXT, DYN_ALPHA_TO_ONE_ENABLE_EXT,
-    DYN_BLEND_CONSTANTS, DYN_COLOR_BLEND_ENABLE_EXT, DYN_COLOR_BLEND_EQUATION_EXT,
-    DYN_COLOR_WRITE_ENABLE_EXT, DYN_COLOR_WRITE_MASK_EXT, DYN_CULL_MODE, DYN_DEPTH_BIAS,
-    DYN_DEPTH_BIAS_ENABLE, DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE,
-    DYN_DEPTH_CLAMP_ENABLE_EXT, DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE,
-    DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE, DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT,
-    DYN_LINE_WIDTH, DYN_LOGIC_OP_ENABLE_EXT, DYN_LOGIC_OP_EXT, DYN_POLYGON_MODE_EXT,
-    DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY, DYN_RASTERIZER_DISCARD_ENABLE,
-    DYN_SAMPLE_LOCATIONS_EXT, DYN_SAMPLE_MASK_EXT, DYN_SCISSOR, DYN_SCISSOR_WITH_COUNT,
-    DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_OP, DYN_STENCIL_REFERENCE, DYN_STENCIL_TEST_ENABLE,
-    DYN_STENCIL_WRITE_MASK, DYN_VERTEX_INPUT_BINDING_STRIDE, DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT,
-    DYN_VIEWPORT_WITH_COUNT, GEOM_MACRO_CHUNK_TRIS, GRAPHICS_STATE_RING_CAP, MAX_COLOR_ATTACHMENTS,
-    MAX_FRAMEBUFFERS, MAX_GEOM_SHARDS, MAX_IMAGES, MAX_RENDER_PASSES, MAX_SUBPASSES, MAX_VIEWPORTS,
-    NUM_BIN_BUCKETS, TRI_POOL_CAP,
+    gather_vertex_inputs_soa_descs_multi_inst, note_buffer_va, note_image_va,
+    plan_subpass_color_cache, ActiveAttachment, AlignedF32, AlignedI32, AlignedU32,
+    BufferViewState, ColorCachePlan, DescriptorSetExtStorage, FramebufferState, GeomBatchParams,
+    GraphicsArena, GraphicsPipelineLibraryPart, GraphicsPipelineState, ImageState, ImageViewState,
+    MsaaPackedTable, RenderPassState, ResolvedVertexBuffer, ScreenCacheFlushOpts,
+    TrackedCleanColor, TransferTask, VertexAttrDesc, VertexBindingDesc,
+    DYN_ALPHA_TO_COVERAGE_ENABLE_EXT, DYN_ALPHA_TO_ONE_ENABLE_EXT, DYN_BLEND_CONSTANTS,
+    DYN_COLOR_BLEND_ENABLE_EXT, DYN_COLOR_BLEND_EQUATION_EXT, DYN_COLOR_WRITE_ENABLE_EXT,
+    DYN_COLOR_WRITE_MASK_EXT, DYN_CULL_MODE, DYN_DEPTH_BIAS, DYN_DEPTH_BIAS_ENABLE,
+    DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE, DYN_DEPTH_CLAMP_ENABLE_EXT,
+    DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE, DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE,
+    DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT, DYN_LINE_WIDTH, DYN_LOGIC_OP_ENABLE_EXT,
+    DYN_LOGIC_OP_EXT, DYN_POLYGON_MODE_EXT, DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY,
+    DYN_RASTERIZER_DISCARD_ENABLE, DYN_SAMPLE_LOCATIONS_EXT, DYN_SAMPLE_MASK_EXT, DYN_SCISSOR,
+    DYN_SCISSOR_WITH_COUNT, DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_OP, DYN_STENCIL_REFERENCE,
+    DYN_STENCIL_TEST_ENABLE, DYN_STENCIL_WRITE_MASK, DYN_VERTEX_INPUT_BINDING_STRIDE,
+    DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT, DYN_VIEWPORT_WITH_COUNT, GEOM_MACRO_CHUNK_TRIS,
+    GRAPHICS_STATE_RING_CAP, MAX_COLOR_ATTACHMENTS, MAX_FRAMEBUFFERS, MAX_GEOM_SHARDS,
+    MAX_RENDER_PASSES, MAX_SUBPASSES, MAX_VIEWPORTS, NUM_BIN_BUCKETS, TRI_POOL_CAP,
 };
 use crate::rop::{
     combine_resolve_min_max, is_cached_color_32_format, read_color_pixel_fast,
@@ -260,10 +266,19 @@ impl CpState {
             active_color0_direct_resolve_ok: false,
             active_subpass_inputs_use_dirty_mask: false,
             bound_compute_pipeline: None,
+            bound_compute_is_db: false,
+            bound_compute_db_immutable_samplers: core::array::from_fn(|_| None),
             bound_graphics_pipeline: None,
             bound_compute_pipe_handle: GenHandle::NULL,
             bound_graphics_pipe_handle: GenHandle::NULL,
             cached_pipe_epoch: 0,
+            bound_db_addrs: [0; 8],
+            bound_db_ranges: [0; 8],
+            bound_db_count: 0,
+            gfx_db_sets: [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS],
+            comp_db_sets: [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS],
+            gfx_db_embedded: core::array::from_fn(|_| None),
+            comp_db_embedded: core::array::from_fn(|_| None),
             bound_compute_sets: [GenHandle::NULL; MAX_DESCRIPTOR_SETS],
             bound_compute_dyn_offsets: [[0; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS],
             bound_compute_dyn_mask: 0,
@@ -278,14 +293,21 @@ impl CpState {
             cached_desc_buf_epoch: 0,
             cached_mem_free_epoch: 0,
             cached_gfx_set_versions: [0; MAX_DESCRIPTOR_SETS],
+            comp_state_dirty: true,
+            last_comp_state_slot: None,
+            cached_comp_desc_epoch: 0,
+            cached_comp_buf_epoch: 0,
+            cached_comp_set_versions: [0; MAX_DESCRIPTOR_SETS],
             push_desc_gfx: core::array::from_fn(|_| DescriptorSetState::default()),
             push_desc_comp: core::array::from_fn(|_| DescriptorSetState::default()),
             push_desc_layout_gfx: [0; MAX_DESCRIPTOR_SETS],
             push_desc_layout_comp: [0; MAX_DESCRIPTOR_SETS],
             push_desc_mask_gfx: 0,
             push_desc_mask_comp: 0,
-            push_inline_gfx: Box::new([[0u8; MAX_INLINE_UBO_SLAB_BYTES]; MAX_DESCRIPTOR_SETS]),
-            push_inline_comp: Box::new([[0u8; MAX_INLINE_UBO_SLAB_BYTES]; MAX_DESCRIPTOR_SETS]),
+            gfx_has_desc_refs: false,
+            gfx_desc_ref_hwm: 0,
+            comp_has_desc_refs: false,
+            comp_desc_ref_hwm: 0,
             push_constants: [0u8; MAX_PUSH_CONSTANT_BYTES],
             push_constants_size: 0,
             push_constants_compute: [0u8; MAX_PUSH_CONSTANT_BYTES],
@@ -632,7 +654,33 @@ impl CpRunCtx {
         cp_state.next_gfx_state_slot = 0;
         cp_state.gfx_state_dirty = true;
         cp_state.last_gfx_state_slot = None;
+        cp_state.comp_state_dirty = true;
+        cp_state.last_comp_state_slot = None;
         cp_state.vs_scratch.clear_desc_refs();
+        // Release retained `Arc<DescriptorSetExtStorage>` / `Arc<[u8; ...]` snapshots
+        // from arena state slots now that all GPU work in this submit has drained, so
+        // next-frame `vkUpdateDescriptorSets` observes `Arc::strong_count == 1` and
+        // mutates in place instead of cloning the full extended descriptor array.
+        if cp_state.gfx_has_desc_refs {
+            // SAFETY: All GPU work in this submit was drained above (or never spawned).
+            unsafe {
+                cp_clone
+                    .graphics_arena
+                    .clear_desc_refs_prefix(cp_state.gfx_desc_ref_hwm);
+            }
+            cp_state.gfx_has_desc_refs = false;
+            cp_state.gfx_desc_ref_hwm = 0;
+        }
+        if cp_state.comp_has_desc_refs {
+            // SAFETY: All GPU work in this submit was drained above (or never spawned).
+            unsafe {
+                cp_clone
+                    .arena
+                    .clear_desc_refs_prefix(cp_state.comp_desc_ref_hwm);
+            }
+            cp_state.comp_has_desc_refs = false;
+            cp_state.comp_desc_ref_hwm = 0;
+        }
 
         cp_clone
             .tokens_executed
@@ -1101,6 +1149,7 @@ mod tests {
             as_jobs: Vec::new(),
             secondary_snapshot: None,
             kept_secondaries: Vec::new(),
+            kept_push_layouts: Vec::new(),
         });
         let mut wait_payload = CmdWaitEventsPayload {
             event_count: 1,
@@ -1123,6 +1172,7 @@ mod tests {
             as_jobs: Vec::new(),
             secondary_snapshot: None,
             kept_secondaries: Vec::new(),
+            kept_push_layouts: Vec::new(),
         });
         let set_payload = CmdEventPayload {
             event: ev_h.0,

@@ -39,8 +39,9 @@ use cranelift_module::{Linkage, Module, ModuleError};
 use crate::compiler::CompileError;
 use crate::jit_arena::{cached_native_isa, JitArenaPool, JitCodeLease, Sha256};
 use crate::runtime::{
-    DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, WaveSampleFn,
-    IMG_CHROMA_UNCACHED_RO, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS,
+    empty_img_dir_ptr, DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt,
+    DescriptorTable, WaveSampleFn, DESC_PAGE_MASK, DESC_PAGE_SHIFT, IMG_CHROMA_UNCACHED_RO,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS,
 };
 use crate::shared_cache::SharedCachePool;
 use crate::texture::{
@@ -82,9 +83,9 @@ const VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: u32 = 4;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SampleSiteDesc {
     pub img_set: u8,
-    pub img_binding: u8,
+    pub img_binding: u32,
     pub samp_set: u8,
-    pub samp_binding: u8,
+    pub samp_binding: u32,
     pub is_explicit_lod: bool,
     pub is_dref: bool,
     pub is_arrayed: bool,
@@ -125,6 +126,8 @@ pub struct SamplerCacheKey {
     pub layout_kind: u8,
     pub is_uncached_ro: bool,
     pub has_pixel_stride: bool,
+    /// Non-zero view `base_mip` (unfolded synthetic descriptor; falls back to general runtime).
+    pub has_base_mip: bool,
     /// The sampler's `border_swizzle` applies and names another mapping than the view swizzle.
     pub border_swizzle_mismatch: bool,
 }
@@ -155,17 +158,17 @@ impl SamplerCacheKey {
         Self {
             format: img.format,
             is_stencil,
-            view_type: img.view_type,
+            view_type: img.view_type as u32,
             swizzle,
-            mag_filter: samp.mag_filter,
-            min_filter: samp.min_filter,
-            mipmap_mode: samp.mipmap_mode,
-            address_u: samp.address_u,
-            address_v: samp.address_v,
+            mag_filter: samp.mag_filter as u32,
+            min_filter: samp.min_filter as u32,
+            mipmap_mode: samp.mipmap_mode as u32,
+            address_u: samp.address_u as u32,
+            address_v: samp.address_v as u32,
             border_color: samp.border_color,
             unnormalized: samp.unnormalized != 0,
             compare_enable: samp.compare_enable != 0,
-            compare_op: samp.compare_op,
+            compare_op: samp.compare_op as u32,
             has_mips: img.mip_count > 1,
             is_explicit_lod: site.is_explicit_lod,
             is_dref: site.is_dref,
@@ -181,7 +184,8 @@ impl SamplerCacheKey {
             is_uncached_ro: (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) != 0
                 && SharedCachePool::is_tex_cache_enabled()
                 && SharedCachePool::try_global().is_some(),
-            has_pixel_stride: u32::from(img.plane_pixel_strides[0]) > img.bpp,
+            has_pixel_stride: img.plane0_pixel_stride > img.bpp,
+            has_base_mip: img.base_mip != 0,
             border_swizzle_mismatch: border_swizzle_enable && border_swizzle != swizzle,
         }
     }
@@ -217,6 +221,7 @@ impl SamplerCacheKey {
         h.update_u8(self.layout_kind);
         h.update_u8(u8::from(self.is_uncached_ro));
         h.update_u8(u8::from(self.has_pixel_stride));
+        h.update_u8(u8::from(self.has_base_mip));
         h.update_u8(u8::from(self.border_swizzle_mismatch));
         h.finalize()
     }
@@ -416,6 +421,7 @@ fn can_jit_specialize_inline(key: &SamplerCacheKey) -> bool {
         || key.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     if key.is_uncached_ro
         || key.has_pixel_stride
+        || key.has_base_mip
         || !lod_is_noop_single_mip(key)
         || key.is_stencil
         || key.ycbcr_enable
@@ -491,15 +497,60 @@ fn select_fast_simd_single_mip(key: &SamplerCacheKey) -> Option<SpecializedSampl
         _ => return None,
     };
     if key.swizzle != [0; 4] {
-        return Some(match (bgra, srgb, linear) {
-            (false, false, false) => vrooom_sample_2d_single_mip_swizzled::<false, false, false>,
-            (false, false, true) => vrooom_sample_2d_single_mip_swizzled::<false, false, true>,
-            (true, false, false) => vrooom_sample_2d_single_mip_swizzled::<true, false, false>,
-            (true, false, true) => vrooom_sample_2d_single_mip_swizzled::<true, false, true>,
-            (false, true, false) => vrooom_sample_2d_single_mip_swizzled::<false, true, false>,
-            (false, true, true) => vrooom_sample_2d_single_mip_swizzled::<false, true, true>,
-            (true, true, false) => vrooom_sample_2d_single_mip_swizzled::<true, true, false>,
-            (true, true, true) => vrooom_sample_2d_single_mip_swizzled::<true, true, true>,
+        return Some(if key.is_uncached_ro {
+            match (bgra, srgb, linear) {
+                (false, false, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, false, false, true>
+                }
+                (false, false, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, false, true, true>
+                }
+                (true, false, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, false, false, true>
+                }
+                (true, false, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, false, true, true>
+                }
+                (false, true, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, true, false, true>
+                }
+                (false, true, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, true, true, true>
+                }
+                (true, true, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, true, false, true>
+                }
+                (true, true, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, true, true, true>
+                }
+            }
+        } else {
+            match (bgra, srgb, linear) {
+                (false, false, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, false, false, false>
+                }
+                (false, false, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, false, true, false>
+                }
+                (true, false, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, false, false, false>
+                }
+                (true, false, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, false, true, false>
+                }
+                (false, true, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, true, false, false>
+                }
+                (false, true, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, true, true, false>
+                }
+                (true, true, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, true, false, false>
+                }
+                (true, true, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, true, true, false>
+                }
+            }
         });
     }
     if key.is_uncached_ro {
@@ -929,6 +980,7 @@ fn build_cranelift_sampler_kernel(
 
     let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     jit_builder.memory_provider(provider);
+    jit_builder.symbol("vrooom_empty_img_dir", empty_img_dir_ptr() as *const u8);
     #[cfg(feature = "workload-hist")]
     jit_builder.symbol(
         "vrooom_hist_record_raw",
@@ -949,6 +1001,9 @@ fn build_cranelift_sampler_kernel(
 
     let func_id = jit_module
         .declare_function("vrooom_jit_sampler_kernel", Linkage::Export, &sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let empty_img_dir_id = jit_module
+        .declare_data("vrooom_empty_img_dir", Linkage::Import, false, false)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
 
     #[cfg(feature = "workload-hist")]
@@ -1042,26 +1097,72 @@ fn build_cranelift_sampler_kernel(
 
         let flags = MemFlagsData::trusted();
 
-        // Validate `iset < MAX_DESCRIPTOR_SETS` and `ibind < MAX_BINDINGS_PER_SET` before
-        // indexing `&desc.images[iset][ibind]` so OOB descriptors never alias slot 15 / set 7.
+        // Validate `iset < MAX_DESCRIPTOR_SETS` and resolve either paged `set_ext[iset].images_dir`
+        // (supporting arbitrary bindless bindings `0..1M`) or inline `desc.images[iset][ibind]`.
         let iset = fb.ins().ushr_imm_u(img_sb, 24);
         let ibind = fb.ins().band_imm_u(img_sb, 0x00FF_FFFF);
         let set_ok = fb
             .ins()
             .icmp_imm_u(IntCC::UnsignedLessThan, iset, MAX_DESCRIPTOR_SETS as i64);
-        let bind_ok =
-            fb.ins()
-                .icmp_imm_u(IntCC::UnsignedLessThan, ibind, MAX_BINDINGS_PER_SET as i64);
-        let sb_ok = fb.ins().band(set_ok, bind_ok);
         let null_blk = fb.create_block();
         let lookup_blk = fb.create_block();
         let body_blk = fb.create_block();
-        fb.ins().brif(sb_ok, lookup_blk, &[], null_blk, &[]);
+        fb.ins().brif(set_ok, lookup_blk, &[], null_blk, &[]);
 
         fb.switch_to_block(lookup_blk);
         fb.seal_block(lookup_blk);
+        let iset64 = fb.ins().uextend(types::I64, iset);
+        let ext_entry_off = fb
+            .ins()
+            .imul_imm_u(iset64, core::mem::size_of::<DescriptorSetExt>() as i64);
+        let ext_base = fb
+            .ins()
+            .iadd_imm_u(desc_ptr, offset_of!(DescriptorTable, set_ext) as i64);
+        let ext_ptr = fb.ins().iadd(ext_base, ext_entry_off);
+        let ext_dir = fb.ins().load(
+            ptr_ty,
+            flags,
+            ext_ptr,
+            offset_of!(DescriptorSetExt, images_dir) as i32,
+        );
+        let ext_len = fb.ins().load(
+            types::I32,
+            flags,
+            ext_ptr,
+            offset_of!(DescriptorSetExt, images_len) as i32,
+        );
+        let has_ext = fb.ins().icmp_imm_u(IntCC::NotEqual, ext_dir, 0);
+        let inline_len = fb.ins().iconst(types::I32, MAX_BINDINGS_PER_SET as i64);
+        let eff_len = fb.ins().select(has_ext, ext_len, inline_len);
+        let bind_ok = fb.ins().icmp(IntCC::UnsignedLessThan, ibind, eff_len);
+        let zero_i32 = fb.ins().iconst(types::I32, 0);
+        let safe_bind = fb.ins().select(bind_ok, ibind, zero_i32);
+        let page_idx = fb.ins().ushr_imm_u(safe_bind, DESC_PAGE_SHIFT as i64);
+        let slot_in_page = fb.ins().band_imm_u(safe_bind, DESC_PAGE_MASK as i64);
+        let ext_valid = fb.ins().band(has_ext, bind_ok);
+        let empty_dir_gv = jit_module.declare_data_in_func(empty_img_dir_id, &mut fb.func);
+        if let cranelift_codegen::ir::GlobalValueData::Symbol { colocated, .. } =
+            &mut fb.func.global_values[empty_dir_gv]
+        {
+            *colocated = false;
+        }
+        let empty_dir = fb.ins().symbol_value(ptr_ty, empty_dir_gv);
+        let safe_dir = fb.ins().select(ext_valid, ext_dir, empty_dir);
+        let safe_page_idx = fb.ins().select(ext_valid, page_idx, zero_i32);
+        let safe_page_u64 = fb.ins().uextend(types::I64, safe_page_idx);
+        let dir_off = fb.ins().ishl_imm_u(safe_page_u64, 3);
+        let dir_entry = fb.ins().iadd(safe_dir, dir_off);
+        let page_ptr = fb.ins().load(ptr_ty, flags, dir_entry, 0);
+        let slot_u64 = fb.ins().uextend(types::I64, slot_in_page);
+        let ext_elem_off = fb.ins().imul_imm_u(
+            slot_u64,
+            core::mem::size_of::<DescriptorImageBinding>() as i64,
+        );
+        let ext_img_ptr = fb.ins().iadd(page_ptr, ext_elem_off);
+
+        let safe_inline_bind = fb.ins().select(has_ext, zero_i32, safe_bind);
         let idx = fb.ins().imul_imm_u(iset, MAX_BINDINGS_PER_SET as i64);
-        let flat_idx = fb.ins().iadd(idx, ibind);
+        let flat_idx = fb.ins().iadd(idx, safe_inline_bind);
         let flat_idx64 = fb.ins().uextend(types::I64, flat_idx);
         let img_entry_off = fb.ins().imul_imm_u(
             flat_idx64,
@@ -1070,7 +1171,8 @@ fn build_cranelift_sampler_kernel(
         let images_base = fb
             .ins()
             .iadd_imm_u(desc_ptr, offset_of!(DescriptorTable, images) as i64);
-        let img_ptr = fb.ins().iadd(images_base, img_entry_off);
+        let inline_img_ptr = fb.ins().iadd(images_base, img_entry_off);
+        let img_ptr = fb.ins().select(has_ext, ext_img_ptr, inline_img_ptr);
 
         let data_ptr = fb.ins().load(
             ptr_ty,
@@ -1079,7 +1181,8 @@ fn build_cranelift_sampler_kernel(
             offset_of!(DescriptorImageBinding, ptr) as i32,
         );
         let non_null = fb.ins().icmp_imm_u(IntCC::NotEqual, data_ptr, 0);
-        fb.ins().brif(non_null, body_blk, &[], null_blk, &[]);
+        let ok = fb.ins().band(bind_ok, non_null);
+        fb.ins().brif(ok, body_blk, &[], null_blk, &[]);
 
         // A null descriptor returns zero in all four components.
         fb.switch_to_block(null_blk);
@@ -1105,13 +1208,7 @@ fn build_cranelift_sampler_kernel(
             img_ptr,
             offset_of!(DescriptorImageBinding, height) as i32,
         );
-        let base_mip = fb.ins().load(
-            types::I32,
-            flags,
-            img_ptr,
-            offset_of!(DescriptorImageBinding, base_mip) as i32,
-        );
-        let base_layer = fb.ins().load(
+        let base_layer = fb.ins().uload16(
             types::I32,
             flags,
             img_ptr,
@@ -1124,41 +1221,27 @@ fn build_cranelift_sampler_kernel(
             offset_of!(DescriptorImageBinding, layer_stride) as i32,
         );
 
-        let max_mip_i32 = fb
-            .ins()
-            .iconst(types::I32, (crate::runtime::MAX_MIP_LEVELS - 1) as i64);
-        let base_mip_clamped = fb.ins().umin(base_mip, max_mip_i32);
+        // `can_jit_specialize_inline` requires `!key.has_mips && !key.has_base_mip`, so relative
+        // mip 0 always has byte offset 0 and stride `mip0_stride`.
         let one_i32 = fb.ins().iconst(types::I32, 1);
-        let mw_raw = fb.ins().ushr(width_u32, base_mip_clamped);
-        let mh_raw = fb.ins().ushr(height_u32, base_mip_clamped);
-        let mw = fb.ins().umax(mw_raw, one_i32);
-        let mh = fb.ins().umax(mh_raw, one_i32);
+        let mw = fb.ins().umax(width_u32, one_i32);
+        let mh = fb.ins().umax(height_u32, one_i32);
         let mw_f = fb.ins().fcvt_from_uint(types::F32, mw);
         let mh_f = fb.ins().fcvt_from_uint(types::F32, mh);
 
-        let base_mip64 = fb.ins().uextend(types::I64, base_mip_clamped);
-        let mip_off_off = fb.ins().ishl_imm_u(base_mip64, 3);
-        let mip_off_base = fb.ins().iadd_imm_u(
+        let stride_u32 = fb.ins().load(
+            types::I32,
+            flags,
             img_ptr,
-            offset_of!(DescriptorImageBinding, mip_offsets) as i64,
+            offset_of!(DescriptorImageBinding, mip0_stride) as i32,
         );
-        let mip_off_addr = fb.ins().iadd(mip_off_base, mip_off_off);
-        let mip_offset = fb.ins().load(types::I64, flags, mip_off_addr, 0);
-
-        let mip_str_off = fb.ins().ishl_imm_u(base_mip64, 2);
-        let mip_str_base = fb.ins().iadd_imm_u(
-            img_ptr,
-            offset_of!(DescriptorImageBinding, mip_strides) as i64,
-        );
-        let mip_str_addr = fb.ins().iadd(mip_str_base, mip_str_off);
-        let stride_u32 = fb.ins().load(types::I32, flags, mip_str_addr, 0);
         let stride_u64 = fb.ins().uextend(types::I64, stride_u32);
 
         let base_layer64 = fb.ins().uextend(types::I64, base_layer);
         let layer_off = fb.ins().imul(base_layer64, layer_stride);
         let layer_hi = fb.ins().umulhi(base_layer64, layer_stride);
         let no_wrap_layer = fb.ins().icmp_imm_u(IntCC::Equal, layer_hi, 0);
-        let tot_off = fb.ins().iadd(layer_off, mip_offset);
+        let tot_off = layer_off;
         let img_size = fb.ins().load(
             types::I64,
             flags,
@@ -1628,16 +1711,15 @@ mod tests {
             swizzle: [0; 4],
             aspect_mask: 0,
             layer_stride: tex_px.len() as u64,
-            mip_offsets: [0; 16],
-            mip_strides: [8; 16],
+            mip0_stride: 8,
             ..Default::default()
         };
         desc.samplers[0][0] = DescriptorSamplerBinding {
-            mag_filter: VK_FILTER_LINEAR,
-            min_filter: VK_FILTER_LINEAR,
+            mag_filter: VK_FILTER_LINEAR as u8,
+            min_filter: VK_FILTER_LINEAR as u8,
             mipmap_mode: 0,
-            address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE as u8,
+            address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE as u8,
             ..Default::default()
         };
         let site = SampleSiteDesc {
@@ -1720,16 +1802,15 @@ mod tests {
             swizzle: [0; 4],
             aspect_mask: 0,
             layer_stride: (tex_px.len() * 4) as u64,
-            mip_offsets: [0; 16],
-            mip_strides: [8; 16],
+            mip0_stride: 8,
             ..Default::default()
         };
         desc.samplers[0][0] = DescriptorSamplerBinding {
-            mag_filter: VK_FILTER_LINEAR,
-            min_filter: VK_FILTER_LINEAR,
+            mag_filter: VK_FILTER_LINEAR as u8,
+            min_filter: VK_FILTER_LINEAR as u8,
             mipmap_mode: 0,
-            address_u: address,
-            address_v: address,
+            address_u: address as u8,
+            address_v: address as u8,
             border_color: 2, // OPAQUE_BLACK
             ..Default::default()
         };
@@ -1839,7 +1920,7 @@ mod tests {
         arena.reclaim_retired();
         assert_eq!(arena.stats().total_live_allocs, 0);
 
-        // Strided linear plane view (e.g. R8_UNORM with plane_pixel_strides[0] == 2) must
+        // Strided linear plane view (e.g. R8_UNORM with plane0_pixel_stride == 2) must
         // bypass inline JIT / fast wave samplers and step by pixel_stride == 2 cleanly.
         let mut interleaved = [10u8, 250, 20, 250, 30, 250, 40, 250]; // 2x2 Cb(even), Cr(odd)
         let mut desc_s = Box::new(DescriptorTable::default());
@@ -1857,20 +1938,16 @@ mod tests {
             base_layer: 0,
             layer_count: 1,
             layer_stride: interleaved.len() as u64,
-            mip_strides: {
-                let mut s = [0u32; 16];
-                s[0] = 4; // 2 texels * pixel_stride 2
-                s
-            },
-            plane_pixel_strides: [2, 0, 0, 0],
+            mip0_stride: 4, // 2 texels * pixel_stride 2
+            plane0_pixel_stride: 2,
             ..Default::default()
         };
         desc_s.samplers[0][0] = DescriptorSamplerBinding {
             mag_filter: 0, // NEAREST
             min_filter: 0, // NEAREST
             mipmap_mode: 0,
-            address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE as u8,
+            address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE as u8,
             ..Default::default()
         };
         let site = SampleSiteDesc {
@@ -1978,18 +2055,14 @@ mod tests {
             mip_count: 1,
             layer_count: 1,
             view_type: 1,
-            mip_strides: {
-                let mut s = [0u32; 16];
-                s[0] = 8;
-                s
-            },
+            mip0_stride: 8,
             ..Default::default()
         };
         desc.samplers[0][0] = DescriptorSamplerBinding {
             mag_filter: 0,
             min_filter: 0,
-            address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-            address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE as u8,
+            address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE as u8,
             ..Default::default()
         };
         let key_d24 =
@@ -2019,8 +2092,8 @@ mod tests {
         // 2. Truncated backing (`size == 0`) with non-alpha format (`R8_UNORM`) must return alpha = 1.0;
         //    alpha-bearing format (`RGBA8_UNORM`) must return alpha = 0.0.
         for (fmt, bpp, exp_alpha) in [
-            (VK_FORMAT_R8_UNORM, 1u32, 1.0f32),
-            (VK_FORMAT_R8G8B8A8_UNORM, 4u32, 0.0f32),
+            (VK_FORMAT_R8_UNORM, 1u8, 1.0f32),
+            (VK_FORMAT_R8G8B8A8_UNORM, 4u8, 0.0f32),
         ] {
             let mut d = Box::new(DescriptorTable::default());
             d.images[0][0] = DescriptorImageBinding {
@@ -2034,11 +2107,7 @@ mod tests {
                 mip_count: 1,
                 layer_count: 1,
                 view_type: 1,
-                mip_strides: {
-                    let mut s = [0u32; 16];
-                    s[0] = 2 * bpp;
-                    s
-                },
+                mip0_stride: 2 * u32::from(bpp),
                 ..Default::default()
             };
             d.samplers[0][0] = desc.samplers[0][0];
@@ -2070,7 +2139,7 @@ mod tests {
         }
 
         // 3. INT border colors (1, 3, 5) with CLAMP_TO_BORDER must not use float-only fast paths.
-        desc.samplers[0][0].address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        desc.samplers[0][0].address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER as u8;
         desc.samplers[0][0].border_color = 3; // VK_BORDER_COLOR_INT_OPAQUE_BLACK
         let key_int_border =
             SamplerCacheKey::from_bindings(&desc.images[0][0], &desc.samplers[0][0], &site);
@@ -2133,18 +2202,14 @@ mod tests {
                 mip_count: 1,
                 layer_count: 1,
                 view_type: 1,
-                mip_strides: {
-                    let mut s = [0u32; 16];
-                    s[0] = 4;
-                    s
-                },
+                mip0_stride: 4,
                 ..Default::default()
             };
             desc.samplers[0][0] = DescriptorSamplerBinding {
-                mag_filter: VK_FILTER_LINEAR,
-                min_filter: VK_FILTER_LINEAR,
-                address_u: addr,
-                address_v: addr,
+                mag_filter: VK_FILTER_LINEAR as u8,
+                min_filter: VK_FILTER_LINEAR as u8,
+                address_u: addr as u8,
+                address_v: addr as u8,
                 border_color: 2, // FLOAT_OPAQUE_BLACK
                 ..Default::default()
             };
@@ -2402,23 +2467,19 @@ mod tests {
                 height: 2,
                 depth: 1,
                 format: fmt,
-                bpp,
-                aspect_mask,
+                bpp: bpp as u8,
+                aspect_mask: aspect_mask as u8,
                 mip_count: 1,
                 layer_count: 1,
                 view_type: 1,
-                mip_strides: {
-                    let mut s = [0u32; 16];
-                    s[0] = 2 * bpp;
-                    s
-                },
+                mip0_stride: 2 * bpp,
                 ..Default::default()
             };
             desc.samplers[0][0] = DescriptorSamplerBinding {
-                mag_filter: VK_FILTER_NEAREST,
-                min_filter: VK_FILTER_NEAREST,
-                address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
-                address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                mag_filter: VK_FILTER_NEAREST as u8,
+                min_filter: VK_FILTER_NEAREST as u8,
+                address_u: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER as u8,
+                address_v: VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER as u8,
                 border_color,
                 custom_border,
                 border_swizzle_enable: 1,
@@ -2538,10 +2599,19 @@ mod tests {
         shader_refs.lock().unwrap().clear();
     }
 
-    /// Mip chain of `size`×`size` texels, tightly packed, with distinct bytes per channel.
+    /// Mip chain of `size`×`size` texels with tight mip 0 (`size * bpp`) and canonical
+    /// 64-byte-aligned row strides/offsets for mips `>= 1`, populated with distinct bytes.
     fn swizzle_texels(size: u32, bpp: u32, mips: u32) -> Vec<u8> {
-        let len: u32 = (0..mips).map(|m| (size >> m).max(1).pow(2) * bpp).sum();
-        (0..len)
+        let mut off = u64::from(size) * u64::from(size * bpp);
+        if mips > 1 {
+            off = (off + 63) & !63;
+            for m in 1..mips {
+                let dim = (size >> m).max(1);
+                let stride = ((dim * bpp + 63) & !63).max(64);
+                off = (off + u64::from(stride) * u64::from(dim) + 63) & !63;
+            }
+        }
+        (0..off as u32)
             .map(|i| (i * 37 + (i / bpp) * 11 + 5) as u8)
             .collect()
     }
@@ -2554,41 +2624,43 @@ mod tests {
         swizzle: [u8; 4],
         samp: DescriptorSamplerBinding,
     ) -> Box<DescriptorTable> {
-        let mut mip_offsets = [0u64; 16];
-        let mut mip_strides = [0u32; 16];
-        let mut off = 0u64;
-        for m in 0..mips as usize {
-            let dim = (size >> m).max(1);
-            mip_offsets[m] = off;
-            mip_strides[m] = dim * bpp;
-            off += u64::from(dim * dim * bpp);
-        }
+        let mip0_stride = size * bpp;
         let mut table = Box::new(DescriptorTable::default());
-        table.images[0][0] = DescriptorImageBinding {
+        let mut img = DescriptorImageBinding {
             ptr: texels,
             size: len as u64,
             width: size,
             height: size,
             format,
-            bpp,
-            mip_count: mips,
+            bpp: bpp as u8,
+            mip_count: mips as u8,
             swizzle,
-            layer_stride: off,
-            mip_offsets,
-            mip_strides,
+            mip0_stride,
             ..Default::default()
         };
+        let mut off = u64::from(size) * u64::from(mip0_stride);
+        if mips > 1 {
+            off = (off + 63) & !63;
+            for m in 1..mips {
+                let dim = (size >> m).max(1);
+                let stride = ((dim * bpp + 63) & !63).max(64);
+                img.set_mip_offset(m, off);
+                off = (off + u64::from(stride) * u64::from(dim) + 63) & !63;
+            }
+        }
+        img.layer_stride = off;
+        table.images[0][0] = img;
         table.samplers[0][0] = samp;
         table
     }
 
     fn swizzle_sampler(filter: u32, trilinear: bool, address: u32) -> DescriptorSamplerBinding {
         DescriptorSamplerBinding {
-            mag_filter: filter,
-            min_filter: filter,
-            mipmap_mode: u32::from(trilinear),
-            address_u: address,
-            address_v: address,
+            mag_filter: filter as u8,
+            min_filter: filter as u8,
+            mipmap_mode: u8::from(trilinear),
+            address_u: address as u8,
+            address_v: address as u8,
             max_lod: 16.0,
             ..Default::default()
         }
@@ -3229,6 +3301,27 @@ mod tests {
                         &SWIZZLE_SITE,
                     );
                     assert!(key.is_uncached_ro);
+                    // Must select the tile-cached swizzled variant, not the raw uncached one.
+                    let selected = select_fast_simd_single_mip(&key).expect("fast simd single mip");
+                    let bgra = format == VK_FORMAT_B8G8R8A8_SRGB;
+                    let srgb = format == VK_FORMAT_B8G8R8A8_SRGB;
+                    let linear = filter == VK_FILTER_LINEAR;
+                    let expected_fn: SpecializedSampleFn = match (bgra, srgb, linear) {
+                        (false, false, false) => {
+                            vrooom_sample_2d_single_mip_swizzled::<false, false, false, true>
+                        }
+                        (false, false, true) => {
+                            vrooom_sample_2d_single_mip_swizzled::<false, false, true, true>
+                        }
+                        (true, true, false) => {
+                            vrooom_sample_2d_single_mip_swizzled::<true, true, false, true>
+                        }
+                        (true, true, true) => {
+                            vrooom_sample_2d_single_mip_swizzled::<true, true, true, true>
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(selected as usize, expected_fn as usize);
                     // Inside one tile, straddling all four tiles, and wrapping around the edge.
                     for origin in [32.5 / 256.0, 127.5 / 256.0, 255.5 / 256.0] {
                         let uv = swizzle_quad(origin, origin, 1.0 / 256.0);
@@ -3276,7 +3369,7 @@ mod tests {
 
                 // REPEAT has no meaningful texel for coordinates beyond the i32 range.
                 table.images[0][0].mip_count = 1;
-                table.samplers[0][0].address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                table.samplers[0][0].address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE as u8;
                 for u in [
                     [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0],
                     [

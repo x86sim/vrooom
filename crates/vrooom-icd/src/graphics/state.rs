@@ -563,42 +563,32 @@ impl ImageState {
                 } else {
                     view.layer_count.min(rem_layers)
                 };
-                let mut mip_strides = [0u32; MAX_MIP_LEVELS];
-                mip_strides[0] = self.plane_strides[p];
+                let aspect_u8 = view.aspect_mask as u8;
                 return DescriptorImageBinding {
                     ptr: self.plane_ptrs[p],
                     size: self.plane_sizes[p],
+                    layer_stride: self.plane_layer_strides[p],
                     width: pw,
                     height: ph,
                     depth: 1,
                     format: fmt_u32,
-                    bpp: self.plane_bpps[p].max(1) as u32,
+                    mip0_stride: self.plane_strides[p],
+                    base_layer: base_layer.min(u16::MAX as u32) as u16,
+                    layer_count: layer_count.min(u16::MAX as u32) as u16,
                     base_mip: 0,
                     mip_count: 1,
-                    base_layer,
-                    layer_count,
-                    view_type: view.view_type as u32,
-                    swizzle: view.swizzle,
-                    aspect_mask: view.aspect_mask,
-                    layer_stride: self.plane_layer_strides[p],
-                    mip_offsets: [0u64; MAX_MIP_LEVELS],
-                    mip_strides,
-                    read_texel_fn: Some(resolve_texel_read_fn_with_aspect(
-                        fmt_u32,
-                        view.aspect_mask,
-                    )),
-                    write_texel_fn: Some(resolve_texel_write_fn(fmt_u32)),
+                    view_type: view.view_type as u8,
                     samples: 1,
+                    bpp: self.plane_bpps[p].max(1),
                     block_w: 1,
                     block_h: 1,
                     layout_kind: IMG_LAYOUT_LINEAR,
+                    swizzle: view.swizzle,
+                    aspect_mask: aspect_u8,
                     chroma_flags: 0,
-                    sample_stride: 0,
-                    plane_ptrs: [core::ptr::null_mut(); 2],
-                    plane_sizes: [0; 2],
-                    plane_layer_strides: [0; 2],
-                    plane_strides: [0; 2],
-                    plane_pixel_strides: [self.plane_pixel_strides[p].min(255) as u8, 0, 0, 0],
+                    plane0_pixel_stride: self.plane_pixel_strides[p].min(255) as u8,
+                    fmt_codec_id: resolve_fmt_codec_id(fmt_u32, view.aspect_mask),
+                    ..Default::default()
                 };
             }
         }
@@ -639,59 +629,58 @@ impl ImageState {
             };
             (base_layer, layer_count, self.layer_stride, self.depth)
         };
-        let (ptr, size) = if self.plane_count > 1 {
+        let (raw_ptr, raw_size) = if self.plane_count > 1 {
             (self.plane_ptrs[0], self.plane_sizes[0])
         } else {
             (self.bound_ptr, self.bound_size)
         };
+        // Fold view `base_mip` (and any explicit DRM plane-0 offset) directly into `ptr`/`size`/
+        // `width`/`height`/`depth`/`mip0_stride` so relative mip 0 always has byte offset 0.
+        let base_off = self.mip_offsets[base_mip as usize];
+        let (ptr, size) = if raw_ptr.is_null() {
+            (core::ptr::null_mut(), 0)
+        } else if base_off == 0 {
+            (raw_ptr, raw_size)
+        } else if base_off < raw_size {
+            (
+                unsafe { raw_ptr.add(base_off as usize) },
+                raw_size - base_off,
+            )
+        } else {
+            (core::ptr::null_mut(), 0)
+        };
         let is_block_texel = self.is_block_texel_view(fmt);
+        let mw = Self::mip_dim(self.width, base_mip);
+        let mh = Self::mip_dim(self.height, base_mip);
+        let md = if is_2d_view_of_3d {
+            1
+        } else {
+            Self::mip_dim(depth, base_mip)
+        };
         let (
             bind_width,
             bind_height,
             bind_depth,
-            bind_base_mip,
             bind_mip_count,
-            bind_mip_offsets,
-            bind_mip_strides,
             bind_block_w,
             bind_block_h,
             bind_layout_kind,
         ) = if is_block_texel {
-            let mw = Self::mip_dim(self.width, base_mip);
-            let mh = Self::mip_dim(self.height, base_mip);
-            let md = Self::mip_dim(self.depth, base_mip);
             let bx = mw.div_ceil(self.block_w.max(1) as u32);
             let by = mh.div_ceil(self.block_h.max(1) as u32);
-            let mut m_off = [0u64; MAX_MIP_LEVELS];
-            let mut m_str = [0u32; MAX_MIP_LEVELS];
-            m_off[0] = self.mip_offsets[base_mip as usize];
-            m_str[0] = self.mip_strides[base_mip as usize];
-            (
-                bx,
-                by,
-                if is_2d_view_of_3d { 1 } else { md },
-                0u32,
-                1u32,
-                m_off,
-                m_str,
-                1u8,
-                1u8,
-                IMG_LAYOUT_LINEAR,
-            )
+            (bx, by, md, 1u8, 1u8, 1u8, IMG_LAYOUT_LINEAR)
         } else {
             (
-                self.width,
-                self.height,
-                depth,
-                base_mip,
-                mip_count,
-                self.mip_offsets,
-                self.mip_strides,
+                mw,
+                mh,
+                md,
+                mip_count.min(MAX_MIP_LEVELS as u32) as u8,
                 self.block_w,
                 self.block_h,
                 self.layout_kind,
             )
         };
+        let bind_mip0_stride = self.mip_strides[base_mip as usize];
         let uncached_ro = self.is_uncached_external
             && bind_layout_kind == IMG_LAYOUT_LINEAR
             && self.plane_count <= 1
@@ -705,43 +694,55 @@ impl ImageState {
             } else {
                 0
             };
-        DescriptorImageBinding {
+        let aspect_u8 = view.aspect_mask as u8;
+        let mut desc = DescriptorImageBinding {
             ptr,
             size,
+            layer_stride,
             width: bind_width,
             height: bind_height,
             depth: bind_depth,
             format: fmt_u32,
-            bpp: self.bpp,
-            base_mip: bind_base_mip,
+            mip0_stride: bind_mip0_stride,
+            base_layer: base_layer.min(u16::MAX as u32) as u16,
+            layer_count: layer_count.min(u16::MAX as u32) as u16,
+            base_mip: 0,
             mip_count: bind_mip_count,
-            base_layer,
-            layer_count,
-            view_type: view.view_type as u32,
-            swizzle: view.swizzle,
-            aspect_mask: view.aspect_mask,
-            layer_stride,
-            mip_offsets: bind_mip_offsets,
-            mip_strides: bind_mip_strides,
-            read_texel_fn: Some(resolve_texel_read_fn_with_aspect(fmt_u32, view.aspect_mask)),
-            write_texel_fn: Some(resolve_texel_write_fn(fmt_u32)),
-            samples: self.samples,
+            view_type: view.view_type as u8,
+            samples: self.samples.min(255) as u8,
+            bpp: self.bpp.min(255) as u8,
             block_w: bind_block_w,
             block_h: bind_block_h,
             layout_kind: bind_layout_kind,
+            swizzle: view.swizzle,
+            aspect_mask: aspect_u8,
             chroma_flags,
-            sample_stride: self.sample_stride,
-            plane_ptrs: [self.plane_ptrs[1], self.plane_ptrs[2]],
-            plane_sizes: [self.plane_sizes[1], self.plane_sizes[2]],
-            plane_layer_strides: [self.plane_layer_strides[1], self.plane_layer_strides[2]],
-            plane_strides: [self.plane_strides[1], self.plane_strides[2]],
-            plane_pixel_strides: [
-                self.plane_pixel_strides[0].min(255) as u8,
-                self.plane_pixel_strides[1].min(255) as u8,
-                self.plane_pixel_strides[2].min(255) as u8,
-                0,
-            ],
+            plane0_pixel_stride: self.plane_pixel_strides[0].min(255) as u8,
+            fmt_codec_id: resolve_fmt_codec_id(fmt_u32, view.aspect_mask),
+            ..Default::default()
+        };
+        if bind_layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE {
+            desc.set_ycbcr_planes(
+                [self.plane_ptrs[1], self.plane_ptrs[2]],
+                [self.plane_sizes[1], self.plane_sizes[2]],
+                [self.plane_layer_strides[1], self.plane_layer_strides[2]],
+                [self.plane_strides[1], self.plane_strides[2]],
+                [
+                    self.plane_pixel_strides[0].min(255) as u8,
+                    self.plane_pixel_strides[1].min(255) as u8,
+                    self.plane_pixel_strides[2].min(255) as u8,
+                ],
+            );
+        } else if self.samples > 1 {
+            desc.set_sample_stride(self.sample_stride);
+        } else if bind_mip_count > 1 {
+            for m in 1..(bind_mip_count as usize).min(MAX_MIP_LEVELS) {
+                let abs_m = (base_mip as usize + m).min(MAX_MIP_LEVELS - 1);
+                let rel_off = self.mip_offsets[abs_m].saturating_sub(base_off);
+                desc.set_mip_offset(m as u32, rel_off);
+            }
         }
+        desc
     }
 }
 
@@ -774,6 +775,49 @@ pub struct BufferViewState {
 }
 
 impl BufferViewState {
+    /// Construct a pure-POD texel-buffer `DescriptorImageBinding` directly from a
+    /// `VkDescriptorAddressInfoEXT` (zero heap allocation, used by `vkGetDescriptorEXT`).
+    pub fn descriptor_from_address(
+        address: u64,
+        range: u64,
+        format: sys::VkFormat,
+    ) -> DescriptorImageBinding {
+        if address == 0 || range == 0 || range == u64::MAX {
+            return DescriptorImageBinding::default();
+        }
+        let bpp = format_info(format)
+            .map(|f| f.block_size.max(1) as u32)
+            .unwrap_or(4);
+        let elem_count = (range / (bpp as u64)).min(u32::MAX as u64) as u32;
+        let fmt_u32 = format as u32;
+        DescriptorImageBinding {
+            ptr: address as *mut u8,
+            size: range,
+            layer_stride: range,
+            width: elem_count,
+            height: 1,
+            depth: 1,
+            format: fmt_u32,
+            mip0_stride: range.min(u32::MAX as u64) as u32,
+            base_layer: 0,
+            layer_count: 1,
+            base_mip: 0,
+            mip_count: 1,
+            view_type: VIEW_TYPE_BUFFER,
+            samples: 1,
+            bpp: bpp.min(255) as u8,
+            block_w: 1,
+            block_h: 1,
+            layout_kind: IMG_LAYOUT_LINEAR,
+            swizzle: [0; 4],
+            aspect_mask: 0,
+            chroma_flags: 0,
+            plane0_pixel_stride: 0,
+            fmt_codec_id: resolve_fmt_codec_id(fmt_u32, 0),
+            ..Default::default()
+        }
+    }
+
     #[allow(clippy::wrong_self_convention)]
     pub fn to_descriptor_binding(&self, buf: &BufferState) -> DescriptorImageBinding {
         if buf.bound_ptr.is_null() || self.offset > buf.bound_size {
@@ -791,34 +835,28 @@ impl BufferViewState {
         DescriptorImageBinding {
             ptr: unsafe { buf.bound_ptr.add(self.offset as usize) },
             size: bytes,
+            layer_stride: bytes,
             width: elem_count,
             height: 1,
             depth: 1,
             format: fmt_u32,
-            bpp,
-            base_mip: 0,
-            mip_count: 1,
+            mip0_stride: bytes.min(u32::MAX as u64) as u32,
             base_layer: 0,
             layer_count: 1,
+            base_mip: 0,
+            mip_count: 1,
             view_type: VIEW_TYPE_BUFFER,
-            swizzle: [0; 4],
-            aspect_mask: 0,
-            layer_stride: bytes,
-            mip_offsets: [0; MAX_MIP_LEVELS],
-            mip_strides: [bytes.min(u32::MAX as u64) as u32; MAX_MIP_LEVELS],
-            read_texel_fn: Some(resolve_texel_read_fn(fmt_u32)),
-            write_texel_fn: Some(resolve_texel_write_fn(fmt_u32)),
             samples: 1,
+            bpp: bpp.min(255) as u8,
             block_w: 1,
             block_h: 1,
             layout_kind: IMG_LAYOUT_LINEAR,
+            swizzle: [0; 4],
+            aspect_mask: 0,
             chroma_flags: 0,
-            sample_stride: 0,
-            plane_ptrs: [core::ptr::null_mut(); 2],
-            plane_sizes: [0; 2],
-            plane_layer_strides: [0; 2],
-            plane_strides: [0; 2],
-            plane_pixel_strides: [0; 4],
+            plane0_pixel_stride: 0,
+            fmt_codec_id: resolve_fmt_codec_id(fmt_u32, 0),
+            ..Default::default()
         }
     }
 }
@@ -987,6 +1025,11 @@ pub struct GraphicsPipelineLibraryPart {
     /// Content key of this library, folded into the key of pipelines that link it.
     pub cache_key: u64,
     pub binding_remap: Vec<(u32, u32, u32)>,
+    /// True when created with `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT`.
+    pub is_descriptor_buffer: bool,
+    pub db_layout: Option<Arc<vrooom_jit::DbPipelineLayoutDesc>>,
+    pub db_immutable_samplers:
+        [Option<Arc<[vrooom_jit::DescriptorSamplerBinding]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
     // Pre-rasterization shaders subset
     pub vs: Option<Arc<CompiledVertexShader>>,
     pub vs_raw: Option<RawStageDesc>,
@@ -1067,6 +1110,9 @@ impl Default for GraphicsPipelineLibraryPart {
             flags: 0,
             cache_key: 0,
             binding_remap: Vec::new(),
+            is_descriptor_buffer: false,
+            db_layout: None,
+            db_immutable_samplers: core::array::from_fn(|_| None),
             vs: None,
             vs_raw: None,
             gs: None,
@@ -1144,6 +1190,25 @@ impl GraphicsPipelineLibraryPart {
         for &entry in &other.binding_remap {
             if !self.binding_remap.contains(&entry) {
                 self.binding_remap.push(entry);
+            }
+        }
+        if other.is_descriptor_buffer {
+            self.is_descriptor_buffer = true;
+        }
+        if let Some(ref odl) = other.db_layout {
+            let dst = Arc::make_mut(
+                self.db_layout
+                    .get_or_insert_with(|| Arc::new(vrooom_jit::DbPipelineLayoutDesc::default())),
+            );
+            for (s, src_opt) in odl.sets.iter().enumerate() {
+                if src_opt.is_some() && dst.sets[s].is_none() {
+                    dst.sets[s] = src_opt.clone();
+                }
+            }
+        }
+        for s in 0..vrooom_jit::MAX_DESCRIPTOR_SETS {
+            if other.db_immutable_samplers[s].is_some() && self.db_immutable_samplers[s].is_none() {
+                self.db_immutable_samplers[s] = other.db_immutable_samplers[s].clone();
             }
         }
         if (other.flags & sys::VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) != 0 {
@@ -1306,6 +1371,9 @@ pub struct GraphicsPipelineState {
     pub alpha_to_one_enable: bool,
     pub sample_locations_enable: bool,
     pub static_sample_locations: Option<SampleLocations>,
+    pub is_descriptor_buffer: bool,
+    pub db_immutable_samplers:
+        [Option<Arc<[vrooom_jit::DescriptorSamplerBinding]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
 }
 
 // ============================================================================
@@ -1314,29 +1382,298 @@ pub struct GraphicsPipelineState {
 
 /// Heap-backed extended descriptor arrays for descriptor sets with `> MAX_BINDINGS_PER_SET`
 /// slots (`VK_EXT_descriptor_indexing`, variable/runtime descriptor arrays, update-after-bind).
-/// Held via `Arc` on `DescriptorSetState`, written in place (`SparseSlots`) and shared with
-/// `GraphicsDrawState`/`ComputeDispatchState`, whose draws keep it alive.
-pub struct DescriptorSetExtStorage {
-    pub buffers: SparseSlots<vrooom_jit::DescriptorBufferBinding>,
-    pub buffer_avail_sizes: SparseSlots<u64>,
-    pub buffer_whole_size: SparseSlots<bool>,
-    pub images: Arc<SparseSlots<vrooom_jit::DescriptorImageBinding>>,
-    pub samplers: Arc<SparseSlots<vrooom_jit::DescriptorSamplerBinding>>,
-    pub has_immutable_sampler: SparseSlots<bool>,
+/// One 256-slot page inside a 2-level paged extended descriptor table.
+#[derive(Clone)]
+pub struct DescPage<T: Copy> {
+    pub slots: [T; DESC_PAGE_SIZE],
+    /// Conservative half-open virtual-address envelope `[va_min, va_max)` covering every
+    /// non-null pointer written on this page (`va_min == u64::MAX && va_max == 0` when empty),
+    /// enabling O(1) page skipping in hardened `scrub_freed_memory_range` and compute dirty
+    /// attachment invalidation.
+    pub va_min: u64,
+    pub va_max: u64,
+    /// True if any image slot on this page has a writable texel codec (fast skip for compute
+    /// storage-image dirty invalidation on read-only sampled texture heaps).
+    pub has_writable: bool,
 }
 
-impl DescriptorSetExtStorage {
-    pub fn new(slots: usize) -> Self {
+impl<T: Copy> DescPage<T> {
+    #[inline]
+    pub fn new(fill: T) -> Self {
         Self {
-            buffers: SparseSlots::new(slots),
-            buffer_avail_sizes: SparseSlots::new(slots),
-            buffer_whole_size: SparseSlots::new(slots),
-            images: Arc::new(SparseSlots::new(slots)),
-            samplers: Arc::new(SparseSlots::new(slots)),
-            has_immutable_sampler: SparseSlots::new(slots),
+            slots: [fill; DESC_PAGE_SIZE],
+            va_min: u64::MAX,
+            va_max: 0,
+            has_writable: false,
         }
     }
 
+    #[inline(always)]
+    pub fn note_va(&mut self, lo: u64, hi: u64) {
+        if lo < hi {
+            if lo < self.va_min {
+                self.va_min = lo;
+            }
+            if hi > self.va_max {
+                self.va_max = hi;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn overlaps_va(&self, lo: u64, hi: u64) -> bool {
+        self.va_min < hi && self.va_max > lo
+    }
+}
+
+/// Sparse 2-level paged copy-on-write descriptor array (`256` slots/page).
+///
+/// Unwritten pages stay `None` and point to the static `EMPTY_*_PAGE` in `dir_ptrs`,
+/// so a 500,000-slot bindless set with 100 live textures uses ~32 KiB instead of 180 MB,
+/// and CoW updates while a draw is in flight clone ONLY the modified 4–32 KiB page.
+pub struct PagedDescTable<T: Copy> {
+    pub pages: Vec<Option<Arc<DescPage<T>>>>,
+    /// Flat page-pointer directory mirrored 1:1 with `pages` (`None` -> `empty_page`).
+    /// Passed directly to `DescriptorSetExt::{buffers,images,samplers}_dir`.
+    pub dir_ptrs: Vec<*const T>,
+    /// Logical high-water slot count (`<= pages.len() * DESC_PAGE_SIZE`).
+    pub len: u32,
+    empty_page: *const T,
+    default_val: T,
+}
+
+unsafe impl<T: Copy + Send> Send for PagedDescTable<T> {}
+unsafe impl<T: Copy + Sync> Sync for PagedDescTable<T> {}
+
+impl<T: Copy> Clone for PagedDescTable<T> {
+    fn clone(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+            dir_ptrs: self.dir_ptrs.clone(),
+            len: self.len,
+            empty_page: self.empty_page,
+            default_val: self.default_val,
+        }
+    }
+}
+
+impl<T: Copy> PagedDescTable<T> {
+    #[inline]
+    pub fn new(empty_page: *const T, default_val: T) -> Self {
+        Self {
+            pages: Vec::new(),
+            dir_ptrs: Vec::new(),
+            len: 0,
+            empty_page,
+            default_val,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub fn dir_ptr(&self) -> *const *const T {
+        if self.len == 0 {
+            core::ptr::null()
+        } else {
+            self.dir_ptrs.as_ptr()
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, slot: usize) -> Option<&T> {
+        if slot >= self.len as usize {
+            return None;
+        }
+        let p = slot >> DESC_PAGE_SHIFT;
+        let o = slot & DESC_PAGE_MASK;
+        self.pages
+            .get(p)
+            .and_then(|opt| opt.as_ref())
+            .map(|page| &page.slots[o])
+    }
+
+    #[inline(always)]
+    pub fn page0_slice(&self) -> &[T; DESC_PAGE_SIZE] {
+        if let Some(Some(ref p0)) = self.pages.first() {
+            &p0.slots
+        } else {
+            // SAFETY: `self.empty_page` points to a `'static [T; DESC_PAGE_SIZE]`.
+            unsafe { &*(self.empty_page as *const [T; DESC_PAGE_SIZE]) }
+        }
+    }
+
+    /// Ensure `pages`, `dir_ptrs`, and `len` cover `max_slot_inclusive`.
+    #[inline]
+    pub fn ensure_capacity_for(&mut self, max_slot_inclusive: usize) -> bool {
+        let need_pages = (max_slot_inclusive >> DESC_PAGE_SHIFT) + 1;
+        if need_pages > self.pages.len() {
+            let add = need_pages - self.pages.len();
+            if self.pages.try_reserve(add).is_err() || self.dir_ptrs.try_reserve(add).is_err() {
+                return false;
+            }
+            self.pages.resize(need_pages, None);
+            self.dir_ptrs.resize(need_pages, self.empty_page);
+        }
+        let new_len = (max_slot_inclusive + 1).min(u32::MAX as usize) as u32;
+        if new_len > self.len {
+            self.len = new_len;
+        }
+        true
+    }
+
+    /// Allocate/CoW-clone page `page_idx` and refresh `dir_ptrs[page_idx]`.
+    #[inline]
+    pub fn page_mut(&mut self, page_idx: usize) -> Option<&mut DescPage<T>> {
+        if page_idx >= self.pages.len() {
+            let need_pages = page_idx + 1;
+            let add = need_pages - self.pages.len();
+            if self.pages.try_reserve(add).is_err() || self.dir_ptrs.try_reserve(add).is_err() {
+                return None;
+            }
+            self.pages.resize(need_pages, None);
+            self.dir_ptrs.resize(need_pages, self.empty_page);
+        }
+        let fill = self.default_val;
+        let page_arc = self.pages[page_idx].get_or_insert_with(|| Arc::new(DescPage::new(fill)));
+        let page_mut = Arc::make_mut(page_arc);
+        self.dir_ptrs[page_idx] = page_mut.slots.as_ptr();
+        Some(page_mut)
+    }
+
+    /// CoW-clone page `page_idx` ONLY if it is already allocated, refreshing `dir_ptrs[page_idx]`.
+    #[inline]
+    pub fn page_mut_if_allocated(&mut self, page_idx: usize) -> Option<&mut DescPage<T>> {
+        let page_arc = self.pages.get_mut(page_idx)?.as_mut()?;
+        let page_mut = Arc::make_mut(page_arc);
+        self.dir_ptrs[page_idx] = page_mut.slots.as_ptr();
+        Some(page_mut)
+    }
+}
+
+/// Record non-null buffer virtual-address bounds into `page`.
+#[inline(always)]
+pub fn note_buffer_va(page: &mut DescPage<DescriptorBufferBinding>, b: &DescriptorBufferBinding) {
+    if !b.ptr.is_null() {
+        let lo = b.ptr as u64;
+        page.note_va(lo, lo.saturating_add(b.size.max(1)));
+    }
+}
+
+/// Record non-null image primary & extra-plane virtual-address bounds + writability into `page`.
+#[inline(always)]
+pub fn note_image_va(page: &mut DescPage<DescriptorImageBinding>, im: &DescriptorImageBinding) {
+    if !im.ptr.is_null() {
+        let lo = im.ptr as u64;
+        page.note_va(lo, lo.saturating_add(im.size.max(1)));
+        if !page.has_writable && has_write_texel(im) {
+            page.has_writable = true;
+        }
+    }
+    if im.layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE {
+        for p in 0..2 {
+            let pp = im.plane_ptr(p);
+            if !pp.is_null() {
+                let lo = pp as u64;
+                page.note_va(lo, lo.saturating_add(im.plane_size(p).max(1)));
+            }
+        }
+    }
+}
+
+/// Out-of-line 2-level paged copy-on-write storage for extended descriptor sets.
+/// Held via `Arc` on `DescriptorSetState` and snapshotted into `GraphicsDrawState` /
+/// `ComputeDispatchState` so `UPDATE_UNUSED_WHILE_PENDING` is 100% data-race-free.
+#[derive(Clone)]
+pub struct DescriptorSetExtStorage {
+    pub buffers: PagedDescTable<DescriptorBufferBinding>,
+    pub images: PagedDescTable<DescriptorImageBinding>,
+    pub samplers: PagedDescTable<DescriptorSamplerBinding>,
+    /// `(avail_size, whole_size)` metadata for Page-0 buffer slots (`0..DESC_PAGE_SIZE`),
+    /// where all `*_DYNAMIC` buffers live via Pass 1b layout placement. Lazily allocated.
+    pub page0_dyn_meta: Option<Box<[(u64, bool); DESC_PAGE_SIZE]>>,
+    /// Sparse per-page 256-bit immutable-sampler bitmaps (`None` when the set has zero
+    /// immutable samplers).
+    pub immutable_sampler_pages: Option<Arc<Vec<Option<[u64; 4]>>>>,
+}
+
+impl Default for DescriptorSetExtStorage {
+    fn default() -> Self {
+        Self {
+            buffers: PagedDescTable::new(
+                EMPTY_BUF_PAGE.as_ptr(),
+                DescriptorBufferBinding::default(),
+            ),
+            images: PagedDescTable::new(EMPTY_IMG_PAGE.as_ptr(), DescriptorImageBinding::default()),
+            samplers: PagedDescTable::new(
+                EMPTY_SAMP_PAGE.as_ptr(),
+                DescriptorSamplerBinding::default(),
+            ),
+            page0_dyn_meta: None,
+            immutable_sampler_pages: None,
+        }
+    }
+}
+
+impl DescriptorSetExtStorage {
+    #[inline(always)]
+    pub fn has_immutable_sampler(&self, slot: usize) -> bool {
+        let Some(ref pages) = self.immutable_sampler_pages else {
+            return false;
+        };
+        let p = slot >> DESC_PAGE_SHIFT;
+        let o = slot & DESC_PAGE_MASK;
+        pages
+            .get(p)
+            .and_then(|opt| opt.as_ref())
+            .is_some_and(|bits| (bits[o >> 6] & (1u64 << (o & 63))) != 0)
+    }
+
+    #[inline]
+    pub fn set_immutable_sampler(&mut self, slot: usize) -> bool {
+        let p = slot >> DESC_PAGE_SHIFT;
+        let o = slot & DESC_PAGE_MASK;
+        let pages_arc = self
+            .immutable_sampler_pages
+            .get_or_insert_with(|| Arc::new(Vec::new()));
+        let pages = Arc::make_mut(pages_arc);
+        if p >= pages.len() {
+            let add = (p + 1) - pages.len();
+            if pages.try_reserve(add).is_err() {
+                return false;
+            }
+            pages.resize(p + 1, None);
+        }
+        let bits = pages[p].get_or_insert([0u64; 4]);
+        bits[o >> 6] |= 1u64 << (o & 63);
+        true
+    }
+
+    #[inline(always)]
+    pub fn page0_dyn_meta(&self, slot: usize) -> (u64, bool) {
+        if slot < DESC_PAGE_SIZE {
+            if let Some(ref meta) = self.page0_dyn_meta {
+                return meta[slot];
+            }
+        }
+        (0, false)
+    }
+
+    #[inline]
+    pub fn set_page0_dyn_meta(&mut self, slot: usize, avail: u64, whole: bool) {
+        if slot < DESC_PAGE_SIZE {
+            if avail == 0 && !whole && self.page0_dyn_meta.is_none() {
+                return;
+            }
+            let meta = self
+                .page0_dyn_meta
+                .get_or_insert_with(|| Box::new([(0u64, false); DESC_PAGE_SIZE]));
+            meta[slot] = (avail, whole);
+        }
+    }
 }
 
 /// A triangle whose shader computes the same colors at every pixel (a solid fill): what its first
@@ -1451,14 +1788,37 @@ pub struct GraphicsDrawState {
     pub populated_img_masks: [u16; vrooom_jit::MAX_DESCRIPTOR_SETS],
     pub populated_samp_masks: [u16; vrooom_jit::MAX_DESCRIPTOR_SETS],
     pub ext_desc_refs: [Option<Arc<DescriptorSetExtStorage>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
-    pub ext_dyn_buffers:
-        [Vec<vrooom_jit::DescriptorBufferBinding>; vrooom_jit::MAX_DESCRIPTOR_SETS],
+    /// O(1) Page-0 dynamic-offset overlay (`256 × 16 B = 4 KiB`) per extended set with active
+    /// dynamic buffer offsets (all `*_DYNAMIC` buffers live on Page 0).
+    pub ext_dyn_page0:
+        [Option<Box<[DescriptorBufferBinding; DESC_PAGE_SIZE]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
     pub inline_ubo_refs: [Option<Arc<[u8; crate::device::MAX_INLINE_UBO_SLAB_BYTES]>>;
         vrooom_jit::MAX_DESCRIPTOR_SETS],
+    pub db_embedded_refs:
+        [Option<Arc<[vrooom_jit::DescriptorSamplerBinding]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
 }
 
 unsafe impl Send for GraphicsDrawState {}
 unsafe impl Sync for GraphicsDrawState {}
+
+impl GraphicsDrawState {
+    /// Release retained descriptor `Arc`s and clear populated inline/extended/DB descriptor
+    /// bindings at a quiescent CP point so idle-GPU `vkUpdateDescriptorSets` sees
+    /// `Arc::strong_count == 1` and reused slots never carry dangling pointers.
+    #[inline]
+    pub fn clear_desc_refs(&mut self) {
+        // Keep `ext_dyn_page0` POD scratch buffers warm across submits to avoid 4 KiB heap churn.
+        crate::device::clear_populated_traditional_descriptors(
+            &mut self.descriptors,
+            &mut self.populated_buf_masks,
+            &mut self.populated_img_masks,
+            &mut self.populated_samp_masks,
+            &mut self.ext_desc_refs,
+            &mut self.inline_ubo_refs,
+        );
+        crate::device::clear_db_descriptors(&mut self.descriptors, &mut self.db_embedded_refs);
+    }
+}
 
 impl Default for GraphicsDrawState {
     fn default() -> Self {
@@ -1519,8 +1879,9 @@ impl Default for GraphicsDrawState {
             populated_img_masks: [0; vrooom_jit::MAX_DESCRIPTOR_SETS],
             populated_samp_masks: [0; vrooom_jit::MAX_DESCRIPTOR_SETS],
             ext_desc_refs: core::array::from_fn(|_| None),
-            ext_dyn_buffers: core::array::from_fn(|_| Vec::new()),
+            ext_dyn_page0: core::array::from_fn(|_| None),
             inline_ubo_refs: core::array::from_fn(|_| None),
+            db_embedded_refs: core::array::from_fn(|_| None),
         }
     }
 }

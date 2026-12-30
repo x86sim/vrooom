@@ -34,11 +34,36 @@ pub struct VrooomCommandBuffer {
     pub last_submit_seq: AtomicU64,
     pub tokens: TokenChunk,
     pub as_jobs: Vec<Arc<AsCmdJob>>,
+    /// Keeps push-descriptor `DescriptorSetLayoutState` alive for the lifetime of this CB
+    /// (and propagated into `kept_secondaries`), preventing eviction while CBs are pending.
+    pub kept_push_layouts: Vec<Arc<DescriptorSetLayoutState>>,
     /// Frozen immutable token snapshot populated on `vkEndCommandBuffer` for secondary CBs.
     pub secondary_snapshot: Option<Arc<TokenChunk>>,
-    /// Retains secondary CB token snapshots and AS jobs recorded via `vkCmdExecuteCommands`
-    /// so destroying/resetting a secondary CB before submitting the primary CB can never UAF.
-    pub kept_secondaries: Vec<(Arc<TokenChunk>, Vec<Arc<AsCmdJob>>)>,
+    /// Retains secondary CB token snapshots, AS jobs, and push layouts recorded via
+    /// `vkCmdExecuteCommands` so destroying/resetting a secondary CB before submitting
+    /// the primary CB can never UAF.
+    pub kept_secondaries: Vec<(
+        Arc<TokenChunk>,
+        Vec<Arc<AsCmdJob>>,
+        Vec<Arc<DescriptorSetLayoutState>>,
+    )>,
+}
+
+impl VrooomCommandBuffer {
+    /// Pin a push-descriptor layout on this command buffer (deduped by `dsl.id`) and return its
+    /// stable raw pointer for embedding in `CmdPushDescriptorSetHeader::layout_ptr`.
+    pub fn retain_push_layout(&mut self, dsl: &Arc<DescriptorSetLayoutState>) -> Option<u64> {
+        if let Some(existing) = self.kept_push_layouts.iter().find(|l| l.id == dsl.id) {
+            return Some(Arc::as_ptr(existing) as u64);
+        }
+        if self.kept_push_layouts.try_reserve(1).is_err() {
+            return None;
+        }
+        let cloned = Arc::clone(dsl);
+        let ptr = Arc::as_ptr(&cloned) as u64;
+        self.kept_push_layouts.push(cloned);
+        Some(ptr)
+    }
 }
 
 pub const SUBMIT_INLINE_CMDS: usize = 16;
@@ -292,12 +317,16 @@ pub(super) struct VsScratch {
     /// Retained extended descriptor storages referenced by `vs_descriptors`/`gs_descriptors`
     /// so multi-layer state-ring wraps cannot free them mid-draw.
     pub(super) vs_ext_desc_refs: [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
-    /// Independent per-set dynamic-offset buffer copies for `vs_descriptors`/`gs_descriptors`
-    /// so multi-layer state-ring wraps cannot overwrite `set_ext[s].buffers_ptr` mid-draw.
-    pub(super) vs_ext_dyn_buffers: [Vec<vrooom_jit::DescriptorBufferBinding>; MAX_DESCRIPTOR_SETS],
+    /// Independent per-set Page-0 dynamic-offset overlays (`4 KiB`) for `vs_descriptors` /
+    /// `gs_descriptors` so multi-layer state-ring wraps cannot overwrite `set_ext[s].buffers_page0`
+    /// mid-draw.
+    pub(super) vs_ext_dyn_page0:
+        [Option<Box<[DescriptorBufferBinding; DESC_PAGE_SIZE]>>; MAX_DESCRIPTOR_SETS],
     /// Retained inline UBO slabs referenced by `vs_descriptors`/`gs_descriptors`.
     pub(super) vs_inline_ubo_refs:
         [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
+    /// Retained descriptor-buffer embedded/immutable sampler arrays for `vs_descriptors`/`gs_descriptors`.
+    pub(super) vs_db_embedded_refs: [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
     /// Reusable vertex buffer accumulating one contiguous VS output run before GS assembly.
     pub(super) gs_run_verts: Vec<GsInVertex>,
     /// Reusable output buffer populated by `OpEmitVertex` / `OpEndPrimitive` per GS invocation.
@@ -324,8 +353,9 @@ impl VsScratch {
             vs_descriptors: Box::new(DescriptorTable::default()),
             gs_descriptors: Box::new(DescriptorTable::default()),
             vs_ext_desc_refs: Default::default(),
-            vs_ext_dyn_buffers: core::array::from_fn(|_| Vec::new()),
+            vs_ext_dyn_page0: core::array::from_fn(|_| None),
             vs_inline_ubo_refs: Default::default(),
+            vs_db_embedded_refs: core::array::from_fn(|_| None),
             gs_run_verts: Vec::new(),
             gs_out_verts: Vec::new(),
             vert_cache: PostTransformCache::new(),
@@ -336,10 +366,20 @@ impl VsScratch {
     #[inline]
     pub(super) fn clear_desc_refs(&mut self) {
         self.vs_ext_desc_refs = Default::default();
-        for v in &mut self.vs_ext_dyn_buffers {
-            v.clear();
-        }
         self.vs_inline_ubo_refs = Default::default();
+        self.vs_db_embedded_refs = core::array::from_fn(|_| None);
+        // Keep `vs_ext_dyn_page0` POD scratch buffers allocated across submits to avoid
+        // repeated 4 KiB heap churn; clear the raw pointers in `vs_descriptors`/`gs_descriptors`.
+        for s in 0..MAX_DESCRIPTOR_SETS {
+            self.vs_descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
+            self.vs_descriptors.db_sets[s] = DescriptorBufferSetBinding::default();
+            self.vs_descriptors.db_embedded_samplers[s] = core::ptr::null();
+            self.vs_descriptors.db_embedded_sampler_lens[s] = 0;
+            self.gs_descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
+            self.gs_descriptors.db_sets[s] = DescriptorBufferSetBinding::default();
+            self.gs_descriptors.db_embedded_samplers[s] = core::ptr::null();
+            self.gs_descriptors.db_embedded_sampler_lens[s] = 0;
+        }
     }
 
     #[inline]
@@ -350,13 +390,16 @@ impl VsScratch {
         *self.vs_descriptors = dst_state.descriptors;
         self.vs_ext_desc_refs = dst_state.ext_desc_refs.clone();
         self.vs_inline_ubo_refs = dst_state.inline_ubo_refs.clone();
+        self.vs_db_embedded_refs = dst_state.db_embedded_refs.clone();
         for s in 0..MAX_DESCRIPTOR_SETS {
-            self.vs_ext_dyn_buffers[s].clear();
-            if !dst_state.ext_dyn_buffers[s].is_empty() {
-                self.vs_ext_dyn_buffers[s].extend_from_slice(&dst_state.ext_dyn_buffers[s]);
-                self.vs_descriptors.set_ext[s].buffers_ptr = self.vs_ext_dyn_buffers[s].as_ptr();
-                self.vs_descriptors.set_ext[s].buffers_len =
-                    self.vs_ext_dyn_buffers[s].len() as u32;
+            if !dst_state.descriptors.set_ext[s].buffers_page0.is_null() {
+                if let Some(ref src_p0) = dst_state.ext_dyn_page0[s] {
+                    let dst_p0 = self.vs_ext_dyn_page0[s].get_or_insert_with(|| {
+                        Box::new([DescriptorBufferBinding::default(); DESC_PAGE_SIZE])
+                    });
+                    dst_p0.copy_from_slice(&src_p0[..]);
+                    self.vs_descriptors.set_ext[s].buffers_page0 = dst_p0.as_ptr();
+                }
             }
         }
     }
@@ -366,6 +409,13 @@ pub(super) struct CpState {
     pub(super) epoch: u64,
     pub(super) next_state_slot: usize,
     pub(super) next_gfx_state_slot: usize,
+    /// Tracks whether any populated graphics/compute `StateRing` slot holds an `ext_desc_refs`,
+    /// `ext_dyn_page0`, `inline_ubo_refs`, or `db_embedded_refs` snapshot, plus the high-water
+    /// slot prefix to clear at quiescence so idle-GPU descriptor updates see `Arc::strong_count == 1`.
+    pub(super) gfx_has_desc_refs: bool,
+    pub(super) gfx_desc_ref_hwm: usize,
+    pub(super) comp_has_desc_refs: bool,
+    pub(super) comp_desc_ref_hwm: usize,
     /// Per-64×64-super-tile currently staging `BinBlock` index (`NONE_IDX` if closed).
     pub(super) cp_open_blocks: Box<[u32; MAX_SUPER_TILES]>,
     /// Compact dirty list of super-tile indices with an open staging block (deduped via `cp_dirty_bits`).
@@ -389,10 +439,20 @@ pub(super) struct CpState {
     pub(super) active_color0_direct_resolve_ok: bool,
     pub(super) active_subpass_inputs_use_dirty_mask: bool,
     pub(super) bound_compute_pipeline: Option<Arc<CompiledComputeShader>>,
+    pub(super) bound_compute_is_db: bool,
+    pub(super) bound_compute_db_immutable_samplers:
+        [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
     pub(super) bound_graphics_pipeline: Option<Arc<GraphicsPipelineState>>,
     pub(super) bound_compute_pipe_handle: GenHandle,
     pub(super) bound_graphics_pipe_handle: GenHandle,
     pub(super) cached_pipe_epoch: u64,
+    pub(super) bound_db_addrs: [u64; 8],
+    pub(super) bound_db_ranges: [u64; 8],
+    pub(super) bound_db_count: usize,
+    pub(super) gfx_db_sets: [DescriptorBufferSetBinding; MAX_DESCRIPTOR_SETS],
+    pub(super) comp_db_sets: [DescriptorBufferSetBinding; MAX_DESCRIPTOR_SETS],
+    pub(super) gfx_db_embedded: [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
+    pub(super) comp_db_embedded: [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
     pub(super) bound_compute_sets: [GenHandle; MAX_DESCRIPTOR_SETS],
     pub(super) bound_compute_dyn_offsets: [[u32; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS],
     pub(super) bound_compute_dyn_mask: u8,
@@ -409,14 +469,18 @@ pub(super) struct CpState {
     pub(super) cached_desc_buf_epoch: u64,
     pub(super) cached_mem_free_epoch: u64,
     pub(super) cached_gfx_set_versions: [u64; MAX_DESCRIPTOR_SETS],
+    /// Dirty tracking & idle-slot reuse for `ComputeDispatchState` across consecutive dispatches.
+    pub(super) comp_state_dirty: bool,
+    pub(super) last_comp_state_slot: Option<usize>,
+    pub(super) cached_comp_desc_epoch: u64,
+    pub(super) cached_comp_buf_epoch: u64,
+    pub(super) cached_comp_set_versions: [u64; MAX_DESCRIPTOR_SETS],
     pub(super) push_desc_gfx: [DescriptorSetState; MAX_DESCRIPTOR_SETS],
     pub(super) push_desc_comp: [DescriptorSetState; MAX_DESCRIPTOR_SETS],
     pub(super) push_desc_layout_gfx: [u64; MAX_DESCRIPTOR_SETS],
     pub(super) push_desc_layout_comp: [u64; MAX_DESCRIPTOR_SETS],
     pub(super) push_desc_mask_gfx: u8,
     pub(super) push_desc_mask_comp: u8,
-    pub(super) push_inline_gfx: Box<[[u8; MAX_INLINE_UBO_SLAB_BYTES]; MAX_DESCRIPTOR_SETS]>,
-    pub(super) push_inline_comp: Box<[[u8; MAX_INLINE_UBO_SLAB_BYTES]; MAX_DESCRIPTOR_SETS]>,
     pub(super) push_constants: [u8; MAX_PUSH_CONSTANT_BYTES],
     pub(super) push_constants_size: u32,
     pub(super) push_constants_compute: [u8; MAX_PUSH_CONSTANT_BYTES],
@@ -545,11 +609,30 @@ impl CpState {
             || self.active_xfb_queries.iter().any(Option::is_some)
     }
 
-    /// Clear primary-command-buffer-scoped push descriptor and transform-feedback bindings
-    /// at every primary CB boundary (Vulkan §14.2.7 / §21.1) so raw pointers never leak
-    /// across command buffers or submissions.
+    /// Clear primary-command-buffer-scoped descriptor set, push descriptor, dynamic state, and
+    /// transform-feedback bindings at every primary CB boundary (Vulkan §6.2 / §14.2.7 / §21.1)
+    /// so freed descriptor handles or raw pointers never leak across command buffers or submits.
     #[inline]
     pub(super) fn reset_primary_cb_transient_bindings(&mut self) {
+        if self.bound_graphics_sets.iter().any(|h| !h.is_null())
+            || self.bound_graphics_dyn_mask != 0
+        {
+            self.bound_graphics_sets = [GenHandle::NULL; MAX_DESCRIPTOR_SETS];
+            self.bound_graphics_dyn_offsets =
+                [[0; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS];
+            self.bound_graphics_dyn_mask = 0;
+            self.cached_gfx_set_versions = [0; MAX_DESCRIPTOR_SETS];
+            self.gfx_state_dirty = true;
+        }
+        if self.bound_compute_sets.iter().any(|h| !h.is_null()) || self.bound_compute_dyn_mask != 0
+        {
+            self.bound_compute_sets = [GenHandle::NULL; MAX_DESCRIPTOR_SETS];
+            self.bound_compute_dyn_offsets =
+                [[0; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS];
+            self.bound_compute_dyn_mask = 0;
+            self.cached_comp_set_versions = [0; MAX_DESCRIPTOR_SETS];
+            self.comp_state_dirty = true;
+        }
         if self.push_desc_mask_gfx != 0 {
             self.push_desc_mask_gfx = 0;
             self.push_desc_layout_gfx = [0; MAX_DESCRIPTOR_SETS];
@@ -564,6 +647,25 @@ impl CpState {
             for ds in &mut self.push_desc_comp {
                 *ds = DescriptorSetState::default();
             }
+            self.comp_state_dirty = true;
+        }
+        if self.bound_db_count != 0
+            || self.gfx_db_sets.iter().any(|b| !b.base_ptr.is_null())
+            || self.gfx_db_embedded.iter().any(Option::is_some)
+        {
+            self.bound_db_addrs = [0; 8];
+            self.bound_db_ranges = [0; 8];
+            self.bound_db_count = 0;
+            self.gfx_db_sets = [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS];
+            self.gfx_db_embedded = core::array::from_fn(|_| None);
+            self.gfx_state_dirty = true;
+        }
+        if self.comp_db_sets.iter().any(|b| !b.base_ptr.is_null())
+            || self.comp_db_embedded.iter().any(Option::is_some)
+        {
+            self.comp_db_sets = [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS];
+            self.comp_db_embedded = core::array::from_fn(|_| None);
+            self.comp_state_dirty = true;
         }
         // EDS3 dynamic state is command-buffer scoped: a fresh primary CB
         // that never sets it falls back to the static pipeline state.
@@ -635,6 +737,8 @@ impl CpState {
         self.active_fb = None;
         self.gfx_state_dirty = true;
         self.last_gfx_state_slot = None;
+        self.comp_state_dirty = true;
+        self.last_comp_state_slot = None;
         self.vs_scratch.clear_desc_refs();
     }
 }
@@ -809,14 +913,23 @@ impl CpTokenSink<'_> {
             }
             if p.bind_point == sys::VK_PIPELINE_BIND_POINT_COMPUTE as u32 {
                 if self.state.bound_compute_pipe_handle != h {
-                    let pipe = {
+                    let (pipe, is_db, db_imm) = {
                         let guard = self.shared.pools.pipelines.lock().unpoisoned();
-                        guard
-                            .get(h.slot(), h.generation())
-                            .and_then(|ps| ps.compute.clone())
+                        if let Some(ps) = guard.get(h.slot(), h.generation()) {
+                            (
+                                ps.compute.clone(),
+                                ps.compute_is_descriptor_buffer,
+                                ps.compute_db_immutable_samplers.clone(),
+                            )
+                        } else {
+                            (None, false, core::array::from_fn(|_| None))
+                        }
                     };
                     self.state.bound_compute_pipeline = pipe;
+                    self.state.bound_compute_is_db = is_db;
+                    self.state.bound_compute_db_immutable_samplers = db_imm;
                     self.state.bound_compute_pipe_handle = h;
+                    self.state.comp_state_dirty = true;
                 }
             } else if p.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32 {
                 if self.state.bound_graphics_pipe_handle != h {
@@ -839,6 +952,120 @@ impl CpTokenSink<'_> {
             crate::stats::PROF
                 .cp_bind_calls
                 .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_bind_descriptor_buffers(&mut self, p: &CmdBindDescriptorBuffersPayload) {
+        let cnt = (p.count as usize).min(8);
+        let dbr = self.shared.pools.desc_buffer_ranges.lock().unpoisoned();
+        for i in 0..cnt {
+            let mut addr = p.addrs[i];
+            let mut range = 0u64;
+            if addr != 0 && addr.is_multiple_of(vrooom_jit::DB_OFFSET_ALIGNMENT) {
+                for &(_, base, sz) in dbr.iter() {
+                    let end = base.saturating_add(sz);
+                    if addr >= base && addr < end {
+                        range = range.max(end - addr);
+                    }
+                }
+                #[cfg(feature = "hardened")]
+                if range == 0 || !vrooom_jit::validate_device_addr_range(addr, range) {
+                    addr = 0;
+                    range = 0;
+                }
+            } else {
+                addr = 0;
+            }
+            self.state.bound_db_addrs[i] = addr;
+            self.state.bound_db_ranges[i] = range;
+        }
+        for i in cnt..8 {
+            self.state.bound_db_addrs[i] = 0;
+            self.state.bound_db_ranges[i] = 0;
+        }
+        self.state.bound_db_count = cnt;
+        // Vulkan §14.2.5: binding descriptor buffers invalidates previously set descriptor buffer
+        // offsets for both graphics and compute bind points.
+        self.state.gfx_db_sets = [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS];
+        self.state.comp_db_sets = [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS];
+        self.state.gfx_state_dirty = true;
+        self.state.comp_state_dirty = true;
+    }
+
+    #[inline]
+    pub(super) fn exec_set_descriptor_buffer_offsets(
+        &mut self,
+        p: &CmdSetDescriptorBufferOffsetsPayload,
+    ) {
+        let first = p.first_set as usize;
+        let cnt = (p.set_count as usize).min(MAX_DESCRIPTOR_SETS.saturating_sub(first));
+        let is_gfx = p.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32;
+        let mut changed = false;
+        let (target, emb_target) = if is_gfx {
+            (&mut self.state.gfx_db_sets, &mut self.state.gfx_db_embedded)
+        } else {
+            (
+                &mut self.state.comp_db_sets,
+                &mut self.state.comp_db_embedded,
+            )
+        };
+        for i in 0..cnt {
+            let slot = first + i;
+            let bi = p.buffer_indices[i] as usize;
+            let off = p.offsets[i];
+            let next = if bi < self.state.bound_db_count
+                && self.state.bound_db_addrs[bi] != 0
+                && off.is_multiple_of(vrooom_jit::DB_OFFSET_ALIGNMENT)
+                && off < self.state.bound_db_ranges[bi]
+            {
+                DescriptorBufferSetBinding {
+                    base_ptr: (self.state.bound_db_addrs[bi] + off) as *const u8,
+                    range_bytes: self.state.bound_db_ranges[bi] - off,
+                }
+            } else {
+                DescriptorBufferSetBinding::default()
+            };
+            if target[slot].base_ptr != next.base_ptr
+                || target[slot].range_bytes != next.range_bytes
+            {
+                target[slot] = next;
+                changed = true;
+            }
+            if emb_target[slot].take().is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            if is_gfx {
+                self.state.gfx_state_dirty = true;
+            } else {
+                self.state.comp_state_dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn exec_bind_descriptor_buffer_embedded_samplers(
+        &mut self,
+        p: &CmdBindDescriptorBufferEmbeddedSamplersPayload,
+    ) {
+        let set = p.set as usize;
+        if set >= MAX_DESCRIPTOR_SETS || p.layout_ptr == 0 {
+            return;
+        }
+        // SAFETY: `p.layout_ptr` is pinned for the lifetime of the command buffer by
+        // `VrooomCommandBuffer::kept_push_layouts` (and `kept_secondaries`).
+        let dsl = unsafe { &*(p.layout_ptr as *const DescriptorSetLayoutState) };
+        let is_gfx = p.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32;
+        if is_gfx {
+            self.state.gfx_db_embedded[set] = dsl.db_embedded_samplers.clone();
+            self.state.gfx_db_sets[set] = DescriptorBufferSetBinding::default();
+            self.state.gfx_state_dirty = true;
+        } else {
+            self.state.comp_db_embedded[set] = dsl.db_embedded_samplers.clone();
+            self.state.comp_db_sets[set] = DescriptorBufferSetBinding::default();
+            self.state.comp_state_dirty = true;
         }
     }
 
@@ -934,8 +1161,12 @@ impl CpTokenSink<'_> {
                 }
             }
         }
-        if is_gfx && changed {
-            self.state.gfx_state_dirty = true;
+        if changed {
+            if is_gfx {
+                self.state.gfx_state_dirty = true;
+            } else {
+                self.state.comp_state_dirty = true;
+            }
         }
         if let Some(t0) = prof_t0 {
             crate::stats::PROF
@@ -972,6 +1203,7 @@ impl CpTokenSink<'_> {
             if end > self.state.push_constants_compute_size {
                 self.state.push_constants_compute_size = end;
             }
+            self.state.comp_state_dirty = true;
         }
     }
 
@@ -1601,6 +1833,27 @@ impl TokenSink for CpTokenSink<'_> {
             CmdOpcode::BindDescriptorSets => {
                 if let Some(p) = unsafe { packet.read_pod::<CmdBindDescriptorSetsPayload>() } {
                     self.exec_bind_descriptor_sets(&p);
+                }
+            }
+            CmdOpcode::BindDescriptorBuffersEXT => {
+                if let Some(p) = unsafe { packet.read_pod::<CmdBindDescriptorBuffersPayload>() } {
+                    self.exec_bind_descriptor_buffers(&p);
+                }
+            }
+            CmdOpcode::SetDescriptorBufferOffsetsEXT
+            | CmdOpcode::SetDescriptorBufferOffsets2EXT => {
+                if let Some(p) =
+                    unsafe { packet.read_pod::<CmdSetDescriptorBufferOffsetsPayload>() }
+                {
+                    self.exec_set_descriptor_buffer_offsets(&p);
+                }
+            }
+            CmdOpcode::BindDescriptorBufferEmbeddedSamplersEXT
+            | CmdOpcode::BindDescriptorBufferEmbeddedSamplers2EXT => {
+                if let Some(p) =
+                    unsafe { packet.read_pod::<CmdBindDescriptorBufferEmbeddedSamplersPayload>() }
+                {
+                    self.exec_bind_descriptor_buffer_embedded_samplers(&p);
                 }
             }
             CmdOpcode::PushConstants => {

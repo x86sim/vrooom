@@ -479,6 +479,15 @@ impl GraphicsArena {
         self.states.prepare(slot)
     }
 
+    /// Release retained descriptor references across `0..count` at a quiescent CP point.
+    ///
+    /// # Safety
+    /// Caller must be the CP thread with zero in-flight tile workers reading `0..count`.
+    #[inline]
+    pub unsafe fn clear_desc_refs_prefix(&self, count: usize) {
+        self.states.clear_prefix(count, |st| st.clear_desc_refs());
+    }
+
     #[inline]
     pub unsafe fn state_ref(&self, slot: usize) -> &GraphicsDrawState {
         self.states.read(slot)
@@ -709,7 +718,7 @@ impl GraphicsArena {
                     entries,
                     next_unreleased: 0,
                 };
-                #[cfg(test)]
+                #[cfg(all(test, panic = "unwind"))]
                 if TEST_PANIC_IN_SUPERTILE.with(|c| c.replace(false)) {
                     panic!("simulated supertile worker unwind");
                 }
@@ -2173,12 +2182,12 @@ impl GraphicsArena {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, panic = "unwind"))]
 thread_local! {
     static TEST_PANIC_IN_SUPERTILE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, panic = "unwind"))]
 mod unwind_tests {
     use super::*;
 

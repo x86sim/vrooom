@@ -133,6 +133,20 @@ pub(crate) unsafe fn emit_address_binding_report(
     }
 }
 
+fn prune_desc_buffer_ranges(dev: &VrooomDevice, mem_ptr: u64, mem_size: u64) {
+    if mem_ptr == 0 || mem_size == 0 {
+        return;
+    }
+    let mem_end = mem_ptr.saturating_add(mem_size);
+    let mut dbr = dev.pools.desc_buffer_ranges.lock().unpoisoned();
+    if !dbr.is_empty() {
+        dbr.retain(|&(_, ptr, sz)| {
+            let end = ptr.saturating_add(sz);
+            end <= mem_ptr || ptr >= mem_end
+        });
+    }
+}
+
 #[cfg(feature = "hardened")]
 pub(crate) fn scrub_freed_memory_range(
     dev: &VrooomDevice,
@@ -151,9 +165,10 @@ pub(crate) fn scrub_freed_memory_range(
     // Hold the exclusive host-reader lock across all slab scrubs so no concurrent
     // `vkUpdateDescriptorSets` / template update holds a lock-free `&T` while we mutate
     // `buffers`/`image_views`/`buffer_views`, and no host thread can copy a stale pointer
-    // into `desc_sets` after `desc_sets` is scrubbed.
+    // into `desc_sets` or `desc_buffer_ranges` after scrubbing finishes.
     let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
     vrooom_jit::unregister_as_ranges_in(mem_ptr, mem_size);
+    prune_desc_buffer_ranges(dev, mem_ptr, mem_size);
     dev.pools
         .buffers
         .lock()
@@ -197,9 +212,8 @@ pub(crate) fn scrub_freed_memory_range(
                     c.size = 0;
                 }
                 for p in 0..2 {
-                    if in_mem(c.plane_ptrs[p]) {
-                        c.plane_ptrs[p] = core::ptr::null_mut();
-                        c.plane_sizes[p] = 0;
+                    if in_mem(c.plane_ptr(p)) {
+                        c.scrub_ycbcr_plane(p);
                     }
                 }
             }
@@ -246,37 +260,63 @@ pub(crate) fn scrub_freed_memory_range(
                     mutated = true;
                 }
                 for p in 0..2 {
-                    if in_mem(im.plane_ptrs[p]) {
-                        im.plane_ptrs[p] = core::ptr::null_mut();
-                        im.plane_sizes[p] = 0;
+                    if in_mem(im.plane_ptr(p)) {
+                        im.scrub_ycbcr_plane(p);
                         mutated = true;
                     }
                 }
             }
             let ext_hits = ds.ext.as_ref().is_some_and(|e| {
-                e.buffers.iter().any(|b| in_mem(b.ptr))
-                    || e.images.iter().any(|im| {
-                        in_mem(im.ptr) || in_mem(im.plane_ptrs[0]) || in_mem(im.plane_ptrs[1])
-                    })
+                e.buffers.pages.iter().flatten().any(|page| {
+                    page.overlaps_va(mem_ptr, mem_end) && page.slots.iter().any(|b| in_mem(b.ptr))
+                }) || e.images.pages.iter().flatten().any(|page| {
+                    page.overlaps_va(mem_ptr, mem_end)
+                        && page.slots.iter().any(|im| {
+                            in_mem(im.ptr) || in_mem(im.plane_ptr(0)) || in_mem(im.plane_ptr(1))
+                        })
+                })
             });
             if ext_hits {
                 if let Some(ref mut ext_arc) = ds.ext {
                     let ext = Arc::make_mut(ext_arc);
-                    for b in &mut ext.buffers {
-                        if in_mem(b.ptr) {
-                            b.ptr = core::ptr::null_mut();
-                            b.size = 0;
+                    for p in 0..ext.buffers.pages.len() {
+                        let page_hit = ext.buffers.pages[p].as_ref().is_some_and(|page| {
+                            page.overlaps_va(mem_ptr, mem_end)
+                                && page.slots.iter().any(|b| in_mem(b.ptr))
+                        });
+                        if page_hit {
+                            if let Some(page) = ext.buffers.page_mut_if_allocated(p) {
+                                for b in &mut page.slots {
+                                    if in_mem(b.ptr) {
+                                        b.ptr = core::ptr::null_mut();
+                                        b.size = 0;
+                                    }
+                                }
+                            }
                         }
                     }
-                    for im in &mut ext.images {
-                        if in_mem(im.ptr) {
-                            im.ptr = core::ptr::null_mut();
-                            im.size = 0;
-                        }
-                        for p in 0..2 {
-                            if in_mem(im.plane_ptrs[p]) {
-                                im.plane_ptrs[p] = core::ptr::null_mut();
-                                im.plane_sizes[p] = 0;
+                    for p in 0..ext.images.pages.len() {
+                        let page_hit = ext.images.pages[p].as_ref().is_some_and(|page| {
+                            page.overlaps_va(mem_ptr, mem_end)
+                                && page.slots.iter().any(|im| {
+                                    in_mem(im.ptr)
+                                        || in_mem(im.plane_ptr(0))
+                                        || in_mem(im.plane_ptr(1))
+                                })
+                        });
+                        if page_hit {
+                            if let Some(page) = ext.images.page_mut_if_allocated(p) {
+                                for im in &mut page.slots {
+                                    if in_mem(im.ptr) {
+                                        im.ptr = core::ptr::null_mut();
+                                        im.size = 0;
+                                    }
+                                    for pl in 0..2 {
+                                        if in_mem(im.plane_ptr(pl)) {
+                                            im.scrub_ycbcr_plane(pl);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -285,7 +325,6 @@ pub(crate) fn scrub_freed_memory_range(
             }
             if mutated {
                 slot.update_version.fetch_add(1, Ordering::Release);
-                ds.update_version.fetch_add(1, Ordering::Release);
             }
         });
     }
@@ -898,6 +937,7 @@ impl VrooomDriver {
                 // readers either see `validate_device_addr_range == false` or finish inserting before
                 // scrubbing drains and clears `accel_structs` + `AS_RANGES`.
                 mem.unregister_range_once();
+                prune_desc_buffer_ranges(dev, mem_ptr, mem_size);
                 #[cfg(feature = "hardened")]
                 scrub_freed_memory_range(dev, mem_ptr, mem_size, Some(h));
                 #[cfg(not(feature = "hardened"))]
@@ -1237,6 +1277,12 @@ impl VrooomDriver {
                 r
             };
             if let Some(b) = removed {
+                const DB_USAGE_MASK: u32 = sys::VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
+                    | sys::VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+                if (b.usage & DB_USAGE_MASK) != 0 {
+                    let mut dbr = dev.pools.desc_buffer_ranges.lock().unpoisoned();
+                    dbr.retain(|&(bh, _, _)| bh != h.0);
+                }
                 if !b.bound_ptr.is_null() && b.bound_size > 0 {
                     emit_address_binding_report(
                         dev,
@@ -1345,6 +1391,9 @@ impl VrooomDriver {
         #[cfg(feature = "hardened")]
         let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
         let mem_h = GenHandle::from_raw_handle(memory);
+        if !mem_h.matches_kind(HandleKind::DeviceMemory) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let (mem_ptr, mem_size) = {
             let mems = dev.pools.memories.lock().unpoisoned();
             let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
@@ -1353,6 +1402,9 @@ impl VrooomDriver {
             (m.ptr, m.size as u64)
         };
         let buf_h = GenHandle::from_raw_handle(buffer);
+        if !buf_h.matches_kind(HandleKind::Buffer) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let mut bufs = dev.pools.buffers.lock().unpoisoned();
         let Some(buf) = bufs.get_mut(buf_h.slot(), buf_h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
@@ -1364,7 +1416,23 @@ impl VrooomDriver {
         buf.bound_size = buf.size.min(mem_size - memory_offset);
         let b_addr = buf.bound_ptr as u64;
         let b_sz = buf.bound_size;
+        let b_usage = buf.usage;
         drop(bufs);
+        const DB_USAGE_MASK: u32 = sys::VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
+            | sys::VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+        if (b_usage & DB_USAGE_MASK) != 0 {
+            let mut dbr = dev.pools.desc_buffer_ranges.lock().unpoisoned();
+            if b_addr != 0 && b_sz > 0 {
+                if let Some(slot) = dbr.iter_mut().find(|e| e.0 == buf_h.0) {
+                    slot.1 = b_addr;
+                    slot.2 = b_sz;
+                } else {
+                    dbr.push((buf_h.0, b_addr, b_sz));
+                }
+            } else {
+                dbr.retain(|&(bh, _, _)| bh != buf_h.0);
+            }
+        }
         #[cfg(feature = "hardened")]
         drop(_host_w);
         dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
@@ -2303,6 +2371,9 @@ impl VrooomDriver {
         #[cfg(feature = "hardened")]
         let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let mem_h = GenHandle::from_raw_handle(memory);
+        if !mem_h.matches_kind(HandleKind::DeviceMemory) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let (mem_ptr, mem_size, ahb_planes, ahb_plane_count, ahb_stride_pixels, mem_uncached_ext) = {
             let mems = dev.pools.memories.lock().unpoisoned();
             let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
@@ -2318,6 +2389,9 @@ impl VrooomDriver {
             )
         };
         let img_h = GenHandle::from_raw_handle(image);
+        if !img_h.matches_kind(HandleKind::Image) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let mut imgs = dev.pools.images.lock().unpoisoned();
         let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;

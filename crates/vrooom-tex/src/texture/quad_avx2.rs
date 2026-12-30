@@ -22,7 +22,7 @@ use crate::abi::{
     MAX_MIP_LEVELS,
 };
 use super::formats::{border_color_for_image, is_identity_swizzle, mip_dim, wrap_texel_coord};
-use super::{SAMPLE_FLAG_BIAS, SAMPLE_FLAG_EXPLICIT_LOD};
+use super::{SAMPLE_FLAG_BIAS, SAMPLE_FLAG_EXPLICIT_LOD, VK_IMAGE_ASPECT_STENCIL_BIT};
 use core::arch::x86_64::*;
 
 const FILTER_LINEAR: u32 = 1;
@@ -82,11 +82,11 @@ type Quad = [__m128; 4];
 /// before clamping (the others read the border).
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn wrap(c: __m128i, size: i32, mode: u32) -> (__m128i, __m128i) {
+unsafe fn wrap(c: __m128i, size: i32, mode: u8) -> (__m128i, __m128i) {
     let last = _mm_set1_epi32(size - 1);
     let clamped = _mm_min_epi32(_mm_max_epi32(c, _mm_setzero_si128()), last);
     let all = _mm_set1_epi32(-1);
-    match mode {
+    match mode as u32 {
         ADDRESS_CLAMP_TO_EDGE => (clamped, all),
         ADDRESS_CLAMP_TO_BORDER => (clamped, _mm_cmpeq_epi32(clamped, c)),
         ADDRESS_REPEAT if size & (size - 1) == 0 => (_mm_and_si128(c, last), all),
@@ -193,12 +193,12 @@ impl Level {
         texel: Texel,
         mip: u32,
     ) -> Option<Self> {
-        let mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
+        let mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
         let (w, h) = (mip_dim(img.width, mip), mip_dim(img.height, mip));
-        let stride = img.mip_strides[mip as usize];
+        let stride = img.mip_stride(mip);
         let start = (img.base_layer as u64)
             .saturating_mul(img.layer_stride)
-            .saturating_add(img.mip_offsets[mip as usize]);
+            .saturating_add(img.mip_offset(mip));
         let used = (h as u64 - 1) * stride as u64 + w as u64 * texel.bytes() as u64;
         if img.ptr.is_null() || used > u32::MAX as u64 || start.saturating_add(used) > img.size {
             return None;
@@ -233,12 +233,13 @@ impl<'a> Setup<'a> {
         texel: Texel,
     ) -> Option<Self> {
         let identity = is_identity_swizzle(img.swizzle);
-        let bordered = samp.address_u == ADDRESS_CLAMP_TO_BORDER
-            || samp.address_v == ADDRESS_CLAMP_TO_BORDER;
+        let bordered = samp.address_u as u32 == ADDRESS_CLAMP_TO_BORDER
+            || samp.address_v as u32 == ADDRESS_CLAMP_TO_BORDER;
         if (flags & 0xFFFF) & !(SAMPLE_FLAG_EXPLICIT_LOD | SAMPLE_FLAG_BIAS) != 0
             || img.view_type != 1
             || img.layout_kind != IMG_LAYOUT_LINEAR
             || img.chroma_flags & IMG_CHROMA_UNCACHED_RO != 0
+            || (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) != 0
             || img.samples > 1
             || img.bpp as usize != texel.bytes()
             || samp.ycbcr_enable != 0
@@ -254,9 +255,9 @@ impl<'a> Setup<'a> {
             samp,
             flags,
             top: Level::new(img, samp, texel, 0)?,
-            max_mip: img.mip_count.max(1) - 1,
-            clamps: samp.address_u == ADDRESS_CLAMP_TO_EDGE
-                && samp.address_v == ADDRESS_CLAMP_TO_EDGE,
+            max_mip: (img.mip_count as u32).max(1) - 1,
+            clamps: samp.address_u as u32 == ADDRESS_CLAMP_TO_EDGE
+                && samp.address_v as u32 == ADDRESS_CLAMP_TO_EDGE,
             border: bordered.then(|| border_color_for_image(img, samp)),
             identity,
         })
@@ -516,7 +517,7 @@ fn kernel<'a>(
         })
     }
     // A plane view whose texels lie apart (`plane_pixel_strides`) takes the general sampler.
-    if u32::from(img.plane_pixel_strides[0]) > img.bpp {
+    if img.plane_pixel_stride(0) > img.bpp {
         return None;
     }
     let (texel, sample) = match img.format {
@@ -587,8 +588,8 @@ unsafe fn sample_quad_of<F: Format>(
     let Setup { img, samp, flags, max_mip, .. } = *s;
     let u = _mm_loadu_ps(u4);
     let v = _mm_loadu_ps(v4);
-    let mag_linear = samp.mag_filter == FILTER_LINEAR;
-    let min_linear = samp.min_filter == FILTER_LINEAR;
+    let mag_linear = samp.mag_filter as u32 == FILTER_LINEAR;
+    let min_linear = samp.min_filter as u32 == FILTER_LINEAR;
 
     if max_mip != 0 || mag_linear != min_linear {
         let mut bias = _mm_set1_ps(samp.mip_lod_bias);
@@ -607,8 +608,8 @@ unsafe fn sample_quad_of<F: Format>(
         let rho_sq = if explicit {
             _mm_set1_ps(1.0)
         } else {
-            let w = mip_dim(img.width, img.base_mip) as f32;
-            let h = mip_dim(img.height, img.base_mip) as f32;
+            let w = mip_dim(img.width, img.base_mip as u32) as f32;
+            let h = mip_dim(img.height, img.base_mip as u32) as f32;
             // Coarse P0 derivatives across the quad, matching `sample_2d_quad_resolved`.
             let dudx = (*u4.add(1) - *u4) * w;
             let dvdx = (*v4.add(1) - *v4) * h;
@@ -668,8 +669,8 @@ unsafe fn store<F: Format>(s: &Setup, mut quad: Quad, out_rgba4: *mut f32) {
 unsafe fn minified<F: Format>(s: &Setup, u: __m128, v: __m128, lambda: __m128) -> Option<Quad> {
     let Setup { img, samp, max_mip, .. } = *s;
     let texel = F::TEXEL;
-    let mag_linear = samp.mag_filter == FILTER_LINEAR;
-    let min_linear = samp.min_filter == FILTER_LINEAR;
+    let mag_linear = samp.mag_filter as u32 == FILTER_LINEAR;
+    let min_linear = samp.min_filter as u32 == FILTER_LINEAR;
     let min_lod = _mm_set1_ps(samp.min_lod);
     let max_lod = _mm_set1_ps(samp.max_lod.max(samp.min_lod));
     let lambda = _mm_min_ps(_mm_max_ps(lambda, min_lod), max_lod);
@@ -682,7 +683,7 @@ unsafe fn minified<F: Format>(s: &Setup, u: __m128, v: __m128, lambda: __m128) -
     };
     let top = _mm_set1_ps(max_mip as f32);
     let lod = _mm_min_ps(_mm_max_ps(lambda, _mm_setzero_ps()), top);
-    let between = samp.mipmap_mode == MIPMAP_MODE_LINEAR;
+    let between = samp.mipmap_mode as u32 == MIPMAP_MODE_LINEAR;
     let mip = if between {
         _mm_floor_ps(lod)
     } else {
@@ -754,18 +755,20 @@ mod tests {
             height: 24,
             depth: 1,
             format,
-            bpp,
+            bpp: bpp as u8,
             mip_count: 4,
             layer_count: 1,
             view_type: 1,
             samples: 1,
             ..Default::default()
         };
+        img.mip0_stride = ((40 * bpp + 63) & !63).max(64);
         let mut size = 0u64;
-        for m in 0..4 {
-            img.mip_offsets[m] = size;
-            img.mip_strides[m] = (40 >> m) * bpp + 8;
-            size += (img.mip_strides[m] * (24 >> m)) as u64;
+        for m in 0..4u32 {
+            if m > 0 {
+                img.set_mip_offset(m, size);
+            }
+            size = (size + (img.mip_stride(m) * (24 >> m)) as u64 + 63) & !63;
         }
         let half = matches!(format, 76 | 83 | 97);
         let mut data: Vec<u8> = (0..size).map(|_| rng.next() as u8).collect();
@@ -791,13 +794,13 @@ mod tests {
             for case in 0..60_000u32 {
                 let mut img = full;
                 img.mip_count = [1, 2, 4][(rng.next() % 3) as usize];
-                img.base_mip = rng.next() % (5 - img.mip_count);
+                img.base_mip = (rng.next() % (5 - img.mip_count as u32)) as u8;
                 let border = rng.next() % 3 == 0;
-                let mode = |r: u32| if border { 3 } else { [0, 1, 2, 4][(r % 4) as usize] };
+                let mode = |r: u32| if border { 3u8 } else { [0u8, 1, 2, 4][(r % 4) as usize] };
                 let samp = DescriptorSamplerBinding {
-                    mag_filter: rng.next() & 1,
-                    min_filter: rng.next() & 1,
-                    mipmap_mode: rng.next() & 1,
+                    mag_filter: (rng.next() & 1) as u8,
+                    min_filter: (rng.next() & 1) as u8,
+                    mipmap_mode: (rng.next() & 1) as u8,
                     address_u: mode(rng.next()),
                     address_v: mode(rng.next()),
                     border_color: [0, 2, 4][(rng.next() % 3) as usize],

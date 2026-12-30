@@ -26,6 +26,12 @@ pub(super) const MAX_TEX_PLANS: usize = 8;
 pub(super) struct MathHelperIds {
     pub(super) zero_page: DataId,
     pub(super) f16_table: DataId,
+    pub(super) empty_buf_page: DataId,
+    pub(super) empty_img_page: DataId,
+    pub(super) empty_samp_page: DataId,
+    pub(super) empty_buf_dir: DataId,
+    pub(super) empty_img_dir: DataId,
+    pub(super) empty_samp_dir: DataId,
     pub(super) unary: HashMap<&'static str, FuncId>,
     pub(super) binary: HashMap<&'static str, FuncId>,
     pub(super) frexp_exp: FuncId,
@@ -34,6 +40,7 @@ pub(super) struct MathHelperIds {
     pub(super) sample_2d_shared: FuncId,
     /// Where the CPU and the target have the kernels that work from plans.
     pub(super) sample_2d_planned: Option<FuncId>,
+    pub(super) sample_2d_uniform_dyn: FuncId,
     pub(super) image_fetch: FuncId,
     pub(super) image_write: FuncId,
     pub(super) image_query_size: FuncId,
@@ -71,6 +78,24 @@ pub(super) struct MathHelperIds {
     pub(super) hardened_check_bda: FuncId,
     #[cfg(feature = "hardened")]
     pub(super) hardened_check_as: FuncId,
+    #[cfg(feature = "hardened")]
+    pub(super) hardened_load_db_buf: FuncId,
+    #[cfg(feature = "hardened")]
+    pub(super) hardened_load_db_as: FuncId,
+    pub(super) sample_2d_db: FuncId,
+    pub(super) sample_2d_nu_db: FuncId,
+    pub(super) sample_wave_db: FuncId,
+    pub(super) image_gather_db: FuncId,
+    pub(super) image_gather_nu_db: FuncId,
+    pub(super) image_query_lod_db: FuncId,
+    pub(super) image_query_lod_nu_db: FuncId,
+    pub(super) image_query_size_db: FuncId,
+    pub(super) image_query_samples_db: FuncId,
+    pub(super) image_fetch_db: FuncId,
+    pub(super) image_fetch_nu_db: FuncId,
+    pub(super) image_write_db: FuncId,
+    pub(super) image_write_nu_db: FuncId,
+    pub(super) image_texel_ptr_db: FuncId,
     pub(super) sample_2d_sig: Signature,
     pub(super) sample_wave_sig: Signature,
 }
@@ -78,6 +103,12 @@ pub(super) struct MathHelperIds {
 pub(super) struct MathHelperRefs {
     pub(super) zero_page: cranelift_codegen::ir::GlobalValue,
     pub(super) f16_table: cranelift_codegen::ir::GlobalValue,
+    pub(super) empty_buf_page: cranelift_codegen::ir::GlobalValue,
+    pub(super) empty_img_page: cranelift_codegen::ir::GlobalValue,
+    pub(super) empty_samp_page: cranelift_codegen::ir::GlobalValue,
+    pub(super) empty_buf_dir: cranelift_codegen::ir::GlobalValue,
+    pub(super) empty_img_dir: cranelift_codegen::ir::GlobalValue,
+    pub(super) empty_samp_dir: cranelift_codegen::ir::GlobalValue,
     pub(super) unary: HashMap<&'static str, FuncRef>,
     pub(super) binary: HashMap<&'static str, FuncRef>,
     pub(super) frexp_exp: FuncRef,
@@ -85,6 +116,7 @@ pub(super) struct MathHelperRefs {
     pub(super) sample_2d: FuncRef,
     pub(super) sample_2d_shared: FuncRef,
     pub(super) sample_2d_planned: Option<FuncRef>,
+    pub(super) sample_2d_uniform_dyn: FuncRef,
     pub(super) image_fetch: FuncRef,
     pub(super) image_write: FuncRef,
     pub(super) image_query_size: FuncRef,
@@ -122,6 +154,24 @@ pub(super) struct MathHelperRefs {
     pub(super) hardened_check_bda: FuncRef,
     #[cfg(feature = "hardened")]
     pub(super) hardened_check_as: FuncRef,
+    #[cfg(feature = "hardened")]
+    pub(super) hardened_load_db_buf: FuncRef,
+    #[cfg(feature = "hardened")]
+    pub(super) hardened_load_db_as: FuncRef,
+    pub(super) sample_2d_db: FuncRef,
+    pub(super) sample_2d_nu_db: FuncRef,
+    pub(super) sample_wave_db: FuncRef,
+    pub(super) image_gather_db: FuncRef,
+    pub(super) image_gather_nu_db: FuncRef,
+    pub(super) image_query_lod_db: FuncRef,
+    pub(super) image_query_lod_nu_db: FuncRef,
+    pub(super) image_query_size_db: FuncRef,
+    pub(super) image_query_samples_db: FuncRef,
+    pub(super) image_fetch_db: FuncRef,
+    pub(super) image_fetch_nu_db: FuncRef,
+    pub(super) image_write_db: FuncRef,
+    pub(super) image_write_nu_db: FuncRef,
+    pub(super) image_texel_ptr_db: FuncRef,
     pub(super) sample_2d_sig: SigRef,
     pub(super) sample_wave_sig: SigRef,
 }
@@ -303,6 +353,13 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
             module.declare_function(name, Linkage::Import, &sample_2d_planned_sig)
         })
         .transpose()
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let sample_2d_uniform_dyn = module
+        .declare_function(
+            "vrooom_sample_2d_quad_uniform_dyn",
+            Linkage::Import,
+            &sample_2d_sig,
+        )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     let image_fetch = module
         .declare_function("vrooom_image_fetch_quad", Linkage::Import, &image_fetch_sig)
@@ -554,6 +611,160 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         (hs, hi)
     };
 
+    // `VK_EXT_descriptor_buffer` pointer-based runtime helpers.
+    #[cfg(feature = "hardened")]
+    let (hardened_load_db_buf, hardened_load_db_as) = {
+        let mut buf_sig = Signature::new(cc);
+        buf_sig.params.push(AbiParam::new(ptr_ty));
+        buf_sig.params.push(AbiParam::new(ptr_ty));
+        buf_sig.returns.push(AbiParam::new(types::I64));
+        let f_buf = module
+            .declare_function("vrooom_hardened_load_db_buf", Linkage::Import, &buf_sig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+        let mut as_sig = Signature::new(cc);
+        as_sig.params.push(AbiParam::new(ptr_ty));
+        as_sig.returns.push(AbiParam::new(types::I64));
+        let f_as = module
+            .declare_function("vrooom_hardened_load_db_as", Linkage::Import, &as_sig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+        (f_buf, f_as)
+    };
+    let mut sample_2d_db_sig = Signature::new(cc);
+    for _ in 0..5 {
+        sample_2d_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    sample_2d_db_sig.params.push(AbiParam::new(types::I32));
+    sample_2d_db_sig.params.push(AbiParam::new(ptr_ty));
+    let sample_2d_db = module
+        .declare_function(
+            "vrooom_sample_2d_quad_db",
+            Linkage::Import,
+            &sample_2d_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let image_gather_db = module
+        .declare_function(
+            "vrooom_image_gather_quad_db",
+            Linkage::Import,
+            &sample_2d_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut sample_2d_nu_db_sig = Signature::new(cc);
+    for _ in 0..6 {
+        sample_2d_nu_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    sample_2d_nu_db_sig.params.push(AbiParam::new(types::I32));
+    sample_2d_nu_db_sig.params.push(AbiParam::new(ptr_ty));
+    let sample_2d_nu_db = module
+        .declare_function(
+            "vrooom_sample_2d_quad_nu_db",
+            Linkage::Import,
+            &sample_2d_nu_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let image_gather_nu_db = module
+        .declare_function(
+            "vrooom_image_gather_quad_nu_db",
+            Linkage::Import,
+            &sample_2d_nu_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let sample_wave_db = module
+        .declare_function("vrooom_sample_wave_db", Linkage::Import, &sample_wave_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut query_lod_db_sig = Signature::new(cc);
+    for _ in 0..5 {
+        query_lod_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    let image_query_lod_db = module
+        .declare_function(
+            "vrooom_image_query_lod_quad_db",
+            Linkage::Import,
+            &query_lod_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut query_lod_nu_db_sig = Signature::new(cc);
+    for _ in 0..6 {
+        query_lod_nu_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    let image_query_lod_nu_db = module
+        .declare_function(
+            "vrooom_image_query_lod_quad_nu_db",
+            Linkage::Import,
+            &query_lod_nu_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut query_size_db_sig = Signature::new(cc);
+    query_size_db_sig.params.push(AbiParam::new(ptr_ty));
+    query_size_db_sig.params.push(AbiParam::new(types::I32));
+    query_size_db_sig.params.push(AbiParam::new(ptr_ty));
+    let image_query_size_db = module
+        .declare_function(
+            "vrooom_image_query_size_db",
+            Linkage::Import,
+            &query_size_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut query_samples_db_sig = Signature::new(cc);
+    query_samples_db_sig.params.push(AbiParam::new(ptr_ty));
+    query_samples_db_sig.returns.push(AbiParam::new(types::I32));
+    let image_query_samples_db = module
+        .declare_function(
+            "vrooom_image_query_samples_db",
+            Linkage::Import,
+            &query_samples_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut fetch_db_sig = Signature::new(cc);
+    for _ in 0..4 {
+        fetch_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    fetch_db_sig.params.push(AbiParam::new(types::I32));
+    fetch_db_sig.params.push(AbiParam::new(ptr_ty));
+    let image_fetch_db = module
+        .declare_function("vrooom_image_fetch_quad_db", Linkage::Import, &fetch_db_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut fetch_nu_db_sig = Signature::new(cc);
+    for _ in 0..5 {
+        fetch_nu_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    fetch_nu_db_sig.params.push(AbiParam::new(types::I32));
+    fetch_nu_db_sig.params.push(AbiParam::new(ptr_ty));
+    let image_fetch_nu_db = module
+        .declare_function(
+            "vrooom_image_fetch_quad_nu_db",
+            Linkage::Import,
+            &fetch_nu_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut write_db_sig = Signature::new(cc);
+    for _ in 0..7 {
+        write_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    let image_write_db = module
+        .declare_function("vrooom_image_write_quad_db", Linkage::Import, &write_db_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let image_write_nu_db = module
+        .declare_function(
+            "vrooom_image_write_quad_nu_db",
+            Linkage::Import,
+            &write_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut texel_ptr_db_sig = Signature::new(cc);
+    texel_ptr_db_sig.params.push(AbiParam::new(ptr_ty));
+    for _ in 0..5 {
+        texel_ptr_db_sig.params.push(AbiParam::new(types::I32));
+    }
+    texel_ptr_db_sig.returns.push(AbiParam::new(ptr_ty));
+    let image_texel_ptr_db = module
+        .declare_function(
+            "vrooom_image_texel_ptr_db",
+            Linkage::Import,
+            &texel_ptr_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+
     let mut import_data = |name| {
         module
             .declare_data(name, Linkage::Import, false, false)
@@ -561,10 +772,22 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
     };
     let zero_page = import_data("vrooom_zero_page")?;
     let f16_table = import_data("vrooom_f16_table")?;
+    let empty_buf_page = import_data("vrooom_empty_buf_page")?;
+    let empty_img_page = import_data("vrooom_empty_img_page")?;
+    let empty_samp_page = import_data("vrooom_empty_samp_page")?;
+    let empty_buf_dir = import_data("vrooom_empty_buf_dir")?;
+    let empty_img_dir = import_data("vrooom_empty_img_dir")?;
+    let empty_samp_dir = import_data("vrooom_empty_samp_dir")?;
 
     Ok(MathHelperIds {
         zero_page,
         f16_table,
+        empty_buf_page,
+        empty_img_page,
+        empty_samp_page,
+        empty_buf_dir,
+        empty_img_dir,
+        empty_samp_dir,
         unary,
         binary,
         frexp_exp,
@@ -572,6 +795,7 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         sample_2d,
         sample_2d_shared,
         sample_2d_planned,
+        sample_2d_uniform_dyn,
         image_fetch,
         image_write,
         image_query_size,
@@ -609,6 +833,24 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         hardened_check_bda,
         #[cfg(feature = "hardened")]
         hardened_check_as,
+        #[cfg(feature = "hardened")]
+        hardened_load_db_buf,
+        #[cfg(feature = "hardened")]
+        hardened_load_db_as,
+        sample_2d_db,
+        sample_2d_nu_db,
+        sample_wave_db,
+        image_gather_db,
+        image_gather_nu_db,
+        image_query_lod_db,
+        image_query_lod_nu_db,
+        image_query_size_db,
+        image_query_samples_db,
+        image_fetch_db,
+        image_fetch_nu_db,
+        image_write_db,
+        image_write_nu_db,
+        image_texel_ptr_db,
         sample_2d_sig,
         sample_wave_sig,
     })
@@ -635,6 +877,7 @@ pub(super) fn import_math_helpers(
     let sample_2d_shared = module.declare_func_in_func(ids.sample_2d_shared, func);
     let sample_2d_planned =
         ids.sample_2d_planned.map(|id| module.declare_func_in_func(id, func));
+    let sample_2d_uniform_dyn = module.declare_func_in_func(ids.sample_2d_uniform_dyn, func);
     let image_fetch = module.declare_func_in_func(ids.image_fetch, func);
     let image_write = module.declare_func_in_func(ids.image_write, func);
     let image_query_size = module.declare_func_in_func(ids.image_query_size, func);
@@ -672,9 +915,46 @@ pub(super) fn import_math_helpers(
     let hardened_check_bda = module.declare_func_in_func(ids.hardened_check_bda, func);
     #[cfg(feature = "hardened")]
     let hardened_check_as = module.declare_func_in_func(ids.hardened_check_as, func);
+    #[cfg(feature = "hardened")]
+    let hardened_load_db_buf = module.declare_func_in_func(ids.hardened_load_db_buf, func);
+    #[cfg(feature = "hardened")]
+    let hardened_load_db_as = module.declare_func_in_func(ids.hardened_load_db_as, func);
+    let sample_2d_db = module.declare_func_in_func(ids.sample_2d_db, func);
+    let sample_2d_nu_db = module.declare_func_in_func(ids.sample_2d_nu_db, func);
+    let sample_wave_db = module.declare_func_in_func(ids.sample_wave_db, func);
+    let image_gather_db = module.declare_func_in_func(ids.image_gather_db, func);
+    let image_gather_nu_db = module.declare_func_in_func(ids.image_gather_nu_db, func);
+    let image_query_lod_db = module.declare_func_in_func(ids.image_query_lod_db, func);
+    let image_query_lod_nu_db = module.declare_func_in_func(ids.image_query_lod_nu_db, func);
+    let image_query_size_db = module.declare_func_in_func(ids.image_query_size_db, func);
+    let image_query_samples_db = module.declare_func_in_func(ids.image_query_samples_db, func);
+    let image_fetch_db = module.declare_func_in_func(ids.image_fetch_db, func);
+    let image_fetch_nu_db = module.declare_func_in_func(ids.image_fetch_nu_db, func);
+    let image_write_db = module.declare_func_in_func(ids.image_write_db, func);
+    let image_write_nu_db = module.declare_func_in_func(ids.image_write_nu_db, func);
+    let image_texel_ptr_db = module.declare_func_in_func(ids.image_texel_ptr_db, func);
     let sample_2d_sig = func.import_signature(ids.sample_2d_sig.clone());
     let sample_wave_sig = func.import_signature(ids.sample_wave_sig.clone());
-    let [zero_page, f16_table] = [ids.zero_page, ids.f16_table].map(|id| {
+    let [
+        zero_page,
+        f16_table,
+        empty_buf_page,
+        empty_img_page,
+        empty_samp_page,
+        empty_buf_dir,
+        empty_img_dir,
+        empty_samp_dir,
+    ] = [
+        ids.zero_page,
+        ids.f16_table,
+        ids.empty_buf_page,
+        ids.empty_img_page,
+        ids.empty_samp_page,
+        ids.empty_buf_dir,
+        ids.empty_img_dir,
+        ids.empty_samp_dir,
+    ]
+    .map(|id| {
         let data = module.declare_data_in_func(id, func);
         // By its full address, as the constant pools: the code may lie more than 2 GiB away.
         if let GlobalValueData::Symbol { colocated, .. } = &mut func.global_values[data] {
@@ -686,6 +966,12 @@ pub(super) fn import_math_helpers(
     MathHelperRefs {
         zero_page,
         f16_table,
+        empty_buf_page,
+        empty_img_page,
+        empty_samp_page,
+        empty_buf_dir,
+        empty_img_dir,
+        empty_samp_dir,
         unary,
         binary,
         frexp_exp,
@@ -693,6 +979,7 @@ pub(super) fn import_math_helpers(
         sample_2d,
         sample_2d_shared,
         sample_2d_planned,
+        sample_2d_uniform_dyn,
         image_fetch,
         image_write,
         image_query_size,
@@ -730,6 +1017,24 @@ pub(super) fn import_math_helpers(
         hardened_check_bda,
         #[cfg(feature = "hardened")]
         hardened_check_as,
+        #[cfg(feature = "hardened")]
+        hardened_load_db_buf,
+        #[cfg(feature = "hardened")]
+        hardened_load_db_as,
+        sample_2d_db,
+        sample_2d_nu_db,
+        sample_wave_db,
+        image_gather_db,
+        image_gather_nu_db,
+        image_query_lod_db,
+        image_query_lod_nu_db,
+        image_query_size_db,
+        image_query_samples_db,
+        image_fetch_db,
+        image_fetch_nu_db,
+        image_write_db,
+        image_write_nu_db,
+        image_texel_ptr_db,
         sample_2d_sig,
         sample_wave_sig,
     }

@@ -32,6 +32,7 @@
 //!   JIT module setup, and CLIF vconst demotion.
 //! - [`prepass`]: Stage I/O slot collectors, `FsStaticInfo`, SPIR-V const folding, CFG simplification,
 //!   helper inlining, small const loop unrolling, wave-tex batch planning, and FS static analysis.
+//! - [`anchor`]: `Context::optimize` with values shared by sibling blocks computed only once.
 //! - [`helpers`]: Runtime math & texture helper declarations/imports (`MathHelperIds`, `MathHelperRefs`).
 //! - [`lower_core`]: `WaveLowerer` state, `SimdVal`/`PtrVal`/`ResourceVal`, f16 quantization,
 //!   ray-query helpers, and SSA/constant evaluation.
@@ -53,6 +54,7 @@
 //! - `tests`: Unit and end-to-end JIT shader execution tests.
 
 mod alu;
+mod anchor;
 mod dot_atomic;
 mod helpers;
 mod image;
@@ -67,6 +69,7 @@ mod wave_entry;
 #[cfg(test)]
 mod tests;
 
+use self::anchor::optimize_with_anchors;
 use self::helpers::*;
 use self::lower_core::*;
 use self::prepass::*;
@@ -90,8 +93,8 @@ use crate::texture::{NO_TEX_PLAN, TEX_PLAN_BYTES};
 use crate::code_cache::{blob_struct, Blob, Reader, SavedFunction};
 use crate::jit_arena::{
     cached_native_isa, compile_profile_enabled, dump_asm_enabled, dump_clif_enabled,
-    hash_shader_content, hash_shader_content_with_subgroup_size, perf_map, JitArenaPool,
-    JitCodeLease, JitLeaseReceiver,
+    hash_shader_content_with_subgroup_size_and_db, perf_map, JitArenaPool, JitCodeLease,
+    JitLeaseReceiver,
 };
 
 use vrooom_rast::{
@@ -104,12 +107,17 @@ use vrooom_spirv::{
     SpirvType, SpirvValidationError, StorageClass,
 };
 
+#[cfg(not(feature = "hardened"))]
+use crate::runtime::EMPTY_BUF_PAGE;
 use crate::runtime::{
-    ComputeWaveContext, ComputeWaveFn, DescriptorBufferBinding, DescriptorImageBinding,
-    DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, FragmentWaveContext,
-    FragmentWaveFn, GeometryWaveContext, GeometryWaveFn, GsInVertex, SubgroupScratch,
-    TexWaveRequest, VertexWaveContext, VertexWaveFn, FS_FLAG_SKIP_DEPTH, MAX_BINDINGS_PER_SET,
-    MAX_DESCRIPTOR_SETS, MAX_SAMPLE_SITES, RUNTIME_SYMBOLS, SG_PHASE_BIT,
+    empty_buf_dir_ptr, empty_img_dir_ptr, empty_samp_dir_ptr, ComputeWaveContext, ComputeWaveFn,
+    DbBindingDesc, DbPipelineLayoutDesc, DbSetLayoutDesc, DescriptorBufferBinding,
+    DescriptorBufferSetBinding, DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt,
+    DescriptorTable, FragmentWaveContext, FragmentWaveFn, GeometryWaveContext, GeometryWaveFn,
+    GsInVertex, SubgroupScratch, TexWaveRequest, VertexWaveContext, VertexWaveFn, DB_DESC_SIZE_AS,
+    DB_DESC_SIZE_BUFFER, DB_DESC_SIZE_COMBINED, DB_DESC_SIZE_IMAGE, DB_DESC_SIZE_SAMPLER,
+    DESC_PAGE_MASK, DESC_PAGE_SHIFT, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, FS_FLAG_SKIP_DEPTH,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_SAMPLE_SITES, RUNTIME_SYMBOLS, SG_PHASE_BIT,
 };
 use crate::sampler_jit::{
     CompiledSamplerHelper, SampleSiteDesc, SamplerCacheKey, SamplerHelperCache,
@@ -166,6 +174,7 @@ pub struct CompiledComputeShader {
     pub subgroup_size: u32,
     pub has_control_barrier: bool,
     pub has_cross_strip_subgroup_ops: bool,
+    pub has_mem_writes: bool,
     pub workgroup_mem_bytes: u32,
     pub spill_frame_bytes: usize,
     pub sample_sites: Vec<SampleSiteDesc>,
@@ -391,19 +400,16 @@ fn resolve_shader_sampler_sites(
         let ibind = site.img_binding as usize;
         let sset = site.samp_set as usize;
         let sbind = site.samp_binding as usize;
-        if iset >= MAX_DESCRIPTOR_SETS
-            || ibind >= MAX_BINDINGS_PER_SET
-            || sset >= MAX_DESCRIPTOR_SETS
-            || sbind >= MAX_BINDINGS_PER_SET
-        {
+        let (Some(img), Some(samp)) = (
+            desc_table.lookup_image(iset, ibind),
+            desc_table.lookup_sampler(sset, sbind),
+        ) else {
             desc_table.site_fns[site_id] =
                 crate::sampler_jit::fallback_specialized_sample as *const () as usize;
             desc_table.site_wave_fns[site_id] =
                 crate::texture::vrooom_sample_wave_fallback as *const () as usize;
             continue;
-        }
-        let img = &desc_table.images[iset][ibind];
-        let samp = &desc_table.samplers[sset][sbind];
+        };
         let key = SamplerCacheKey::from_bindings(img, samp, site);
         let helper = cache.get_or_compile_for_shader(key, shader_refs);
         desc_table.site_fns[site_id] = helper.entry_fn as usize;
@@ -433,6 +439,12 @@ fn create_jit_module(
     }
     jit_builder.symbol("vrooom_zero_page", RELOCATED_ZERO_PAGE.0.as_ptr());
     jit_builder.symbol("vrooom_f16_table", crate::texture::f16_table().as_ptr() as *const u8);
+    jit_builder.symbol("vrooom_empty_buf_page", EMPTY_BUF_PAGE.as_ptr() as *const u8);
+    jit_builder.symbol("vrooom_empty_img_page", EMPTY_IMG_PAGE.as_ptr() as *const u8);
+    jit_builder.symbol("vrooom_empty_samp_page", EMPTY_SAMP_PAGE.as_ptr() as *const u8);
+    jit_builder.symbol("vrooom_empty_buf_dir", empty_buf_dir_ptr() as *const u8);
+    jit_builder.symbol("vrooom_empty_img_dir", empty_img_dir_ptr() as *const u8);
+    jit_builder.symbol("vrooom_empty_samp_dir", empty_samp_dir_ptr() as *const u8);
     #[cfg(feature = "workload-hist")]
     {
         jit_builder.symbol(
@@ -1076,8 +1088,7 @@ fn demote_loop_hoisted_vconsts(
 
     let prof = compile_profile_enabled();
     let t_opt = prof.then(std::time::Instant::now);
-    ctx.optimize(jit_module.isa(), &mut Default::default())
-        .map_err(|e| CompileError::Cranelift(format!("optimize failed: {e:?}")))?;
+    optimize_with_anchors(ctx, jit_module.isa())?;
     if let Some(t0) = t_opt {
         eprintln!(
             "[vrooom-prof]   optimize(speed): {:.2} ms | blocks={} vals={}",
@@ -1566,58 +1577,6 @@ fn build_native_isa(
     cached_native_isa(opt_level)
 }
 
-/// Results of a loop's blocks after its header that a block after the loop uses. A lane that has left the
-/// loop must keep its value while the others go on (a load made again may read what the lane wrote since), so
-/// these are written under the execution mask, as every result of the header is (`in_loop_hdr_emit`).
-fn loop_body_escapes(spv: &SpirvModule) -> HashSet<u32> {
-    let mut escapes = HashSet::new();
-    let mut targets = Vec::new();
-    for func in spv.functions.values() {
-        let by_label: HashMap<u32, &SpirvBlock> =
-            func.blocks.iter().map(|b| (b.label_id, b)).collect();
-        for header in &func.blocks {
-            let Some(MergeInfo::Loop { merge_block, .. }) = header.merge else {
-                continue;
-            };
-            let mut inside = HashSet::from([header.label_id]);
-            let mut todo = vec![header.label_id];
-            while let Some(label) = todo.pop() {
-                let Some(blk) = by_label.get(&label) else {
-                    continue;
-                };
-                spirv_terminator_targets(&blk.terminator, &mut targets);
-                for &t in &targets {
-                    if t != merge_block && inside.insert(t) {
-                        todo.push(t);
-                    }
-                }
-            }
-            let defs: HashSet<u32> = func
-                .blocks
-                .iter()
-                .filter(|b| b.label_id != header.label_id && inside.contains(&b.label_id))
-                .flat_map(|b| b.instructions.iter().filter_map(|i| i.result_id))
-                .collect();
-            for blk in func.blocks.iter().filter(|b| !inside.contains(&b.label_id)) {
-                let end_use = match &blk.terminator {
-                    BlockTerminator::BranchConditional { cond_id: id, .. }
-                    | BlockTerminator::Switch { selector_id: id, .. }
-                    | BlockTerminator::ReturnValue(id) => Some(id),
-                    _ => None,
-                };
-                // A phi takes its value as the lane leaves the loop.
-                let words = blk
-                    .instructions
-                    .iter()
-                    .filter(|i| i.op != Op::Phi)
-                    .flat_map(|i| &i.operands);
-                escapes.extend(words.chain(end_use).filter(|w| defs.contains(w)));
-            }
-        }
-    }
-    escapes
-}
-
 fn define_optimized_function(
     jit_module: &mut JITModule,
     func_id: FuncId,
@@ -1703,11 +1662,12 @@ fn compile_stage_internal(
     binding_remap: &[(u32, u32, u32)],
     inputs: Option<&Inputs>,
     subgroup_size: u32,
+    db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<StageCompileOut, CompileError> {
     let compile = || {
         compile_stage_once(
             arena, spirv_words, entry_point_name, model, stage, export_name, spec_overrides,
-            binding_remap, inputs, subgroup_size,
+            binding_remap, inputs, subgroup_size, db_layout,
         )
     };
     match compile() {
@@ -1743,25 +1703,18 @@ fn compile_stage_once(
     binding_remap: &[(u32, u32, u32)],
     inputs: Option<&Inputs>,
     subgroup_size: u32,
+    db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<StageCompileOut, CompileError> {
-    // A kernel's code is one for each subgroup size.
-    let hash = match stage {
-        CompileStage::Compute => hash_shader_content_with_subgroup_size(
-            stage as u8,
-            spirv_words,
-            entry_point_name,
-            spec_overrides,
-            binding_remap,
-            subgroup_size,
-        ),
-        _ => hash_shader_content(
-            stage as u8,
-            spirv_words,
-            entry_point_name,
-            spec_overrides,
-            binding_remap,
-        ),
-    };
+    // A kernel's code is one for each subgroup size (and descriptor-buffer layout, if any).
+    let hash = hash_shader_content_with_subgroup_size_and_db(
+        stage as u8,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        if stage == CompileStage::Compute { subgroup_size } else { 4 },
+        db_layout,
+    );
     let hash = match inputs {
         Some(Inputs { known: Some((_, values)), .. }) => hash_values(hash, values),
         _ => hash,
@@ -1789,6 +1742,17 @@ fn compile_stage_once(
         for gv in spv.global_vars.values_mut() {
             if let Some(vk_b) = gv.decorations.binding {
                 let s = gv.decorations.descriptor_set.unwrap_or(0);
+                // Descriptor-buffer sets look up bindings directly by `vk_binding` in
+                // `DbSetLayoutDesc`; only remap traditional/push-descriptor sets.
+                let is_db_set = db_layout.is_some_and(|dl| {
+                    dl.sets
+                        .get(s as usize)
+                        .and_then(|o| o.as_ref())
+                        .is_some_and(|ds| !ds.is_push_descriptor)
+                });
+                if is_db_set {
+                    continue;
+                }
                 if let Some(&(_, _, dense_b)) = binding_remap
                     .iter()
                     .find(|&&(rs, rb, _)| rs == s && rb == vk_b)
@@ -1889,7 +1853,10 @@ fn compile_stage_once(
         }
         fs_static.can_compile_fast_variant = false;
     }
-    let has_mem_writes = if matches!(stage, CompileStage::Vertex | CompileStage::Geometry) {
+    let has_mem_writes = if matches!(
+        stage,
+        CompileStage::Vertex | CompileStage::Geometry | CompileStage::Compute
+    ) {
         analyze_fragment_shader(&spv, func_id_spv).has_mem_writes
     } else {
         fs_static.has_mem_writes
@@ -1948,14 +1915,11 @@ fn compile_stage_once(
         hsig.returns.push(AbiParam::new(types::I32));
 
         let hname = format!("{export_name}_h{hfid}");
-        let h_clif_id = jit_module
-            .declare_function(&hname, Linkage::Local, &hsig)
-            .map_err(|e| CompileError::Cranelift(e.to_string()))?;
-        ctx.func.signature = hsig;
+        ctx.func.signature = hsig.clone();
         if dump_asm {
             ctx.set_disasm(true);
         }
-        {
+        let lower_res = {
             let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
             let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
@@ -1983,22 +1947,41 @@ fn compile_stage_once(
                 h_refs,
                 true,
                 has_hw_fma,
+                db_layout,
             );
             let prof = compile_profile_enabled();
             let t_lower = prof.then(std::time::Instant::now);
-            lowerer.emit_outlined_helper(spec)?;
-            if let Some(t0) = t_lower {
-                eprintln!(
-                    "[vrooom-prof]   lower helper ({hname}): {:.2} ms | blocks={} vals={}",
-                    t0.elapsed().as_secs_f64() * 1000.0,
-                    lowerer.fb.func.layout.blocks().count(),
-                    lowerer.fb.func.dfg.num_values(),
-                );
+            let res = lowerer.emit_outlined_helper(spec);
+            if res.is_ok() {
+                if let Some(t0) = t_lower {
+                    eprintln!(
+                        "[vrooom-prof]   lower helper ({hname}): {:.2} ms | blocks={} vals={}",
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                        lowerer.fb.func.layout.blocks().count(),
+                        lowerer.fb.func.dfg.num_values(),
+                    );
+                }
+                lowerer.fb.finalize(target_cfg);
             }
-            lowerer.fb.finalize(target_cfg);
+            res
+        };
+        match lower_res {
+            Ok(()) => {}
+            Err(e @ CompileError::OutOfMemory(_)) => return Err(e),
+            Err(_) => {
+                // Outlining is purely an optimization; fall back to standard inline emission
+                // for this helper if outlined lowering fails (e.g. dead/unreachable helper or
+                // outlining-only restriction) instead of aborting the whole shader.
+                jit_module.clear_context(&mut ctx);
+                fb_ctx = FunctionBuilderContext::new();
+                continue;
+            }
         }
+        let h_clif_id = jit_module
+            .declare_function(&hname, Linkage::Local, &hsig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?;
         peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-        define_optimized_function(
+        match define_optimized_function(
             &mut jit_module,
             h_clif_id,
             &mut ctx,
@@ -2006,7 +1989,15 @@ fn compile_stage_once(
             spv.uses_float_controls,
             &hname,
             &mut None,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(e @ CompileError::OutOfMemory(_)) => return Err(e),
+            Err(_) => {
+                jit_module.clear_context(&mut ctx);
+                fb_ctx = FunctionBuilderContext::new();
+                continue;
+            }
+        }
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
                 eprintln!("=== VROOOM ASM: {hname} ===\n{vcode}");
@@ -2062,6 +2053,7 @@ fn compile_stage_once(
             h_refs,
             false,
             has_hw_fma,
+            db_layout,
         );
         lowerer.reads_only = stage != CompileStage::Compute && !has_mem_writes;
         lowerer.inputs = inputs.filter(|_| lowerer.reads_only);
@@ -2080,7 +2072,7 @@ fn compile_stage_once(
             let esc_cnt: usize = lowerer
                 .func_ssa_plans
                 .values()
-                .map(|p| p.loop_hdr_escaping_ids.len())
+                .map(|p| p.loop_escaping_ids.len())
                 .sum();
             eprintln!(
                 "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",
@@ -2204,6 +2196,7 @@ fn compile_stage_once(
                 h_refs,
                 false,
                 has_hw_fma,
+                db_layout,
             );
             lowerer.reads_only = stage != CompileStage::Compute && !has_mem_writes;
             lowerer.inputs = inputs.filter(|_| lowerer.reads_only);
@@ -2219,7 +2212,7 @@ fn compile_stage_once(
                 let esc_cnt: usize = lowerer
                     .func_ssa_plans
                     .values()
-                    .map(|p| p.loop_hdr_escaping_ids.len())
+                    .map(|p| p.loop_escaping_ids.len())
                     .sum();
                 eprintln!(
                 "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",
@@ -2294,6 +2287,7 @@ fn compile_stage_once(
                 h_refs,
                 false,
                 has_hw_fma,
+                db_layout,
             );
             lowerer.reads_only = stage != CompileStage::Compute && !has_mem_writes;
             lowerer.inputs = inputs.filter(|_| lowerer.reads_only);
@@ -2309,7 +2303,7 @@ fn compile_stage_once(
                 let esc_cnt: usize = lowerer
                     .func_ssa_plans
                     .values()
-                    .map(|p| p.loop_hdr_escaping_ids.len())
+                    .map(|p| p.loop_escaping_ids.len())
                     .sum();
                 eprintln!(
                 "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",
@@ -2619,6 +2613,7 @@ pub fn compile_compute_shader_with_subgroup_size(
         spec_overrides,
         binding_remap,
         subgroup_size,
+        None,
     )
 }
 
@@ -2629,6 +2624,7 @@ fn compile_compute_shader_uncached(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
     subgroup_size: u32,
+    db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<CompiledComputeShader, CompileError> {
     let out = compile_stage_internal(
         arena,
@@ -2641,6 +2637,7 @@ fn compile_compute_shader_uncached(
         binding_remap,
         None,
         subgroup_size,
+        db_layout,
     )?;
     let entry_fn: ComputeWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledComputeShader {
@@ -2651,6 +2648,7 @@ fn compile_compute_shader_uncached(
         subgroup_size,
         has_control_barrier: out.has_control_barrier,
         has_cross_strip_subgroup_ops: out.has_cross_strip_subgroup_ops,
+        has_mem_writes: out.has_mem_writes,
         workgroup_mem_bytes: out.workgroup_mem_bytes,
         spill_frame_bytes: out.spill_frame_bytes,
         sample_sites: out.sample_sites,
@@ -2667,13 +2665,36 @@ pub fn compile_compute_shader_in_arena(
     binding_remap: &[(u32, u32, u32)],
     subgroup_size: u32,
 ) -> Result<Arc<CompiledComputeShader>, CompileError> {
-    let hash = hash_shader_content_with_subgroup_size(
+    compile_compute_shader_in_arena_with_db(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        subgroup_size,
+        None,
+    )
+}
+
+/// Compile or reuse a SHA-256 content-hashed compute shader with optional
+/// `VK_EXT_descriptor_buffer` layout specialization.
+pub fn compile_compute_shader_in_arena_with_db(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    subgroup_size: u32,
+    db_layout: Option<&DbPipelineLayoutDesc>,
+) -> Result<Arc<CompiledComputeShader>, CompileError> {
+    let hash = hash_shader_content_with_subgroup_size_and_db(
         0,
         spirv_words,
         entry_point_name,
         spec_overrides,
         binding_remap,
         subgroup_size,
+        db_layout,
     );
     arena.get_or_compile_compute(hash, || {
         compile_compute_shader_uncached(
@@ -2683,6 +2704,7 @@ pub fn compile_compute_shader_in_arena(
             spec_overrides,
             binding_remap,
             subgroup_size,
+            db_layout,
         )
     })
 }
@@ -2717,6 +2739,7 @@ pub fn compile_vertex_shader_with_spec_and_remap(
         entry_point_name,
         spec_overrides,
         binding_remap,
+        None,
     )
 }
 
@@ -2726,6 +2749,7 @@ fn compile_vertex_shader_uncached(
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<CompiledVertexShader, CompileError> {
     let out = compile_stage_internal(
         arena,
@@ -2738,6 +2762,7 @@ fn compile_vertex_shader_uncached(
         binding_remap,
         None,
         4,
+        db_layout,
     )?;
     let entry_fn: VertexWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledVertexShader {
@@ -2767,12 +2792,32 @@ pub fn compile_vertex_shader_in_arena(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
 ) -> Result<Arc<CompiledVertexShader>, CompileError> {
-    let hash = hash_shader_content(
+    compile_vertex_shader_in_arena_with_db(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        None,
+    )
+}
+
+pub fn compile_vertex_shader_in_arena_with_db(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
+) -> Result<Arc<CompiledVertexShader>, CompileError> {
+    let hash = hash_shader_content_with_subgroup_size_and_db(
         1,
         spirv_words,
         entry_point_name,
         spec_overrides,
         binding_remap,
+        4,
+        db_layout,
     );
     arena.get_or_compile_vertex(hash, || {
         compile_vertex_shader_uncached(
@@ -2781,6 +2826,7 @@ pub fn compile_vertex_shader_in_arena(
             entry_point_name,
             spec_overrides,
             binding_remap,
+            db_layout,
         )
     })
 }
@@ -2815,6 +2861,7 @@ pub fn compile_geometry_shader_with_spec_and_remap(
         entry_point_name,
         spec_overrides,
         binding_remap,
+        None,
     )
 }
 
@@ -2824,6 +2871,7 @@ fn compile_geometry_shader_uncached(
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<CompiledGeometryShader, CompileError> {
     let out = compile_stage_internal(
         arena,
@@ -2836,6 +2884,7 @@ fn compile_geometry_shader_uncached(
         binding_remap,
         None,
         4,
+        db_layout,
     )?;
     let entry_fn: GeometryWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledGeometryShader {
@@ -2871,12 +2920,32 @@ pub fn compile_geometry_shader_in_arena(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
 ) -> Result<Arc<CompiledGeometryShader>, CompileError> {
-    let hash = hash_shader_content(
+    compile_geometry_shader_in_arena_with_db(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        None,
+    )
+}
+
+pub fn compile_geometry_shader_in_arena_with_db(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
+) -> Result<Arc<CompiledGeometryShader>, CompileError> {
+    let hash = hash_shader_content_with_subgroup_size_and_db(
         2,
         spirv_words,
         entry_point_name,
         spec_overrides,
         binding_remap,
+        4,
+        db_layout,
     );
     arena.get_or_compile_geometry(hash, || {
         compile_geometry_shader_uncached(
@@ -2885,6 +2954,7 @@ pub fn compile_geometry_shader_in_arena(
             entry_point_name,
             spec_overrides,
             binding_remap,
+            db_layout,
         )
     })
 }
@@ -2920,6 +2990,7 @@ pub fn compile_fragment_shader_with_spec_and_remap(
         spec_overrides,
         binding_remap,
         None,
+        None,
     )
 }
 
@@ -2930,6 +3001,7 @@ fn compile_fragment_shader_uncached(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
     inputs: Option<&Inputs>,
+    db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<CompiledFragmentShader, CompileError> {
     let out = compile_stage_internal(
         arena,
@@ -2942,6 +3014,7 @@ fn compile_fragment_shader_uncached(
         binding_remap,
         inputs,
         4,
+        db_layout,
     )?;
     let entry_fn: FragmentWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     let fast_affine_nodepth_fn: Option<FragmentWaveFn> = out
@@ -3039,6 +3112,7 @@ impl FragmentSource {
             &self.spec_overrides,
             &self.binding_remap,
             Some(inputs),
+            None,
         )
     }
 
@@ -3095,12 +3169,32 @@ pub fn compile_fragment_shader_in_arena(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
 ) -> Result<Arc<CompiledFragmentShader>, CompileError> {
-    let hash = hash_shader_content(
+    compile_fragment_shader_in_arena_with_db(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        None,
+    )
+}
+
+pub fn compile_fragment_shader_in_arena_with_db(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
+) -> Result<Arc<CompiledFragmentShader>, CompileError> {
+    let hash = hash_shader_content_with_subgroup_size_and_db(
         3,
         spirv_words,
         entry_point_name,
         spec_overrides,
         binding_remap,
+        4,
+        db_layout,
     );
     arena.get_or_compile_fragment(hash, || {
         compile_fragment_shader_uncached(
@@ -3110,6 +3204,7 @@ pub fn compile_fragment_shader_in_arena(
             spec_overrides,
             binding_remap,
             None,
+            db_layout,
         )
     })
 }
