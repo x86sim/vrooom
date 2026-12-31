@@ -189,6 +189,15 @@ impl<'a> WaveLowerer<'a> {
     fn emit_subgroup_combine(&mut self, op_kind: Op, rt: u32, a: Value, b: Value) -> Value {
         match op_kind {
             Op::GroupNonUniformFAdd => {
+                if self.spv.uses_float_controls
+                    && self.rounding_mode_rtz_16
+                    && self.float_scalar_width(rt) == Some(16)
+                {
+                    let da = self.fb.ins().fpromote(types::F64, a);
+                    let db = self.fb.ins().fpromote(types::F64, b);
+                    let sum64 = self.fb.ins().fadd(da, db);
+                    return self.emit_f64_quantize_f16_rtz_to_f32(sum64);
+                }
                 let sum = self.fb.ins().fadd(a, b);
                 return self.maybe_round_f16_lane(sum, rt);
             }
@@ -243,11 +252,11 @@ impl<'a> WaveLowerer<'a> {
         if !self.spv.uses_float_controls || self.float_scalar_width(ty_id) != Some(16) {
             return v;
         }
-        let splat = self.fb.ins().splat(types::F32X4, v);
-        self.maybe_round_f16(SimdVal::Scalar(splat), ty_id)
-            .as_components()
-            .first()
-            .map_or(v, |&r| self.fb.ins().extractlane(r, 0))
+        if self.rounding_mode_rtz_16 {
+            self.emit_f32_quantize_f16_rtz_scalar(v)
+        } else {
+            self.emit_f32_quantize_f16_rte_scalar(v)
+        }
     }
 
     pub(super) fn emit_subgroup_op(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
@@ -882,7 +891,13 @@ impl<'a> WaveLowerer<'a> {
                 }
                 // Operands must be binary16 values too: a lane that is never combined is
                 // returned as is.
-                if matches!(op_kind, Op::GroupNonUniformFAdd | Op::GroupNonUniformFMul) {
+                if matches!(
+                    op_kind,
+                    Op::GroupNonUniformFAdd
+                        | Op::GroupNonUniformFMul
+                        | Op::GroupNonUniformFMin
+                        | Op::GroupNonUniformFMax
+                ) {
                     val = self.maybe_round_f16(val, rt);
                 }
                 let comps = val.as_components();

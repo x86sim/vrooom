@@ -2651,6 +2651,121 @@ impl VrooomDriver {
             .push_pod(CmdOpcode::SetDepthClampEnableEXT, 0, &depth_clamp_enable);
     }
 
+    pub(crate) unsafe fn cmd_set_depth_clip_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        depth_clip_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetDepthClipEnableEXT, 0, &depth_clip_enable);
+    }
+
+    pub(crate) unsafe fn cmd_set_rasterization_samples_ext(
+        command_buffer: sys::VkCommandBuffer,
+        rasterization_samples: sys::VkSampleCountFlagBits,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let samples = rasterization_samples as u32;
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetRasterizationSamplesEXT, 0, &samples);
+    }
+
+    pub(crate) unsafe fn cmd_set_rasterization_stream_ext(
+        command_buffer: sys::VkCommandBuffer,
+        rasterization_stream: u32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetRasterizationStreamEXT,
+            0,
+            &rasterization_stream,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_sample_locations_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        sample_locations_enable: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetSampleLocationsEnableEXT,
+            0,
+            &sample_locations_enable,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_provoking_vertex_mode_ext(
+        command_buffer: sys::VkCommandBuffer,
+        provoking_vertex_mode: sys::VkProvokingVertexModeEXT,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let mode = provoking_vertex_mode as u32;
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetProvokingVertexModeEXT, 0, &mode);
+    }
+
+    pub(crate) unsafe fn cmd_set_line_rasterization_mode_ext(
+        command_buffer: sys::VkCommandBuffer,
+        line_rasterization_mode: sys::VkLineRasterizationModeEXT,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let mode = line_rasterization_mode as u32;
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetLineRasterizationModeEXT, 0, &mode);
+    }
+
+    pub(crate) unsafe fn cmd_set_depth_clip_negative_one_to_one_ext(
+        command_buffer: sys::VkCommandBuffer,
+        negative_one_to_one: sys::VkBool32,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetDepthClipNegativeOneToOneEXT,
+            0,
+            &negative_one_to_one,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_set_attachment_feedback_loop_enable_ext(
+        command_buffer: sys::VkCommandBuffer,
+        aspect_mask: sys::VkImageAspectFlags,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::SetAttachmentFeedbackLoopEnableEXT,
+            0,
+            &aspect_mask,
+        );
+    }
+
     pub(crate) unsafe fn cmd_set_polygon_mode_ext(
         command_buffer: sys::VkCommandBuffer,
         polygon_mode: sys::VkPolygonMode,

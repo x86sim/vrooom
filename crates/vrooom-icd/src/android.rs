@@ -1541,6 +1541,9 @@ pub unsafe extern "system" fn vk_get_memory_android_hardware_buffer_android(
         {
             let dev = &*(device as *const VrooomDevice);
             let h = GenHandle::from_raw_handle((*p_info).memory);
+            if !h.matches_kind(HandleKind::DeviceMemory) {
+                return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
             let guard = dev.pools.memories.lock().unpoisoned();
             let Some(mem) = guard.get(h.slot(), h.generation()) else {
                 return sys::VK_ERROR_INVALID_EXTERNAL_HANDLE;

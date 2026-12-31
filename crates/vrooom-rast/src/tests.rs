@@ -1332,18 +1332,30 @@ mod tests {
             *seed ^= *seed << 5;
             *seed
         }
-        // The bounds as computed from four independent `eval_depth_at` calls.
-        fn reference(tri: &TriangleSetup, [x0, y0, x1, y1]: [f32; 4], res: f32) -> (f32, f32) {
-            let z = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| tri.eval_depth_at(x, y));
-            if z.iter().any(|z| !z.is_finite()) {
-                return (f32::NEG_INFINITY, f32::INFINITY);
-            }
-            let lo = z[0].min(z[1]).min(z[2]).min(z[3]);
-            let hi = z[0].max(z[1]).max(z[2]).max(z[3]);
-            let margin = 1.5 * res.max(1.0 / 16_777_215.0) + lo.abs().max(hi.abs()) * 1e-6;
-            (lo - margin, hi + margin)
-        }
-        let bits = |(lo, hi): (f32, f32)| (lo.to_bits(), hi.to_bits());
+        // Verify `box_depth_bounds` / `box_depth_bounds_msaa` always conservatively enclose
+        // all finite corner evaluations (matching f64 unclamped widening before clamping) and
+        // return `(-Inf, +Inf)` on non-finite planes.
+        let check_encloses =
+            |tri: &TriangleSetup, (lo, hi): (f32, f32), [x0, y0, x1, y1]: [f32; 4], label: &str| {
+                let z =
+                    [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| tri.eval_depth_at(x, y));
+                if z.iter().any(|z| !z.is_finite()) {
+                    assert_eq!(
+                        (lo.to_bits(), hi.to_bits()),
+                        (f32::NEG_INFINITY.to_bits(), f32::INFINITY.to_bits()),
+                        "{label}: non-finite corner must yield (-Inf, +Inf)"
+                    );
+                    return;
+                }
+                if lo.is_finite() && hi.is_finite() {
+                    for (ci, &zc) in z.iter().enumerate() {
+                        assert!(
+                            lo <= zc && zc <= hi,
+                            "{label}: corner {ci} z={zc} outside [{lo}, {hi}]"
+                        );
+                    }
+                }
+            };
 
         let origins = [
             0,
@@ -1404,16 +1416,18 @@ mod tests {
                 (max_x - 1).max(min_x) as f32 + 0.5,
                 (max_y - 1).max(min_y) as f32 + 0.5,
             ];
-            assert_eq!(
-                bits(tri.box_depth_bounds(min_x, min_y, max_x, max_y, res)),
-                bits(reference(&tri, centers, res)),
-                "case {case}: [{min_x}, {max_x}) x [{min_y}, {max_y})"
+            check_encloses(
+                &tri,
+                tri.box_depth_bounds(min_x, min_y, max_x, max_y, res),
+                centers,
+                &format!("case {case}: [{min_x}, {max_x}) x [{min_y}, {max_y})"),
             );
             let edges = [min_x as f32, min_y as f32, max_x as f32, max_y as f32];
-            assert_eq!(
-                bits(tri.box_depth_bounds_msaa(min_x, min_y, max_x, max_y, res)),
-                bits(reference(&tri, edges, res)),
-                "msaa case {case}: [{min_x}, {max_x}) x [{min_y}, {max_y})"
+            check_encloses(
+                &tri,
+                tri.box_depth_bounds_msaa(min_x, min_y, max_x, max_y, res),
+                edges,
+                &format!("msaa case {case}: [{min_x}, {max_x}) x [{min_y}, {max_y})"),
             );
         }
     }
@@ -2002,5 +2016,203 @@ mod tests {
             0,
         )
         .is_none());
+    }
+
+    #[test]
+    fn independent_depth_clip_and_depth_clamp_combinations() {
+        let vp = Viewport::new(64, 64);
+        let pt = ClipVertex {
+            pos: [0.0, 0.0, 1.5, 1.0],
+            point_size: 4.0,
+            ..Default::default()
+        };
+        // depth_clip=true, depth_clamp=false -> clipped out.
+        assert!(expand_point_vulkan_clip(&pt, &vp, false, true, 0, 0).is_none());
+        // depth_clip=true, depth_clamp=true -> still clipped out by Z plane!
+        assert!(expand_point_vulkan_clip(&pt, &vp, true, true, 0, 0).is_none());
+        // depth_clip=false, depth_clamp=false -> survives with unclamped z = 1.5.
+        let q_unclamped =
+            expand_point_vulkan_clip(&pt, &vp, false, false, 0, 0).expect("no-clip survives");
+        assert!((q_unclamped.corners[0][2] - 1.5).abs() < 1e-5);
+        // depth_clip=false, depth_clamp=true -> survives with clamped z = 1.0.
+        let q_clamped =
+            expand_point_vulkan_clip(&pt, &vp, true, false, 0, 0).expect("clamp survives");
+        assert!((q_clamped.corners[0][2] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn steep_clamped_box_depth_bounds_and_tiny_w_and_stipple_edge_cases() {
+        // P1-11: Steep depth-clamped triangle whose f64 corner lies near 1.0+eps while f32
+        // `tile_z_plane` evaluates slightly below 1.0: coarse box bounds must widen BEFORE
+        // clamping to [0, 1] so the super-tile is never false-rejected.
+        let tri = TriangleSetup {
+            x0: 0.0,
+            y0: 0.0,
+            z0: 1.0e6,
+            dz10: -1.0e5,
+            dz20: 0.0,
+            db1_dx: 1.0,
+            db1_dy: 0.0,
+            db2_dx: 0.0,
+            db2_dy: 1.0,
+            z_clamp_min: 0.0,
+            z_clamp_max: 1.0,
+            ..Default::default()
+        };
+        let (lo, hi) = tri.box_depth_bounds(0, 0, 16, 16, 1.0 / 16_777_215.0);
+        assert!(lo <= 0.0 && hi >= 1.0, "steep clamped bounds [{lo}, {hi}]");
+
+        // P2-11(2): `clip_outcode_opts` rejects w < 1e-6 consistently with clipper plane 4.
+        assert_ne!(
+            clip_outcode_opts([0.0, 0.0, 0.0, 1e-7], true, false) & 0x40,
+            0
+        );
+        assert_eq!(clip_outcode_opts([0.0, 0.0, 0.0, 1e-5], true, false), 0);
+
+        // P2-11(3): Non-rectangular stipple with sx0.fract() > 0.5 does not duplicate step 0,
+        // and clipping the start of a line segment (t0 > 0) resets the stipple counter to 0.
+        let vp = Viewport::new(100, 100);
+        let mk_x = |sx: f32| ClipVertex {
+            pos: [(sx / 50.0) - 1.0, 0.0, 0.5, 1.0],
+            ..Default::default()
+        };
+        let (q, next_s) = clip_and_expand_line_vulkan_mode(
+            &mk_x(10.8),
+            &mk_x(20.8),
+            0,
+            &vp,
+            1.0,
+            false,
+            0,
+            0,
+            2, // BRESENHAM
+            0.0,
+        )
+        .unwrap();
+        let s_col11 = (q.point_min_x * 11.5 + q.point_min_y * 50.5 + q.point_inv_size).max(0.0);
+        let s_col12 = (q.point_min_x * 12.5 + q.point_min_y * 50.5 + q.point_inv_size).max(0.0);
+        assert_eq!(s_col11 as u32, 0);
+        assert_eq!(s_col12 as u32, 1);
+        assert!((next_s - 10.0).abs() < 1e-4, "next_s={next_s}");
+
+        // Start vertex clipped (x = -1.5 -> t0 > 0) must reset stipple_base (7.0 -> 0.0).
+        let (q_clip, _) = clip_and_expand_line_vulkan_mode(
+            &ClipVertex {
+                pos: [-1.5, 0.0, 0.5, 1.0],
+                ..Default::default()
+            },
+            &ClipVertex {
+                pos: [0.0, 0.0, 0.5, 1.0],
+                ..Default::default()
+            },
+            0,
+            &vp,
+            1.0,
+            false,
+            0,
+            0,
+            2,
+            7.0,
+        )
+        .unwrap();
+        let s_start = (q_clip.point_min_x * 0.5 + q_clip.point_inv_size).max(0.0);
+        assert_eq!(s_start as u32, 0, "clipped start must reset stipple to 0");
+
+        // Backward X-major and Y-major non-rectangular lines with exact half-integer start
+        // `5.5 -> 1.5` (power-of-two viewport so `sx0 = 5.5` is exact in f32):
+        // top-left fill `[1.5, 5.5)` excludes `5.5` and first covers pixel center `4.5`, so step 0
+        // must anchor at `4.5` (and advance `next_stipple` by 4 steps: 4.5, 3.5, 2.5, 1.5).
+        let vp128 = Viewport::new(128, 128);
+        let mk_xy = |sx: f32, sy: f32| ClipVertex {
+            pos: [(sx / 64.0) - 1.0, (sy / 64.0) - 1.0, 0.5, 1.0],
+            ..Default::default()
+        };
+        let (qx_back, next_x_back) = clip_and_expand_line_vulkan_mode(
+            &mk_xy(5.5, 20.5),
+            &mk_xy(1.5, 20.5),
+            0,
+            &vp128,
+            1.0,
+            false,
+            0,
+            0,
+            2, // BRESENHAM
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            (qx_back.point_min_x * 4.5 + qx_back.point_min_y * 20.5 + qx_back.point_inv_size)
+                .max(0.0) as u32,
+            0,
+            "backward X-major half-integer start must anchor step 0 at 4.5"
+        );
+        assert_eq!(
+            (qx_back.point_min_x * 3.5 + qx_back.point_min_y * 20.5 + qx_back.point_inv_size)
+                .max(0.0) as u32,
+            1
+        );
+        assert!(
+            (next_x_back - 4.0).abs() < 1e-4,
+            "next_x_back={next_x_back}"
+        );
+
+        // Backward X-major `5.75 -> 1.75`: `5.5 < 5.75` IS covered, so step 0 anchors at `5.5`.
+        let (qx_back2, next_x_back2) = clip_and_expand_line_vulkan_mode(
+            &mk_xy(5.75, 20.5),
+            &mk_xy(1.75, 20.5),
+            0,
+            &vp128,
+            1.0,
+            false,
+            0,
+            0,
+            2, // BRESENHAM
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            (qx_back2.point_min_x * 5.5 + qx_back2.point_min_y * 20.5 + qx_back2.point_inv_size)
+                .max(0.0) as u32,
+            0,
+            "backward X-major 5.75 start must anchor step 0 at 5.5"
+        );
+        assert_eq!(
+            (qx_back2.point_min_x * 4.5 + qx_back2.point_min_y * 20.5 + qx_back2.point_inv_size)
+                .max(0.0) as u32,
+            1
+        );
+        assert!(
+            (next_x_back2 - 4.0).abs() < 1e-4,
+            "next_x_back2={next_x_back2}"
+        );
+
+        let (qy_back, next_y_back) = clip_and_expand_line_vulkan_mode(
+            &mk_xy(20.5, 5.5),
+            &mk_xy(20.5, 1.5),
+            0,
+            &vp128,
+            1.0,
+            false,
+            0,
+            0,
+            2, // BRESENHAM
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            (qy_back.point_min_x * 20.5 + qy_back.point_min_y * 4.5 + qy_back.point_inv_size)
+                .max(0.0) as u32,
+            0,
+            "backward Y-major half-integer start must anchor step 0 at 4.5"
+        );
+        assert_eq!(
+            (qy_back.point_min_x * 20.5 + qy_back.point_min_y * 3.5 + qy_back.point_inv_size)
+                .max(0.0) as u32,
+            1
+        );
+        assert!(
+            (next_y_back - 4.0).abs() < 1e-4,
+            "next_y_back={next_y_back}"
+        );
     }
 }

@@ -56,8 +56,9 @@ pub use quad_fast::{
     vrooom_sample_2d_mip_rgba8_swizzled, vrooom_sample_2d_quad_fast_ptr,
     vrooom_sample_2d_quad_uniform_dyn, vrooom_sample_2d_single_mip_cached,
     vrooom_sample_2d_single_mip_fast, vrooom_sample_2d_single_mip_swizzled,
-    vrooom_sample_wave_astc_unorm, vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_dynamic,
-    vrooom_sample_wave_fallback, vrooom_sample_wave_kill, vrooom_sample_wave_rgba8_aniso,
+    vrooom_sample_wave_2d_array, vrooom_sample_wave_astc, vrooom_sample_wave_compressed_8bit,
+    vrooom_sample_wave_dynamic, vrooom_sample_wave_fallback, vrooom_sample_wave_kill,
+    vrooom_sample_wave_rgba8_aniso, vrooom_sample_wave_swizzled,
 };
 #[cfg(target_arch = "x86_64")]
 pub use scalar_ops::{has_avx2_fma_f16c, vrooom_sample_2d_quad_planned, TEX_SCRATCH_OUT};
@@ -66,25 +67,26 @@ pub use scalar_ops::{
     TEX_PLAN_BYTES,
 };
 pub use scalar_ops::{
-    kill_tex_enabled, sanitize_db_image_copy, sanitize_db_sampler_copy, vrooom_atomic_u32,
-    vrooom_atomic_u64, vrooom_image_fetch_quad, vrooom_image_fetch_quad_nu,
-    vrooom_image_fetch_quad_nu_ptr, vrooom_image_fetch_quad_ptr, vrooom_image_gather_quad,
-    vrooom_image_gather_quad_nu, vrooom_image_gather_quad_nu_ptr, vrooom_image_gather_quad_ptr,
-    vrooom_image_query_lod_quad, vrooom_image_query_lod_quad_nu,
+    kill_tex_enabled, sanitize_db_image_copy, sanitize_db_sampler_copy,
+    sanitize_sampler_binding_fields, vrooom_atomic_u32, vrooom_atomic_u64, vrooom_image_fetch_quad,
+    vrooom_image_fetch_quad_nu, vrooom_image_fetch_quad_nu_ptr, vrooom_image_fetch_quad_ptr,
+    vrooom_image_gather_quad, vrooom_image_gather_quad_nu, vrooom_image_gather_quad_nu_ptr,
+    vrooom_image_gather_quad_ptr, vrooom_image_query_lod_quad, vrooom_image_query_lod_quad_nu,
     vrooom_image_query_lod_quad_nu_ptr, vrooom_image_query_lod_quad_ptr,
     vrooom_image_query_samples, vrooom_image_query_samples_ptr, vrooom_image_query_size,
-    vrooom_image_query_size_ptr, vrooom_image_texel_ptr, vrooom_image_texel_ptr_raw,
-    vrooom_image_write_quad, vrooom_image_write_quad_nu, vrooom_image_write_quad_nu_ptr,
-    vrooom_image_write_quad_ptr, vrooom_sample_2d_quad, vrooom_sample_2d_quad_nu,
-    vrooom_sample_2d_quad_nu_ptr, ATOMIC_OP_AND, ATOMIC_OP_COMPARE_EXCHANGE, ATOMIC_OP_EXCHANGE,
-    ATOMIC_OP_FADD, ATOMIC_OP_IADD, ATOMIC_OP_ISUB, ATOMIC_OP_LOAD, ATOMIC_OP_OR, ATOMIC_OP_SMAX,
-    ATOMIC_OP_SMIN, ATOMIC_OP_STORE, ATOMIC_OP_UMAX, ATOMIC_OP_UMIN, ATOMIC_OP_XOR,
+    vrooom_image_query_size_ptr, vrooom_image_texel_ptr, vrooom_image_texel_ptr_db_checked,
+    vrooom_image_texel_ptr_raw, vrooom_image_write_quad, vrooom_image_write_quad_nu,
+    vrooom_image_write_quad_nu_ptr, vrooom_image_write_quad_ptr, vrooom_sample_2d_quad,
+    vrooom_sample_2d_quad_nu, vrooom_sample_2d_quad_nu_ptr, ATOMIC_OP_AND,
+    ATOMIC_OP_COMPARE_EXCHANGE, ATOMIC_OP_EXCHANGE, ATOMIC_OP_FADD, ATOMIC_OP_IADD, ATOMIC_OP_ISUB,
+    ATOMIC_OP_LOAD, ATOMIC_OP_OR, ATOMIC_OP_SMAX, ATOMIC_OP_SMIN, ATOMIC_OP_STORE, ATOMIC_OP_UMAX,
+    ATOMIC_OP_UMIN, ATOMIC_OP_XOR,
 };
 pub use wave_simd::{
     select_sample_2d_single_mip_fast, select_wave_2d_generic_fmt, select_wave_2d_mip,
     select_wave_2d_mip_a2b10g10r10, select_wave_2d_mip_r8, select_wave_2d_single,
-    select_wave_2d_single_a2b10g10r10, select_wave_2d_single_r8, select_wave_cached_rgba8,
-    select_wave_cube,
+    select_wave_2d_single_a2b10g10r10, select_wave_2d_single_r8, select_wave_2d_single_r8_unnorm,
+    select_wave_2d_single_unnorm, select_wave_cached_rgba8, select_wave_cube,
 };
 
 // VkFormat numeric constants matching vulkan_core.h
@@ -167,6 +169,7 @@ pub(super) const VK_IMAGE_ASPECT_STENCIL_BIT: u32 = 0x0000_0004;
 
 // VkImageViewType constants
 pub(super) const VK_IMAGE_VIEW_TYPE_1D: u8 = 0;
+pub(super) const VK_IMAGE_VIEW_TYPE_2D: u8 = 1;
 pub(super) const VK_IMAGE_VIEW_TYPE_3D: u8 = 2;
 pub(super) const VK_IMAGE_VIEW_TYPE_CUBE: u8 = 3;
 pub(super) const VK_IMAGE_VIEW_TYPE_1D_ARRAY: u8 = 4;

@@ -586,6 +586,18 @@ pub(super) fn spirv_inst_input_ids(inst: &SpirvInst, out: &mut Vec<u32>) {
                 out.extend_from_slice(&ops[3..]);
             }
         }
+        Op::Variable => {
+            // Operands are [ResultType, ResultId, StorageClass (literal), optional Initializer (ID)].
+            if ops.len() > 3 {
+                out.push(ops[3]);
+            }
+        }
+        Op::Line => {
+            // Operands are [File (ID), Line (literal), Column (literal)].
+            if !ops.is_empty() {
+                out.push(ops[0]);
+            }
+        }
         Op::SDot | Op::UDot | Op::SUDot => {
             if ops.len() > 3 {
                 out.push(ops[2]);
@@ -759,6 +771,18 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
                 return false;
             }
             out.extend(3..ops.len());
+        }
+        Op::Variable => {
+            // Operands are [ResultType, ResultId, StorageClass (literal), optional Initializer (ID)].
+            if ops.len() > 3 {
+                out.push(3);
+            }
+        }
+        Op::Line => {
+            // Operands are [File (ID), Line (literal), Column (literal)].
+            if !ops.is_empty() {
+                out.push(0);
+            }
         }
         Op::SDot | Op::UDot | Op::SUDot => {
             if ops.len() < 4 {
@@ -2423,7 +2447,18 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                     let is_store_dst_only = inst.op == Op::Store
                         && inst.operands.len() >= 2
                         && inst.operands[0] == iv_var
-                        && inst.operands[1] != iv_var;
+                        && inst.operands[1] != iv_var
+                        && (!known_ids
+                            || id_slots
+                                .iter()
+                                .all(|&s| s == 0 || inst.operands[s] != iv_var));
+                    let is_plain_iv_load = inst.op == Op::Load
+                        && inst.operands.len() >= 3
+                        && inst.operands[2] == iv_var
+                        && (!known_ids
+                            || id_slots
+                                .iter()
+                                .all(|&s| s == 2 || inst.operands[s] != iv_var));
                     if !is_store_dst_only {
                         let uses_iv = if known_ids {
                             id_slots.iter().any(|&s| inst.operands[s] == iv_var)
@@ -2431,7 +2466,14 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                             inst.operands.contains(&iv_var)
                         };
                         if uses_iv {
-                            iv_used_outside = true;
+                            if is_plain_iv_load {
+                                iv_used_outside = true;
+                            } else {
+                                // Pointer alias (OpCopyObject, OpAccessChain, OpFunctionCall, etc.):
+                                // deleting per-iteration stores to `iv_var` would desync alias reads/writes.
+                                escapes = true;
+                                break;
+                            }
                         }
                     }
                     let uses_loop_def = if known_ids {
@@ -4221,13 +4263,16 @@ pub(super) fn classify_func_ssa(
             self.walk_region(arm_block, stop_target, loop_ctx, switch_ctx);
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn walk_loop_branch(
             &mut self,
             from_label: u32,
             cond_id: u32,
             true_block: u32,
             false_block: u32,
+            stop_label: Option<u32>,
             lc: WalkLoopCtx,
+            switch_ctx: Option<&WalkSwitchCtx>,
         ) {
             self.seq = self.seq.saturating_add(1);
             self.record_use(cond_id);
@@ -4245,8 +4290,8 @@ pub(super) fn classify_func_ssa(
             }
             self.path.push((from_label, 1));
             self.record_target_phi_uses(from_label, stay_blk);
-            if stay_blk != lc.continue_label && stay_blk != lc.header_label {
-                self.walk_region(stay_blk, Some(lc.merge_label), Some(lc), None);
+            if stay_blk != lc.header_label || lc.continue_label == lc.header_label {
+                self.walk_branch_arm(stay_blk, stop_label, Some(lc), switch_ctx);
             }
             self.path.pop();
         }
@@ -4478,7 +4523,9 @@ pub(super) fn classify_func_ssa(
                                         *cond_id,
                                         *true_block,
                                         *false_block,
+                                        Some(merge_block),
                                         inner_lc,
+                                        None,
                                     );
                                 } else if *true_block == *false_block {
                                     self.seq = self.seq.saturating_add(1);
@@ -4570,7 +4617,9 @@ pub(super) fn classify_func_ssa(
                                     *cond_id,
                                     *true_block,
                                     *false_block,
+                                    stop_label,
                                     lc,
+                                    switch_ctx,
                                 );
                                 return;
                             }

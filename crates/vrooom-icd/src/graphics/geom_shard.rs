@@ -139,7 +139,7 @@ impl GraphicsArena {
             c1,
             c2,
             active_varyings,
-            params.depth_clamp,
+            !params.depth_clip,
             params.viewport.negative_one_to_one,
             0,
             0,
@@ -801,7 +801,7 @@ impl GraphicsArena {
         let tri_end = params.chunk_tri_base + rel_end;
         let active_varyings = params.active_varyings;
         let wave_width = state.wave_width;
-        let depth_clamp = params.depth_clamp;
+        let disable_z_clip = !params.depth_clip;
         let neg1_to_1 = params.viewport.negative_one_to_one;
         let buckets = unsafe { &mut *self.geom_batch.shard_buckets[shard_id].get() };
         for b in buckets.iter_mut() {
@@ -912,7 +912,7 @@ impl GraphicsArena {
                                 &scratch.out_pos.0,
                                 lanes,
                                 &params.viewport,
-                                depth_clamp,
+                                disable_z_clip,
                                 neg1_to_1,
                                 &mut scratch.pre_wave,
                             );
@@ -1017,7 +1017,7 @@ impl GraphicsArena {
                                 &scratch.out_pos.0,
                                 lanes,
                                 &params.viewport,
-                                depth_clamp,
+                                disable_z_clip,
                                 neg1_to_1,
                                 &mut scratch.pre_wave,
                             );
@@ -1266,7 +1266,7 @@ impl GraphicsArena {
                             &scratch.out_pos.0,
                             miss_count,
                             &params.viewport,
-                            depth_clamp,
+                            disable_z_clip,
                             neg1_to_1,
                             &mut scratch.pre_wave,
                         );
@@ -1431,7 +1431,7 @@ impl GraphicsArena {
                             &scratch.out_pos.0,
                             lanes,
                             &params.viewport,
-                            depth_clamp,
+                            disable_z_clip,
                             neg1_to_1,
                             &mut scratch.pre_wave,
                         );
@@ -1521,7 +1521,7 @@ impl GraphicsArena {
                         &scratch.out_pos.0,
                         lanes,
                         &params.viewport,
-                        depth_clamp,
+                        disable_z_clip,
                         neg1_to_1,
                         &mut scratch.pre_wave,
                     );

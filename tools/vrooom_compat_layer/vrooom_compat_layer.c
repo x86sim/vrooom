@@ -132,6 +132,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_EXT_primitive_topology_list_restart",
     "VK_EXT_4444_formats",
     "VK_EXT_depth_clip_control",
+    "VK_EXT_depth_clip_enable",
     "VK_EXT_custom_border_color",
     "VK_EXT_border_color_swizzle",
     "VK_EXT_extended_dynamic_state",
@@ -169,6 +170,10 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_EXT_line_rasterization",
     "VK_IMG_relaxed_line_rasterization",
     "VK_KHR_dynamic_rendering_local_read",
+    "VK_EXT_dynamic_rendering_unused_attachments",
+    "VK_EXT_attachment_feedback_loop_layout",
+    "VK_EXT_attachment_feedback_loop_dynamic_state",
+    "VK_EXT_sampler_filter_minmax",
     "VK_EXT_host_image_copy",
     "VK_EXT_subgroup_size_control",
     "VK_EXT_image_robustness",
@@ -211,6 +216,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_deferred_host_operations",
     "VK_KHR_acceleration_structure",
     "VK_KHR_ray_query",
+    "VK_KHR_ray_tracing_position_fetch",
 };
 static const size_t kAllowedDeviceExtensionsCount =
     sizeof(kAllowedDeviceExtensions) / sizeof(kAllowedDeviceExtensions[0]);
@@ -307,7 +313,6 @@ static void clamp_features_pnext(void* pNext) {
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
                 VkPhysicalDeviceVulkan12Features* f = (VkPhysicalDeviceVulkan12Features*)s;
-                f->samplerFilterMinmax = VK_FALSE;
                 f->bufferDeviceAddressCaptureReplay = VK_FALSE;
                 f->bufferDeviceAddressMultiDevice = VK_FALSE;
                 break;
@@ -366,18 +371,24 @@ static void clamp_features_pnext(void* pNext) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT: {
                 VkPhysicalDeviceExtendedDynamicState3FeaturesEXT* f =
                     (VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*)s;
-                /* VROOOM wires only depthClampEnable, polygonMode, colorWriteMask,
-                 * colorBlendEnable, colorBlendEquation, sampleMask, alphaToCoverageEnable,
-                 * alphaToOneEnable and logicOpEnable. */
+                /* VROOOM wires all 17 non-tessellation / non-conservative / non-NV EDS3 bits. */
                 VkBool32 keep_clamp = f->extendedDynamicState3DepthClampEnable;
                 VkBool32 keep_poly = f->extendedDynamicState3PolygonMode;
-                VkBool32 keep_write_mask = f->extendedDynamicState3ColorWriteMask;
+                VkBool32 keep_samples = f->extendedDynamicState3RasterizationSamples;
                 VkBool32 keep_sample_mask = f->extendedDynamicState3SampleMask;
                 VkBool32 keep_a2c = f->extendedDynamicState3AlphaToCoverageEnable;
                 VkBool32 keep_a2o = f->extendedDynamicState3AlphaToOneEnable;
                 VkBool32 keep_logic = f->extendedDynamicState3LogicOpEnable;
                 VkBool32 keep_blend = f->extendedDynamicState3ColorBlendEnable;
                 VkBool32 keep_equation = f->extendedDynamicState3ColorBlendEquation;
+                VkBool32 keep_write_mask = f->extendedDynamicState3ColorWriteMask;
+                VkBool32 keep_stream = f->extendedDynamicState3RasterizationStream;
+                VkBool32 keep_depth_clip = f->extendedDynamicState3DepthClipEnable;
+                VkBool32 keep_sl_enable = f->extendedDynamicState3SampleLocationsEnable;
+                VkBool32 keep_pv = f->extendedDynamicState3ProvokingVertexMode;
+                VkBool32 keep_line_mode = f->extendedDynamicState3LineRasterizationMode;
+                VkBool32 keep_line_stipple = f->extendedDynamicState3LineStippleEnable;
+                VkBool32 keep_neg_one = f->extendedDynamicState3DepthClipNegativeOneToOne;
                 VkBool32* bits = (VkBool32*)((char*)f + offsetof(
                     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
                     extendedDynamicState3TessellationDomainOrigin));
@@ -390,13 +401,21 @@ static void clamp_features_pnext(void* pNext) {
                 for (size_t i = 0; i < nbits; i++) bits[i] = VK_FALSE;
                 f->extendedDynamicState3DepthClampEnable = keep_clamp;
                 f->extendedDynamicState3PolygonMode = keep_poly;
-                f->extendedDynamicState3ColorWriteMask = keep_write_mask;
+                f->extendedDynamicState3RasterizationSamples = keep_samples;
                 f->extendedDynamicState3SampleMask = keep_sample_mask;
                 f->extendedDynamicState3AlphaToCoverageEnable = keep_a2c;
                 f->extendedDynamicState3AlphaToOneEnable = keep_a2o;
                 f->extendedDynamicState3LogicOpEnable = keep_logic;
                 f->extendedDynamicState3ColorBlendEnable = keep_blend;
                 f->extendedDynamicState3ColorBlendEquation = keep_equation;
+                f->extendedDynamicState3ColorWriteMask = keep_write_mask;
+                f->extendedDynamicState3RasterizationStream = keep_stream;
+                f->extendedDynamicState3DepthClipEnable = keep_depth_clip;
+                f->extendedDynamicState3SampleLocationsEnable = keep_sl_enable;
+                f->extendedDynamicState3ProvokingVertexMode = keep_pv;
+                f->extendedDynamicState3LineRasterizationMode = keep_line_mode;
+                f->extendedDynamicState3LineStippleEnable = keep_line_stipple;
+                f->extendedDynamicState3DepthClipNegativeOneToOne = keep_neg_one;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT: {
@@ -598,6 +617,9 @@ static int is_supported_host_image_copy_layout(VkImageLayout layout) {
         case VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR:
 #elif defined(VK_VERSION_1_4)
         case VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ:
+#endif
+#ifdef VK_EXT_attachment_feedback_loop_layout
+        case VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT:
 #endif
         case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
             return 1;
@@ -833,8 +855,6 @@ static void clamp_properties_pnext(void* pNext) {
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
             VkPhysicalDeviceVulkan12Properties* p12 = (VkPhysicalDeviceVulkan12Properties*)s;
             p12->framebufferIntegerColorSampleCounts &= kSupportedSamples;
-            p12->filterMinmaxSingleComponentFormats = VK_FALSE;
-            p12->filterMinmaxImageComponentMapping = VK_FALSE;
             p12->shaderDenormFlushToZeroFloat16 = VK_FALSE;
             p12->shaderDenormFlushToZeroFloat32 = VK_FALSE;
             p12->shaderDenormFlushToZeroFloat64 = VK_FALSE;
@@ -1096,11 +1116,6 @@ static void clamp_properties_pnext(void* pNext) {
             if (tb->uniformTexelBufferOffsetAlignmentBytes < 64) {
                 tb->uniformTexelBufferOffsetAlignmentBytes = 64;
             }
-        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES) {
-            VkPhysicalDeviceSamplerFilterMinmaxProperties* mm =
-                (VkPhysicalDeviceSamplerFilterMinmaxProperties*)s;
-            mm->filterMinmaxSingleComponentFormats = VK_FALSE;
-            mm->filterMinmaxImageComponentMapping = VK_FALSE;
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES) {
             VkPhysicalDeviceProtectedMemoryProperties* pm =
                 (VkPhysicalDeviceProtectedMemoryProperties*)s;

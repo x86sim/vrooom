@@ -7,10 +7,16 @@ an officially supported Google product and is **not** intended as a production
 security boundary.
 
 - **Default build**: Like any standard Vulkan ICD, VROOOM assumes trusted host
-  API callers (valid handles, host memory pointers, and local applications).
+  API callers (valid handles, host memory pointers, `VK_EXT_descriptor_buffer`
+  contents, and local applications). Do not enable `VK_EXT_descriptor_buffer`
+  for untrusted workloads.
 - **Hardened build (`--features hardened`)**: Adds best-effort runtime bounds,
   pointer-range, and loop-fuel checks for untrusted shader inputs, provided
-  as-is without security guarantees.
+  as-is without security guarantees. `VK_EXT_descriptor_buffer` is intentionally
+  omitted from `--features hardened` builds (and all
+  `VkPhysicalDeviceDescriptorBufferFeaturesEXT` bits report `VK_FALSE`) so
+  `vkGetDescriptorEXT` cannot disclose host virtual addresses in raw POD image
+  descriptors.
 
 ## Reporting Issues
 

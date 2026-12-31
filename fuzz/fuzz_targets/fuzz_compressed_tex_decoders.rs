@@ -107,9 +107,6 @@ fuzz_target!(|input: TexDecodeInput| {
                 let ly = (input.ly as u32) % bh;
                 unsafe {
                     let _ = astc::decode_astc_ldr_texel(fmt, input.block.as_ptr(), lx, ly);
-                    if astc::is_astc_srgb_le8_format(fmt) {
-                        let _ = astc::get_astc_srgb_le8_block(fmt, input.block.as_ptr());
-                    }
                     let _ = astc::get_astc_gen16_block(fmt, input.block.as_ptr());
                 }
             }

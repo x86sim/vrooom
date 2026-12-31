@@ -163,6 +163,15 @@ static ImageAlloc color_img;
 static ImageAlloc depth_img;
 static PFN_vkCmdSetPolygonModeEXT pfn_set_polygon_mode;
 static PFN_vkCmdSetDepthClampEnableEXT pfn_set_depth_clamp;
+static PFN_vkCmdSetDepthClipEnableEXT pfn_set_depth_clip;
+static PFN_vkCmdSetDepthClipNegativeOneToOneEXT pfn_set_neg_one;
+static PFN_vkCmdSetRasterizationSamplesEXT pfn_set_rast_samples;
+static PFN_vkCmdSetRasterizationStreamEXT pfn_set_rast_stream;
+static PFN_vkCmdSetSampleLocationsEnableEXT pfn_set_sl_enable;
+static PFN_vkCmdSetProvokingVertexModeEXT pfn_set_provoking;
+static PFN_vkCmdSetLineRasterizationModeEXT pfn_set_line_mode;
+static PFN_vkCmdSetLineStippleEnableEXT pfn_set_line_stipple_en;
+static PFN_vkCmdSetLineStippleEXT pfn_set_line_stipple;
 
 // One cleared draw. set_polygon/set_clamp < 0 means: do not set the dynamic
 // state in this command buffer at all.
@@ -1979,12 +1988,18 @@ int main(int argc, char** argv) {
     VK_CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, NULL));
     VkExtensionProperties* exts = calloc(ext_count, sizeof(*exts));
     VK_CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &ext_count, exts));
-    int found_ext = 0, found_cwe = 0;
+    int found_ext = 0, found_cwe = 0, found_dce = 0, found_dcc = 0, found_pv = 0, found_sl = 0,
+        found_lr = 0;
     for (uint32_t i = 0; i < ext_count; i++) {
         if (strcmp(exts[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) == 0) {
             found_ext = 1;
         }
         found_cwe |= !strcmp(exts[i].extensionName, VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
+        found_dce |= !strcmp(exts[i].extensionName, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+        found_dcc |= !strcmp(exts[i].extensionName, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
+        found_pv |= !strcmp(exts[i].extensionName, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+        found_sl |= !strcmp(exts[i].extensionName, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+        found_lr |= !strcmp(exts[i].extensionName, VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
     }
     free(exts);
     if (!found_ext) {
@@ -2019,26 +2034,35 @@ int main(int argc, char** argv) {
     int is_vrooom = strstr(pd_props.deviceName, "VROOOM") != NULL;
     if (eds3.extendedDynamicState3DepthClampEnable != VK_TRUE ||
         eds3.extendedDynamicState3PolygonMode != VK_TRUE ||
+        eds3.extendedDynamicState3RasterizationSamples != VK_TRUE ||
         eds3.extendedDynamicState3ColorWriteMask != VK_TRUE ||
         eds3.extendedDynamicState3ColorBlendEnable != VK_TRUE ||
         eds3.extendedDynamicState3ColorBlendEquation != VK_TRUE ||
         eds3.extendedDynamicState3SampleMask != VK_TRUE ||
         eds3.extendedDynamicState3AlphaToCoverageEnable != VK_TRUE ||
         eds3.extendedDynamicState3AlphaToOneEnable != VK_TRUE ||
-        eds3.extendedDynamicState3LogicOpEnable != VK_TRUE || (is_vrooom && ntrue != 9)) {
+        eds3.extendedDynamicState3LogicOpEnable != VK_TRUE ||
+        eds3.extendedDynamicState3RasterizationStream != VK_TRUE ||
+        eds3.extendedDynamicState3DepthClipEnable != VK_TRUE ||
+        eds3.extendedDynamicState3SampleLocationsEnable != VK_TRUE ||
+        eds3.extendedDynamicState3ProvokingVertexMode != VK_TRUE ||
+        eds3.extendedDynamicState3LineRasterizationMode != VK_TRUE ||
+        eds3.extendedDynamicState3LineStippleEnable != VK_TRUE ||
+        eds3.extendedDynamicState3DepthClipNegativeOneToOne != VK_TRUE ||
+        (is_vrooom && ntrue != 17)) {
         fprintf(stderr,
-                "FAIL: feature EDS3 depthClamp=%u polygonMode=%u colorWriteMask=%u "
-                "colorBlendEnable=%u colorBlendEquation=%u sampleMask=%u alphaToCoverage=%u "
-                "alphaToOne=%u logicOpEnable=%u true_bits=%zu (want 9 bits)\n",
+                "FAIL: feature EDS3 true_bits=%zu (want 17) depthClamp=%u depthClip=%u "
+                "neg1=%u lineStipple=%u lineMode=%u pv=%u rastSamples=%u slEnable=%u stream=%u\n",
+                ntrue,
                 eds3.extendedDynamicState3DepthClampEnable,
-                eds3.extendedDynamicState3PolygonMode,
-                eds3.extendedDynamicState3ColorWriteMask,
-                eds3.extendedDynamicState3ColorBlendEnable,
-                eds3.extendedDynamicState3ColorBlendEquation,
-                eds3.extendedDynamicState3SampleMask,
-                eds3.extendedDynamicState3AlphaToCoverageEnable,
-                eds3.extendedDynamicState3AlphaToOneEnable,
-                eds3.extendedDynamicState3LogicOpEnable, ntrue);
+                eds3.extendedDynamicState3DepthClipEnable,
+                eds3.extendedDynamicState3DepthClipNegativeOneToOne,
+                eds3.extendedDynamicState3LineStippleEnable,
+                eds3.extendedDynamicState3LineRasterizationMode,
+                eds3.extendedDynamicState3ProvokingVertexMode,
+                eds3.extendedDynamicState3RasterizationSamples,
+                eds3.extendedDynamicState3SampleLocationsEnable,
+                eds3.extendedDynamicState3RasterizationStream);
         return 1;
     }
 
@@ -2073,6 +2097,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT dce_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+    };
+    feats2.pNext = &dce_feat;
+    vkGetPhysicalDeviceFeatures2(pd, &feats2);
+    if (!found_dce || dce_feat.depthClipEnable != VK_TRUE || !found_dcc || !found_pv || !found_sl ||
+        !found_lr) {
+        fprintf(stderr,
+                "FAIL: required EDS3 companion extensions missing (dce=%d/%u dcc=%d pv=%d sl=%d lr=%d)\n",
+                found_dce, dce_feat.depthClipEnable, found_dcc, found_pv, found_sl, found_lr);
+        return 1;
+    }
+
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -2080,8 +2117,37 @@ int main(int argc, char** argv) {
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
+    VkPhysicalDeviceLineRasterizationFeatures line_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES,
+        .rectangularLines = VK_TRUE,
+        .bresenhamLines = VK_TRUE,
+        .stippledRectangularLines = VK_TRUE,
+        .stippledBresenhamLines = VK_TRUE,
+    };
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT tf_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
+        .pNext = &line_feat,
+        .transformFeedback = VK_TRUE,
+        .geometryStreams = VK_TRUE,
+    };
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
+        .pNext = &tf_on,
+        .depthClipControl = VK_TRUE,
+    };
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT dce_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+        .pNext = &dcc_on,
+        .depthClipEnable = VK_TRUE,
+    };
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pv_on = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+        .pNext = &dce_on,
+        .provokingVertexLast = VK_TRUE,
+    };
     VkPhysicalDeviceDynamicRenderingFeatures drf = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+        .pNext = &pv_on,
         .dynamicRendering = VK_TRUE,
     };
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_on = {
@@ -2089,6 +2155,7 @@ int main(int argc, char** argv) {
         .pNext = &drf,
         .extendedDynamicState3DepthClampEnable = VK_TRUE,
         .extendedDynamicState3PolygonMode = VK_TRUE,
+        .extendedDynamicState3RasterizationSamples = VK_TRUE,
         .extendedDynamicState3ColorWriteMask = VK_TRUE,
         .extendedDynamicState3ColorBlendEnable = VK_TRUE,
         .extendedDynamicState3ColorBlendEquation = VK_TRUE,
@@ -2096,6 +2163,13 @@ int main(int argc, char** argv) {
         .extendedDynamicState3AlphaToCoverageEnable = VK_TRUE,
         .extendedDynamicState3AlphaToOneEnable = VK_TRUE,
         .extendedDynamicState3LogicOpEnable = VK_TRUE,
+        .extendedDynamicState3RasterizationStream = VK_TRUE,
+        .extendedDynamicState3DepthClipEnable = VK_TRUE,
+        .extendedDynamicState3SampleLocationsEnable = VK_TRUE,
+        .extendedDynamicState3ProvokingVertexMode = VK_TRUE,
+        .extendedDynamicState3LineRasterizationMode = VK_TRUE,
+        .extendedDynamicState3LineStippleEnable = VK_TRUE,
+        .extendedDynamicState3DepthClipNegativeOneToOne = VK_TRUE,
     };
     cwe.pNext = &eds3_on;
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR local_read = {
@@ -2116,13 +2190,19 @@ int main(int argc, char** argv) {
     enabled.dualSrcBlend = VK_TRUE;
     const char* dev_exts[] = {VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
                               VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME,
-                              VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME};
+                              VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME,
+                              VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME,
+                              VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
+                              VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
+                              VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
+                              VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME,
+                              VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME};
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &local_read,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
-        .enabledExtensionCount = 3,
+        .enabledExtensionCount = (uint32_t)(sizeof(dev_exts) / sizeof(dev_exts[0])),
         .ppEnabledExtensionNames = dev_exts,
         .pEnabledFeatures = &enabled,
     };
@@ -2132,6 +2212,24 @@ int main(int argc, char** argv) {
         (PFN_vkCmdSetPolygonModeEXT)vkGetDeviceProcAddr(dev, "vkCmdSetPolygonModeEXT");
     pfn_set_depth_clamp =
         (PFN_vkCmdSetDepthClampEnableEXT)vkGetDeviceProcAddr(dev, "vkCmdSetDepthClampEnableEXT");
+    pfn_set_depth_clip =
+        (PFN_vkCmdSetDepthClipEnableEXT)vkGetDeviceProcAddr(dev, "vkCmdSetDepthClipEnableEXT");
+    pfn_set_neg_one = (PFN_vkCmdSetDepthClipNegativeOneToOneEXT)vkGetDeviceProcAddr(
+        dev, "vkCmdSetDepthClipNegativeOneToOneEXT");
+    pfn_set_rast_samples = (PFN_vkCmdSetRasterizationSamplesEXT)vkGetDeviceProcAddr(
+        dev, "vkCmdSetRasterizationSamplesEXT");
+    pfn_set_rast_stream = (PFN_vkCmdSetRasterizationStreamEXT)vkGetDeviceProcAddr(
+        dev, "vkCmdSetRasterizationStreamEXT");
+    pfn_set_sl_enable = (PFN_vkCmdSetSampleLocationsEnableEXT)vkGetDeviceProcAddr(
+        dev, "vkCmdSetSampleLocationsEnableEXT");
+    pfn_set_provoking = (PFN_vkCmdSetProvokingVertexModeEXT)vkGetDeviceProcAddr(
+        dev, "vkCmdSetProvokingVertexModeEXT");
+    pfn_set_line_mode = (PFN_vkCmdSetLineRasterizationModeEXT)vkGetDeviceProcAddr(
+        dev, "vkCmdSetLineRasterizationModeEXT");
+    pfn_set_line_stipple_en = (PFN_vkCmdSetLineStippleEnableEXT)vkGetDeviceProcAddr(
+        dev, "vkCmdSetLineStippleEnableEXT");
+    pfn_set_line_stipple =
+        (PFN_vkCmdSetLineStippleEXT)vkGetDeviceProcAddr(dev, "vkCmdSetLineStippleEXT");
     pfn_set_write_mask =
         (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(dev, "vkCmdSetColorWriteMaskEXT");
     pfn_set_write_enable =
@@ -2150,8 +2248,10 @@ int main(int argc, char** argv) {
         dev, "vkCmdSetColorBlendEquationEXT");
     pfn_set_locations = (PFN_vkCmdSetRenderingAttachmentLocationsKHR)vkGetDeviceProcAddr(
         dev, "vkCmdSetRenderingAttachmentLocationsKHR");
-    if (!pfn_set_polygon_mode || !pfn_set_depth_clamp || !pfn_set_write_mask ||
-        !pfn_set_write_enable ||
+    if (!pfn_set_polygon_mode || !pfn_set_depth_clamp || !pfn_set_depth_clip ||
+        !pfn_set_neg_one || !pfn_set_rast_samples || !pfn_set_rast_stream || !pfn_set_sl_enable ||
+        !pfn_set_provoking || !pfn_set_line_mode || !pfn_set_line_stipple_en ||
+        !pfn_set_line_stipple || !pfn_set_write_mask || !pfn_set_write_enable ||
         !pfn_set_sample_mask || !pfn_set_a2c || !pfn_set_a2o || !pfn_set_logic_enable ||
         !pfn_set_blend_enable || !pfn_set_blend_equation || !pfn_set_locations) {
         fprintf(stderr, "FAIL: EDS3 entry points not resolved\n");
@@ -2371,6 +2471,142 @@ int main(int argc, char** argv) {
     rc |= draw_case(-2, -1, 0.5f, "static_pipe_after_dynamic", 1, 1);
     rc |= draw_case(-2, -1, 1.5f, "static_pipe_noclamp", 0, 0);
     gpci.pDynamicState = &dyn;
+    // Exercise the 8 newly wired EDS3 dynamic states + VK_EXT_depth_clip_enable.
+    {
+        VkDynamicState ext_dyn_states[] = {
+            VK_DYNAMIC_STATE_VIEWPORT,
+            VK_DYNAMIC_STATE_SCISSOR,
+            VK_DYNAMIC_STATE_POLYGON_MODE_EXT,
+            VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT,
+            VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
+            VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
+            VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT,
+            VK_DYNAMIC_STATE_RASTERIZATION_STREAM_EXT,
+            VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT,
+            VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT,
+            VK_DYNAMIC_STATE_LINE_RASTERIZATION_MODE_EXT,
+            VK_DYNAMIC_STATE_LINE_STIPPLE_ENABLE_EXT,
+            VK_DYNAMIC_STATE_LINE_STIPPLE,
+        };
+        VkPipelineDynamicStateCreateInfo ext_dyn = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            .dynamicStateCount = (uint32_t)(sizeof(ext_dyn_states) / sizeof(ext_dyn_states[0])),
+            .pDynamicStates = ext_dyn_states,
+        };
+        VkGraphicsPipelineCreateInfo ext_gpci = gpci;
+        ext_gpci.pDynamicState = &ext_dyn;
+        VkPipeline ext_pipe = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ext_gpci, NULL, &ext_pipe));
+
+        struct {
+            const char* name;
+            VkPolygonMode poly;
+            VkBool32 clamp;
+            VkBool32 clip;
+            VkBool32 neg1;
+            VkBool32 stipple_en;
+            uint16_t stipple_pat;
+            uint32_t rast_stream;
+            float z;
+            int expect_lit;
+        } ext_cases[] = {
+            // Independent depthClip=FALSE with depthClamp=FALSE draws z=1.5!
+            {"eds3_depth_clip_off_clamp_off", VK_POLYGON_MODE_FILL, VK_FALSE, VK_FALSE, VK_FALSE, VK_FALSE, 0xFFFF, 0, 1.5f, 1},
+            // Independent depthClip=TRUE with depthClamp=TRUE clips out z=1.5!
+            {"eds3_depth_clip_on_clamp_on", VK_POLYGON_MODE_FILL, VK_TRUE, VK_TRUE, VK_FALSE, VK_FALSE, 0xFFFF, 0, 1.5f, 0},
+            // negativeOneToOne=FALSE clips z=-0.5; TRUE draws z=-0.5!
+            {"eds3_neg1_off_z_neg0.5", VK_POLYGON_MODE_FILL, VK_FALSE, VK_TRUE, VK_FALSE, VK_FALSE, 0xFFFF, 0, -0.5f, 0},
+            {"eds3_neg1_on_z_neg0.5", VK_POLYGON_MODE_FILL, VK_FALSE, VK_TRUE, VK_TRUE, VK_FALSE, 0xFFFF, 0, -0.5f, 1},
+            // lineStippleEnable=TRUE with pattern 0 draws 0 pixels; FALSE draws outline!
+            {"eds3_line_stipple_on_zero", VK_POLYGON_MODE_LINE, VK_FALSE, VK_TRUE, VK_FALSE, VK_TRUE, 0x0000, 0, 0.5f, 0},
+            {"eds3_line_stipple_off", VK_POLYGON_MODE_LINE, VK_FALSE, VK_TRUE, VK_FALSE, VK_FALSE, 0x0000, 0, 0.5f, 1},
+            // Non-GS implicit stream 0 discarded when dynamic rasterizationStream != 0!
+            {"eds3_rast_stream_1_mismatch", VK_POLYGON_MODE_FILL, VK_FALSE, VK_TRUE, VK_FALSE, VK_FALSE, 0xFFFF, 1, 0.5f, 0},
+            {"eds3_rast_stream_0_match", VK_POLYGON_MODE_FILL, VK_FALSE, VK_TRUE, VK_FALSE, VK_FALSE, 0xFFFF, 0, 0.5f, 1},
+        };
+        VkRenderingAttachmentInfo c_att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = color_img.view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = {.color = {.float32 = {0.0f, 0.0f, 0.0f, 1.0f}}},
+        };
+        VkRenderingAttachmentInfo d_att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = depth_img.view,
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = {.depthStencil = {.depth = 1.0f, .stencil = 0}},
+        };
+        VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {{0, 0}, {W, H}},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &c_att,
+            .pDepthAttachment = &d_att,
+        };
+        VkBufferImageCopy region = {
+            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .imageExtent = {W, H, 1},
+        };
+        VkViewport vp_st = {0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f};
+        VkRect2D sc_st = {{0, 0}, {W, H}};
+        VkDeviceSize vb_off = 0;
+        for (size_t ci_idx = 0; ci_idx < sizeof(ext_cases) / sizeof(ext_cases[0]); ci_idx++) {
+            VK_CHECK(vkResetCommandBuffer(cb, 0));
+            VK_CHECK(vkBeginCommandBuffer(
+                cb, &(VkCommandBufferBeginInfo){.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+            vkCmdBeginRendering(cb, &ri);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ext_pipe);
+            vkCmdSetViewport(cb, 0, 1, &vp_st);
+            vkCmdSetScissor(cb, 0, 1, &sc_st);
+            pfn_set_polygon_mode(cb, ext_cases[ci_idx].poly);
+            pfn_set_depth_clamp(cb, ext_cases[ci_idx].clamp);
+            pfn_set_depth_clip(cb, ext_cases[ci_idx].clip);
+            pfn_set_neg_one(cb, ext_cases[ci_idx].neg1);
+            pfn_set_rast_samples(cb, VK_SAMPLE_COUNT_1_BIT);
+            pfn_set_rast_stream(cb, ext_cases[ci_idx].rast_stream);
+            pfn_set_sl_enable(cb, VK_FALSE);
+            pfn_set_provoking(cb, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+            pfn_set_line_mode(cb, VK_LINE_RASTERIZATION_MODE_BRESENHAM);
+            pfn_set_line_stipple_en(cb, ext_cases[ci_idx].stipple_en);
+            pfn_set_line_stipple(cb, 1, ext_cases[ci_idx].stipple_pat);
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb.buf, &vb_off);
+            vkCmdPushConstants(cb, pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(float),
+                               &ext_cases[ci_idx].z);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            vkCmdEndRendering(cb);
+            vkCmdCopyImageToBuffer(cb, color_img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   readback.buf, 1, &region);
+            VK_CHECK(vkEndCommandBuffer(cb));
+            VkFence fence = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateFence(
+                dev, &(VkFenceCreateInfo){.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &fence));
+            VK_CHECK(vkQueueSubmit(
+                queue, 1,
+                &(VkSubmitInfo){.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                                .commandBufferCount = 1,
+                                .pCommandBuffers = &cb},
+                fence));
+            VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+            vkDestroyFence(dev, fence, NULL);
+            const uint8_t* rgba = (const uint8_t*)readback.mapped;
+            long lit = 0;
+            for (int px = 0; px < W * H; px++) {
+                if (rgba[px * 4] + rgba[px * 4 + 1] + rgba[px * 4 + 2] > 0) lit++;
+            }
+            printf("case %-30s lit_pixels=%ld\n", ext_cases[ci_idx].name, lit);
+            if ((lit > 0) != ext_cases[ci_idx].expect_lit) {
+                fprintf(stderr, "FAIL: %s lit=%ld want_any=%d\n", ext_cases[ci_idx].name, lit,
+                        ext_cases[ci_idx].expect_lit);
+                rc |= 1;
+            }
+        }
+        vkDestroyPipeline(dev, ext_pipe, NULL);
+    }
     rc |= wm_run(&gpci, cmd_pool, argv[3], argv[4], argv[7], is_vrooom);
     if (rc != 0) {
         return 1;

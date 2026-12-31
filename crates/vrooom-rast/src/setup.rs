@@ -229,7 +229,9 @@ pub fn clip_outcode(pos: [f32; 4], depth_clamp: bool) -> u8 {
 #[inline(always)]
 pub fn clip_outcode_opts(pos: [f32; 4], depth_clamp: bool, negative_one_to_one: bool) -> u8 {
     let w = pos[3];
-    if !(w >= f32::MIN_POSITIVE)
+    // Match `clip.rs`'s `w >= 1e-6` plane so adjacent tiny-w triangles with
+    // `depthClipEnable = false` never crack between unclipped fast path and clipper.
+    if !(w >= 1e-6)
         || !pos[0].is_finite()
         || !pos[1].is_finite()
         || !pos[2].is_finite()
@@ -1347,31 +1349,68 @@ impl TriangleSetup {
             .clamp(self.z_clamp_min, self.z_clamp_max)
     }
 
-    /// [`Self::eval_depth_at`] at the box corners `[(x0, y0), (x1, y0), (x0, y1), (x1, y1)]`.
-    /// A box inside one 8×8 tile (every small triangle) derives the tile depth plane once.
+    /// Shared `f64` unclamped box depth bounds: evaluates corners in `f64` and widens by
+    /// unclamped `f32` plane-evaluation error BEFORE clamping to `[z_clamp_min, z_clamp_max]`
+    /// (matching per-tile Hi-Z so steep depth-clamped triangles never collapse error margin).
     #[inline]
-    fn eval_depth_corners(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> [f32; 4] {
-        let in_range = [x0, y0, x1, y1]
-            .iter()
-            .all(|v| (-8_388_608.0..=8_388_608.0).contains(v));
-        if in_range {
-            let (tile_px_x, tile_px_y) = (tile_origin_px(x0), tile_origin_px(y0));
-            if tile_px_x == tile_origin_px(x1) && tile_px_y == tile_origin_px(y1) {
-                let (z_org, dz_dx, dz_dy) = self.tile_z_plane(tile_px_x, tile_px_y);
-                let (cx0, cx1) = (x0 - tile_px_x as f32, x1 - tile_px_x as f32);
-                let (cy0, cy1) = (y0 - tile_px_y as f32, y1 - tile_px_y as f32);
-                return [(cx0, cy0), (cx1, cy0), (cx0, cy1), (cx1, cy1)].map(|(cx, cy)| {
-                    Self::eval_tile_depth_unclamped(z_org, dz_dx, dz_dy, cx, cy)
-                        .clamp(self.z_clamp_min, self.z_clamp_max)
-                });
-            }
+    fn box_depth_bounds_rect(
+        &self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        depth_res_r: f32,
+    ) -> (f32, f32) {
+        let db1_dx64 = self.db1_dx as f64;
+        let db1_dy64 = self.db1_dy as f64;
+        let db2_dx64 = self.db2_dx as f64;
+        let db2_dy64 = self.db2_dy as f64;
+        let dz10_64 = self.dz10 as f64;
+        let dz20_64 = self.dz20 as f64;
+        let dz_dx64 = db1_dx64 * dz10_64 + db2_dx64 * dz20_64;
+        let dz_dy64 = db1_dy64 * dz10_64 + db2_dy64 * dz20_64;
+        let dx0 = x0 - self.x0 as f64;
+        let dy0 = y0 - self.y0 as f64;
+        let dx_max = dx0.abs().max((x1 - self.x0 as f64).abs());
+        let dy_max = dy0.abs().max((y1 - self.y0 as f64).abs());
+        let z00 = self.z0 as f64
+            + (dx0 * db1_dx64 + dy0 * db1_dy64) * dz10_64
+            + (dx0 * db2_dx64 + dy0 * db2_dy64) * dz20_64;
+        let span_x = dz_dx64 * (x1 - x0);
+        let span_y = dz_dy64 * (y1 - y0);
+        let z_lo_raw = z00 + span_x.min(0.0) + span_y.min(0.0);
+        let z_hi_raw = z00 + span_x.max(0.0) + span_y.max(0.0);
+        if !z00.is_finite() || !z_lo_raw.is_finite() || !z_hi_raw.is_finite() {
+            return (f32::NEG_INFINITY, f32::INFINITY);
         }
-        [
-            self.eval_depth_at(x0, y0),
-            self.eval_depth_at(x1, y0),
-            self.eval_depth_at(x0, y1),
-            self.eval_depth_at(x1, y1),
-        ]
+        // Include intermediate barycentric product magnitude (`term_scale`) so catastrophic
+        // cancellation between `dx * db_dx` and `dy * db_dy` in `f32` `eval_depth_unclamped`
+        // / `tile_z_plane` is also enclosed before clamping.
+        let term_scale = (dx_max * db1_dx64.abs() + dy_max * db1_dy64.abs()) * dz10_64.abs()
+            + (dx_max * db2_dx64.abs() + dy_max * db2_dy64.abs()) * dz20_64.abs();
+        let unclamped_scale = z00
+            .abs()
+            .max(z_lo_raw.abs())
+            .max(z_hi_raw.abs())
+            .max(term_scale);
+        let slope_scale = (dz_dx64.abs() + dz_dy64.abs()) * 8.0;
+        let f64_cancel_err =
+            (self.z0.abs() as f64 + self.dz10.abs() as f64 + self.dz20.abs() as f64) * 1e-12;
+        let plane_err = (unclamped_scale + slope_scale) * 2e-6 + f64_cancel_err;
+        let mut z_lo = z_lo_raw - plane_err;
+        let mut z_hi = z_hi_raw + plane_err;
+        if self.z_clamp_min.is_finite() {
+            z_lo = z_lo.clamp(self.z_clamp_min as f64, self.z_clamp_max as f64);
+            z_hi = z_hi.clamp(self.z_clamp_min as f64, self.z_clamp_max as f64);
+        }
+        let base_margin = 1.5 * (depth_res_r as f64).max(1.0 / 16_777_215.0);
+        let post_margin = base_margin + z_lo.abs().max(z_hi.abs()) * 1e-6;
+        let lo_f32 = (z_lo - post_margin) as f32;
+        let hi_f32 = (z_hi + post_margin) as f32;
+        if !lo_f32.is_finite() || !hi_f32.is_finite() {
+            return (f32::NEG_INFINITY, f32::INFINITY);
+        }
+        (lo_f32, hi_f32)
     }
 
     /// Conservative `(z_min, z_max)` depth range of this linear triangle plane across pixel centers
@@ -1386,20 +1425,11 @@ impl TriangleSetup {
         max_y: i32,
         depth_res_r: f32,
     ) -> (f32, f32) {
-        let x0 = min_x as f32 + 0.5;
-        let y0 = min_y as f32 + 0.5;
-        let x1 = (max_x - 1).max(min_x) as f32 + 0.5;
-        let y1 = (max_y - 1).max(min_y) as f32 + 0.5;
-        let [z00, z10, z01, z11] = self.eval_depth_corners(x0, y0, x1, y1);
-        if !z00.is_finite() || !z10.is_finite() || !z01.is_finite() || !z11.is_finite() {
-            return (f32::NEG_INFINITY, f32::INFINITY);
-        }
-        let z_min = z00.min(z10).min(z01).min(z11);
-        let z_max = z00.max(z10).max(z01).max(z11);
-        // Widen by at least 1.5 format LSBs (matching per-tile Hi-Z) plus FMA rounding margin.
-        let base_margin = 1.5 * depth_res_r.max(1.0 / 16_777_215.0);
-        let margin = base_margin + z_min.abs().max(z_max.abs()) * 1e-6;
-        (z_min - margin, z_max + margin)
+        let x0 = min_x as f64 + 0.5;
+        let y0 = min_y as f64 + 0.5;
+        let x1 = (max_x - 1).max(min_x) as f64 + 0.5;
+        let y1 = (max_y - 1).max(min_y) as f64 + 0.5;
+        self.box_depth_bounds_rect(x0, y0, x1, y1, depth_res_r)
     }
 
     /// Conservative `(z_min, z_max)` depth range spanning `[min_x, max_x] × [min_y, max_y]`
@@ -1413,19 +1443,11 @@ impl TriangleSetup {
         max_y: i32,
         depth_res_r: f32,
     ) -> (f32, f32) {
-        let x0 = min_x as f32;
-        let y0 = min_y as f32;
-        let x1 = max_x.max(min_x) as f32;
-        let y1 = max_y.max(min_y) as f32;
-        let [z00, z10, z01, z11] = self.eval_depth_corners(x0, y0, x1, y1);
-        if !z00.is_finite() || !z10.is_finite() || !z01.is_finite() || !z11.is_finite() {
-            return (f32::NEG_INFINITY, f32::INFINITY);
-        }
-        let z_min = z00.min(z10).min(z01).min(z11);
-        let z_max = z00.max(z10).max(z01).max(z11);
-        let base_margin = 1.5 * depth_res_r.max(1.0 / 16_777_215.0);
-        let margin = base_margin + z_min.abs().max(z_max.abs()) * 1e-6;
-        (z_min - margin, z_max + margin)
+        let x0 = min_x as f64;
+        let y0 = min_y as f64;
+        let x1 = max_x.max(min_x) as f64;
+        let y1 = max_y.max(min_y) as f64;
+        self.box_depth_bounds_rect(x0, y0, x1, y1, depth_res_r)
     }
 }
 

@@ -784,14 +784,8 @@ fn error_color() -> [f32; 4] {
     [1.0, 0.0, 1.0, 1.0]
 }
 
-const ERR_RGBA8: u32 = 0xFF_FF_00_FF; // R=255, G=0, B=255, A=255
 const ERR_RGBA16: [u16; 4] = [65535, 0, 65535, 65535];
-const ERR_SRGB16: [u16; 4] = [255, 0, 255, 255];
-
-#[inline(always)]
-fn pack_rgba8(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | ((a as u32) << 24)
-}
+const ERR_SRGB16: [u16; 4] = [255, 0, 255, 65535];
 
 #[inline(always)]
 fn hash_astc_key(lo: u64, hi: u64, fmt: u32) -> usize {
@@ -800,44 +794,26 @@ fn hash_astc_key(lo: u64, hi: u64, fmt: u32) -> usize {
     (h ^ (h >> 32)) as usize
 }
 
-/// Decodes an entire ASTC LDR 2D block into either packed RGBA8 `u32` (when `OUT_U32 == true`,
-/// valid for `is_srgb && bw * bh <= 64`) or `[u16; 4]` (storing exact 16-bit UNORM values or
-/// 8-bit sRGB bytes in `0..=255` for `is_srgb`).
+/// Decodes an entire ASTC LDR 2D block into `[u16; 4]` (storing exact 16-bit UNORM values for
+/// UNORM formats, or 8-bit sRGB RGB bytes in `0..=255` plus exact 16-bit linear alpha for sRGB).
 #[inline(never)]
-unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
-    fmt: u32,
-    block: u128,
-    out_u32: *mut u32,
-    out_u16: *mut [u16; 4],
-) {
+unsafe fn decode_astc_ldr_block_core(fmt: u32, block: u128, out_u16: *mut [u16; 4]) {
     let Some((bw, bh, is_srgb)) = astc_ldr_info(fmt) else {
-        if OUT_U32 {
-            for i in 0..64 {
-                *out_u32.add(i) = ERR_RGBA8;
-            }
-        } else {
-            for i in 0..144 {
-                *out_u16.add(i) = ERR_RGBA16;
-            }
+        for i in 0..144 {
+            *out_u16.add(i) = ERR_RGBA16;
         }
         return;
     };
     let n_texels = (bw * bh) as usize;
-    let fill_err = |out_u32: *mut u32, out_u16: *mut [u16; 4]| {
-        if OUT_U32 {
-            for i in 0..n_texels {
-                *out_u32.add(i) = ERR_RGBA8;
-            }
-        } else {
-            let e = if is_srgb { ERR_SRGB16 } else { ERR_RGBA16 };
-            for i in 0..n_texels {
-                *out_u16.add(i) = e;
-            }
+    let fill_err = |out_u16: *mut [u16; 4]| {
+        let e = if is_srgb { ERR_SRGB16 } else { ERR_RGBA16 };
+        for i in 0..n_texels {
+            *out_u16.add(i) = e;
         }
     };
 
     let Some(bm) = decode_block_mode_2d((block & 0x7FF) as u32) else {
-        fill_err(out_u32, out_u16);
+        fill_err(out_u16);
         return;
     };
 
@@ -851,37 +827,20 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
         let max_t = get_bits_u128(block, 51, 63);
         let all_ones = min_s == 0x1FFF && max_s == 0x1FFF && min_t == 0x1FFF && max_t == 0x1FFF;
         if is_hdr || reserved != 3 || (!all_ones && (min_s >= max_s || min_t >= max_t)) {
-            fill_err(out_u32, out_u16);
+            fill_err(out_u16);
             return;
         }
         let r = get_bits_u128(block, 64, 79);
         let g = get_bits_u128(block, 80, 95);
         let b = get_bits_u128(block, 96, 111);
         let a = get_bits_u128(block, 112, 127);
-        if OUT_U32 {
-            let p = pack_rgba8(
-                (r >> 8) as u8,
-                (g >> 8) as u8,
-                (b >> 8) as u8,
-                (a >> 8) as u8,
-            );
-            for i in 0..n_texels {
-                *out_u32.add(i) = p;
-            }
+        let px = if is_srgb {
+            [(r >> 8) as u16, (g >> 8) as u16, (b >> 8) as u16, a as u16]
         } else {
-            let px = if is_srgb {
-                [
-                    (r >> 8) as u16,
-                    (g >> 8) as u16,
-                    (b >> 8) as u16,
-                    (a >> 8) as u16,
-                ]
-            } else {
-                [r as u16, g as u16, b as u16, a as u16]
-            };
-            for i in 0..n_texels {
-                *out_u16.add(i) = px;
-            }
+            [r as u16, g as u16, b as u16, a as u16]
+        };
+        for i in 0..n_texels {
+            *out_u16.add(i) = px;
         }
         return;
     }
@@ -897,7 +856,7 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
         || bm.grid_h > bh
         || (num_parts == 4 && bm.is_dual_plane)
     {
-        fill_err(out_u32, out_u16);
+        fill_err(out_u16);
         return;
     }
 
@@ -911,7 +870,7 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
     }) + if bm.is_dual_plane { 2 } else { 0 };
     let avail_ce_bits = 128i32 - (weight_bits as i32) - (config_bits as i32);
     if avail_ce_bits < 0 {
-        fill_err(out_u32, out_u16);
+        fill_err(out_u16);
         return;
     }
     let avail_ce_bits = avail_ce_bits as u32;
@@ -965,7 +924,7 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
         num_ce_vals += cem_value_count(cem);
     }
     if num_ce_vals > 18 || avail_ce_bits < ((13 * num_ce_vals as u32).div_ceil(5)) {
-        fill_err(out_u32, out_u16);
+        fill_err(out_u16);
         return;
     }
 
@@ -988,8 +947,11 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
         if !is_hdr_cem(cem) {
             if let Some((e0, e1)) = decode_ldr_endpoint_pair(cem, &ce_unq[ce_off..]) {
                 for ch in 0..4 {
-                    part_c0[p][ch] = (e0[ch] << 8) | if is_srgb { 0x80 } else { e0[ch] };
-                    part_c1[p][ch] = (e1[ch] << 8) | if is_srgb { 0x80 } else { e1[ch] };
+                    // Khronos DFS §23.20: sRGB `| 0x80` endpoint bias applies to RGB only;
+                    // alpha is always linear and uses 16-bit bit-replication `(e << 8) | e`.
+                    let is_srgb_ch = is_srgb && ch < 3;
+                    part_c0[p][ch] = (e0[ch] << 8) | if is_srgb_ch { 0x80 } else { e0[ch] };
+                    part_c1[p][ch] = (e1[ch] << 8) | if is_srgb_ch { 0x80 } else { e1[ch] };
                 }
                 part_ok[p] = true;
             }
@@ -1071,19 +1033,12 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
                 let g = (c0[1] * iw + c1[1] * w + 32) >> 6;
                 let b = (c0[2] * iw + c1[2] * w + 32) >> 6;
                 let a = (c0[3] * iw + c1[3] * w + 32) >> 6;
-                if OUT_U32 {
-                    *out_u32.add(dst_idx) = pack_rgba8(
-                        ((r >> 8) & 0xFF) as u8,
-                        ((g >> 8) & 0xFF) as u8,
-                        ((b >> 8) & 0xFF) as u8,
-                        ((a >> 8) & 0xFF) as u8,
-                    );
-                } else if is_srgb {
+                if is_srgb {
                     *out_u16.add(dst_idx) = [
                         ((r >> 8) & 0xFF) as u16,
                         ((g >> 8) & 0xFF) as u16,
                         ((b >> 8) & 0xFF) as u16,
-                        ((a >> 8) & 0xFF) as u16,
+                        a as u16,
                     ];
                 } else {
                     *out_u16.add(dst_idx) = [r as u16, g as u16, b as u16, a as u16];
@@ -1118,11 +1073,7 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
                 select_partition_2d(seed, lx, ly, num_parts, small_block)
             };
             if !part_ok[part] {
-                if OUT_U32 {
-                    *out_u32.add(dst_idx) = ERR_RGBA8;
-                } else {
-                    *out_u16.add(dst_idx) = err16;
-                }
+                *out_u16.add(dst_idx) = err16;
                 dst_idx += 1;
                 continue;
             }
@@ -1158,19 +1109,12 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
                 let w = tw[usize::from(ccs == ch as i32)];
                 ch_val[ch] = (c0[ch] * (64 - w) + c1[ch] * w + 32) >> 6;
             }
-            if OUT_U32 {
-                *out_u32.add(dst_idx) = pack_rgba8(
-                    ((ch_val[0] >> 8) & 0xFF) as u8,
-                    ((ch_val[1] >> 8) & 0xFF) as u8,
-                    ((ch_val[2] >> 8) & 0xFF) as u8,
-                    ((ch_val[3] >> 8) & 0xFF) as u8,
-                );
-            } else if is_srgb {
+            if is_srgb {
                 *out_u16.add(dst_idx) = [
                     ((ch_val[0] >> 8) & 0xFF) as u16,
                     ((ch_val[1] >> 8) & 0xFF) as u16,
                     ((ch_val[2] >> 8) & 0xFF) as u16,
-                    ((ch_val[3] >> 8) & 0xFF) as u16,
+                    ch_val[3] as u16,
                 ];
             } else {
                 *out_u16.add(dst_idx) = [
@@ -1181,34 +1125,6 @@ unsafe fn decode_astc_ldr_block_core<const OUT_U32: bool>(
                 ];
             }
             dst_idx += 1;
-        }
-    }
-}
-
-const ASTC_SRGB8_SETS: usize = 256;
-#[repr(C)]
-struct AstcSrgb8Entry {
-    lo: u64,
-    hi: u64,
-    fmt: u32, // 0 = empty sentinel (valid ASTC formats are 157..=184)
-    _pad: u32,
-    px: [u32; 64],
-}
-
-struct AstcSrgb8Cache {
-    entries: [AstcSrgb8Entry; ASTC_SRGB8_SETS * 2],
-    victim: [u8; ASTC_SRGB8_SETS],
-}
-
-impl AstcSrgb8Cache {
-    fn new_boxed() -> Box<Self> {
-        let layout = std::alloc::Layout::new::<Self>();
-        unsafe {
-            let ptr = std::alloc::alloc_zeroed(layout) as *mut Self;
-            if ptr.is_null() {
-                std::alloc::handle_alloc_error(layout);
-            }
-            Box::from_raw(ptr)
         }
     }
 }
@@ -1242,60 +1158,19 @@ impl AstcGen16Cache {
 }
 
 thread_local! {
-    static ASTC_SRGB8_CACHE: UnsafeCell<Option<Box<AstcSrgb8Cache>>> = const { UnsafeCell::new(None) };
     static ASTC_GEN16_CACHE: UnsafeCell<Option<Box<AstcGen16Cache>>> = const { UnsafeCell::new(None) };
 }
 
-/// Returns `true` if `fmt` is an ASTC LDR sRGB format with block size `<= 8x8` (64 texels),
-/// supported by the fast packed-RGBA8 block cache.
+/// Returns `true` if `fmt` is any ASTC LDR sRGB format (`4x4`..=`12x12`).
 #[inline(always)]
-pub const fn is_astc_srgb_le8_format(fmt: u32) -> bool {
-    match astc_ldr_info(fmt) {
-        Some((bw, bh, true)) => bw * bh <= 64,
-        _ => false,
-    }
+pub const fn is_astc_srgb_format(fmt: u32) -> bool {
+    matches!(astc_ldr_info(fmt), Some((_, _, true)))
 }
 
 /// Returns `true` if `fmt` is any ASTC LDR UNORM format (`4x4`..=`12x12`).
 #[inline(always)]
 pub const fn is_astc_unorm_format(fmt: u32) -> bool {
     matches!(astc_ldr_info(fmt), Some((_, _, false)))
-}
-
-/// Looks up (or decodes and caches) a packed RGBA8 `[u32; 64]` ASTC LDR sRGB block (`bw*bh <= 64`).
-/// Returned pointer remains valid until the next call to `get_astc_srgb_le8_block` on this thread.
-///
-/// # Safety
-/// `block_ptr` must point to at least 16 readable bytes and `is_astc_srgb_le8_format(fmt)` must be true.
-#[inline(always)]
-pub unsafe fn get_astc_srgb_le8_block(fmt: u32, block_ptr: *const u8) -> *const u32 {
-    let lo = core::ptr::read_unaligned(block_ptr as *const u64).to_le();
-    let hi = core::ptr::read_unaligned(block_ptr.add(8) as *const u64).to_le();
-    let set = hash_astc_key(lo, hi, fmt) & (ASTC_SRGB8_SETS - 1);
-    ASTC_SRGB8_CACHE.with(|cell| {
-        let opt = &mut *cell.get();
-        let cache = opt.get_or_insert_with(AstcSrgb8Cache::new_boxed);
-        let base = set << 1;
-        let e0 = &cache.entries[base];
-        if e0.lo == lo && e0.hi == hi && e0.fmt == fmt {
-            cache.victim[set] = 1;
-            return e0.px.as_ptr();
-        }
-        let e1 = &cache.entries[base + 1];
-        if e1.lo == lo && e1.hi == hi && e1.fmt == fmt {
-            cache.victim[set] = 0;
-            return e1.px.as_ptr();
-        }
-        let way = cache.victim[set] as usize;
-        cache.victim[set] = (way ^ 1) as u8;
-        let dst = &mut cache.entries[base + way];
-        dst.lo = lo;
-        dst.hi = hi;
-        dst.fmt = fmt;
-        let block = ((hi as u128) << 64) | (lo as u128);
-        decode_astc_ldr_block_core::<true>(fmt, block, dst.px.as_mut_ptr(), core::ptr::null_mut());
-        dst.px.as_ptr()
-    })
 }
 
 /// Looks up (or decodes and caches) a general `[u16; 4]` ASTC LDR block (`<= 12x12`).
@@ -1329,7 +1204,7 @@ pub unsafe fn get_astc_gen16_block(fmt: u32, block_ptr: *const u8) -> *const [u1
         dst.hi = hi;
         dst.fmt = fmt;
         let block = ((hi as u128) << 64) | (lo as u128);
-        decode_astc_ldr_block_core::<false>(fmt, block, core::ptr::null_mut(), dst.px.as_mut_ptr());
+        decode_astc_ldr_block_core(fmt, block, dst.px.as_mut_ptr());
         dst.px.as_ptr()
     })
 }
@@ -1341,29 +1216,25 @@ pub unsafe fn get_astc_gen16_block(fmt: u32, block_ptr: *const u8) -> *const [u1
 /// `block_ptr` must point to at least 16 readable bytes.
 #[inline]
 pub unsafe fn decode_astc_ldr_texel(fmt: u32, block_ptr: *const u8, lx: u32, ly: u32) -> [f32; 4] {
+    const INV65536: f32 = 1.0 / 65536.0;
     let Some((bw, bh, is_srgb)) = astc_ldr_info(fmt) else {
         return error_color();
     };
     let idx = (ly.min(bh - 1) * bw + lx.min(bw - 1)) as usize;
-    if is_srgb && bw * bh <= 64 {
-        let p = *get_astc_srgb_le8_block(fmt, block_ptr).add(idx);
-        return [
-            srgb_u8_to_linear((p & 0xFF) as u8),
-            srgb_u8_to_linear(((p >> 8) & 0xFF) as u8),
-            srgb_u8_to_linear(((p >> 16) & 0xFF) as u8),
-            ((p >> 24) as f32) * (1.0 / 255.0),
-        ];
-    }
     let px = *get_astc_gen16_block(fmt, block_ptr).add(idx);
+    let a = if px[3] == 65535 {
+        1.0
+    } else {
+        px[3] as f32 * INV65536
+    };
     if is_srgb {
         [
             srgb_u8_to_linear(px[0] as u8),
             srgb_u8_to_linear(px[1] as u8),
             srgb_u8_to_linear(px[2] as u8),
-            (px[3] as f32) * (1.0 / 255.0),
+            a,
         ]
     } else {
-        const INV65536: f32 = 1.0 / 65536.0;
         [
             if px[0] == 65535 {
                 1.0
@@ -1380,11 +1251,7 @@ pub unsafe fn decode_astc_ldr_texel(fmt: u32, block_ptr: *const u8, lx: u32, ly:
             } else {
                 px[2] as f32 * INV65536
             },
-            if px[3] == 65535 {
-                1.0
-            } else {
-                px[3] as f32 * INV65536
-            },
+            a,
         ]
     }
 }
@@ -1416,6 +1283,18 @@ mod tests {
         assert!((srgb[1] - srgb_u8_to_linear(0x80)).abs() < 1e-6);
         assert!((srgb[2] - 0.0).abs() < 1e-6);
         assert!((srgb[3] - 1.0).abs() < 1e-6);
+
+        // P2-8: Void-extent ASTC sRGB preserves full 16-bit linear alpha (`0x8040` != `0x8000`).
+        let hi_a16: u64 = 0xFFFFu64 | (0x8000u64 << 16) | (0x0000u64 << 32) | (0x8040u64 << 48);
+        let blk_a16 = (((hi_a16 as u128) << 64) | (lo as u128)).to_le_bytes();
+        let srgb_a16 = unsafe {
+            decode_astc_ldr_texel(VK_FORMAT_ASTC_4X4_UNORM_BLOCK + 1, blk_a16.as_ptr(), 0, 0)
+        };
+        assert!(
+            (srgb_a16[3] - (0x8040u32 as f32 / 65536.0)).abs() < 1e-6,
+            "ASTC sRGB must preserve 16-bit void-extent alpha: got {}",
+            srgb_a16[3]
+        );
     }
 
     #[test]

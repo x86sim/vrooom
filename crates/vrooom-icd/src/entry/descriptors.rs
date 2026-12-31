@@ -26,6 +26,9 @@ use crate::*;
 /// `maxPerSetDescriptors` guarantee follows the same bound.
 const MAX_DESC_SET_SLOTS: u64 = 1_048_576;
 
+/// Matches `VkPhysicalDeviceDescriptorBufferPropertiesEXT::maxEmbeddedImmutableSamplers`.
+const MAX_DB_EMBEDDED_IMM_SAMPLERS: usize = 4096;
+
 /// What a list of bindings asks `create_descriptor_set_layout` to record.
 #[derive(Copy, Clone, Default)]
 struct LayoutDemand {
@@ -89,33 +92,32 @@ const fn db_single_descriptor_size(ty: sys::VkDescriptorType) -> u32 {
 }
 
 /// Resolve the per-element byte stride for a `VK_EXT_descriptor_buffer` layout binding.
+/// Returns `None` if an invalid `pDescriptorTypes` pointer is supplied for a non-zero
+/// `descriptorTypeCount`.
 unsafe fn resolve_db_binding_stride(
     ty: sys::VkDescriptorType,
     binding_idx: usize,
     mutable_lists: Option<&[sys::VkMutableDescriptorTypeListEXT]>,
-) -> u32 {
+) -> Option<u32> {
     if ty != sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT {
-        return db_single_descriptor_size(ty);
+        return Some(db_single_descriptor_size(ty));
     }
     let Some(list) = mutable_lists.and_then(|ls| ls.get(binding_idx)) else {
-        return vrooom_jit::DB_DESC_SIZE_COMBINED as u32;
+        return Some(vrooom_jit::DB_DESC_SIZE_COMBINED as u32);
     };
     if list.descriptorTypeCount == 0 {
-        return vrooom_jit::DB_DESC_SIZE_COMBINED as u32;
+        return Some(vrooom_jit::DB_DESC_SIZE_COMBINED as u32);
     }
-    let Some(types) = checked_raw_slice(list.pDescriptorTypes, list.descriptorTypeCount as usize)
-    else {
-        return vrooom_jit::DB_DESC_SIZE_COMBINED as u32;
-    };
+    let types = checked_raw_slice(list.pDescriptorTypes, list.descriptorTypeCount as usize)?;
     let mut max_sz = 0u32;
     for &dt in types {
         max_sz = max_sz.max(db_single_descriptor_size(dt));
     }
-    if max_sz == 0 {
+    Some(if max_sz == 0 {
         vrooom_jit::DB_DESC_SIZE_COMBINED as u32
     } else {
         max_sz
-    }
+    })
 }
 
 impl LayoutDemand {
@@ -288,10 +290,18 @@ impl VrooomDriver {
         let mut ycbcr_components = [0u8; 4];
         let mut border_swizzle_enable = 0u8;
         let mut border_swizzle = [0u8; 4];
+        let mut reduction_mode = vrooom_jit::SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
         walk_pnext(ci.pNext, |node| {
             if (*node).sType == sys::VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT {
                 let cb = &*(node as *const sys::VkSamplerCustomBorderColorCreateInfoEXT);
                 custom_border = cb.customBorderColor.uint32;
+            } else if (*node).sType == sys::VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO {
+                let rm = &*(node as *const sys::VkSamplerReductionModeCreateInfo);
+                reduction_mode = match rm.reductionMode {
+                    sys::VK_SAMPLER_REDUCTION_MODE_MIN => vrooom_jit::SAMPLER_REDUCTION_MIN,
+                    sys::VK_SAMPLER_REDUCTION_MODE_MAX => vrooom_jit::SAMPLER_REDUCTION_MAX,
+                    _ => vrooom_jit::SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
+                };
             } else if (*node).sType
                 == sys::VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT
             {
@@ -372,7 +382,8 @@ impl VrooomDriver {
             ycbcr_chroma_filter,
             ycbcr_force_explicit,
             border_swizzle_enable,
-            _pad0: [0; 2],
+            reduction_mode,
+            _pad0: 0,
             ycbcr_components,
             border_swizzle,
             custom_border,
@@ -506,7 +517,11 @@ impl VrooomDriver {
                     if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT {
                         state.has_mutable_bindings = true;
                     }
-                    let stride = resolve_db_binding_stride(b.descriptorType, i, mutable_lists);
+                    let Some(stride) =
+                        resolve_db_binding_stride(b.descriptorType, i, mutable_lists)
+                    else {
+                        return sys::VK_ERROR_INITIALIZATION_FAILED;
+                    };
                     sorted_db.push((b, stride));
                 }
                 sorted_db.sort_by_key(|(b, _)| b.binding);
@@ -514,6 +529,7 @@ impl VrooomDriver {
                     return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
                 let samplers_guard = dev.pools.samplers.lock().unpoisoned();
+                let mut total_emb_slots = 0usize;
                 for &(b, stride) in &sorted_db {
                     let is_inline =
                         b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
@@ -521,16 +537,35 @@ impl VrooomDriver {
                         b.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                     let is_accel =
                         b.descriptorType == sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+                    if is_inline && b.descriptorCount > MAX_INLINE_UNIFORM_BLOCK_SIZE {
+                        return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                    if is_embedded_samplers {
+                        let Some(next_emb) =
+                            total_emb_slots.checked_add(b.descriptorCount as usize)
+                        else {
+                            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                        };
+                        if next_emb > MAX_DB_EMBEDDED_IMM_SAMPLERS {
+                            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                        }
+                        total_emb_slots = next_emb;
+                    }
                     let has_imm = !b.pImmutableSamplers.is_null()
                         && b.descriptorCount > 0
                         && (b.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER || is_combined);
                     let imm_base = if has_imm { db_emb.len() as u32 } else { 0 };
                     if has_imm {
                         let cnt = b.descriptorCount as usize;
+                        let max_imm = if is_embedded_samplers {
+                            MAX_DB_EMBEDDED_IMM_SAMPLERS
+                        } else {
+                            MAX_DESC_SET_SLOTS as usize
+                        };
                         if db_emb
                             .len()
                             .checked_add(cnt)
-                            .is_none_or(|tot| tot > MAX_DESC_SET_SLOTS as usize)
+                            .is_none_or(|tot| tot > max_imm)
                         {
                             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
                         }
@@ -642,8 +677,10 @@ impl VrooomDriver {
                 if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT {
                     state.has_mutable_bindings = true;
                 }
-                let kind = resolve_binding_kind_mask(b.descriptorType, i, mutable_lists)
-                    .unwrap_or(DESC_KIND_ALL);
+                let Some(kind) = resolve_binding_kind_mask(b.descriptorType, i, mutable_lists)
+                else {
+                    return sys::VK_ERROR_INITIALIZATION_FAILED;
+                };
                 sorted_bindings.push((b, fl, kind));
             }
             sorted_bindings.sort_by_key(|(b, _, _)| b.binding);
@@ -1112,14 +1149,28 @@ impl VrooomDriver {
             {
                 let align = vrooom_jit::DB_OFFSET_ALIGNMENT;
                 let max_range = u32::MAX as u64;
-                const MAX_EMBEDDED_IMM_SAMPLERS: u64 = 4096;
+                let max_emb = MAX_DB_EMBEDDED_IMM_SAMPLERS as u64;
+                let max_imm = MAX_DESC_SET_SLOTS as u64;
                 let mut total_bytes = 0u64;
                 let mut total_emb_samplers = 0u64;
+                let mut total_imm_samplers = 0u64;
                 let mut var_binding: Option<(sys::VkDescriptorSetLayoutBinding, u32)> = None;
+                let has_imm_samplers = |b: &sys::VkDescriptorSetLayoutBinding| -> bool {
+                    !b.pImmutableSamplers.is_null()
+                        && matches!(
+                            b.descriptorType,
+                            sys::VK_DESCRIPTOR_TYPE_SAMPLER
+                                | sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                        )
+                };
                 for (i, &b) in bindings.iter().enumerate() {
                     let fl = flags.get(i).copied().unwrap_or(0);
-                    let stride =
-                        resolve_db_binding_stride(b.descriptorType, i, Some(mutable_lists));
+                    let Some(stride) =
+                        resolve_db_binding_stride(b.descriptorType, i, Some(mutable_lists))
+                    else {
+                        db_supported = false;
+                        continue;
+                    };
                     let is_var =
                         (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
                     if is_var {
@@ -1128,10 +1179,17 @@ impl VrooomDriver {
                                 total_emb_samplers =
                                     total_emb_samplers.saturating_add(prev.descriptorCount as u64);
                             } else {
+                                if has_imm_samplers(&prev) {
+                                    total_imm_samplers = total_imm_samplers
+                                        .saturating_add(prev.descriptorCount as u64);
+                                }
                                 total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
                                 let sz = if prev.descriptorType
                                     == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
                                 {
+                                    if prev.descriptorCount > MAX_INLINE_UNIFORM_BLOCK_SIZE {
+                                        db_supported = false;
+                                    }
                                     prev.descriptorCount as u64
                                 } else {
                                     (prev.descriptorCount as u64).saturating_mul(prev_stride as u64)
@@ -1143,6 +1201,10 @@ impl VrooomDriver {
                         total_emb_samplers =
                             total_emb_samplers.saturating_add(b.descriptorCount as u64);
                     } else {
+                        if has_imm_samplers(&b) {
+                            total_imm_samplers =
+                                total_imm_samplers.saturating_add(b.descriptorCount as u64);
+                        }
                         total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
                         let sz = if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
                         {
@@ -1167,6 +1229,9 @@ impl VrooomDriver {
                     if !is_embedded_samplers {
                         total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
                         let rem = max_range.saturating_sub(total_bytes);
+                        if total_imm_samplers > max_imm {
+                            db_supported = false;
+                        }
                         if is_inline {
                             if req > MAX_INLINE_UNIFORM_BLOCK_SIZE || (req as u64) > rem {
                                 db_supported = false;
@@ -1178,22 +1243,30 @@ impl VrooomDriver {
                             if req_bytes > rem {
                                 db_supported = false;
                             }
-                            db_max_var = (rem / var_stride as u64).min(u32::MAX as u64) as u32;
+                            let mut max_var_u64 = (rem / var_stride as u64).min(u32::MAX as u64);
+                            if has_imm_samplers(&var) {
+                                let rem_imm = max_imm.saturating_sub(total_imm_samplers);
+                                if (req as u64) > rem_imm {
+                                    db_supported = false;
+                                }
+                                max_var_u64 = max_var_u64.min(rem_imm);
+                            }
+                            db_max_var = max_var_u64 as u32;
                         }
                     } else {
-                        let rem = MAX_EMBEDDED_IMM_SAMPLERS.saturating_sub(total_emb_samplers);
+                        let rem = max_emb.saturating_sub(total_emb_samplers);
                         if (req as u64) > rem {
                             db_supported = false;
                         }
                         db_max_var = rem as u32;
                     }
                 } else if is_embedded_samplers {
-                    if total_emb_samplers > MAX_EMBEDDED_IMM_SAMPLERS {
+                    if total_emb_samplers > max_emb {
                         db_supported = false;
                     }
                 } else {
                     total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
-                    if total_bytes > max_range {
+                    if total_bytes > max_range || total_imm_samplers > max_imm {
                         db_supported = false;
                     }
                 }
@@ -2316,15 +2389,19 @@ impl VrooomDriver {
         }
 
         #[inline]
+        fn declared_inline(ds: &DescriptorSetState, slot: usize, kind: u8) -> bool {
+            (kind & DESC_KIND_INLINE) != 0
+                || ((kind & DESC_KIND_BUF) != 0
+                    && slot < MAX_BINDINGS_PER_SET
+                    && (ds.inline_declared_mask & (1u16 << slot)) != 0)
+        }
+
+        #[inline]
         fn apply_desc_copy(
             src_ref: &DescriptorSetState,
             dst: &mut DescriptorSetState,
             c: &sys::VkCopyDescriptorSet,
         ) {
-            #[inline]
-            fn declared_inline(ds: &DescriptorSetState, slot: usize) -> bool {
-                slot < MAX_BINDINGS_PER_SET && (ds.inline_declared_mask & (1u16 << slot)) != 0
-            }
             let fast_linear = src_ref.ext.is_none()
                 && dst.ext.is_none()
                 && src_ref.ext_bindings.is_none()
@@ -2350,8 +2427,8 @@ impl VrooomDriver {
             }
             let (s0, s0_kind) = src_ref.map_binding_with_kind(c.srcBinding, 0);
             let (d0, d0_kind) = dst.map_binding_with_kind(c.dstBinding, 0);
-            let s_inline = (s0_kind & DESC_KIND_INLINE) != 0 || declared_inline(src_ref, s0);
-            let d_inline = (d0_kind & DESC_KIND_INLINE) != 0 || declared_inline(dst, d0);
+            let s_inline = declared_inline(src_ref, s0, s0_kind);
+            let d_inline = declared_inline(dst, d0, d0_kind);
             if s_inline || d_inline {
                 // Inline uniform block contents are owned bytes, not a raw buffer pointer.
                 if !(s_inline && d_inline) {
@@ -2410,11 +2487,7 @@ impl VrooomDriver {
                 if s_idx >= src_cap || d_idx >= dst_cap {
                     break;
                 }
-                if (s_kind & DESC_KIND_INLINE) != 0
-                    || (d_kind & DESC_KIND_INLINE) != 0
-                    || ((eff_kind & DESC_KIND_BUF) != 0
-                        && (declared_inline(src_ref, s_idx) || declared_inline(dst, d_idx)))
-                {
+                if declared_inline(src_ref, s_idx, s_kind) || declared_inline(dst, d_idx, d_kind) {
                     continue;
                 }
                 dst.copy_slot_from_kind(d_idx, src_ref, s_idx, eff_kind);
@@ -2463,12 +2536,8 @@ impl VrooomDriver {
                 let mut dst_mut = dst_slot.inner.write().unpoisoned();
                 let (d0, d0_kind) = dst_mut.map_binding_with_kind(c.dstBinding, 0);
                 let (s0, s0_kind) = dst_mut.map_binding_with_kind(c.srcBinding, 0);
-                let dst_is_inline = (d0_kind & DESC_KIND_INLINE) != 0
-                    || (d0 < MAX_BINDINGS_PER_SET
-                        && (dst_mut.inline_declared_mask & (1u16 << d0)) != 0);
-                let src_is_inline = (s0_kind & DESC_KIND_INLINE) != 0
-                    || (s0 < MAX_BINDINGS_PER_SET
-                        && (dst_mut.inline_declared_mask & (1u16 << s0)) != 0);
+                let dst_is_inline = declared_inline(&dst_mut, d0, d0_kind);
+                let src_is_inline = declared_inline(&dst_mut, s0, s0_kind);
                 if dst_is_inline || src_is_inline {
                     if dst_is_inline
                         && src_is_inline
@@ -2507,14 +2576,8 @@ impl VrooomDriver {
                             if s_idx >= cap || d_idx >= cap {
                                 break;
                             }
-                            if (s_kind & DESC_KIND_INLINE) != 0
-                                || (d_kind & DESC_KIND_INLINE) != 0
-                                || ((eff_kind & DESC_KIND_BUF) != 0
-                                    && ((s_idx < MAX_BINDINGS_PER_SET
-                                        && (dst_mut.inline_declared_mask & (1u16 << s_idx)) != 0)
-                                        || (d_idx < MAX_BINDINGS_PER_SET
-                                            && (dst_mut.inline_declared_mask & (1u16 << d_idx))
-                                                != 0)))
+                            if declared_inline(&dst_mut, s_idx, s_kind)
+                                || declared_inline(&dst_mut, d_idx, d_kind)
                             {
                                 continue;
                             }
@@ -4959,6 +5022,7 @@ mod descriptor_layout_support_tests {
         }
     }
 
+    #[cfg(not(feature = "hardened"))]
     #[test]
     fn descriptor_buffer_layout_sizes_offsets_support_and_get_descriptor() {
         use core::ptr::{null, null_mut};
@@ -5251,6 +5315,7 @@ mod descriptor_layout_support_tests {
         }
     }
 
+    #[cfg(not(feature = "hardened"))]
     #[test]
     fn descriptor_buffer_e2e_compute_embedded_push_and_pipeline_binary() {
         use core::ptr::{null, null_mut};
@@ -5741,6 +5806,7 @@ mod descriptor_layout_support_tests {
         }
     }
 
+    #[cfg(not(feature = "hardened"))]
     #[test]
     fn descriptor_buffer_proc_addr_gating_vulkan_14_and_maintenance6() {
         use core::ptr::{null, null_mut};
@@ -5871,6 +5937,7 @@ mod descriptor_layout_support_tests {
         }
     }
 
+    #[cfg(not(feature = "hardened"))]
     #[test]
     fn descriptor_buffer_null_bytes_nan_sampler_and_embedded_limit() {
         use core::ptr::{null, null_mut};
@@ -6585,5 +6652,388 @@ mod descriptor_layout_support_tests {
         crate::entry::resources::scrub_freed_memory_range(vdev, 0x1000_0000, 0x1000, None);
         let dbr = vdev.pools.desc_buffer_ranges.lock().unpoisoned();
         assert_eq!(*dbr, vec![(3, 0x2000_0000, 0x1000)]);
+    }
+
+    #[cfg(feature = "hardened")]
+    #[test]
+    fn hardened_omits_descriptor_buffer_extension_and_rejects_feature_enable() {
+        use core::ptr::{null, null_mut};
+
+        assert!(
+            !crate::DEVICE_EXTENSIONS.contains(&"VK_EXT_descriptor_buffer"),
+            "VK_EXT_descriptor_buffer must be omitted in --features hardened builds"
+        );
+
+        let app = sys::VkApplicationInfo {
+            sType: sys::VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            apiVersion: vrooom_vk::vk_make_api_version(0, 1, 4, 0),
+            ..unsafe { core::mem::zeroed() }
+        };
+        let ici = sys::VkInstanceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            pApplicationInfo: &app,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let mut inst = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&ici, null(), &mut inst) },
+            sys::VK_SUCCESS
+        );
+        let mut cnt = 1u32;
+        let mut pdev = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut cnt, &mut pdev) },
+            sys::VK_SUCCESS
+        );
+
+        // 1. Not enumerated in vkEnumerateDeviceExtensionProperties.
+        let mut ext_cnt = 0u32;
+        assert_eq!(
+            unsafe {
+                VrooomDriver::enumerate_device_extension_properties(
+                    pdev,
+                    null(),
+                    &mut ext_cnt,
+                    null_mut(),
+                )
+            },
+            sys::VK_SUCCESS
+        );
+        let mut exts =
+            vec![unsafe { core::mem::zeroed::<sys::VkExtensionProperties>() }; ext_cnt as usize];
+        assert_eq!(
+            unsafe {
+                VrooomDriver::enumerate_device_extension_properties(
+                    pdev,
+                    null(),
+                    &mut ext_cnt,
+                    exts.as_mut_ptr(),
+                )
+            },
+            sys::VK_SUCCESS
+        );
+        assert!(
+            !exts.iter().any(|e| {
+                let name = unsafe { core::ffi::CStr::from_ptr(e.extensionName.as_ptr()) };
+                name.to_bytes() == b"VK_EXT_descriptor_buffer"
+            }),
+            "hardened ICD must not enumerate VK_EXT_descriptor_buffer"
+        );
+
+        // 2. All VkPhysicalDeviceDescriptorBufferFeaturesEXT bits reported VK_FALSE.
+        let mut db_f = sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+            descriptorBuffer: sys::VK_TRUE,
+            descriptorBufferCaptureReplay: sys::VK_TRUE,
+            descriptorBufferImageLayoutIgnored: sys::VK_TRUE,
+            descriptorBufferPushDescriptors: sys::VK_TRUE,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let mut f2 = sys::VkPhysicalDeviceFeatures2 {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            pNext: core::ptr::from_mut(&mut db_f).cast(),
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { VrooomDriver::get_physical_device_features2(pdev, &mut f2) };
+        assert_eq!(db_f.descriptorBuffer, sys::VK_FALSE);
+        assert_eq!(db_f.descriptorBufferCaptureReplay, sys::VK_FALSE);
+        assert_eq!(db_f.descriptorBufferImageLayoutIgnored, sys::VK_FALSE);
+        assert_eq!(db_f.descriptorBufferPushDescriptors, sys::VK_FALSE);
+
+        // 3. Enabling VK_EXT_descriptor_buffer extension or feature bit is rejected.
+        let prio = 1.0f32;
+        let qci = sys::VkDeviceQueueCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            queueCount: 1,
+            pQueuePriorities: &prio,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let db_ext = c"VK_EXT_descriptor_buffer".as_ptr();
+        let dci_ext = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            enabledExtensionCount: 1,
+            ppEnabledExtensionNames: &db_ext,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let mut dev = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pdev, &dci_ext, null(), &mut dev) },
+            sys::VK_ERROR_EXTENSION_NOT_PRESENT
+        );
+
+        let mut db_req = sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+            descriptorBuffer: sys::VK_TRUE,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let dci_feat = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            pNext: core::ptr::from_mut(&mut db_req).cast(),
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pdev, &dci_feat, null(), &mut dev) },
+            sys::VK_ERROR_FEATURE_NOT_PRESENT
+        );
+
+        // 4. Plain hardened device does not expose vkGetDescriptorEXT.
+        let dci_ok = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pdev, &dci_ok, null(), &mut dev) },
+            sys::VK_SUCCESS
+        );
+        let pfn =
+            unsafe { VrooomDriver::get_device_proc_addr(dev, c"vkGetDescriptorEXT".as_ptr()) };
+        assert!(pfn.is_none());
+
+        unsafe {
+            VrooomDriver::destroy_device(dev, null());
+            VrooomDriver::destroy_instance(inst, null());
+        }
+    }
+
+    #[test]
+    fn device_group_wsi_procs_require_swapchain_or_device_group() {
+        let v14 = vrooom_vk::vk_make_api_version(0, 1, 4, 0);
+        let wsi_group_procs = [
+            "vkGetDeviceGroupPresentCapabilitiesKHR",
+            "vkGetDeviceGroupSurfacePresentModesKHR",
+            "vkAcquireNextImage2KHR",
+        ];
+        // Vulkan 1.4 + VK_KHR_surface alone (e.g. implicitly enabled by a loader layer)
+        // must NOT expose device-group WSI procs when neither VK_KHR_swapchain nor
+        // VK_KHR_device_group is enabled on the device.
+        for name in wsi_group_procs {
+            assert!(
+                dispatch::lookup_device_proc::<VrooomDriver>(name, v14, |e| e == "VK_KHR_surface")
+                    .is_none(),
+                "{name} must not resolve with VK_KHR_surface alone on Vulkan 1.4"
+            );
+            assert!(
+                dispatch::lookup_device_proc::<VrooomDriver>(name, v14, |e| e
+                    == "VK_KHR_swapchain")
+                .is_some(),
+                "{name} must resolve with VK_KHR_swapchain on Vulkan 1.4"
+            );
+        }
+        assert!(dispatch::lookup_device_proc::<VrooomDriver>(
+            "vkGetDeviceGroupPresentCapabilitiesKHR",
+            v14,
+            |e| e == "VK_KHR_device_group" || e == "VK_KHR_surface"
+        )
+        .is_some());
+        // Vulkan 1.4 + VK_EXT_descriptor_buffer still exposes maintenance6 *2EXT procs.
+        assert!(dispatch::lookup_device_proc::<VrooomDriver>(
+            "vkCmdSetDescriptorBufferOffsets2EXT",
+            v14,
+            |e| e == "VK_EXT_descriptor_buffer"
+        )
+        .is_some());
+        // End-to-end via VrooomDriver::get_device_proc_addr with VK_KHR_surface on instance.
+        #[cfg(feature = "wsi")]
+        {
+            use core::ptr::{null, null_mut};
+            let surf_ext = c"VK_KHR_surface".as_ptr();
+            let app = sys::VkApplicationInfo {
+                sType: sys::VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                apiVersion: v14,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let ici = sys::VkInstanceCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                pApplicationInfo: &app,
+                enabledExtensionCount: 1,
+                ppEnabledExtensionNames: &surf_ext,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let mut inst = null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_instance(&ici, null(), &mut inst) },
+                sys::VK_SUCCESS
+            );
+            let mut pd = null_mut();
+            let mut n = 1u32;
+            assert_eq!(
+                unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut n, &mut pd) },
+                sys::VK_SUCCESS
+            );
+            let prio = 1.0f32;
+            let qci = sys::VkDeviceQueueCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                queueCount: 1,
+                pQueuePriorities: &prio,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let dci = sys::VkDeviceCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                queueCreateInfoCount: 1,
+                pQueueCreateInfos: &qci,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let mut dev = null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_device(pd, &dci, null(), &mut dev) },
+                sys::VK_SUCCESS
+            );
+            for cname in [
+                c"vkGetDeviceGroupPresentCapabilitiesKHR",
+                c"vkGetDeviceGroupSurfacePresentModesKHR",
+                c"vkAcquireNextImage2KHR",
+            ] {
+                assert!(
+                    unsafe { VrooomDriver::get_device_proc_addr(dev, cname.as_ptr()) }.is_none(),
+                    "{cname:?} must return NULL when VK_KHR_swapchain is not enabled"
+                );
+            }
+            unsafe {
+                VrooomDriver::destroy_device(dev, null());
+                VrooomDriver::destroy_instance(inst, null());
+            }
+        }
+    }
+
+    #[test]
+    fn descriptor_copy_image_at_slot0_does_not_collide_with_inline_ubo_slot0() {
+        use core::ptr::{null, null_mut};
+        let dev = Device::new();
+        let raw_dev = unsafe { &*(dev.device as *const VrooomDevice) };
+
+        // Binding 0 is an inline UBO (buffer plane slot 0 -> inline_declared_mask bit 0).
+        // Total slots > 16 triggers split per-plane `ext_bindings` (matching CTS `mix_array1`):
+        // Binding 1 is a combined image sampler array (image/sampler plane slots 0..3 -> ALSO slot 0!).
+        // Binding 2 is a second combined image sampler array (image/sampler plane slots 3..17).
+        let (layout, _) = dev.layout(
+            &[
+                (INLINE, 16),
+                (sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3),
+                (sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 14),
+            ],
+            false,
+        );
+        let (_, set0) = dev.allocate_set(layout, None);
+        let (_, set1) = dev.allocate_set(layout, None);
+        dev.write_inline(set0, [0x11, 0x22, 0x33, 0x44]);
+        dev.write_inline(set1, [0x55, 0x66, 0x77, 0x88]);
+
+        // Create a real VkSampler and write it into set0 binding 1 element 1.
+        let sci = sys::VkSamplerCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            magFilter: sys::VK_FILTER_LINEAR,
+            minFilter: sys::VK_FILTER_LINEAR,
+            addressModeU: sys::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let mut sampler = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_sampler(dev.device, &sci, null(), &mut sampler) },
+            sys::VK_SUCCESS
+        );
+        let ii = sys::VkDescriptorImageInfo {
+            sampler,
+            imageView: null_mut(),
+            imageLayout: sys::VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        let w = sys::VkWriteDescriptorSet {
+            sType: sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            dstSet: set0,
+            dstBinding: 1,
+            dstArrayElement: 1,
+            descriptorCount: 1,
+            descriptorType: sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            pImageInfo: &ii,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { VrooomDriver::update_descriptor_sets(dev.device, 1, &w, 0, null()) };
+
+        // 1. Self-copy: set0 binding 1[1] -> set0 binding 2[2] (src base slot == 0).
+        // 2. Cross-set copy: set0 binding 1[1] -> set1 binding 1[0] (src & dst base slot == 0).
+        let copies = [
+            sys::VkCopyDescriptorSet {
+                sType: sys::VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+                srcSet: set0,
+                srcBinding: 1,
+                srcArrayElement: 1,
+                dstSet: set0,
+                dstBinding: 2,
+                dstArrayElement: 2,
+                descriptorCount: 1,
+                ..unsafe { core::mem::zeroed() }
+            },
+            sys::VkCopyDescriptorSet {
+                sType: sys::VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+                srcSet: set0,
+                srcBinding: 1,
+                srcArrayElement: 1,
+                dstSet: set1,
+                dstBinding: 1,
+                dstArrayElement: 0,
+                descriptorCount: 1,
+                ..unsafe { core::mem::zeroed() }
+            },
+        ];
+        unsafe {
+            VrooomDriver::update_descriptor_sets(
+                dev.device,
+                0,
+                null(),
+                copies.len() as u32,
+                copies.as_ptr(),
+            );
+        }
+
+        let check_sampler = |set_raw: sys::VkDescriptorSet, slot_idx: usize, label: &str| {
+            let h = GenHandle::from_raw_handle(set_raw);
+            let slot = unsafe {
+                raw_dev
+                    .pools
+                    .desc_sets
+                    .get_ref_lockfree(h.slot(), h.generation())
+                    .unwrap()
+            };
+            let guard = slot.inner.read().unpoisoned();
+            assert_eq!(guard.inline_declared_mask, 1);
+            assert_eq!(guard.map_binding(1, 0), 0);
+            let samp = if let Some(ref ext) = guard.ext {
+                ext.samplers.get(slot_idx).copied().unwrap_or_default()
+            } else {
+                guard.samplers[slot_idx]
+            };
+            assert_eq!(samp.mag_filter, 1, "{label}: mag_filter must be LINEAR (1)");
+            assert_eq!(
+                samp.address_u,
+                sys::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE as u8,
+                "{label}: address_u must be CLAMP_TO_EDGE"
+            );
+        };
+        check_sampler(set0, 5, "self-copy set0 binding 2[2] (slot 5)");
+        check_sampler(set1, 0, "cross-set copy set1 binding 1[0] (slot 0)");
+
+        // Inline UBO bytes in both sets must remain untouched.
+        for (set_raw, want) in [
+            (set0, [0x11, 0x22, 0x33, 0x44]),
+            (set1, [0x55, 0x66, 0x77, 0x88]),
+        ] {
+            let h = GenHandle::from_raw_handle(set_raw);
+            let slot = unsafe {
+                raw_dev
+                    .pools
+                    .desc_sets
+                    .get_ref_lockfree(h.slot(), h.generation())
+                    .unwrap()
+            };
+            let guard = slot.inner.read().unpoisoned();
+            assert_eq!(&guard.inline_ubo.as_ref().unwrap()[0..4], &want);
+        }
+
+        unsafe { VrooomDriver::destroy_sampler(dev.device, sampler, null()) };
     }
 }

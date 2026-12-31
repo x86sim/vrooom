@@ -28,14 +28,15 @@ use crate::abi::{
     DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, IMG_CHROMA_UNCACHED_RO,
     IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
     IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS,
+    SAMPLER_REDUCTION_MAX, SAMPLER_REDUCTION_MIN, SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
     VIEW_TYPE_BUFFER,
 };
 
 use super::formats::*;
 use super::quad_fast::{
-    lerp_soa_quad, sample_lane_rgba8_aniso_fast, sample_level_rgba8_fast,
-    sample_quad_astc_unorm_soa, sample_quad_compressed_8bit_soa, sample_quad_rgba8_level_soa,
-    store_soa_quad, COMPRESSED_CODEC_ASTC, COMPRESSED_CODEC_BC, COMPRESSED_CODEC_ETC2,
+    lerp_soa_quad, sample_lane_rgba8_aniso_fast, sample_level_rgba8_fast, sample_quad_astc_soa,
+    sample_quad_compressed_8bit_soa, sample_quad_rgba8_level_soa, store_soa_quad,
+    COMPRESSED_CODEC_BC, COMPRESSED_CODEC_ETC2,
 };
 use super::*;
 
@@ -47,6 +48,70 @@ pub(super) fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
         a[2] + t * (b[2] - a[2]),
         a[3] + t * (b[3] - a[3]),
     ]
+}
+
+/// Vulkan §16.8.1 NaN-ignoring minimum (returns the non-NaN operand on both qNaN and sNaN,
+/// matching across x86-64 and AArch64 without relying on hardware FMINNM sNaN behavior).
+#[inline]
+fn min_nan_safe(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() || a < b {
+        a
+    } else {
+        b
+    }
+}
+
+/// Vulkan §16.8.1 NaN-ignoring maximum (returns the non-NaN operand on both qNaN and sNaN,
+/// matching across x86-64 and AArch64 without relying on hardware FMAXNM sNaN behavior).
+#[inline]
+fn max_nan_safe(a: f32, b: f32) -> f32 {
+    if a.is_nan() {
+        b
+    } else if b.is_nan() || a > b {
+        a
+    } else {
+        b
+    }
+}
+
+#[inline]
+pub(super) fn combine_minmax4(a: [f32; 4], b: [f32; 4], mode: u8) -> [f32; 4] {
+    if mode == SAMPLER_REDUCTION_MIN {
+        [
+            min_nan_safe(a[0], b[0]),
+            min_nan_safe(a[1], b[1]),
+            min_nan_safe(a[2], b[2]),
+            min_nan_safe(a[3], b[3]),
+        ]
+    } else {
+        [
+            max_nan_safe(a[0], b[0]),
+            max_nan_safe(a[1], b[1]),
+            max_nan_safe(a[2], b[2]),
+            max_nan_safe(a[3], b[3]),
+        ]
+    }
+}
+
+/// Combine two filtered texel taps under `VkSamplerReductionMode`:
+/// - `WEIGHTED_AVERAGE`: linear interpolation `a + t * (b - a)`
+/// - `MIN` / `MAX`: Vulkan §16.8.1 component-wise reduction over non-zero weight taps only.
+#[inline]
+pub(super) fn combine_pair4(a: [f32; 4], b: [f32; 4], t: f32, mode: u8) -> [f32; 4] {
+    match mode {
+        SAMPLER_REDUCTION_MIN | SAMPLER_REDUCTION_MAX => {
+            if t <= 0.0 || t.is_nan() {
+                a
+            } else if t >= 1.0 {
+                b
+            } else {
+                combine_minmax4(a, b, mode)
+            }
+        }
+        _ => lerp4(a, b, t),
+    }
 }
 
 #[inline]
@@ -145,7 +210,12 @@ pub(super) unsafe fn sample_level_2d_general(
         let flu = su.floor();
         let x0 = flu as i32;
         let fx = bilinear_frac(su, flu);
-        return lerp4(fetch_one(x0, 0), fetch_one(x0.saturating_add(1), 0), fx);
+        return combine_pair4(
+            fetch_one(x0, 0),
+            fetch_one(x0.saturating_add(1), 0),
+            fx,
+            samp.reduction_mode,
+        );
     }
 
     let su = fu - 0.5;
@@ -159,9 +229,19 @@ pub(super) unsafe fn sample_level_2d_general(
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
-    let top = lerp4(fetch_one(x0, y0), fetch_one(x1, y0), fx);
-    let bot = lerp4(fetch_one(x0, y1), fetch_one(x1, y1), fx);
-    lerp4(top, bot, fy)
+    let top = combine_pair4(
+        fetch_one(x0, y0),
+        fetch_one(x1, y0),
+        fx,
+        samp.reduction_mode,
+    );
+    let bot = combine_pair4(
+        fetch_one(x0, y1),
+        fetch_one(x1, y1),
+        fx,
+        samp.reduction_mode,
+    );
+    combine_pair4(top, bot, fy, samp.reduction_mode)
 }
 
 /// Vulkan §16.9.2 seamless cube map / cube-array level sampler supporting all formats,
@@ -231,7 +311,9 @@ pub(super) unsafe fn sample_level_cube_seamless(
         let c10 = fetch_face_xy(face, x1, y0);
         let c01 = fetch_face_xy(face, x0, y1);
         let c11 = fetch_face_xy(face, x1, y1);
-        return lerp4(lerp4(c00, c10, fx), lerp4(c01, c11, fx), fy);
+        let top = combine_pair4(c00, c10, fx, samp.reduction_mode);
+        let bot = combine_pair4(c01, c11, fx, samp.reduction_mode);
+        return combine_pair4(top, bot, fy, samp.reduction_mode);
     }
 
     let coords = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)];
@@ -245,6 +327,41 @@ pub(super) unsafe fn sample_level_cube_seamless(
         }
     }
     if corner_idx < 4 {
+        if matches!(
+            samp.reduction_mode,
+            SAMPLER_REDUCTION_MIN | SAMPLER_REDUCTION_MAX
+        ) {
+            // Do not synthesize an averaged corner tap under MIN/MAX reduction;
+            // reduce only the present incident texels whose filter weight is non-zero.
+            let weights = [
+                (1.0 - fx) * (1.0 - fy),
+                fx * (1.0 - fy),
+                (1.0 - fx) * fy,
+                fx * fy,
+            ];
+            let mut acc: Option<[f32; 4]> = None;
+            for i in 0..4 {
+                if i != corner_idx && weights[i] > 0.0 {
+                    acc = Some(match acc {
+                        None => taps[i],
+                        Some(cur) => combine_minmax4(cur, taps[i], samp.reduction_mode),
+                    });
+                }
+            }
+            if let Some(res) = acc {
+                return res;
+            }
+            let mut fallback: Option<[f32; 4]> = None;
+            for i in 0..4 {
+                if i != corner_idx {
+                    fallback = Some(match fallback {
+                        None => taps[i],
+                        Some(cur) => combine_minmax4(cur, taps[i], samp.reduction_mode),
+                    });
+                }
+            }
+            return fallback.unwrap_or([0.0; 4]);
+        }
         let mut sum = [0.0f32; 4];
         for (i, t) in taps.iter().enumerate() {
             if i != corner_idx {
@@ -257,7 +374,9 @@ pub(super) unsafe fn sample_level_cube_seamless(
         const INV3: f32 = 1.0 / 3.0;
         taps[corner_idx] = [sum[0] * INV3, sum[1] * INV3, sum[2] * INV3, sum[3] * INV3];
     }
-    lerp4(lerp4(taps[0], taps[1], fx), lerp4(taps[2], taps[3], fx), fy)
+    let top = combine_pair4(taps[0], taps[1], fx, samp.reduction_mode);
+    let bot = combine_pair4(taps[2], taps[3], fx, samp.reduction_mode);
+    combine_pair4(top, bot, fy, samp.reduction_mode)
 }
 
 /// One lane of `sample_level_2d` for the common linear-layout formats, with the texels decoded and
@@ -330,6 +449,7 @@ pub(super) unsafe fn sample_level_2d_f16c(
         || img.view_type == VIEW_TYPE_BUFFER
         || img.bpp as usize != bpp
         || img.plane_pixel_stride(0) > img.bpp
+        || samp.reduction_mode != SAMPLER_REDUCTION_WEIGHTED_AVERAGE
     {
         return None;
     }
@@ -453,17 +573,39 @@ pub(super) unsafe fn sample_level_3d(
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
     let z1 = z0.saturating_add(1);
-    let slice0 = lerp4(
-        lerp4(fetch_one(x0, y0, z0), fetch_one(x1, y0, z0), fx),
-        lerp4(fetch_one(x0, y1, z0), fetch_one(x1, y1, z0), fx),
+    let slice0 = combine_pair4(
+        combine_pair4(
+            fetch_one(x0, y0, z0),
+            fetch_one(x1, y0, z0),
+            fx,
+            samp.reduction_mode,
+        ),
+        combine_pair4(
+            fetch_one(x0, y1, z0),
+            fetch_one(x1, y1, z0),
+            fx,
+            samp.reduction_mode,
+        ),
         fy,
+        samp.reduction_mode,
     );
-    let slice1 = lerp4(
-        lerp4(fetch_one(x0, y0, z1), fetch_one(x1, y0, z1), fx),
-        lerp4(fetch_one(x0, y1, z1), fetch_one(x1, y1, z1), fx),
+    let slice1 = combine_pair4(
+        combine_pair4(
+            fetch_one(x0, y0, z1),
+            fetch_one(x1, y0, z1),
+            fx,
+            samp.reduction_mode,
+        ),
+        combine_pair4(
+            fetch_one(x0, y1, z1),
+            fetch_one(x1, y1, z1),
+            fx,
+            samp.reduction_mode,
+        ),
         fy,
+        samp.reduction_mode,
     );
-    lerp4(slice0, slice1, fz)
+    combine_pair4(slice0, slice1, fz, samp.reduction_mode)
 }
 
 static DEFAULT_SAMPLER_BINDING: DescriptorSamplerBinding = DescriptorSamplerBinding {
@@ -490,7 +632,8 @@ static DEFAULT_SAMPLER_BINDING: DescriptorSamplerBinding = DescriptorSamplerBind
     ycbcr_chroma_filter: 0,
     ycbcr_force_explicit: 0,
     border_swizzle_enable: 0,
-    _pad0: [0; 2],
+    reduction_mode: SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
+    _pad0: 0,
     ycbcr_components: [0; 4],
     border_swizzle: [0; 4],
     custom_border: [0; 4],
@@ -722,6 +865,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && img.height > 0
         && samp.unnormalized == 0
         && samp.ycbcr_enable == 0
+        && samp.reduction_mode == SAMPLER_REDUCTION_WEIGHTED_AVERAGE
         && samp.min_filter != VK_FILTER_LINEAR
         && samp.mag_filter != VK_FILTER_LINEAR
         && samp.mipmap_mode != VK_SAMPLER_MIPMAP_MODE_LINEAR
@@ -859,9 +1003,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             u[l] = cu;
             v[l] = cv;
             let arr = if is_arrayed {
-                (aux_lod_or_layer[l] + 0.5)
-                    .floor()
-                    .clamp(0.0, max_cube as f32) as u32
+                aux_lod_or_layer[l].round().clamp(0.0, max_cube as f32) as u32
             } else {
                 0
             };
@@ -986,6 +1128,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && samp.unnormalized == 0
         && !(samp.anisotropy_enable != 0 && samp.max_anisotropy > 1.0)
         && samp.ycbcr_enable == 0
+        && samp.reduction_mode == SAMPLER_REDUCTION_WEIGHTED_AVERAGE
         && img.layout_kind == IMG_LAYOUT_LINEAR
         && img.bpp == 4
         && img.samples <= 1
@@ -1169,6 +1312,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !use_aniso
         && !use_ycbcr
         && samp.unnormalized == 0
+        && samp.reduction_mode == SAMPLER_REDUCTION_WEIGHTED_AVERAGE
         && img.samples <= 1
         && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) == 0
         && is_identity_swizzle(img.swizzle)
@@ -1179,7 +1323,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             && (!is_cube
                 || (layers[0] == layers[1] && layers[0] == layers[2] && layers[0] == layers[3])))
         && ((img.layout_kind == IMG_LAYOUT_ASTC_LDR
-            && (crate::astc::is_astc_srgb_le8_format(img.format)
+            && (crate::astc::is_astc_srgb_format(img.format)
                 || crate::astc::is_astc_unorm_format(img.format)))
             || (img.layout_kind == IMG_LAYOUT_ETC2_EAC
                 && crate::etc2::is_etc2_8bit_format(img.format))
@@ -1189,7 +1333,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         let is_astc = img.layout_kind == IMG_LAYOUT_ASTC_LDR;
         let is_bc = img.layout_kind == IMG_LAYOUT_BC;
         let is_srgb = if is_astc {
-            crate::astc::is_astc_srgb_le8_format(img.format)
+            crate::astc::is_astc_srgb_format(img.format)
         } else if is_bc {
             crate::bc::is_bc_srgb_format(img.format)
         } else {
@@ -1217,12 +1361,10 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             unsafe {
                 match (is_astc, is_bc, is_srgb) {
                     (true, _, true) => {
-                        sample_quad_compressed_8bit_soa::<COMPRESSED_CODEC_ASTC, true>(
-                            img, samp, m, qlayer, &u, &v, use_linear,
-                        )
+                        sample_quad_astc_soa::<true>(img, samp, m, qlayer, &u, &v, use_linear)
                     }
                     (true, _, false) => {
-                        sample_quad_astc_unorm_soa(img, samp, m, qlayer, &u, &v, use_linear)
+                        sample_quad_astc_soa::<false>(img, samp, m, qlayer, &u, &v, use_linear)
                     }
                     (false, true, false) => {
                         sample_quad_compressed_8bit_soa::<COMPRESSED_CODEC_BC, false>(
@@ -1269,6 +1411,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !is_dref
         && !has_offset
         && samp.unnormalized == 0
+        && samp.reduction_mode == SAMPLER_REDUCTION_WEIGHTED_AVERAGE
         && img.layout_kind == IMG_LAYOUT_LINEAR
         && img.bpp == 4
         && img.samples <= 1
@@ -1528,28 +1671,47 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 if m0 == m1 {
                     sample_mip_uv(m0, lu, lv)
                 } else {
-                    lerp4(sample_mip_uv(m0, lu, lv), sample_mip_uv(m1, lu, lv), frac)
+                    combine_pair4(
+                        sample_mip_uv(m0, lu, lv),
+                        sample_mip_uv(m1, lu, lv),
+                        frac,
+                        samp.reduction_mode,
+                    )
                 }
             }
         };
 
         let rgba = if aniso_n > 1 {
             let inv_n = 1.0 / (aniso_n as f32);
-            let mut acc = [0.0f32; 4];
-            for i in 0..aniso_n {
-                let t = (i as f32 + 0.5) * inv_n - 0.5;
-                let s = sample_uv(u[lane] + t * aniso_axis.0, v[lane] + t * aniso_axis.1);
-                acc[0] += s[0];
-                acc[1] += s[1];
-                acc[2] += s[2];
-                acc[3] += s[3];
+            if matches!(
+                samp.reduction_mode,
+                SAMPLER_REDUCTION_MIN | SAMPLER_REDUCTION_MAX
+            ) {
+                let t0 = 0.5 * inv_n - 0.5;
+                let mut acc = sample_uv(u[lane] + t0 * aniso_axis.0, v[lane] + t0 * aniso_axis.1);
+                for i in 1..aniso_n {
+                    let t = (i as f32 + 0.5) * inv_n - 0.5;
+                    let s = sample_uv(u[lane] + t * aniso_axis.0, v[lane] + t * aniso_axis.1);
+                    acc = combine_minmax4(acc, s, samp.reduction_mode);
+                }
+                acc
+            } else {
+                let mut acc = [0.0f32; 4];
+                for i in 0..aniso_n {
+                    let t = (i as f32 + 0.5) * inv_n - 0.5;
+                    let s = sample_uv(u[lane] + t * aniso_axis.0, v[lane] + t * aniso_axis.1);
+                    acc[0] += s[0];
+                    acc[1] += s[1];
+                    acc[2] += s[2];
+                    acc[3] += s[3];
+                }
+                [
+                    acc[0] * inv_n,
+                    acc[1] * inv_n,
+                    acc[2] * inv_n,
+                    acc[3] * inv_n,
+                ]
             }
-            [
-                acc[0] * inv_n,
-                acc[1] * inv_n,
-                acc[2] * inv_n,
-                acc[3] * inv_n,
-            ]
         } else {
             sample_uv(u[lane], v[lane])
         };
@@ -1684,9 +1846,13 @@ pub(super) fn image_gather_quad_resolved(
         && !has_const_offsets
         && !has_dyn_offset
         && !has_dyn_comp
+        && img.view_type == VK_IMAGE_VIEW_TYPE_2D
+        && img.samples <= 1
+        && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) == 0
         && img.layout_kind == IMG_LAYOUT_LINEAR
         && img.plane0_pixel_stride <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
+        && samp.ycbcr_enable == 0
         && samp.unnormalized == 0
         && samp.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
         && samp.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
@@ -1842,7 +2008,7 @@ pub(super) fn image_gather_quad_resolved(
         let (u, v, layer) = if is_cube {
             let (face, cu, cv) = cube_dir_to_face_uv(u_in[lane], v_in[lane], w_coord[lane]);
             let arr = if is_arrayed {
-                (arr_coord[lane] + 0.5).floor().clamp(0.0, max_cube as f32) as u32
+                arr_coord[lane].round().clamp(0.0, max_cube as f32) as u32
             } else {
                 0
             };
@@ -2757,6 +2923,7 @@ pub(super) fn image_fetch_quad_resolved(
 }
 
 /// 4-lane masked storage image / storage texel buffer store (`OpImageWrite`), with optional MSAA `sample4`.
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn vrooom_image_write_quad(
     desc: *const DescriptorTable,
     img_sb: u32,
@@ -2766,13 +2933,15 @@ pub extern "C" fn vrooom_image_write_quad(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     let Some((img, _)) = lookup_img_samp(desc, img_sb, 0) else {
         return;
     };
-    image_write_quad_resolved(img, x4, y4, mask4, rgba4, layer_or_z4, sample4);
+    image_write_quad_resolved(img, x4, y4, mask4, rgba4, layer_or_z4, sample4, flags);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vrooom_image_write_quad_ptr(
     img: *const DescriptorImageBinding,
     x4: *const i32,
@@ -2781,14 +2950,16 @@ pub unsafe extern "C" fn vrooom_image_write_quad_ptr(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     if img.is_null() || (*img).ptr.is_null() {
         return;
     }
-    image_write_quad_resolved(&*img, x4, y4, mask4, rgba4, layer_or_z4, sample4);
+    image_write_quad_resolved(&*img, x4, y4, mask4, rgba4, layer_or_z4, sample4, flags);
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn image_write_quad_resolved(
     img: &DescriptorImageBinding,
     x4: *const i32,
@@ -2797,21 +2968,32 @@ pub(super) fn image_write_quad_resolved(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     let xs = unsafe { core::slice::from_raw_parts(x4, 4) };
     let ys = unsafe { core::slice::from_raw_parts(y4, 4) };
     let ms = unsafe { core::slice::from_raw_parts(mask4, 4) };
     let vals = unsafe { core::slice::from_raw_parts(rgba4, 16) };
     let layer_limit = (img.layer_count as u32).max(1);
-    let is_3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
-    let is_1d_arr = img.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+    let flag_arrayed = (flags & SAMPLE_FLAG_ARRAYED) != 0;
+    let flag_1d = (flags & SAMPLE_FLAG_DIM_1D) != 0;
+    let flag_3d = (flags & SAMPLE_FLAG_DIM_3D) != 0;
+    let flag_cube = (flags & SAMPLE_FLAG_DIM_CUBE) != 0;
+    let is_3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D || flag_3d;
+    let is_1d_arr = img.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY || (flag_1d && flag_arrayed);
     let is_2d_arr = img.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY
         || img.view_type == VK_IMAGE_VIEW_TYPE_CUBE
-        || img.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+        || img.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
+        || (flag_arrayed && !flag_1d && !is_3d)
+        || flag_cube;
 
     // Fast path for non-arrayed 2D linear storage image writes (`screen_effects.comp`, `ssao_*`!).
     if layer_or_z4.is_null()
         && sample4.is_null()
+        && !flag_arrayed
+        && !flag_1d
+        && !flag_3d
+        && !flag_cube
         && img.view_type != VIEW_TYPE_BUFFER
         && img.view_type != VK_IMAGE_VIEW_TYPE_1D
         && !is_1d_arr
@@ -2904,12 +3086,14 @@ pub(super) fn image_write_quad_resolved(
                             let x = xs[lane];
                             let y = ys[lane];
                             if x >= 0 && x < mw && y >= 0 && y < mh {
-                                let r = (vals[lane].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-                                let g =
-                                    (vals[4 + lane].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-                                let b =
-                                    (vals[8 + lane].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32 & 0x3FF;
-                                let a = (vals[12 + lane].clamp(0.0, 1.0) * 3.0 + 0.5) as u32 & 0x3;
+                                let r =
+                                    (vals[lane].clamp(0.0, 1.0) * 1023.0).round() as u32 & 0x3FF;
+                                let g = (vals[4 + lane].clamp(0.0, 1.0) * 1023.0).round() as u32
+                                    & 0x3FF;
+                                let b = (vals[8 + lane].clamp(0.0, 1.0) * 1023.0).round() as u32
+                                    & 0x3FF;
+                                let a =
+                                    (vals[12 + lane].clamp(0.0, 1.0) * 3.0).round() as u32 & 0x3;
                                 let p = base_ptr.add((y as usize) * stride + (x as usize) * 4)
                                     as *mut u32;
                                 core::ptr::write_unaligned(
@@ -3024,24 +3208,25 @@ pub(super) fn image_write_quad_resolved(
         } else {
             unsafe { *layer_or_z4.add(lane) }
         };
-        let (y, layer, z) =
-            if img.view_type == VIEW_TYPE_BUFFER || img.view_type == VK_IMAGE_VIEW_TYPE_1D {
-                (0, 0, 0)
-            } else if is_1d_arr {
-                if ys[lane] < 0 || (ys[lane] as u32) >= layer_limit {
-                    continue;
-                }
-                (0, ys[lane] as u32, 0)
-            } else if is_3d {
-                (ys[lane], 0, z_or_l)
-            } else if is_2d_arr {
-                if z_or_l < 0 || (z_or_l as u32) >= layer_limit {
-                    continue;
-                }
-                (ys[lane], z_or_l as u32, 0)
-            } else {
-                (ys[lane], 0, 0)
-            };
+        let (y, layer, z) = if img.view_type == VIEW_TYPE_BUFFER
+            || (img.view_type == VK_IMAGE_VIEW_TYPE_1D && !is_1d_arr)
+        {
+            (0, 0, 0)
+        } else if is_1d_arr {
+            if ys[lane] < 0 || (ys[lane] as u32) >= layer_limit {
+                continue;
+            }
+            (0, ys[lane] as u32, 0)
+        } else if is_3d {
+            (ys[lane], 0, z_or_l)
+        } else if is_2d_arr {
+            if z_or_l < 0 || (z_or_l as u32) >= layer_limit {
+                continue;
+            }
+            (ys[lane], z_or_l as u32, 0)
+        } else {
+            (ys[lane], 0, 0)
+        };
         let c = [
             vals[lane],
             vals[1 * 4 + lane],
@@ -3331,6 +3516,41 @@ pub unsafe extern "C" fn vrooom_image_texel_ptr_raw(
         return core::ptr::null_mut();
     }
     image_texel_ptr_resolved(&*img, x, y, z_or_layer, sample, flags)
+}
+
+/// Always-on validated `OpImageTexelPointer` helper for `VK_EXT_descriptor_buffer` bindings:
+/// copies the POD image descriptor onto the stack and verifies `layout == IMG_LAYOUT_LINEAR`,
+/// format metadata, `bpp`, and `fmt_codec_id` before computing the bounded texel pointer.
+pub unsafe fn vrooom_image_texel_ptr_db_checked(
+    img: *const DescriptorImageBinding,
+    x: i32,
+    y: i32,
+    z_or_layer: i32,
+    sample: i32,
+    flags: u32,
+) -> *mut u8 {
+    if img.is_null() {
+        return core::ptr::null_mut();
+    }
+    let img_c = core::ptr::read_unaligned(img);
+    if img_c.ptr.is_null() || img_c.layout_kind != IMG_LAYOUT_LINEAR {
+        return core::ptr::null_mut();
+    }
+    let Some(info) = vrooom_vk::formats::format_info(img_c.format) else {
+        return core::ptr::null_mut();
+    };
+    if info.block_extent != [1, 1, 1] {
+        return core::ptr::null_mut();
+    }
+    let expected_bpp = vrooom_vk::depth_stencil_bpp(img_c.format)
+        .map_or(info.block_size, |b| b as u8)
+        .max(1);
+    if img_c.bpp != expected_bpp
+        || img_c.fmt_codec_id != resolve_fmt_codec_id(img_c.format, img_c.aspect_mask as u32)
+    {
+        return core::ptr::null_mut();
+    }
+    image_texel_ptr_resolved(&img_c, x, y, z_or_layer, sample, flags)
 }
 
 #[inline]
@@ -3680,6 +3900,7 @@ pub extern "C" fn vrooom_image_fetch_quad_nu(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub extern "C" fn vrooom_image_write_quad_nu(
     desc: *const DescriptorTable,
     img_sb4: *const u32,
@@ -3689,6 +3910,7 @@ pub extern "C" fn vrooom_image_write_quad_nu(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     if img_sb4.is_null() || mask4.is_null() {
         return;
@@ -3718,6 +3940,7 @@ pub extern "C" fn vrooom_image_write_quad_nu(
                 rgba4,
                 layer_or_z4,
                 sample4,
+                flags,
             );
         }
     }
@@ -3885,6 +4108,7 @@ pub unsafe extern "C" fn vrooom_image_fetch_quad_nu_ptr(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vrooom_image_write_quad_nu_ptr(
     img_ptrs4: *const *const DescriptorImageBinding,
     x4: *const i32,
@@ -3893,6 +4117,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_nu_ptr(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     if img_ptrs4.is_null() || mask4.is_null() {
         return;
@@ -3912,7 +4137,16 @@ pub unsafe extern "C" fn vrooom_image_write_quad_nu_ptr(
                 done |= 1u8 << k;
             }
         }
-        vrooom_image_write_quad_ptr(ip, x4, y4, sub_mask.as_ptr(), rgba4, layer_or_z4, sample4);
+        vrooom_image_write_quad_ptr(
+            ip,
+            x4,
+            y4,
+            sub_mask.as_ptr(),
+            rgba4,
+            layer_or_z4,
+            sample4,
+            flags,
+        );
     }
 }
 
@@ -4060,15 +4294,11 @@ pub unsafe fn sanitize_db_image_copy(
     Some(img)
 }
 
-/// Hardened TOCTOU-safe stack copy + sanitization of a 64 B `VK_EXT_descriptor_buffer` sampler.
+/// Sanitize untrusted POD [`DescriptorSamplerBinding`] fields in-place so crafted descriptor
+/// buffers or `VK_KHR_pipeline_binary` payloads can never inject NaN LOD/anisotropy bounds
+/// or out-of-range `reduction_mode` values.
 #[inline]
-pub unsafe fn sanitize_db_sampler_copy(
-    raw: *const DescriptorSamplerBinding,
-) -> DescriptorSamplerBinding {
-    if raw.is_null() {
-        return DescriptorSamplerBinding::default();
-    }
-    let mut s = atomic_copy_pod(raw);
+pub fn sanitize_sampler_binding_fields(s: &mut DescriptorSamplerBinding) {
     if !s.max_anisotropy.is_finite() {
         s.max_anisotropy = 1.0;
     } else {
@@ -4086,5 +4316,20 @@ pub unsafe fn sanitize_db_sampler_copy(
     if s.max_lod < s.min_lod {
         s.max_lod = s.min_lod;
     }
+    if s.reduction_mode > SAMPLER_REDUCTION_MAX {
+        s.reduction_mode = SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
+    }
+}
+
+/// Hardened TOCTOU-safe stack copy + sanitization of a 64 B `VK_EXT_descriptor_buffer` sampler.
+#[inline]
+pub unsafe fn sanitize_db_sampler_copy(
+    raw: *const DescriptorSamplerBinding,
+) -> DescriptorSamplerBinding {
+    if raw.is_null() {
+        return DescriptorSamplerBinding::default();
+    }
+    let mut s = atomic_copy_pod(raw);
+    sanitize_sampler_binding_fields(&mut s);
     s
 }

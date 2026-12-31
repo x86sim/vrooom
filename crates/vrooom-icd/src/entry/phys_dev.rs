@@ -442,11 +442,14 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             )
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT => {
-            let f = zero_out_struct::<sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT>(node);
-            f.descriptorBuffer = sys::VK_TRUE;
-            f.descriptorBufferCaptureReplay = sys::VK_FALSE;
-            f.descriptorBufferImageLayoutIgnored = sys::VK_TRUE;
-            f.descriptorBufferPushDescriptors = sys::VK_TRUE;
+            let _f = zero_out_struct::<sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT>(node);
+            #[cfg(not(feature = "hardened"))]
+            {
+                _f.descriptorBuffer = sys::VK_TRUE;
+                _f.descriptorBufferCaptureReplay = sys::VK_FALSE;
+                _f.descriptorBufferImageLayoutIgnored = sys::VK_TRUE;
+                _f.descriptorBufferPushDescriptors = sys::VK_TRUE;
+            }
             feat_end!(
                 sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT,
                 descriptorBufferPushDescriptors
@@ -549,6 +552,15 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.rayQuery = sys::VK_TRUE;
             feat_end!(sys::VkPhysicalDeviceRayQueryFeaturesKHR, rayQuery)
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR => {
+            let f =
+                zero_out_struct::<sys::VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR>(node);
+            f.rayTracingPositionFetch = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR,
+                rayTracingPositionFetch
+            )
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES => {
             let _ = zero_out_struct::<sys::VkPhysicalDeviceTextureCompressionASTCHDRFeatures>(node);
             feat_end!(
@@ -573,6 +585,38 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             feat_end!(
                 sys::VkPhysicalDeviceDynamicRenderingLocalReadFeatures,
                 dynamicRenderingLocalRead
+            )
+        }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT =>
+        {
+            let f = zero_out_struct::<
+                sys::VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT,
+            >(node);
+            f.dynamicRenderingUnusedAttachments = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT,
+                dynamicRenderingUnusedAttachments
+            )
+        }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>(
+                node,
+            );
+            f.attachmentFeedbackLoopLayout = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
+                attachmentFeedbackLoopLayout
+            )
+        }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT =>
+        {
+            let f = zero_out_struct::<
+                sys::VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
+            >(node);
+            f.attachmentFeedbackLoopDynamicState = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
+                attachmentFeedbackLoopDynamicState
             )
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES => {
@@ -650,19 +694,35 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT>(node);
-            // Only the wired subset is advertised; every other EDS3 bit stays FALSE.
+            // Every non-tessellation, non-conservative-raster, non-advanced-blend, non-NV bit.
             f.extendedDynamicState3DepthClampEnable = sys::VK_TRUE;
             f.extendedDynamicState3PolygonMode = sys::VK_TRUE;
-            f.extendedDynamicState3ColorWriteMask = sys::VK_TRUE;
+            f.extendedDynamicState3RasterizationSamples = sys::VK_TRUE;
             f.extendedDynamicState3SampleMask = sys::VK_TRUE;
             f.extendedDynamicState3AlphaToCoverageEnable = sys::VK_TRUE;
             f.extendedDynamicState3AlphaToOneEnable = sys::VK_TRUE;
             f.extendedDynamicState3LogicOpEnable = sys::VK_TRUE;
             f.extendedDynamicState3ColorBlendEnable = sys::VK_TRUE;
             f.extendedDynamicState3ColorBlendEquation = sys::VK_TRUE;
+            f.extendedDynamicState3ColorWriteMask = sys::VK_TRUE;
+            f.extendedDynamicState3RasterizationStream = sys::VK_TRUE;
+            f.extendedDynamicState3DepthClipEnable = sys::VK_TRUE;
+            f.extendedDynamicState3SampleLocationsEnable = sys::VK_TRUE;
+            f.extendedDynamicState3ProvokingVertexMode = sys::VK_TRUE;
+            f.extendedDynamicState3LineRasterizationMode = sys::VK_TRUE;
+            f.extendedDynamicState3LineStippleEnable = sys::VK_TRUE;
+            f.extendedDynamicState3DepthClipNegativeOneToOne = sys::VK_TRUE;
             feat_end!(
                 sys::VkPhysicalDeviceExtendedDynamicState3FeaturesEXT,
                 extendedDynamicState3ShadingRateImageEnable
+            )
+        }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceDepthClipEnableFeaturesEXT>(node);
+            f.depthClipEnable = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceDepthClipEnableFeaturesEXT,
+                depthClipEnable
             )
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT => {
@@ -1028,6 +1088,7 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.descriptorBindingPartiallyBound = sys::VK_TRUE;
             f.descriptorBindingVariableDescriptorCount = sys::VK_TRUE;
             f.runtimeDescriptorArray = sys::VK_TRUE;
+            f.samplerFilterMinmax = sys::VK_TRUE;
             f.scalarBlockLayout = sys::VK_TRUE;
             f.imagelessFramebuffer = sys::VK_TRUE;
             f.uniformBufferStandardLayout = sys::VK_TRUE;
@@ -1482,6 +1543,7 @@ pub(crate) fn compute_format_properties(format: sys::VkFormat) -> sys::VkFormatP
     {
         let flags = sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
             | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+            | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT
             | sys::VK_FORMAT_FEATURE_BLIT_SRC_BIT
             | sys::VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
             | sys::VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
@@ -1497,6 +1559,7 @@ pub(crate) fn compute_format_properties(format: sys::VkFormat) -> sys::VkFormatP
         // P010 plane-compatible formats (Vulkan §48.1.3): sampled + transfer only.
         let flags = sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
             | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+            | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT
             | sys::VK_FORMAT_FEATURE_BLIT_SRC_BIT
             | sys::VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
             | sys::VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
@@ -1538,6 +1601,9 @@ pub(crate) fn compute_format_properties(format: sys::VkFormat) -> sys::VkFormatP
         if info.is_depth || info.is_stencil {
             flags |= sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
         }
+        if info.is_depth {
+            flags |= sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
+        }
         out.linearTilingFeatures = flags;
         out.optimalTilingFeatures = flags;
         return out;
@@ -1561,7 +1627,8 @@ pub(crate) fn compute_format_properties(format: sys::VkFormat) -> sys::VkFormatP
                 sys::VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | sys::VK_FORMAT_FEATURE_BLIT_DST_BIT;
         }
         if !is_int {
-            img_flags |= sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            img_flags |= sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+                | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
             if !is_e5b9 {
                 img_flags |= sys::VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
             }
@@ -2080,7 +2147,10 @@ impl VrooomDriver {
                 db.descriptorBufferAddressSpaceSize = u32::MAX as u64;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES => {
-                let _ = zero_out_struct::<sys::VkPhysicalDeviceSamplerFilterMinmaxProperties>(node);
+                let mm =
+                    zero_out_struct::<sys::VkPhysicalDeviceSamplerFilterMinmaxProperties>(node);
+                mm.filterMinmaxSingleComponentFormats = sys::VK_TRUE;
+                mm.filterMinmaxImageComponentMapping = sys::VK_TRUE;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES => {
                 let tp = zero_out_struct::<sys::VkPhysicalDeviceTimelineSemaphoreProperties>(node);
@@ -2431,6 +2501,8 @@ impl VrooomDriver {
                     | sys::VK_RESOLVE_MODE_MAX_BIT;
                 p12.independentResolveNone = sys::VK_TRUE;
                 p12.independentResolve = sys::VK_TRUE;
+                p12.filterMinmaxSingleComponentFormats = sys::VK_TRUE;
+                p12.filterMinmaxImageComponentMapping = sys::VK_TRUE;
                 p12.maxTimelineSemaphoreValueDifference = u64::MAX;
                 p12.framebufferIntegerColorSampleCounts =
                     sys::VK_SAMPLE_COUNT_1_BIT | sys::VK_SAMPLE_COUNT_4_BIT;
@@ -2634,6 +2706,13 @@ impl VrooomDriver {
                         height: 1,
                         depth: 1,
                     };
+                } else if (*node).sType
+                    == sys::VK_STRUCTURE_TYPE_QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR
+                {
+                    let ot = zero_out_struct::<
+                        sys::VkQueueFamilyOwnershipTransferPropertiesKHR,
+                    >(node);
+                    ot.optimalImageTransferToQueueFamilies = 1;
                 }
             });
             *p_queue_family_property_count = 1;
@@ -2693,6 +2772,7 @@ impl VrooomDriver {
         let props = compute_format_properties(format);
         (*p_format_properties).formatProperties = props;
         let is_depth_fmt = format_info(format).map(|fi| fi.is_depth).unwrap_or(false);
+        let is_stencil_fmt = format_info(format).map(|fi| fi.is_stencil).unwrap_or(false);
         let is_ycbcr_fmt = ycbcr::is_supported_ycbcr_format(format as u32);
         let extra_img_2 = |f: u32| -> u64 {
             let mut bits = if f != 0 && !is_ycbcr_fmt {
@@ -2706,6 +2786,18 @@ impl VrooomDriver {
             }
             if is_depth_fmt && (f & sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0 {
                 bits |= sys::VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+            }
+            let has_transfer = (f
+                & (sys::VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
+                    | sys::VK_FORMAT_FEATURE_TRANSFER_DST_BIT))
+                != 0;
+            if has_transfer && is_depth_fmt {
+                bits |= sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR
+                    | sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
+            }
+            if has_transfer && is_stencil_fmt {
+                bits |= sys::VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT_KHR
+                    | sys::VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_TRANSFER_QUEUE_BIT_KHR;
             }
             bits
         };
@@ -2808,6 +2900,14 @@ impl VrooomDriver {
             *p_image_format_properties = sys::VkImageFormatProperties::default();
             return sys::VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        // VUID-VkImageCreateInfo-usage-07619: ATTACHMENT_FEEDBACK_LOOP_BIT_EXT is incompatible
+        // with TRANSIENT_ATTACHMENT_BIT.
+        if (usage & sys::VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0
+            && (usage & sys::VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0
+        {
+            *p_image_format_properties = sys::VkImageFormatProperties::default();
+            return sys::VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
         // YCbCr formats only support 2D non-cube images (and multi-plane is 2D only),
         // and never advertise VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT (applies even
         // when VK_IMAGE_CREATE_EXTENDED_USAGE_BIT is set per VUID 09048).
@@ -2840,7 +2940,10 @@ impl VrooomDriver {
             if (usage & sys::VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0 {
                 req |= sys::VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
             }
-            if (usage & sys::VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0
+            if (usage
+                & (sys::VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
+                    | sys::VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
+                != 0
                 && (feat
                     & (sys::VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
                         | sys::VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))

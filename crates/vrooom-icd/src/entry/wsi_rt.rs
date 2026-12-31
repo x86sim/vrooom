@@ -1317,6 +1317,9 @@ impl VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let ci = &*p_create_info;
         let buf_h = GenHandle::from_raw_handle(ci.buffer);
+        if !buf_h.matches_kind(HandleKind::Buffer) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         // Note: Vulkan permits calling `vkCreateAccelerationStructureKHR` on a `VkBuffer` whose
         // memory will be bound later via `vkBindBufferMemory` (`m_creationBufferUnbounded` in CTS).
         // When unbound, store `ptr = null` and resolve dynamically via `resolve_as_ptr_size`.
@@ -1409,15 +1412,41 @@ impl VrooomDriver {
                 .lock()
                 .unpoisoned()
                 .remove(h.slot(), h.generation());
+            let mut removed_ptr: Option<u64> = None;
             if let Some(a) = removed {
                 let (p, _) = resolve_as_ptr_size(&dev.pools, &a);
                 if !p.is_null() {
-                    vrooom_jit::unregister_as_range(p as u64);
+                    let addr = p as u64;
+                    removed_ptr = Some(addr);
+                    vrooom_jit::unregister_as_range(addr);
                 }
             }
             dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
             #[cfg(feature = "hardened")]
-            dev.cp_shared.wait_cp_idle();
+            {
+                dev.cp_shared.wait_cp_idle();
+                if let Some(addr) = removed_ptr {
+                    // Drain any concurrent host AS build/copy and re-unregister `addr` if no
+                    // newly created live AS now aliases the exact same address.
+                    let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
+                    let bufs = dev.pools.buffers.lock().unpoisoned();
+                    let mut still_aliased = false;
+                    dev.pools
+                        .accel_structs
+                        .lock()
+                        .unpoisoned()
+                        .for_each_live_mut(|a| {
+                            if resolve_as_ptr_size_with_bufs(a, &bufs).0 as u64 == addr {
+                                still_aliased = true;
+                            }
+                        });
+                    if !still_aliased {
+                        vrooom_jit::unregister_as_range(addr);
+                    }
+                }
+            }
+            #[cfg(not(feature = "hardened"))]
+            let _ = removed_ptr;
         }
     }
 
@@ -1466,6 +1495,9 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle((*p_info).accelerationStructure);
+        if !h.matches_kind(HandleKind::AccelerationStructureKHR) {
+            return 0;
+        }
         let a_opt = {
             let pool = dev.pools.accel_structs.lock().unpoisoned();
             pool.get(h.slot(), h.generation()).copied()
@@ -1577,6 +1609,10 @@ impl VrooomDriver {
         }
         let info = &*p_info;
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if cb.as_jobs.try_reserve(1).is_err() {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        }
         cb.as_jobs.push(Arc::new(AsCmdJob::Copy {
             src: GenHandle::from_raw_handle(info.src),
             dst: GenHandle::from_raw_handle(info.dst),
@@ -1599,6 +1635,10 @@ impl VrooomDriver {
         }
         let info = &*p_info;
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if cb.as_jobs.try_reserve(1).is_err() {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        }
         cb.as_jobs.push(Arc::new(AsCmdJob::CopyToMemory {
             src: GenHandle::from_raw_handle(info.src),
             dst_addr: info.dst.deviceAddress,
@@ -1621,6 +1661,10 @@ impl VrooomDriver {
         }
         let info = &*p_info;
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if cb.as_jobs.try_reserve(1).is_err() {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        }
         cb.as_jobs.push(Arc::new(AsCmdJob::CopyFromMemory {
             src_addr: info.src.deviceAddress,
             dst: GenHandle::from_raw_handle(info.dst),
@@ -1649,8 +1693,10 @@ impl VrooomDriver {
         {
             return;
         }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
         let Some(mut accel_structs) = try_vec_with_capacity(acceleration_structure_count as usize)
         else {
+            cb.tokens.oom_or_overflow = true;
             return;
         };
         for i in 0..acceleration_structure_count as usize {
@@ -1658,7 +1704,10 @@ impl VrooomDriver {
                 *p_acceleration_structures.add(i),
             ));
         }
-        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if cb.as_jobs.try_reserve(1).is_err() {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        }
         cb.as_jobs.push(Arc::new(AsCmdJob::WriteProperties {
             accel_structs,
             query_type,
@@ -1684,6 +1733,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let Some(entries) =
             collect_as_build_entries(info_count, p_infos, Some(pp_build_range_infos), None, true)
         else {
@@ -1702,6 +1753,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let info = &*p_info;
         execute_as_cmd_job(
             &dev.pools,
@@ -1723,6 +1776,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let info = &*p_info;
         execute_as_cmd_job(
             &dev.pools,
@@ -1744,6 +1799,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let info = &*p_info;
         execute_as_cmd_job(
             &dev.pools,
@@ -1769,6 +1826,8 @@ impl VrooomDriver {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
         let dev = &*(device as *const VrooomDevice);
+        #[cfg(feature = "hardened")]
+        let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let bufs = dev.pools.buffers.lock().unpoisoned();
         let as_guard = dev.pools.accel_structs.lock().unpoisoned();
         let step = stride.max(core::mem::size_of::<u64>());
@@ -1781,20 +1840,24 @@ impl VrooomDriver {
                 break;
             }
             let h = GenHandle::from_raw_handle(*p_acceleration_structures.add(i));
-            let val = if let Some(a) = as_guard.get(h.slot(), h.generation()) {
-                let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
-                match query_type {
-                    sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
-                    | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => {
-                        vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size)
+            let val = if h.matches_kind(HandleKind::AccelerationStructureKHR) {
+                if let Some(a) = as_guard.get(h.slot(), h.generation()) {
+                    let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
+                    match query_type {
+                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
+                        | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => {
+                            vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size)
+                        }
+                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => {
+                            vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
+                        }
+                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => {
+                            vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
+                        }
+                        _ => vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size),
                     }
-                    sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => {
-                        vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
-                    }
-                    sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => {
-                        vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
-                    }
-                    _ => vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size),
+                } else {
+                    0
                 }
             } else {
                 0
@@ -1813,14 +1876,16 @@ pub(crate) unsafe fn finish_host_as_op(
         return sys::VK_SUCCESS;
     }
     let h = GenHandle::from_raw_handle(deferred_operation);
-    if let Some(op) = dev
-        .pools
-        .deferred_ops
-        .lock()
-        .unpoisoned()
-        .get(h.slot(), h.generation())
-    {
-        op.result.store(sys::VK_SUCCESS, Ordering::Release);
+    if h.matches_kind(HandleKind::DeferredOperationKHR) {
+        if let Some(op) = dev
+            .pools
+            .deferred_ops
+            .lock()
+            .unpoisoned()
+            .get(h.slot(), h.generation())
+        {
+            op.result.store(sys::VK_SUCCESS, Ordering::Release);
+        }
     }
     sys::VK_OPERATION_NOT_DEFERRED_KHR
 }

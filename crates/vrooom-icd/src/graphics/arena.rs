@@ -1852,7 +1852,13 @@ impl GraphicsArena {
                             (z_hi.clamp(0.0, 1.0) + post_margin).min(1.0) as f32,
                         )
                     } else {
-                        ((z_lo - post_margin) as f32, (z_hi + post_margin) as f32)
+                        let lo_f32 = (z_lo - post_margin) as f32;
+                        let hi_f32 = (z_hi + post_margin) as f32;
+                        if lo_f32.is_finite() && hi_f32.is_finite() {
+                            (lo_f32, hi_f32)
+                        } else {
+                            (f32::NEG_INFINITY, f32::INFINITY)
+                        }
                     }
                 } else {
                     (f32::NEG_INFINITY, f32::INFINITY)

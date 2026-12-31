@@ -643,6 +643,10 @@ impl CpTokenSink<'_> {
 
         // Resolve static vs dynamic pipeline state (up to MAX_VIEWPORTS = 16).
         let dm = pipe.dynamic_state_mask;
+        let eff_neg1_to_1 = self.effective_negative_one_to_one(&pipe);
+        let eff_rasterization_samples = self.effective_rasterization_samples(&pipe);
+        let eff_provoking_vertex_last = self.effective_provoking_vertex_last(&pipe);
+        let eff_line_rasterization_mode = self.effective_line_rasterization_mode(&pipe);
         let render_area = self.state.render_area;
         let active_vps = {
             let vp_count = if (dm & DYN_VIEWPORT_WITH_COUNT) != 0 {
@@ -664,7 +668,7 @@ impl CpTokenSink<'_> {
                 height: (render_area.max_y - render_area.min_y).max(0) as f32,
                 min_depth: 0.0,
                 max_depth: 1.0,
-                negative_one_to_one: pipe.negative_one_to_one,
+                negative_one_to_one: eff_neg1_to_1,
             };
             let mut vps = [default_vp; MAX_VIEWPORTS];
             let mut crs = [PixelRect::default(); MAX_VIEWPORTS];
@@ -672,15 +676,15 @@ impl CpTokenSink<'_> {
                 let mut vp = if (dm & DYN_VIEWPORT) != 0 {
                     self.state.dynamic_viewports[i]
                 } else {
-                    pipe.static_viewports[i].or(self.state.dynamic_viewports[i])
+                    pipe.static_viewports[i]
                 }
                 .unwrap_or(default_vp);
-                vp.negative_one_to_one = pipe.negative_one_to_one;
+                vp.negative_one_to_one = eff_neg1_to_1;
                 let si = i.min(sc_count - 1);
                 let sc = if (dm & DYN_SCISSOR) != 0 {
                     self.state.dynamic_scissors[si]
                 } else {
-                    pipe.static_scissors[si].or(self.state.dynamic_scissors[si])
+                    pipe.static_scissors[si]
                 }
                 .unwrap_or(render_area);
                 vps[i] = vp;
@@ -693,7 +697,7 @@ impl CpTokenSink<'_> {
             }
         };
         let viewport = active_vps.viewports[0];
-        let neg1_to_1 = pipe.negative_one_to_one;
+        let neg1_to_1 = eff_neg1_to_1;
         let clip_rect = active_vps.clip_rects[0];
 
         let cull_mode = if (dm & DYN_CULL_MODE) != 0 {
@@ -732,6 +736,8 @@ impl CpTokenSink<'_> {
         } else {
             pipe.depth_clamp_enable
         };
+        let eff_depth_clip_enable = self.effective_depth_clip_enable(&pipe, eff_depth_clamp_enable);
+        let disable_z_clip = !eff_depth_clip_enable;
         let eff_polygon_mode = if (dm & DYN_POLYGON_MODE_EXT) != 0 {
             self.state.dynamic_polygon_mode.unwrap_or(pipe.polygon_mode)
         } else {
@@ -853,7 +859,9 @@ impl CpTokenSink<'_> {
             }
             return;
         }
-        let skip_rast = eff_rasterizer_discard || all_clips_empty;
+        let non_gs_stream_discard =
+            pipe.gs.is_none() && self.effective_rasterization_stream(&pipe) != 0;
+        let skip_rast = eff_rasterizer_discard || non_gs_stream_discard || all_clips_empty;
 
         let depth_res_r = match self.state.active_depth.format {
             sys::VK_FORMAT_D16_UNORM | sys::VK_FORMAT_D16_UNORM_S8_UINT => 1.0 / 65_535.0,
@@ -967,9 +975,7 @@ impl CpTokenSink<'_> {
                 let eff_blend_constants = if (dm & DYN_BLEND_CONSTANTS) != 0 {
                     self.state.dynamic_blend_constants.unwrap_or([0.0; 4])
                 } else {
-                    pipe.static_blend_constants
-                        .or(self.state.dynamic_blend_constants)
-                        .unwrap_or([0.0; 4])
+                    pipe.static_blend_constants.unwrap_or([0.0; 4])
                 };
                 let eff_logic_op = if (dm & DYN_LOGIC_OP_EXT) != 0 {
                     self.state.dynamic_logic_op.unwrap_or(pipe.logic_op)
@@ -1010,14 +1016,25 @@ impl CpTokenSink<'_> {
                     let cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
                     (0..cnt).any(|i| locs[i] != i as u32)
                 });
-                if non_identity_locs {
+                let eff_fb_aspects = self.effective_feedback_loop_aspects(&pipe);
+                let color_feedback = (eff_fb_aspects & sys::VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+                let ds_feedback = (eff_fb_aspects
+                    & (sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT))
+                    != 0;
+                let has_feedback_loop = color_feedback || ds_feedback;
+                if non_identity_locs || has_feedback_loop {
                     if self.state.gpu_work_dirty
+                        || self.state.cp_dirty_count > 0
+                        || self.state.cp_published_since_wake > 0
+                        || self.shared.graphics_arena.screen_cache.has_dirty()
                         || self.shared.graphics_arena.fast_clear.color.is_active()
+                        || (ds_feedback && self.shared.graphics_arena.fast_clear.depth.is_active())
                     {
                         self.flush_and_wait_idle();
                     }
                     let cur_ep = self.shared.graphics_arena.current_track_epoch();
-                    if self.state.active_color_count > 0
+                    if (non_identity_locs || color_feedback)
+                        && self.state.active_color_count > 0
                         && self.state.active_colors[0].samples > 1
                         && is_cached_color_32_format(self.state.active_colors[0].format)
                         && self.shared.graphics_arena.color_packed.matches_owner(
@@ -1040,298 +1057,69 @@ impl CpTokenSink<'_> {
                             0,
                         );
                     }
+                    if ds_feedback && !self.state.active_depth.ptr.is_null() {
+                        if self.state.active_depth.samples > 1
+                            && self.shared.graphics_arena.depth_packed.matches_owner(
+                                &self.state.active_depth,
+                                self.state.render_area,
+                                cur_ep,
+                            )
+                        {
+                            unsafe {
+                                replicate_packed_tiles_msaa4(
+                                    &self.state.active_depth,
+                                    self.state.render_area,
+                                    &self.shared.graphics_arena.depth_packed,
+                                );
+                            }
+                            self.shared.graphics_arena.depth_packed.reset_area(
+                                self.state.render_area,
+                                self.state.active_depth.width,
+                                self.state.active_depth.height,
+                                0,
+                            );
+                        }
+                        self.shared.graphics_arena.hiz.reset_area(
+                            self.state.render_area,
+                            f32::NEG_INFINITY,
+                            f32::INFINITY,
+                        );
+                        self.shared.graphics_arena.hiz.invalidate_all();
+                    }
+                    if has_feedback_loop && self.state.active_has_uncached_rt {
+                        vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+                    }
                 }
 
                 // Populate GraphicsDrawState IN-PLACE inside the pre-allocated arena slot (0 stack copy!).
                 let t_desc = if stats_on { Some(Instant::now()) } else { None };
                 let dp: *const DescriptorTable = unsafe {
+                    self.populate_graphics_draw_state_slot(
+                        state_slot,
+                        self.state.current_view_index,
+                        &pipe,
+                        non_identity_locs,
+                        eff_color_locs,
+                        eff_blend_constants,
+                        eff_stipple_enable,
+                        eff_stipple_factor,
+                        eff_stipple_pattern,
+                        eff_logic_op,
+                        eff_depth_test,
+                        eff_depth_write,
+                        eff_depth_cmp,
+                        eff_stencil_test,
+                        eff_stencil_front,
+                        eff_stencil_back,
+                        &active_vps,
+                        wave_width,
+                        is_line_draw,
+                        eff_line_rasterization_mode,
+                        eff_rasterization_samples,
+                        color_feedback,
+                        ds_feedback,
+                    );
                     let dst_state = self.shared.graphics_arena.state_mut(state_slot);
-                    dst_state.pipeline = Some(Arc::clone(&pipe));
-                    let has_refs = if pipe.is_descriptor_buffer {
-                        let db_refs = self.populate_db_descriptor_table(
-                            &self.state.gfx_db_sets,
-                            &self.state.gfx_db_embedded,
-                            &pipe.db_immutable_samplers,
-                            &mut dst_state.descriptors,
-                            &mut dst_state.db_embedded_refs,
-                        );
-                        let push_refs = if self.state.push_desc_mask_gfx != 0 {
-                            const EMPTY_SETS: [GenHandle; MAX_DESCRIPTOR_SETS] =
-                                [GenHandle::NULL; MAX_DESCRIPTOR_SETS];
-                            self.populate_descriptor_table(
-                                &EMPTY_SETS,
-                                &self.state.bound_graphics_dyn_offsets,
-                                self.state.push_desc_mask_gfx,
-                                &self.state.push_desc_gfx,
-                                &mut dst_state.descriptors,
-                                &mut dst_state.populated_buf_masks,
-                                &mut dst_state.populated_img_masks,
-                                &mut dst_state.populated_samp_masks,
-                                &mut dst_state.ext_desc_refs,
-                                &mut dst_state.ext_dyn_page0,
-                                &mut dst_state.inline_ubo_refs,
-                            )
-                        } else {
-                            clear_populated_traditional_descriptors(
-                                &mut dst_state.descriptors,
-                                &mut dst_state.populated_buf_masks,
-                                &mut dst_state.populated_img_masks,
-                                &mut dst_state.populated_samp_masks,
-                                &mut dst_state.ext_desc_refs,
-                                &mut dst_state.inline_ubo_refs,
-                            );
-                            false
-                        };
-                        db_refs || push_refs
-                    } else {
-                        clear_db_descriptors(
-                            &mut dst_state.descriptors,
-                            &mut dst_state.db_embedded_refs,
-                        );
-                        self.populate_descriptor_table(
-                            &self.state.bound_graphics_sets,
-                            &self.state.bound_graphics_dyn_offsets,
-                            self.state.push_desc_mask_gfx,
-                            &self.state.push_desc_gfx,
-                            &mut dst_state.descriptors,
-                            &mut dst_state.populated_buf_masks,
-                            &mut dst_state.populated_img_masks,
-                            &mut dst_state.populated_samp_masks,
-                            &mut dst_state.ext_desc_refs,
-                            &mut dst_state.ext_dyn_page0,
-                            &mut dst_state.inline_ubo_refs,
-                        )
-                    };
-                    if has_refs {
-                        self.state.gfx_has_desc_refs = true;
-                        self.state.gfx_desc_ref_hwm =
-                            self.state.gfx_desc_ref_hwm.max(state_slot + 1);
-                    }
-                    let view_idx = self.state.current_view_index;
-                    let view_ord = self.state.current_view_ord;
-                    dst_state.view_index = view_idx;
-                    dst_state.push_constants = self.state.push_constants;
-                    dst_state.push_constants_size = self.state.push_constants_size;
-                    dst_state.depth_target = if view_idx == 0 {
-                        self.state.active_depth
-                    } else {
-                        offset_attachment_layer(&self.state.active_depth, view_idx)
-                    };
-                    dst_state.blend_constants = eff_blend_constants;
-                    dst_state.line_stipple_enable = eff_stipple_enable;
-                    dst_state.line_stipple_factor = eff_stipple_factor.max(1);
-                    dst_state.line_stipple_pattern = eff_stipple_pattern;
-                    dst_state.logic_op_enable = self.effective_logic_op_enable(&pipe);
-                    dst_state.logic_op = eff_logic_op;
-                    dst_state.depth_test_enable = eff_depth_test && self.state.active_depth_enabled;
-                    dst_state.depth_write_enable =
-                        eff_depth_write && self.state.active_depth_enabled;
-                    dst_state.depth_compare_op = eff_depth_cmp;
-                    dst_state.depth_bounds = self.effective_depth_bounds(pipe.as_ref());
-                    dst_state.stencil_test_enable =
-                        eff_stencil_test && self.state.active_stencil_enabled;
-                    dst_state.stencil_front = eff_stencil_front;
-                    dst_state.stencil_back = eff_stencil_back;
-                    (
-                        dst_state.occlusion_query_counter,
-                        dst_state.occlusion_query_pool,
-                    ) = if let Some((ref qp, qidx)) = self.state.active_occlusion_query {
-                        let qi = (qidx + view_ord) as usize;
-                        if qi < qp.values.len() {
-                            (&qp.values[qi] as *const AtomicU64, Some(Arc::clone(qp)))
-                        } else {
-                            (core::ptr::null(), None)
-                        }
-                    } else {
-                        (core::ptr::null(), None)
-                    };
-                    (
-                        dst_state.fs_invocations_counter,
-                        dst_state.fs_invocations_pool,
-                    ) = if let Some((ref qp, qidx)) = self.state.active_pipe_stats_query {
-                        match qp.stat_counter(
-                            qidx + view_ord,
-                            sys::VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
-                        ) {
-                            Some(c) => (c as *const AtomicU64, Some(Arc::clone(qp))),
-                            None => (core::ptr::null(), None),
-                        }
-                    } else {
-                        (core::ptr::null(), None)
-                    };
-                    dst_state.early_z_fn = if !self.state.active_depth.ptr.is_null() {
-                        Some(resolve_early_z_fn(
-                            self.state.active_depth.format,
-                            eff_depth_cmp,
-                        ))
-                    } else {
-                        None
-                    };
-                    dst_state.ds_wave_fn = if !self.state.active_depth.ptr.is_null() {
-                        resolve_ds_wave_fn(
-                            self.state.active_depth.format,
-                            dst_state.depth_test_enable,
-                            dst_state.depth_write_enable,
-                            eff_depth_cmp,
-                            dst_state.stencil_test_enable,
-                        )
-                    } else {
-                        None
-                    };
-                    dst_state.rt_wave_fns = [None; MAX_COLOR_ATTACHMENTS];
-                    dst_state.rt_tile_fns = [None; MAX_COLOR_ATTACHMENTS];
-                    dst_state.depth_cache_disabled = self.state.active_depth_cache_disabled;
-                    let eff_blends = self.effective_color_blends(&pipe);
-                    let eff_multisample = self.effective_multisample(&pipe);
-                    if non_identity_locs {
-                        let locs = eff_color_locs.unwrap();
-                        dst_state.color_targets =
-                            [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
-                        dst_state.color_blends =
-                            [crate::graphics::ColorBlendState::default(); MAX_COLOR_ATTACHMENTS];
-                        dst_state.color_cache_plans =
-                            [ColorCachePlan::UNCACHED; MAX_COLOR_ATTACHMENTS];
-                        let att_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
-                        let mut max_loc = 0usize;
-                        for att_i in 0..att_cnt {
-                            let loc = locs[att_i];
-                            if loc != sys::VK_ATTACHMENT_UNUSED as u32
-                                && (loc as usize) < MAX_COLOR_ATTACHMENTS
-                            {
-                                let dst_rt = loc as usize;
-                                dst_state.color_targets[dst_rt] = if view_idx == 0 {
-                                    self.state.active_colors[att_i]
-                                } else {
-                                    offset_attachment_layer(
-                                        &self.state.active_colors[att_i],
-                                        view_idx,
-                                    )
-                                };
-                                dst_state.color_blends[dst_rt] = eff_blends[att_i];
-                                max_loc = max_loc.max(dst_rt + 1);
-                            }
-                        }
-                        dst_state.color_target_count = max_loc;
-                        for rt in 0..max_loc {
-                            if !dst_state.color_targets[rt].ptr.is_null() {
-                                dst_state.rt_wave_fns[rt] = Some(resolve_rt_wave_fn(
-                                    dst_state.color_targets[rt].format,
-                                    &dst_state.color_blends[rt],
-                                    dst_state.logic_op_enable,
-                                ));
-                            }
-                        }
-                    } else {
-                        if view_idx == 0 {
-                            dst_state.color_targets = self.state.active_colors;
-                        } else {
-                            dst_state.color_targets =
-                                [ActiveAttachment::default(); MAX_COLOR_ATTACHMENTS];
-                            let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
-                            for rt in 0..rt_cnt {
-                                dst_state.color_targets[rt] = offset_attachment_layer(
-                                    &self.state.active_colors[rt],
-                                    view_idx,
-                                );
-                            }
-                        }
-                        dst_state.color_blends = eff_blends;
-                        dst_state.color_target_count = self.state.active_color_count;
-                        dst_state.color_cache_plans = self.state.active_color_cache_plans;
-                        let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
-                        for rt in 0..rt_cnt {
-                            if !self.state.active_colors[rt].ptr.is_null() {
-                                dst_state.rt_wave_fns[rt] = Some(resolve_rt_wave_fn(
-                                    self.state.active_colors[rt].format,
-                                    &dst_state.color_blends[rt],
-                                    dst_state.logic_op_enable,
-                                ));
-                                if dst_state.color_cache_plans[rt].is_cached()
-                                    && !dst_state.color_cache_plans[rt].is_msaa
-                                {
-                                    dst_state.rt_tile_fns[rt] = resolve_rt_tile_fn(
-                                        self.state.active_colors[rt].format,
-                                        &dst_state.color_blends[rt],
-                                        dst_state.logic_op_enable,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    let (mut eff_sample_locs, mut sample_locs_custom) =
-                        self.resolve_draw_sample_locations(&pipe);
-                    if is_line_draw
-                        && pipe.line_rasterization_mode == 2
-                        && pipe.rasterization_samples == 4
-                    {
-                        // Vulkan §25.5.1.2: Bresenham lines are rasterized without multisample AA.
-                        eff_sample_locs = SampleLocations::from_f32(4, &[(0.5, 0.5); 4]);
-                        sample_locs_custom = true;
-                    }
-                    dst_state.clip_rect = active_vps.clip_rects[0];
-                    dst_state.clip_rects = active_vps.clip_rects;
-                    dst_state.viewport_count = active_vps.count as u8;
-                    dst_state.wave_width = wave_width;
-                    dst_state.disable_hiz = self.state.active_fb_layers > 1;
-                    dst_state.rasterization_samples = pipe.rasterization_samples;
-                    dst_state.sample_locations = eff_sample_locs;
-                    dst_state.sample_locations_custom = sample_locs_custom;
-                    dst_state.sample_shading_enable = pipe.sample_shading_enable;
-                    dst_state.min_sample_shading = pipe.min_sample_shading;
-                    (
-                        dst_state.sample_mask,
-                        dst_state.alpha_to_coverage_enable,
-                        dst_state.alpha_to_one_enable,
-                    ) = eff_multisample;
-                    dst_state.color0_replicate_packed =
-                        !self.state.active_color0_discard_on_end || self.state.active_fb_layers > 1;
-                    dst_state.depth_replicate_packed = !self.state.active_depth_discard_on_end
-                        || !self.state.active_depth_resolve.ptr.is_null()
-                        || !self.state.active_stencil_resolve.ptr.is_null()
-                        || self.state.active_fb_layers > 1;
-                    let (c0_aliased, ds_aliased) = self.packed_attachment_aliasing();
-                    dst_state.disable_packed_table = self.state.active_fb_layers > 1
-                        || non_identity_locs
-                        || c0_aliased
-                        || ds_aliased;
-                    let mut any_tracked_rt = false;
-                    for rt in 0..dst_state.color_target_count.min(MAX_COLOR_ATTACHMENTS) {
-                        let p = dst_state.color_targets[rt].ptr;
-                        if self.shared.graphics_arena.subpass_dirty.has_tracked_ptr(p) {
-                            if self.state.active_fb_layers == 1 && self.state.active_view_mask == 0
-                            {
-                                any_tracked_rt = true;
-                            } else {
-                                self.shared.graphics_arena.subpass_dirty.invalidate_ptr(p);
-                            }
-                        }
-                    }
-                    dst_state.track_subpass_dirty = any_tracked_rt;
-                    let ds_p = dst_state.depth_target.ptr;
-                    let stencil_may_write = dst_state.stencil_test_enable
-                        && ((dst_state.stencil_front.write_mask & 0xFF) != 0
-                            || (dst_state.stencil_back.write_mask & 0xFF) != 0);
-                    let mut track_s_dirty = false;
-                    if stencil_may_write
-                        && self
-                            .shared
-                            .graphics_arena
-                            .stencil_dirty
-                            .has_tracked_ptr(ds_p)
-                    {
-                        if self.state.active_fb_layers == 1 && self.state.active_view_mask == 0 {
-                            track_s_dirty = true;
-                        } else {
-                            self.shared
-                                .graphics_arena
-                                .stencil_dirty
-                                .invalidate_ptr(ds_p);
-                        }
-                    }
-                    dst_state.track_stencil_dirty = track_s_dirty;
-                    dst_state.subpass_inputs_use_dirty_mask =
-                        self.state.active_subpass_inputs_use_dirty_mask;
-
                     dst_state.fs_version = pipe.fs_versions.as_ref().and_then(|versions| {
                         let push = &dst_state.push_constants[..dst_state.push_constants_size as usize];
                         self.state.device_memory.refresh(&self.shared.pools.memories);
@@ -1394,7 +1182,11 @@ impl CpTokenSink<'_> {
                         .cp_desc_ns
                         .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
-                if !non_identity_locs && pipe.gs.is_none() && !pipe.vs.writes_layer {
+                if !non_identity_locs
+                    && !has_feedback_loop
+                    && pipe.gs.is_none()
+                    && !pipe.vs.writes_layer
+                {
                     self.state.gfx_state_dirty = false;
                     self.state.last_gfx_state_slot = Some(state_slot);
                     self.state.last_gfx_view_index = self.state.current_view_index;
@@ -1403,6 +1195,9 @@ impl CpTokenSink<'_> {
                     self.state.cached_desc_buf_epoch = cur_buf_epoch;
                     self.state.cached_gfx_set_versions = cur_set_versions;
                 } else {
+                    if has_feedback_loop {
+                        self.state.sync_tex_write_dirty = true;
+                    }
                     self.state.gfx_state_dirty = true;
                     self.state.last_gfx_state_slot = None;
                 }
@@ -1428,7 +1223,7 @@ impl CpTokenSink<'_> {
         };
         if crate::stats::profile_enabled() {
             let p = &crate::stats::PROF;
-            if pipe.rasterization_samples > 1 {
+            if eff_rasterization_samples > 1 {
                 p.draw_msaa4.fetch_add(1, Ordering::Relaxed);
             }
             if eff_stencil_test {
@@ -1520,7 +1315,7 @@ impl CpTokenSink<'_> {
                     sys::VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT,
                     ia_verts,
                 );
-                if pipe.gs.is_none() && !eff_rasterizer_discard {
+                if pipe.gs.is_none() && !eff_rasterizer_discard && !non_gs_stream_discard {
                     qp.add_stat(
                         qi,
                         sys::VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT,
@@ -1697,12 +1492,13 @@ impl CpTokenSink<'_> {
                         front_face,
                         active_varyings,
                         depth_clamp: eff_depth_clamp_enable,
+                        depth_clip: eff_depth_clip_enable,
                         depth_bias_enable: eff_depth_bias_enable,
                         depth_bias_constant: eff_bias_const,
                         depth_bias_slope: eff_bias_slope,
                         depth_bias_clamp: eff_bias_clamp,
                         depth_res_r,
-                        provoking_vertex_last: pipe.provoking_vertex_last,
+                        provoking_vertex_last: eff_provoking_vertex_last,
                         kill_after_vs,
                         kill_after_setup,
                     };
@@ -2013,7 +1809,7 @@ impl CpTokenSink<'_> {
                     &self.state.vs_scratch.out_pos.0,
                     lanes,
                     &viewport,
-                    eff_depth_clamp_enable,
+                    disable_z_clip,
                     neg1_to_1,
                     &mut self.state.vs_scratch.pre_wave,
                 );
@@ -2025,19 +1821,19 @@ impl CpTokenSink<'_> {
                             let b = base_l + t + 1;
                             let c = base_l + t + 2;
                             if (t & 1) == 0 {
-                                if pipe.provoking_vertex_last {
+                                if eff_provoking_vertex_last {
                                     (c, a, b)
                                 } else {
                                     (a, b, c)
                                 }
-                            } else if pipe.provoking_vertex_last {
+                            } else if eff_provoking_vertex_last {
                                 (c, b, a)
                             } else {
                                 (a, c, b)
                             }
                         } else {
                             let a = base_l + t * 3;
-                            if pipe.provoking_vertex_last {
+                            if eff_provoking_vertex_last {
                                 (a + 2, a, a + 1)
                             } else {
                                 (a, a + 1, a + 2)
@@ -2059,7 +1855,7 @@ impl CpTokenSink<'_> {
                             l1,
                             l2,
                             active_varyings,
-                            eff_depth_clamp_enable,
+                            disable_z_clip,
                             neg1_to_1,
                             flat_mask,
                             nopersp_mask,
@@ -2234,7 +2030,7 @@ impl CpTokenSink<'_> {
                                         self.state.vs_scratch.out_attrs.0[c * 64 + l];
                                 }
                             }
-                            let (a, b, c_idx) = if pipe.provoking_vertex_last {
+                            let (a, b, c_idx) = if eff_provoking_vertex_last {
                                 (2, 0, 1)
                             } else {
                                 (0, 1, 2)
@@ -2258,7 +2054,7 @@ impl CpTokenSink<'_> {
                                 &cvs[b],
                                 &cvs[c_idx],
                                 active_varyings,
-                                eff_depth_clamp_enable,
+                                disable_z_clip,
                                 neg1_to_1,
                                 flat_mask,
                                 nopersp_mask,
@@ -2315,7 +2111,7 @@ impl CpTokenSink<'_> {
                                 miss_count += 1;
                             }
                         }
-                        chunk_tris[chunk_tri_count] = if pipe.provoking_vertex_last {
+                        chunk_tris[chunk_tri_count] = if eff_provoking_vertex_last {
                             (s2 as u16, s0 as u16, s1 as u16)
                         } else {
                             (s0 as u16, s1 as u16, s2 as u16)
@@ -2361,7 +2157,7 @@ impl CpTokenSink<'_> {
                             &self.state.vs_scratch.out_pos.0,
                             miss_count,
                             &viewport,
-                            eff_depth_clamp_enable,
+                            disable_z_clip,
                             neg1_to_1,
                             &mut self.state.vs_scratch.pre_wave,
                         );
@@ -2511,7 +2307,7 @@ impl CpTokenSink<'_> {
                             &ring_v[1],
                             &ring_v[2],
                             active_varyings,
-                            eff_depth_clamp_enable,
+                            disable_z_clip,
                             neg1_to_1,
                             flat_mask,
                             nopersp_mask,
@@ -2658,7 +2454,7 @@ impl CpTokenSink<'_> {
                             &self.state.vs_scratch.out_pos.0,
                             lanes,
                             &viewport,
-                            eff_depth_clamp_enable,
+                            disable_z_clip,
                             neg1_to_1,
                             &mut self.state.vs_scratch.pre_wave,
                         );
@@ -2669,19 +2465,19 @@ impl CpTokenSink<'_> {
                                 let b = ti + 1;
                                 let c = ti + 2;
                                 if (t_idx & 1) == 0 {
-                                    if pipe.provoking_vertex_last {
+                                    if eff_provoking_vertex_last {
                                         (c, a, b)
                                     } else {
                                         (a, b, c)
                                     }
-                                } else if pipe.provoking_vertex_last {
+                                } else if eff_provoking_vertex_last {
                                     (c, b, a)
                                 } else {
                                     (a, c, b)
                                 }
                             } else {
                                 let b = ti * 3;
-                                if pipe.provoking_vertex_last {
+                                if eff_provoking_vertex_last {
                                     (b + 2, b, b + 1)
                                 } else {
                                     (b, b + 1, b + 2)
@@ -2703,7 +2499,7 @@ impl CpTokenSink<'_> {
                                 l1,
                                 l2,
                                 active_varyings,
-                                eff_depth_clamp_enable,
+                                disable_z_clip,
                                 neg1_to_1,
                                 flat_mask,
                                 nopersp_mask,
@@ -3003,10 +2799,11 @@ impl CpTokenSink<'_> {
                                             layer: cv_tmp.layer,
                                             viewport_index: cv_tmp.viewport_index,
                                         };
-                                        if let Some(q) = expand_point_vulkan(
+                                        if let Some(q) = expand_point_vulkan_clip(
                                             cv_tmp,
                                             p_vp,
                                             eff_depth_clamp_enable,
+                                            eff_depth_clip_enable,
                                             clip_dist_count,
                                             cull_dist_count,
                                         ) {
@@ -3130,7 +2927,7 @@ impl CpTokenSink<'_> {
                                     // Keep `(v0, v1)` in draw order so line stipple always marches
                                     // from first to second endpoint; apply `provoking_vertex_last`
                                     // by sourcing viewport + flat varyings from `ring_verts[1]`.
-                                    let prov = if pipe.provoking_vertex_last {
+                                    let prov = if eff_provoking_vertex_last {
                                         &ring_verts[1]
                                     } else {
                                         &ring_verts[0]
@@ -3174,7 +2971,7 @@ impl CpTokenSink<'_> {
                                                 })
                                                 .unwrap_or((0, 0));
                                             let v0_prov;
-                                            let la = if pipe.provoking_vertex_last && flat_mask != 0
+                                            let la = if eff_provoking_vertex_last && flat_mask != 0
                                             {
                                                 let mut c0 = ring_verts[0];
                                                 let n_user =
@@ -3200,10 +2997,10 @@ impl CpTokenSink<'_> {
                                                     active_varyings,
                                                     l_vp,
                                                     eff_line_width,
-                                                    eff_depth_clamp_enable,
+                                                    disable_z_clip,
                                                     clip_dist_count,
                                                     cull_dist_count,
-                                                    pipe.line_rasterization_mode,
+                                                    eff_line_rasterization_mode,
                                                     cur_stipple,
                                                     flat_mask,
                                                     nopersp_mask,
@@ -3220,6 +3017,9 @@ impl CpTokenSink<'_> {
                                                     &rast_opts,
                                                     target_slot,
                                                 );
+                                            } else if is_strip_topo {
+                                                // Vulkan §26.5.2: clipping out a strip segment resets stipple counter.
+                                                stipple_counter = 0.0;
                                             }
                                         }
                                     }
@@ -3275,12 +3075,12 @@ impl CpTokenSink<'_> {
                                         let s0 = (k % 3) as usize;
                                         let s1 = ((k + 1) % 3) as usize;
                                         if (k & 1) == 0 {
-                                            if pipe.provoking_vertex_last {
+                                            if eff_provoking_vertex_last {
                                                 Some((slot, s0, s1))
                                             } else {
                                                 Some((s0, s1, slot))
                                             }
-                                        } else if pipe.provoking_vertex_last {
+                                        } else if eff_provoking_vertex_last {
                                             Some((slot, s1, s0))
                                         } else {
                                             Some((s0, slot, s1))
@@ -3310,7 +3110,7 @@ impl CpTokenSink<'_> {
                                         );
                                         if idx == 1 {
                                             None
-                                        } else if pipe.provoking_vertex_last {
+                                        } else if eff_provoking_vertex_last {
                                             // Vulkan §23.1.5: triangle k=(v0, v_{k+1}, v_{k+2})
                                             // provoking vertex is v_{k+2} (`slot`); cyclic shift
                                             // preserves winding.
@@ -3335,7 +3135,7 @@ impl CpTokenSink<'_> {
                                         );
                                         None
                                     } else if m == 5 {
-                                        if pipe.provoking_vertex_last {
+                                        if eff_provoking_vertex_last {
                                             Some((2, 0, 1))
                                         } else {
                                             Some((0, 1, 2))
@@ -3363,12 +3163,12 @@ impl CpTokenSink<'_> {
                                         let s1 = ((k + 1) % 3) as usize;
                                         let s2 = ((k + 2) % 3) as usize;
                                         if (k & 1) == 0 {
-                                            if pipe.provoking_vertex_last {
+                                            if eff_provoking_vertex_last {
                                                 Some((s2, s0, s1))
                                             } else {
                                                 Some((s0, s1, s2))
                                             }
-                                        } else if pipe.provoking_vertex_last {
+                                        } else if eff_provoking_vertex_last {
                                             Some((s2, s1, s0))
                                         } else {
                                             Some((s0, s2, s1))
@@ -3388,7 +3188,7 @@ impl CpTokenSink<'_> {
                                         cull_dist_count,
                                     );
                                     if slot == 2 {
-                                        if pipe.provoking_vertex_last {
+                                        if eff_provoking_vertex_last {
                                             Some((2, 0, 1))
                                         } else {
                                             Some((0, 1, 2))
@@ -3413,8 +3213,7 @@ impl CpTokenSink<'_> {
                                 let cur_prim_id = prim_id;
                                 prim_id = prim_id.wrapping_add(1);
                                 if xfb_or_query_active {
-                                    let xfb_verts: [&ClipVertex; 3] = if pipe.provoking_vertex_last
-                                    {
+                                    let xfb_verts: [&ClipVertex; 3] = if eff_provoking_vertex_last {
                                         [tv1, tv2, tv0]
                                     } else {
                                         [tv0, tv1, tv2]
@@ -3482,7 +3281,7 @@ impl CpTokenSink<'_> {
                                     clip_poly,
                                     stats_on,
                                     eff_polygon_mode,
-                                    eff_depth_clamp_enable,
+                                    disable_z_clip,
                                 );
                             }
                         }

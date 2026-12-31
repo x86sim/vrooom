@@ -25,6 +25,39 @@ pub(crate) fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
     }
 }
 
+/// Deterministic FNV-1a 64-bit hash of a SPIR-V word stream (length-prefixed so two modules
+/// cannot collide by concatenation, and identical between `VkShaderModule` and inline
+/// `VK_KHR_maintenance5` `VkShaderModuleCreateInfo`).
+#[inline]
+pub(crate) fn fnv1a_words(words: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut h, &(words.len() as u64).to_le_bytes());
+    for &w in words {
+        fnv1a_update(&mut h, &w.to_le_bytes());
+    }
+    h
+}
+
+#[inline]
+unsafe fn fnv1a_words_from_raw(p_code: *const u32, n: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_update(&mut h, &(n as u64).to_le_bytes());
+    if (p_code as usize).is_multiple_of(core::mem::align_of::<u32>()) {
+        if let Some(s) = checked_raw_slice(p_code, n) {
+            for &w in s {
+                fnv1a_update(&mut h, &w.to_le_bytes());
+            }
+        }
+    } else {
+        let bytes = p_code as *const u8;
+        for i in 0..n {
+            let w = core::ptr::read_unaligned(bytes.add(i * 4) as *const u32);
+            fnv1a_update(&mut h, &w.to_le_bytes());
+        }
+    }
+    h
+}
+
 fn fnv1a_db_layout(h: &mut u64, dl: &vrooom_jit::DbPipelineLayoutDesc) {
     fnv1a_update(h, b"DBLY");
     for (s, set_opt) in dl.sets.iter().enumerate() {
@@ -58,7 +91,7 @@ fn fnv1a_db_layout(h: &mut u64, dl: &vrooom_jit::DbPipelineLayoutDesc) {
 }
 
 pub(crate) fn hash_compute_pipeline_key(
-    words: &[u32],
+    spirv_hash: u64,
     entry_name: &str,
     spec_key: &[(u32, u64)],
     binding_remap: &[(u32, u32, u32)],
@@ -68,9 +101,7 @@ pub(crate) fn hash_compute_pipeline_key(
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut h, b"COMP");
     fnv1a_update(&mut h, &subgroup_size.to_le_bytes());
-    for &w in words {
-        fnv1a_update(&mut h, &w.to_le_bytes());
-    }
+    fnv1a_update(&mut h, &spirv_hash.to_le_bytes());
     fnv1a_update(&mut h, entry_name.as_bytes());
     for &(k, v) in spec_key {
         fnv1a_update(&mut h, &k.to_le_bytes());
@@ -124,13 +155,13 @@ pub(crate) unsafe fn extract_compute_subgroup_size(
     Some(4)
 }
 
-/// Extract SPIR-V words for a pipeline shader stage, supporting both an explicit
-/// `VkShaderModule` handle and a `VK_KHR_maintenance5` inline `VkShaderModuleCreateInfo`
-/// chained in `st.pNext` when `st.module == VK_NULL_HANDLE`.
-pub(crate) unsafe fn extract_stage_spirv_words(
+/// Extract the precomputed FNV-1a SPIR-V hash for a pipeline shader stage without cloning the
+/// SPIR-V word buffer. Handles both `VkShaderModule` (O(1) lookup) and inline
+/// `VK_KHR_maintenance5` `VkShaderModuleCreateInfo` (zero-allocation direct hash).
+pub(crate) unsafe fn extract_stage_spirv_hash(
     dev: &VrooomDevice,
     st: &sys::VkPipelineShaderStageCreateInfo,
-) -> Option<(Option<GenHandle>, Vec<u32>)> {
+) -> Option<u64> {
     if !st.module.is_null() {
         let sm_h = GenHandle::from_raw_handle(st.module);
         if !sm_h.matches_kind(HandleKind::ShaderModule) {
@@ -138,7 +169,47 @@ pub(crate) unsafe fn extract_stage_spirv_words(
         }
         let sms = dev.pools.shader_modules.lock().unpoisoned();
         let sm = sms.get(sm_h.slot(), sm_h.generation())?;
-        return Some((Some(sm_h), sm.words.clone()));
+        return Some(sm.fnv1a_hash);
+    }
+    let mut inline_hash: Option<u64> = None;
+    walk_pnext(st.pNext, |node| {
+        if (*node).sType == sys::VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO {
+            let ci = &*(node as *const sys::VkShaderModuleCreateInfo);
+            if !ci.pCode.is_null()
+                && ci.codeSize >= 4
+                && ci.codeSize <= 64 * 1024 * 1024
+                && ci.codeSize.is_multiple_of(4)
+            {
+                let n = ci.codeSize / 4;
+                if (ci.pCode as usize).is_multiple_of(core::mem::align_of::<u32>()) {
+                    if checked_raw_slice(ci.pCode, n).is_some() {
+                        inline_hash = Some(fnv1a_words_from_raw(ci.pCode, n));
+                    }
+                } else {
+                    inline_hash = Some(fnv1a_words_from_raw(ci.pCode, n));
+                }
+            }
+        }
+    });
+    inline_hash
+}
+
+/// Extract SPIR-V words and precomputed FNV-1a hash for a pipeline shader stage, supporting both
+/// an explicit `VkShaderModule` handle (O(1) `Arc` refcount bump, zero copy) and a
+/// `VK_KHR_maintenance5` inline `VkShaderModuleCreateInfo` chained in `st.pNext` when
+/// `st.module == VK_NULL_HANDLE`.
+pub(crate) unsafe fn extract_stage_spirv_words(
+    dev: &VrooomDevice,
+    st: &sys::VkPipelineShaderStageCreateInfo,
+) -> Option<(Option<GenHandle>, Arc<[u32]>, u64)> {
+    if !st.module.is_null() {
+        let sm_h = GenHandle::from_raw_handle(st.module);
+        if !sm_h.matches_kind(HandleKind::ShaderModule) {
+            return None;
+        }
+        let sms = dev.pools.shader_modules.lock().unpoisoned();
+        let sm = sms.get(sm_h.slot(), sm_h.generation())?;
+        return Some((Some(sm_h), Arc::clone(&sm.words), sm.fnv1a_hash));
     }
     let mut inline_words: Option<Vec<u32>> = None;
     walk_pnext(st.pNext, |node| {
@@ -165,7 +236,10 @@ pub(crate) unsafe fn extract_stage_spirv_words(
             }
         }
     });
-    inline_words.map(|w| (None, w))
+    inline_words.map(|w| {
+        let h = fnv1a_words(&w);
+        (None, Arc::from(w), h)
+    })
 }
 
 pub(crate) unsafe fn extract_pipeline_create_flags2(
@@ -238,6 +312,18 @@ fn dynamic_state_bits(state: sys::VkDynamicState) -> u64 {
         sys::VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT => DYN_COLOR_WRITE_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT => DYN_COLOR_BLEND_ENABLE_EXT,
         sys::VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT => DYN_COLOR_BLEND_EQUATION_EXT,
+        sys::VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT => DYN_DEPTH_CLIP_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT => DYN_RASTERIZATION_SAMPLES_EXT,
+        sys::VK_DYNAMIC_STATE_RASTERIZATION_STREAM_EXT => DYN_RASTERIZATION_STREAM_EXT,
+        sys::VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT => DYN_SAMPLE_LOCATIONS_ENABLE_EXT,
+        sys::VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT => DYN_PROVOKING_VERTEX_MODE_EXT,
+        sys::VK_DYNAMIC_STATE_LINE_RASTERIZATION_MODE_EXT => DYN_LINE_RASTERIZATION_MODE_EXT,
+        sys::VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT => {
+            DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT
+        }
+        sys::VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT => {
+            DYN_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT
+        }
         sys::VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT => DYN_VIEWPORT | DYN_VIEWPORT_WITH_COUNT,
         sys::VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT => DYN_SCISSOR | DYN_SCISSOR_WITH_COUNT,
         _ => 0,
@@ -298,8 +384,11 @@ unsafe fn used_attachment_states(
 }
 
 /// First word of `pSampleMask`, the only one the driver uses. NULL means all samples.
-unsafe fn static_sample_mask(ms: &sys::VkPipelineMultisampleStateCreateInfo) -> u32 {
-    let words = usize::from(ms.rasterizationSamples != 0);
+unsafe fn static_sample_mask(
+    ms: &sys::VkPipelineMultisampleStateCreateInfo,
+    dynamic_samples: bool,
+) -> u32 {
+    let words = usize::from(dynamic_samples || ms.rasterizationSamples != 0);
     checked_raw_slice(ms.pSampleMask, words)
         .and_then(|mask| mask.first().copied())
         .unwrap_or(u32::MAX)
@@ -375,6 +464,14 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
     if (pipe_flags2 & sys::VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT) != 0 {
         part.is_descriptor_buffer = true;
     }
+    if (pipe_flags2 & sys::VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0 {
+        part.feedback_loop_aspects |= sys::VK_IMAGE_ASPECT_COLOR_BIT;
+    }
+    if (pipe_flags2 & sys::VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0
+    {
+        part.feedback_loop_aspects |=
+            sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
 
     if !ci.layout.is_null() {
         let pl_h = GenHandle::from_raw_handle(ci.layout);
@@ -432,7 +529,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         }
         for s in 0..ci.stageCount as usize {
             let st = &*ci.pStages.add(s);
-            let Some((sm_h_opt, words)) = extract_stage_spirv_words(dev, st) else {
+            let Some((sm_h_opt, words, _)) = extract_stage_spirv_words(dev, st) else {
                 return Err(sys::VK_ERROR_INITIALIZATION_FAILED);
             };
             let entry_name = if st.pName.is_null() {
@@ -538,6 +635,8 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             let mut l_stip_en = false;
             let mut l_stip_fac = 1u32;
             let mut l_stip_pat = 0xFFFFu16;
+            let mut has_explicit_dc = false;
+            let mut dc_enable = rs.depthClampEnable == 0;
             walk_pnext(rs.pNext, |node| {
                 if (*node).sType
                     == sys::VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT
@@ -560,6 +659,13 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
                     l_stip_en = ls.stippledLineEnable != 0;
                     l_stip_fac = ls.lineStippleFactor.max(1);
                     l_stip_pat = ls.lineStipplePattern;
+                } else if (*node).sType
+                    == sys::VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT
+                {
+                    let dc = &*(node
+                        as *const sys::VkPipelineRasterizationDepthClipStateCreateInfoEXT);
+                    has_explicit_dc = true;
+                    dc_enable = dc.depthClipEnable != 0;
                 }
             });
             part.cull_mode = vk_cull_mode_to_rast(rs.cullMode);
@@ -567,6 +673,8 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             part.polygon_mode = rs.polygonMode;
             part.rasterizer_discard_enable = rs.rasterizerDiscardEnable != 0;
             part.depth_clamp_enable = rs.depthClampEnable != 0;
+            part.has_explicit_depth_clip = has_explicit_dc;
+            part.depth_clip_enable = dc_enable;
             part.depth_bias_enable = rs.depthBiasEnable != 0;
             part.depth_bias_constant = rs.depthBiasConstantFactor;
             part.depth_bias_clamp = rs.depthBiasClamp;
@@ -640,7 +748,11 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
 
     let parse_multisample = |ms: &sys::VkPipelineMultisampleStateCreateInfo, dynamic: u64| {
         let dyn_sl = (dynamic & DYN_SAMPLE_LOCATIONS_EXT) != 0;
-        let rsamp = if ms.rasterizationSamples >= sys::VK_SAMPLE_COUNT_4_BIT {
+        let dyn_sl_en = (dynamic & DYN_SAMPLE_LOCATIONS_ENABLE_EXT) != 0;
+        let dyn_samples = (dynamic & DYN_RASTERIZATION_SAMPLES_EXT) != 0;
+        let rsamp = if dyn_samples {
+            1u32
+        } else if ms.rasterizationSamples >= sys::VK_SAMPLE_COUNT_4_BIT {
             4u32
         } else {
             1u32
@@ -648,7 +760,7 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         let smask = if (dynamic & DYN_SAMPLE_MASK_EXT) != 0 {
             u32::MAX
         } else {
-            static_sample_mask(ms)
+            static_sample_mask(ms, dyn_samples)
         };
         let mut sl_enable = false;
         let mut sl_static = None;
@@ -658,17 +770,18 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
             {
                 let psl = &*(node as *const sys::VkPipelineSampleLocationsStateCreateInfoEXT);
                 sl_enable = psl.sampleLocationsEnable != 0;
-                if sl_enable && !dyn_sl {
+                if (sl_enable || dyn_sl_en) && !dyn_sl {
                     let sli = &psl.sampleLocationsInfo;
                     let n = sli.sampleLocationsPerPixel.clamp(1, 4) as u8;
-                    if !sli.pSampleLocations.is_null() && sli.sampleLocationsCount > 0 {
-                        let cnt = (sli.sampleLocationsCount as usize).min(4);
+                    let cnt = (sli.sampleLocationsCount as usize).min(4);
+                    if let Some(locs) =
+                        checked_raw_slice(sli.pSampleLocations, cnt).filter(|s| !s.is_empty())
+                    {
                         let mut coords = [(0.5f32, 0.5f32); 4];
-                        for k in 0..cnt {
-                            let loc = &*sli.pSampleLocations.add(k);
-                            coords[k] = (loc.x, loc.y);
+                        for (dst, loc) in coords.iter_mut().zip(locs) {
+                            *dst = (loc.x, loc.y);
                         }
-                        sl_static = Some(SampleLocations::from_f32(n, &coords[..cnt]));
+                        sl_static = Some(SampleLocations::from_f32(n, &coords[..locs.len()]));
                     }
                 }
             }
@@ -695,6 +808,17 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
 
     if has_fs {
         part.frag_view_index_from_device_index = view_index_from_device;
+        if !rast_discard_static && ci.renderPass.is_null() {
+            part.is_dynamic_rendering = true;
+            if let Some(ri) = rendering {
+                part.fs_dyn_has_depth_format = ri.depthAttachmentFormat != sys::VK_FORMAT_UNDEFINED;
+                part.fs_dyn_has_stencil_format =
+                    ri.stencilAttachmentFormat != sys::VK_FORMAT_UNDEFINED;
+            } else {
+                part.fs_dyn_has_depth_format = false;
+                part.fs_dyn_has_stencil_format = false;
+            }
+        }
         if !rast_discard_static && uses_depth_stencil && !ci.pDepthStencilState.is_null() {
             let dss = &*ci.pDepthStencilState;
             part.depth_test_enable = dss.depthTestEnable != 0;
@@ -776,6 +900,33 @@ pub(crate) unsafe fn extract_graphics_part_uncompiled(
         if color_att_locs_ci.is_some() {
             part.color_attachment_locations = color_att_locs_ci;
         }
+        if !rast_discard_static && ci.renderPass.is_null() {
+            part.is_dynamic_rendering = true;
+            if let Some(ri) = rendering {
+                let mut mask = 0u8;
+                let cnt = (ri.colorAttachmentCount as usize).min(MAX_COLOR_ATTACHMENTS);
+                if let Some(fmts) = checked_raw_slice(ri.pColorAttachmentFormats, cnt) {
+                    for (i, &f) in fmts.iter().enumerate() {
+                        if f != sys::VK_FORMAT_UNDEFINED {
+                            mask |= 1u8 << i;
+                        }
+                    }
+                }
+                part.dyn_color_format_mask = mask;
+                part.dyn_has_depth_format = ri.depthAttachmentFormat != sys::VK_FORMAT_UNDEFINED;
+                part.dyn_has_stencil_format =
+                    ri.stencilAttachmentFormat != sys::VK_FORMAT_UNDEFINED;
+            } else {
+                part.dyn_color_format_mask = 0;
+                part.dyn_has_depth_format = false;
+                part.dyn_has_stencil_format = false;
+            }
+        } else if !ci.renderPass.is_null() {
+            part.is_dynamic_rendering = false;
+            part.dyn_color_format_mask = 0xFF;
+            part.dyn_has_depth_format = true;
+            part.dyn_has_stencil_format = true;
+        }
     } else if color_att_locs_ci.is_some() {
         part.color_attachment_locations = color_att_locs_ci;
     }
@@ -799,7 +950,7 @@ pub(crate) unsafe fn compute_pipeline_key_from_create_info(
         }
         if (*node).sType == sys::VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO {
             let ci = &*(node as *const sys::VkComputePipelineCreateInfo);
-            if let Some((_, words)) = extract_stage_spirv_words(dev, &ci.stage) {
+            if let Some((_, words, _)) = extract_stage_spirv_words(dev, &ci.stage) {
                 let entry_name = if ci.stage.pName.is_null() {
                     "main"
                 } else {
@@ -996,6 +1147,18 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
     let effective_dyn = own_dynamic | library_dynamic;
     fnv1a_update(&mut h, &effective_dyn.to_le_bytes());
     let dynamic = |bit: u64| (effective_dyn & bit) != 0;
+    if !dynamic(DYN_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT) {
+        let mut fb_aspects = 0u32;
+        if (pipe_flags & sys::VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0 {
+            fb_aspects |= sys::VK_IMAGE_ASPECT_COLOR_BIT;
+        }
+        if (pipe_flags & sys::VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)
+            != 0
+        {
+            fb_aspects |= sys::VK_IMAGE_ASPECT_DEPTH_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT;
+        }
+        fnv1a_update(&mut h, &fb_aspects.to_le_bytes());
+    }
     // Values behind an enable count if it is on or may be set at draw time. A library cannot
     // know what the pipeline linking it makes dynamic, so it keys them all.
     let may_enable = |enable: sys::VkBool32, bit: u64| enable != 0 || is_library || dynamic(bit);
@@ -1014,10 +1177,8 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
                 continue;
             }
             fnv1a_update(&mut h, &(st.stage as u32).to_le_bytes());
-            if let Some((_, words)) = extract_stage_spirv_words(dev, st) {
-                for &w in &words {
-                    fnv1a_update(&mut h, &w.to_le_bytes());
-                }
+            if let Some(spirv_hash) = extract_stage_spirv_hash(dev, st) {
+                fnv1a_update(&mut h, &spirv_hash.to_le_bytes());
             }
             if !st.pName.is_null() {
                 fnv1a_update(&mut h, CStr::from_ptr(st.pName).to_bytes());
@@ -1044,16 +1205,23 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         if let Some(ri) = rendering {
             fnv1a_update(&mut h, b"RNDR");
             fnv1a_update(&mut h, &ri.viewMask.to_le_bytes());
-            // Formats are ignored (and may dangle) without fragment output state.
-            if fragment_output && !discard {
-                fnv1a_update(&mut h, &ri.colorAttachmentCount.to_le_bytes());
-                let formats =
-                    checked_raw_slice(ri.pColorAttachmentFormats, ri.colorAttachmentCount as usize);
-                for &format in formats.unwrap_or_default() {
-                    fnv1a_update(&mut h, &format.to_le_bytes());
+            // Color attachment formats are ignored (and may dangle) without fragment output state;
+            // depth/stencil attachment formats may be supplied by either FS or FO GPL libraries.
+            if !discard {
+                if fragment_output {
+                    fnv1a_update(&mut h, &ri.colorAttachmentCount.to_le_bytes());
+                    let formats = checked_raw_slice(
+                        ri.pColorAttachmentFormats,
+                        ri.colorAttachmentCount as usize,
+                    );
+                    for &format in formats.unwrap_or_default() {
+                        fnv1a_update(&mut h, &format.to_le_bytes());
+                    }
                 }
-                fnv1a_update(&mut h, &ri.depthAttachmentFormat.to_le_bytes());
-                fnv1a_update(&mut h, &ri.stencilAttachmentFormat.to_le_bytes());
+                if fragment || fragment_output {
+                    fnv1a_update(&mut h, &ri.depthAttachmentFormat.to_le_bytes());
+                    fnv1a_update(&mut h, &ri.stencilAttachmentFormat.to_le_bytes());
+                }
             }
         }
     } else if pre_raster || fragment || fragment_output {
@@ -1183,6 +1351,7 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         let mut stipple_enable = 0u32;
         let mut stipple_factor = 1u32;
         let mut stipple_pattern = 0xFFFFu16;
+        let mut explicit_depth_clip: Option<u32> = None;
         walk_pnext(rs.pNext, |node| {
             if (*node).sType
                 == sys::VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT
@@ -1203,11 +1372,38 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
                 stipple_enable = ls.stippledLineEnable;
                 stipple_factor = ls.lineStippleFactor.max(1);
                 stipple_pattern = ls.lineStipplePattern;
+            } else if (*node).sType
+                == sys::VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT
+            {
+                let dc =
+                    &*(node as *const sys::VkPipelineRasterizationDepthClipStateCreateInfoEXT);
+                explicit_depth_clip = Some(dc.depthClipEnable);
             }
         });
-        fnv1a_update(&mut h, &provoking_vertex.to_le_bytes());
-        fnv1a_update(&mut h, &stream.to_le_bytes());
-        fnv1a_update(&mut h, &line_mode.to_le_bytes());
+        if !dynamic(DYN_DEPTH_CLIP_ENABLE_EXT) {
+            match explicit_depth_clip {
+                Some(v) => {
+                    fnv1a_update(&mut h, &[1u8]);
+                    fnv1a_update(&mut h, &u32::from(v != 0).to_le_bytes());
+                }
+                None if !dynamic(DYN_DEPTH_CLAMP_ENABLE_EXT) => {
+                    fnv1a_update(&mut h, &[1u8]);
+                    fnv1a_update(&mut h, &u32::from(rs.depthClampEnable == 0).to_le_bytes());
+                }
+                None => {
+                    fnv1a_update(&mut h, &[0u8]);
+                }
+            }
+        }
+        if !dynamic(DYN_PROVOKING_VERTEX_MODE_EXT) {
+            fnv1a_update(&mut h, &provoking_vertex.to_le_bytes());
+        }
+        if !dynamic(DYN_RASTERIZATION_STREAM_EXT) {
+            fnv1a_update(&mut h, &stream.to_le_bytes());
+        }
+        if !dynamic(DYN_LINE_RASTERIZATION_MODE_EXT) {
+            fnv1a_update(&mut h, &line_mode.to_le_bytes());
+        }
         if !dynamic(DYN_LINE_STIPPLE_ENABLE_EXT) {
             fnv1a_update(&mut h, &stipple_enable.to_le_bytes());
         }
@@ -1227,7 +1423,9 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
                 negative_one_to_one = dcc.negativeOneToOne;
             }
         });
-        fnv1a_update(&mut h, &negative_one_to_one.to_le_bytes());
+        if !dynamic(DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT) {
+            fnv1a_update(&mut h, &negative_one_to_one.to_le_bytes());
+        }
         // WITH_COUNT makes the count and the values dynamic.
         if !dynamic(DYN_VIEWPORT_WITH_COUNT) {
             fnv1a_update(&mut h, &vp.viewportCount.to_le_bytes());
@@ -1258,7 +1456,9 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
     }
     if (fragment || fragment_output) && !discard && !ci.pMultisampleState.is_null() {
         let ms = &*ci.pMultisampleState;
-        fnv1a_update(&mut h, &(ms.rasterizationSamples as u32).to_le_bytes());
+        if !dynamic(DYN_RASTERIZATION_SAMPLES_EXT) {
+            fnv1a_update(&mut h, &(ms.rasterizationSamples as u32).to_le_bytes());
+        }
         // One value covers the enable too: minSampleShading is ignored when it is off.
         let min_shading = if ms.sampleShadingEnable != 0 {
             ms.minSampleShading
@@ -1267,7 +1467,10 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
         };
         fnv1a_update(&mut h, &min_shading.to_le_bytes());
         if !dynamic(DYN_SAMPLE_MASK_EXT) {
-            fnv1a_update(&mut h, &static_sample_mask(ms).to_le_bytes());
+            fnv1a_update(
+                &mut h,
+                &static_sample_mask(ms, dynamic(DYN_RASTERIZATION_SAMPLES_EXT)).to_le_bytes(),
+            );
         }
         if !dynamic(DYN_ALPHA_TO_COVERAGE_ENABLE_EXT) {
             fnv1a_update(&mut h, &ms.alphaToCoverageEnable.to_le_bytes());
@@ -1284,10 +1487,14 @@ pub(crate) unsafe fn hash_graphics_pipeline_key(
                     Some(&*(node as *const sys::VkPipelineSampleLocationsStateCreateInfoEXT));
             }
         });
-        let locations = locations.filter(|sl| sl.sampleLocationsEnable != 0);
-        fnv1a_update(&mut h, &[u8::from(locations.is_some())]);
-        if let Some(sl) = locations {
-            if !dynamic(DYN_SAMPLE_LOCATIONS_EXT) {
+        let sl_enable = locations.is_some_and(|sl| sl.sampleLocationsEnable != 0);
+        if !dynamic(DYN_SAMPLE_LOCATIONS_ENABLE_EXT) {
+            fnv1a_update(&mut h, &[u8::from(sl_enable)]);
+        }
+        if !dynamic(DYN_SAMPLE_LOCATIONS_EXT)
+            && (sl_enable || dynamic(DYN_SAMPLE_LOCATIONS_ENABLE_EXT))
+        {
+            if let Some(sl) = locations {
                 let info = &sl.sampleLocationsInfo;
                 fnv1a_update(&mut h, &info.sampleLocationsPerPixel.to_le_bytes());
                 let count = (info.sampleLocationsCount as usize).min(4);
@@ -1678,6 +1885,7 @@ impl VrooomDriver {
             let (
                 sm_h_opt,
                 words,
+                spirv_hash,
                 entry_name,
                 spec_key,
                 spec_overrides,
@@ -1700,15 +1908,28 @@ impl VrooomDriver {
                 else {
                     return sys::VK_ERROR_INITIALIZATION_FAILED;
                 };
+                let spirv_hash = fnv1a_words(&w);
                 let smap: HashMap<u32, u64> = sk.iter().copied().collect();
                 (
-                    None, w, en, sk, smap, remap, sg_sz, is_db, db_l, db_imm, true,
+                    None,
+                    Arc::from(w),
+                    spirv_hash,
+                    en,
+                    sk,
+                    smap,
+                    remap,
+                    sg_sz,
+                    is_db,
+                    db_l,
+                    db_imm,
+                    true,
                 )
             } else {
                 let Some(sg_sz) = extract_compute_subgroup_size(&ci.stage) else {
                     return sys::VK_ERROR_INITIALIZATION_FAILED;
                 };
-                let Some((sm_h_opt, words)) = extract_stage_spirv_words(dev, &ci.stage) else {
+                let Some((sm_h_opt, words, spirv_hash)) = extract_stage_spirv_words(dev, &ci.stage)
+                else {
                     return sys::VK_ERROR_INITIALIZATION_FAILED;
                 };
                 let entry_name = if ci.stage.pName.is_null() {
@@ -1749,6 +1970,7 @@ impl VrooomDriver {
                 (
                     sm_h_opt,
                     words,
+                    spirv_hash,
                     entry_name,
                     spec_key,
                     spec_overrides,
@@ -1762,7 +1984,7 @@ impl VrooomDriver {
             };
 
             let pipe_hash = hash_compute_pipeline_key(
-                &words,
+                spirv_hash,
                 &entry_name,
                 &spec_key,
                 &binding_remap,
@@ -1849,7 +2071,9 @@ impl VrooomDriver {
                 }
             };
             let capture_data = (pipe_flags & sys::VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR) != 0;
-            let captured_bin = if capture_data || !dev.disable_pipeline_binary_internal_cache {
+            let want_internal_bin_cache =
+                dev.pipeline_binary_enabled && !dev.disable_pipeline_binary_internal_cache;
+            let captured_bin = if capture_data || want_internal_bin_cache {
                 let data = pipeline_bin::serialize_compute_binary(
                     &words,
                     &entry_name,
@@ -1861,7 +2085,7 @@ impl VrooomDriver {
                     &db_imm_samplers,
                 );
                 let key = pipeline_bin::hash_256(b"CMP", &data);
-                if !dev.disable_pipeline_binary_internal_cache {
+                if want_internal_bin_cache {
                     let mut pbc = dev.pools.pipeline_binary_cache.lock().unpoisoned();
                     if pbc.len() >= 512 {
                         pbc.clear();
@@ -2164,10 +2388,12 @@ impl VrooomDriver {
             }
 
             let capture_data = (pipe_flags & sys::VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR) != 0;
-            let captured_bin = if capture_data || !dev.disable_pipeline_binary_internal_cache {
+            let want_internal_bin_cache =
+                dev.pipeline_binary_enabled && !dev.disable_pipeline_binary_internal_cache;
+            let captured_bin = if capture_data || want_internal_bin_cache {
                 let data = pipeline_bin::serialize_graphics_binary(&part);
                 let key = pipeline_bin::hash_256(b"GFX", &data);
-                if !dev.disable_pipeline_binary_internal_cache {
+                if want_internal_bin_cache {
                     let mut pbc = dev.pools.pipeline_binary_cache.lock().unpoisoned();
                     if pbc.len() >= 512 {
                         pbc.clear();
@@ -2248,6 +2474,8 @@ impl VrooomDriver {
                     primitive_restart_enable: part.primitive_restart_enable,
                     rasterizer_discard_enable: part.rasterizer_discard_enable,
                     depth_clamp_enable: part.depth_clamp_enable,
+                    has_explicit_depth_clip: part.has_explicit_depth_clip,
+                    depth_clip_enable: part.depth_clip_enable,
                     negative_one_to_one: part.negative_one_to_one,
                     depth_bias_enable: part.depth_bias_enable,
                     depth_bias_constant: part.depth_bias_constant,
@@ -2292,6 +2520,12 @@ impl VrooomDriver {
                     alpha_to_one_enable: part.alpha_to_one_enable,
                     sample_locations_enable,
                     static_sample_locations,
+                    is_dynamic_rendering: part.is_dynamic_rendering,
+                    dyn_color_format_mask: part.dyn_color_format_mask,
+                    dyn_has_depth_format: part.dyn_has_depth_format || part.fs_dyn_has_depth_format,
+                    dyn_has_stencil_format: part.dyn_has_stencil_format
+                        || part.fs_dyn_has_stencil_format,
+                    feedback_loop_aspects: part.feedback_loop_aspects,
                     is_descriptor_buffer: part.is_descriptor_buffer,
                     db_immutable_samplers: part.db_immutable_samplers.clone(),
                 });
@@ -2449,7 +2683,7 @@ impl VrooomDriver {
                 }
             }
         } else if !ci.pPipelineCreateInfo.is_null() {
-            if dev.disable_pipeline_binary_internal_cache {
+            if !dev.pipeline_binary_enabled || dev.disable_pipeline_binary_internal_cache {
                 out.pipelineBinaryCount = 0;
                 return sys::VK_PIPELINE_BINARY_MISSING_KHR;
             }

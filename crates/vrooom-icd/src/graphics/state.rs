@@ -60,7 +60,9 @@ pub struct ImageState {
     pub mip_strides: [u32; MAX_MIP_LEVELS],
     pub alloc_size: u64,
     #[allow(dead_code)]
-    pub usage: sys::VkImageUsageFlags,
+    pub usage: sys::VkImageUsageFlags2KHR,
+    #[allow(dead_code)]
+    pub flags: sys::VkImageCreateFlags2KHR,
     pub protected: bool,
     pub bound_ptr: *mut u8,
     pub bound_size: u64,
@@ -211,7 +213,16 @@ impl ImageState {
         }
     }
 
+    #[cfg(test)]
     pub fn new(info: &sys::VkImageCreateInfo) -> Self {
+        Self::new_with_flags2(info, info.usage as u64, info.flags as u64)
+    }
+
+    pub fn new_with_flags2(
+        info: &sys::VkImageCreateInfo,
+        usage: sys::VkImageUsageFlags2KHR,
+        flags: sys::VkImageCreateFlags2KHR,
+    ) -> Self {
         let width = info.extent.width.max(1);
         let height = info.extent.height.max(1);
         let depth = info.extent.depth.max(1);
@@ -219,7 +230,7 @@ impl ImageState {
         let array_layers = info.arrayLayers.max(1);
         let samples = info.samples.max(1);
         let fmt_u32 = info.format as u32;
-        let is_disjoint = (info.flags & sys::VK_IMAGE_CREATE_DISJOINT_BIT) != 0;
+        let is_disjoint = (flags & (sys::VK_IMAGE_CREATE_DISJOINT_BIT as u64)) != 0;
 
         let mut mip_offsets = [0u64; MAX_MIP_LEVELS];
         let mut mip_strides = [0u32; MAX_MIP_LEVELS];
@@ -300,8 +311,9 @@ impl ImageState {
                 mip_offsets,
                 mip_strides,
                 alloc_size: cur_off.max(64),
-                usage: info.usage,
-                protected: (info.flags & sys::VK_IMAGE_CREATE_PROTECTED_BIT) != 0,
+                usage,
+                flags,
+                protected: (flags & (sys::VK_IMAGE_CREATE_PROTECTED_BIT as u64)) != 0,
                 bound_ptr: core::ptr::null_mut(),
                 bound_size: 0,
                 plane_bpps,
@@ -394,8 +406,9 @@ impl ImageState {
             mip_offsets,
             mip_strides,
             alloc_size,
-            usage: info.usage,
-            protected: (info.flags & sys::VK_IMAGE_CREATE_PROTECTED_BIT) != 0,
+            usage,
+            flags,
+            protected: (flags & (sys::VK_IMAGE_CREATE_PROTECTED_BIT as u64)) != 0,
             bound_ptr: core::ptr::null_mut(),
             bound_size: 0,
             plane_bpps,
@@ -452,7 +465,8 @@ impl ImageState {
             mip_offsets,
             mip_strides,
             alloc_size: size,
-            usage,
+            usage: usage as u64,
+            flags: 0,
             protected: false,
             bound_ptr: ptr,
             bound_size: size,
@@ -757,6 +771,8 @@ pub struct ImageViewState {
     pub layer_count: u32,
     pub aspect_mask: u32,
     pub swizzle: [u8; 4],
+    #[allow(dead_code)]
+    pub usage: sys::VkImageUsageFlags2KHR,
     /// Precomputed descriptor payload populated at `vkCreateImageView` time (when the underlying
     /// image is already memory-bound per Vulkan spec), avoiding `images` lock and ~400-insn
     /// `ImageState::to_descriptor_binding` recomputation on every `vkUpdateDescriptorSets`.
@@ -1005,13 +1021,21 @@ pub const DYN_COLOR_WRITE_ENABLE_EXT: u64 = 1 << 36;
 pub const DYN_LOGIC_OP_ENABLE_EXT: u64 = 1 << 37;
 pub const DYN_COLOR_BLEND_ENABLE_EXT: u64 = 1 << 38;
 pub const DYN_COLOR_BLEND_EQUATION_EXT: u64 = 1 << 39;
+pub const DYN_DEPTH_CLIP_ENABLE_EXT: u64 = 1 << 40;
+pub const DYN_RASTERIZATION_SAMPLES_EXT: u64 = 1 << 41;
+pub const DYN_RASTERIZATION_STREAM_EXT: u64 = 1 << 42;
+pub const DYN_SAMPLE_LOCATIONS_ENABLE_EXT: u64 = 1 << 43;
+pub const DYN_PROVOKING_VERTEX_MODE_EXT: u64 = 1 << 44;
+pub const DYN_LINE_RASTERIZATION_MODE_EXT: u64 = 1 << 45;
+pub const DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT: u64 = 1 << 46;
+pub const DYN_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT: u64 = 1 << 47;
 /// With all of these dynamic, `pAttachments` is ignored and may dangle.
 pub const DYN_BLEND_ATTACHMENT_STATE: u64 =
     DYN_COLOR_BLEND_ENABLE_EXT | DYN_COLOR_BLEND_EQUATION_EXT | DYN_COLOR_WRITE_MASK_EXT;
 
 #[derive(Clone)]
 pub struct RawStageDesc {
-    pub words: Vec<u32>,
+    pub words: Arc<[u32]>,
     pub entry_name: String,
     pub spec_overrides: Vec<(u32, u64)>,
 }
@@ -1040,6 +1064,8 @@ pub struct GraphicsPipelineLibraryPart {
     pub polygon_mode: sys::VkPolygonMode,
     pub rasterizer_discard_enable: bool,
     pub depth_clamp_enable: bool,
+    pub has_explicit_depth_clip: bool,
+    pub depth_clip_enable: bool,
     pub negative_one_to_one: bool,
     pub depth_bias_enable: bool,
     pub depth_bias_constant: f32,
@@ -1083,6 +1109,8 @@ pub struct GraphicsPipelineLibraryPart {
     pub fs_sample_locations_enable: bool,
     pub fs_static_sample_locations: Option<SampleLocations>,
     pub frag_view_index_from_device_index: bool,
+    pub fs_dyn_has_depth_format: bool,
+    pub fs_dyn_has_stencil_format: bool,
     // Fragment output interface subset
     pub color_blend_count: usize,
     /// Bit `i` set: static `pColorWriteEnables[i]` is `VK_FALSE`.
@@ -1100,6 +1128,19 @@ pub struct GraphicsPipelineLibraryPart {
     pub alpha_to_one_enable: bool,
     pub sample_locations_enable: bool,
     pub static_sample_locations: Option<SampleLocations>,
+    /// True when the fragment-output interface uses dynamic rendering (`renderPass == NULL`),
+    /// enabling `VK_EXT_dynamic_rendering_unused_attachments` masking of `VK_FORMAT_UNDEFINED`
+    /// color/depth/stencil slots against the active `vkCmdBeginRendering` attachments.
+    pub is_dynamic_rendering: bool,
+    /// Bit `i` set iff `VkPipelineRenderingCreateInfo::pColorAttachmentFormats[i] != UNDEFINED`.
+    pub dyn_color_format_mask: u8,
+    /// True iff `VkPipelineRenderingCreateInfo::depthAttachmentFormat != UNDEFINED`.
+    pub dyn_has_depth_format: bool,
+    /// True iff `VkPipelineRenderingCreateInfo::stencilAttachmentFormat != UNDEFINED`.
+    pub dyn_has_stencil_format: bool,
+    /// Static attachment feedback loop aspect mask derived from
+    /// `VK_PIPELINE_CREATE_{COLOR,DEPTH_STENCIL}_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT`.
+    pub feedback_loop_aspects: u32,
     // Accumulated dynamic state mask across included subsets
     pub dynamic_state_mask: u64,
 }
@@ -1122,6 +1163,8 @@ impl Default for GraphicsPipelineLibraryPart {
             polygon_mode: sys::VK_POLYGON_MODE_FILL,
             rasterizer_discard_enable: false,
             depth_clamp_enable: false,
+            has_explicit_depth_clip: false,
+            depth_clip_enable: true,
             negative_one_to_one: false,
             depth_bias_enable: false,
             depth_bias_constant: 0.0,
@@ -1163,6 +1206,8 @@ impl Default for GraphicsPipelineLibraryPart {
             fs_sample_locations_enable: false,
             fs_static_sample_locations: None,
             frag_view_index_from_device_index: false,
+            fs_dyn_has_depth_format: false,
+            fs_dyn_has_stencil_format: false,
             color_blend_count: 0,
             color_write_disable: 0,
             blends: [ColorBlendState::default(); MAX_COLOR_ATTACHMENTS],
@@ -1178,6 +1223,11 @@ impl Default for GraphicsPipelineLibraryPart {
             alpha_to_one_enable: false,
             sample_locations_enable: false,
             static_sample_locations: None,
+            is_dynamic_rendering: false,
+            dyn_color_format_mask: 0xFF,
+            dyn_has_depth_format: true,
+            dyn_has_stencil_format: true,
+            feedback_loop_aspects: 0,
             dynamic_state_mask: 0,
         }
     }
@@ -1187,6 +1237,7 @@ impl GraphicsPipelineLibraryPart {
     pub fn merge_from(&mut self, other: &Self) {
         self.flags |= other.flags;
         self.dynamic_state_mask |= other.dynamic_state_mask;
+        self.feedback_loop_aspects |= other.feedback_loop_aspects;
         for &entry in &other.binding_remap {
             if !self.binding_remap.contains(&entry) {
                 self.binding_remap.push(entry);
@@ -1237,6 +1288,8 @@ impl GraphicsPipelineLibraryPart {
             self.polygon_mode = other.polygon_mode;
             self.rasterizer_discard_enable = other.rasterizer_discard_enable;
             self.depth_clamp_enable = other.depth_clamp_enable;
+            self.has_explicit_depth_clip = other.has_explicit_depth_clip;
+            self.depth_clip_enable = other.depth_clip_enable;
             self.negative_one_to_one = other.negative_one_to_one;
             self.depth_bias_enable = other.depth_bias_enable;
             self.depth_bias_constant = other.depth_bias_constant;
@@ -1285,6 +1338,11 @@ impl GraphicsPipelineLibraryPart {
                 self.fs_sample_locations_enable = other.fs_sample_locations_enable;
                 self.fs_static_sample_locations = other.fs_static_sample_locations;
             }
+            self.fs_dyn_has_depth_format = other.fs_dyn_has_depth_format;
+            self.fs_dyn_has_stencil_format = other.fs_dyn_has_stencil_format;
+            if other.is_dynamic_rendering {
+                self.is_dynamic_rendering = true;
+            }
         }
         if (other.flags & sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0
         {
@@ -1305,6 +1363,10 @@ impl GraphicsPipelineLibraryPart {
             self.alpha_to_one_enable = other.alpha_to_one_enable;
             self.sample_locations_enable = other.sample_locations_enable;
             self.static_sample_locations = other.static_sample_locations;
+            self.is_dynamic_rendering = other.is_dynamic_rendering;
+            self.dyn_color_format_mask = other.dyn_color_format_mask;
+            self.dyn_has_depth_format = other.dyn_has_depth_format;
+            self.dyn_has_stencil_format = other.dyn_has_stencil_format;
         }
     }
 }
@@ -1326,6 +1388,8 @@ pub struct GraphicsPipelineState {
     pub primitive_restart_enable: bool,
     pub rasterizer_discard_enable: bool,
     pub depth_clamp_enable: bool,
+    pub has_explicit_depth_clip: bool,
+    pub depth_clip_enable: bool,
     pub negative_one_to_one: bool,
     pub depth_bias_enable: bool,
     pub depth_bias_constant: f32,
@@ -1371,6 +1435,11 @@ pub struct GraphicsPipelineState {
     pub alpha_to_one_enable: bool,
     pub sample_locations_enable: bool,
     pub static_sample_locations: Option<SampleLocations>,
+    pub is_dynamic_rendering: bool,
+    pub dyn_color_format_mask: u8,
+    pub dyn_has_depth_format: bool,
+    pub dyn_has_stencil_format: bool,
+    pub feedback_loop_aspects: u32,
     pub is_descriptor_buffer: bool,
     pub db_immutable_samplers:
         [Option<Arc<[vrooom_jit::DescriptorSamplerBinding]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
@@ -1919,6 +1988,7 @@ pub struct GeomBatchParams {
     pub front_face: FrontFace,
     pub active_varyings: usize,
     pub depth_clamp: bool,
+    pub depth_clip: bool,
     pub depth_bias_enable: bool,
     pub depth_bias_constant: f32,
     pub depth_bias_slope: f32,
@@ -1965,6 +2035,7 @@ impl Default for GeomBatchParams {
             front_face: FrontFace::CounterClockwise,
             active_varyings: 0,
             depth_clamp: false,
+            depth_clip: true,
             depth_bias_enable: false,
             depth_bias_constant: 0.0,
             depth_bias_slope: 0.0,

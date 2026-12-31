@@ -84,15 +84,20 @@ static const FeatureStruct kFeatureStructs[] = {
     ROW(VkPhysicalDeviceSubgroupSizeControlFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES, computeFullSubgroups),
     ROW(VkPhysicalDeviceAccelerationStructureFeaturesKHR, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, descriptorBindingAccelerationStructureUpdateAfterBind),
     ROW(VkPhysicalDeviceRayQueryFeaturesKHR, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, rayQuery),
+    ROW(VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR, rayTracingPositionFetch),
     ROW(VkPhysicalDeviceTextureCompressionASTCHDRFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES, textureCompressionASTC_HDR),
     ROW(VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES, shaderZeroInitializeWorkgroupMemory),
     ROW(VkPhysicalDeviceDynamicRenderingLocalReadFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES, dynamicRenderingLocalRead),
+    ROW(VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT, dynamicRenderingUnusedAttachments),
+    ROW(VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT, attachmentFeedbackLoopLayout),
+    ROW(VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT, attachmentFeedbackLoopDynamicState),
     ROW(VkPhysicalDeviceGlobalPriorityQueryFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GLOBAL_PRIORITY_QUERY_FEATURES, globalPriorityQuery),
     ROW(VkPhysicalDeviceIndexTypeUint8Features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES, indexTypeUint8),
     ROW(VkPhysicalDeviceMultiDrawFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT, multiDraw),
     ROW(VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT, primitiveTopologyPatchListRestart),
     ROW(VkPhysicalDevice4444FormatsFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_4444_FORMATS_FEATURES_EXT, formatA4B4G4R4),
     ROW(VkPhysicalDeviceDepthClipControlFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT, depthClipControl),
+    ROW(VkPhysicalDeviceDepthClipEnableFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT, depthClipEnable),
     ROW(VkPhysicalDeviceCustomBorderColorFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, customBorderColorWithoutFormat),
     ROW(VkPhysicalDeviceBorderColorSwizzleFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT, borderColorSwizzleFromImage),
     ROW(VkPhysicalDeviceExtendedDynamicStateFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT, extendedDynamicState),
@@ -171,8 +176,14 @@ static int compare(const char* name, const VkBool32* driver,
     return failures;
 }
 
+static int is_hardened_test_mode(void) {
+    const char* v = getenv("VROOOM_TEST_HARDENED");
+    return v && strcmp(v, "1") == 0;
+}
+
 static int check_features(VkPhysicalDevice gpu) {
     int failures = 0;
+    const int hardened = is_hardened_test_mode();
 
     VkPhysicalDeviceFeatures driver10;
     vkGetPhysicalDeviceFeatures(gpu, &driver10);
@@ -199,6 +210,14 @@ static int check_features(VkPhysicalDevice gpu) {
             .pNext = &driver,
         };
         vkGetPhysicalDeviceFeatures2(gpu, &query);
+        if (hardened &&
+            row->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
+            // Hardened builds intentionally omit VK_EXT_descriptor_buffer and report all
+            // descriptor-buffer features VK_FALSE so vkGetDescriptorEXT cannot disclose host VAs.
+            failures += compare(row->name, (const VkBool32*)((const char*)&driver + start),
+                                (const VkBool32*)((const char*)&compat + start), count);
+            continue;
+        }
         claim_all((VkBool32*)((char*)&compat + start), count);
         clamp_features_pnext(&compat);
 
@@ -308,6 +327,7 @@ static int check_descriptor_limits(VkPhysicalDevice gpu) {
 }
 
 static int check_extensions(VkPhysicalDevice gpu) {
+    const int hardened = is_hardened_test_mode();
     uint32_t count = 0;
     if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL) != VK_SUCCESS) return 1;
     VkExtensionProperties* listed = calloc(count, sizeof(*listed));
@@ -316,12 +336,19 @@ static int check_extensions(VkPhysicalDevice gpu) {
     if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, listed) != VK_SUCCESS) ++failures;
 
     for (uint32_t i = 0; i < count; ++i) {
+        if (hardened && strcmp(listed[i].extensionName, "VK_EXT_descriptor_buffer") == 0) {
+            fprintf(stderr, "FAIL: hardened driver must not advertise VK_EXT_descriptor_buffer\n");
+            ++failures;
+        }
         if (!is_allowed_device_ext(listed[i].extensionName)) {
             fprintf(stderr, "FAIL: compat layer hides %s\n", listed[i].extensionName);
             ++failures;
         }
     }
     for (size_t i = 0; i < kAllowedDeviceExtensionsCount; ++i) {
+        if (hardened && strcmp(kAllowedDeviceExtensions[i], "VK_EXT_descriptor_buffer") == 0) {
+            continue;
+        }
         uint32_t j = 0;
         while (j < count && strcmp(listed[j].extensionName, kAllowedDeviceExtensions[i]) != 0) ++j;
         if (j == count) {

@@ -160,9 +160,9 @@ pub(super) unsafe fn apply_rop_word_32(
                 let dr = (prev & 0x3FF) as f32 * (1.0 / 1023.0);
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
-                let ri = (clamp_unit_scalar(sr * sa + dr * inv_sa) * 1023.0 + 0.5) as u32;
-                let gi = (clamp_unit_scalar(sg * sa + dg * inv_sa) * 1023.0 + 0.5) as u32;
-                let bi = (clamp_unit_scalar(sb * sa + db * inv_sa) * 1023.0 + 0.5) as u32;
+                let ri = (clamp_unit_scalar(sr * sa + dr * inv_sa) * 1023.0).round() as u32;
+                let gi = (clamp_unit_scalar(sg * sa + dg * inv_sa) * 1023.0).round() as u32;
+                let bi = (clamp_unit_scalar(sb * sa + db * inv_sa) * 1023.0).round() as u32;
                 let ai_bits = if mode == MODE_ALPHA_OVER_RGB {
                     prev & 0xC000_0000
                 } else {
@@ -172,7 +172,7 @@ pub(super) unsafe fn apply_rop_word_32(
                     } else {
                         sa * sa + da * inv_sa
                     };
-                    (((clamp_unit_scalar(oa) * 3.0 + 0.5) as u32) & 3) << 30
+                    (((clamp_unit_scalar(oa) * 3.0).round() as u32) & 3) << 30
                 };
                 *dst_word = ri | (gi << 10) | (bi << 20) | ai_bits;
                 return;
@@ -188,10 +188,10 @@ pub(super) unsafe fn apply_rop_word_32(
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let da = (prev >> 30) as f32 * (1.0 / 3.0);
-                let ri = (clamp_unit_scalar(sr + dr * inv_sa) * 1023.0 + 0.5) as u32;
-                let gi = (clamp_unit_scalar(sg + dg * inv_sa) * 1023.0 + 0.5) as u32;
-                let bi = (clamp_unit_scalar(sb + db * inv_sa) * 1023.0 + 0.5) as u32;
-                let ai = ((clamp_unit_scalar(sa + da * inv_sa) * 3.0 + 0.5) as u32) & 3;
+                let ri = (clamp_unit_scalar(sr + dr * inv_sa) * 1023.0).round() as u32;
+                let gi = (clamp_unit_scalar(sg + dg * inv_sa) * 1023.0).round() as u32;
+                let bi = (clamp_unit_scalar(sb + db * inv_sa) * 1023.0).round() as u32;
+                let ai = ((clamp_unit_scalar(sa + da * inv_sa) * 3.0).round() as u32) & 3;
                 *dst_word = ri | (gi << 10) | (bi << 20) | (ai << 30);
                 return;
             }
@@ -205,10 +205,10 @@ pub(super) unsafe fn apply_rop_word_32(
                 let dg = ((prev >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let db = ((prev >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
                 let da = (prev >> 30) as f32 * (1.0 / 3.0);
-                let ri = (clamp_unit_scalar(sr + dr) * 1023.0 + 0.5) as u32;
-                let gi = (clamp_unit_scalar(sg + dg) * 1023.0 + 0.5) as u32;
-                let bi = (clamp_unit_scalar(sb + db) * 1023.0 + 0.5) as u32;
-                let ai = ((clamp_unit_scalar(sa + da) * 3.0 + 0.5) as u32) & 3;
+                let ri = (clamp_unit_scalar(sr + dr) * 1023.0).round() as u32;
+                let gi = (clamp_unit_scalar(sg + dg) * 1023.0).round() as u32;
+                let bi = (clamp_unit_scalar(sb + db) * 1023.0).round() as u32;
+                let ai = ((clamp_unit_scalar(sa + da) * 3.0).round() as u32) & 3;
                 *dst_word = ri | (gi << 10) | (bi << 20) | (ai << 30);
                 return;
             }

@@ -19,7 +19,7 @@
 
 use crate::abi::{
     DescriptorImageBinding, DescriptorSamplerBinding, IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_LINEAR,
-    MAX_MIP_LEVELS,
+    MAX_MIP_LEVELS, SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
 };
 use super::formats::{border_color_for_image, is_identity_swizzle, mip_dim, wrap_texel_coord};
 use super::{SAMPLE_FLAG_BIAS, SAMPLE_FLAG_EXPLICIT_LOD, VK_IMAGE_ASPECT_STENCIL_BIT};
@@ -516,8 +516,11 @@ fn kernel<'a>(
             unsafe { sample_quad_of::<F>(s, u, v, extra, out) }
         })
     }
-    // A plane view whose texels lie apart (`plane_pixel_strides`) takes the general sampler.
-    if img.plane_pixel_stride(0) > img.bpp {
+    // A plane view whose texels lie apart (`plane_pixel_strides`) takes the general sampler, as does
+    // a filter that keeps the least or the greatest texel.
+    if img.plane_pixel_stride(0) > img.bpp
+        || samp.reduction_mode != SAMPLER_REDUCTION_WEIGHTED_AVERAGE
+    {
         return None;
     }
     let (texel, sample) = match img.format {
@@ -846,6 +849,15 @@ mod tests {
             }
         }
         assert!(taken > 300_000, "{taken} quads only");
+    }
+
+    #[test]
+    fn min_and_max_filters_take_the_general_sampler() {
+        let (_data, img) = image(37, 4, &mut Rng(0x9E37_79B9));
+        for (reduction_mode, taken) in [(0, true), (1, false), (2, false)] {
+            let samp = DescriptorSamplerBinding { reduction_mode, ..Default::default() };
+            assert_eq!(kernel(&img, &samp, 0).is_some(), taken, "mode {reduction_mode}");
+        }
     }
 
     /// `cargo test --release -p vrooom-jit quad_cost -- --ignored --nocapture`: whole 8×8 tiles.

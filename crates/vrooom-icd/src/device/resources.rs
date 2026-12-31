@@ -608,7 +608,7 @@ impl Drop for DeviceMemoryState {
 pub struct BufferState {
     pub size: u64,
     #[allow(dead_code)]
-    pub usage: sys::VkBufferUsageFlags,
+    pub usage: sys::VkBufferUsageFlags2,
     pub protected: bool,
     pub bound_ptr: *mut u8,
     pub bound_size: u64,
@@ -632,7 +632,8 @@ pub type ComputeShaderCacheKey = (
 );
 
 pub struct ShaderModuleState {
-    pub words: Vec<u32>,
+    pub words: Arc<[u32]>,
+    pub fnv1a_hash: u64,
     pub vs_cache: Mutex<HashMap<ShaderCacheKey, Arc<CompiledVertexShader>>>,
     pub gs_cache: Mutex<HashMap<ShaderCacheKey, Arc<CompiledGeometryShader>>>,
     pub fs_cache: Mutex<HashMap<ShaderCacheKey, Arc<CompiledFragmentShader>>>,
@@ -641,8 +642,10 @@ pub struct ShaderModuleState {
 
 impl ShaderModuleState {
     pub fn new(words: Vec<u32>) -> Self {
+        let fnv1a_hash = crate::entry::fnv1a_words(&words);
         Self {
-            words,
+            words: Arc::from(words),
+            fnv1a_hash,
             vs_cache: Mutex::new(HashMap::new()),
             gs_cache: Mutex::new(HashMap::new()),
             fs_cache: Mutex::new(HashMap::new()),
