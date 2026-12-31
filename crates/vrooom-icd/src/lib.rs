@@ -83,9 +83,10 @@ pub mod fuzz_probes {
             debug_assert!(count <= hdr.draw_count as usize);
         }
 
-        // Build up to 8 descriptor-set layout bindings (including INLINE_UNIFORM_BLOCK and
-        // variable descriptor count flags) and query `get_descriptor_set_layout_support`.
-        const DESC_TYPES: [sys::VkDescriptorType; 8] = [
+        // Build up to 8 descriptor-set layout bindings (including INLINE_UNIFORM_BLOCK,
+        // MUTABLE_EXT, descriptor-buffer flags, and variable descriptor count flags) and query
+        // `get_descriptor_set_layout_support`.
+        const DESC_TYPES: [sys::VkDescriptorType; 9] = [
             sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK,
             sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -94,10 +95,13 @@ pub mod fuzz_probes {
             sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
             sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+            sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
         ];
         let n = (data.len() / 6).min(8);
         let mut bindings = [sys::VkDescriptorSetLayoutBinding::default(); 8];
         let mut flags = [0u32; 8];
+        let mut mut_type_backing = [[sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; 4]; 8];
+        let mut mut_lists = [sys::VkMutableDescriptorTypeListEXT::default(); 8];
         for i in 0..n {
             let b = &data[i * 6..i * 6 + 6];
             let dtype = DESC_TYPES[(b[0] as usize) % DESC_TYPES.len()];
@@ -115,17 +119,46 @@ pub mod fuzz_probes {
             if (b[5] & 2) != 0 {
                 flags[i] |= sys::VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
             }
+            if dtype == sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT {
+                let mcnt = ((b[5] >> 2) & 3) as usize;
+                for k in 0..mcnt {
+                    mut_type_backing[i][k] = DESC_TYPES[(b[0] as usize + k + 1) % 8];
+                }
+                mut_lists[i] = sys::VkMutableDescriptorTypeListEXT {
+                    descriptorTypeCount: mcnt as u32,
+                    pDescriptorTypes: if mcnt == 0 {
+                        core::ptr::null()
+                    } else {
+                        mut_type_backing[i].as_ptr()
+                    },
+                };
+            }
         }
+        let mut_ci = sys::VkMutableDescriptorTypeCreateInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+            pNext: core::ptr::null(),
+            mutableDescriptorTypeListCount: n as u32,
+            pMutableDescriptorTypeLists: mut_lists.as_ptr(),
+        };
         let bf_ci = sys::VkDescriptorSetLayoutBindingFlagsCreateInfo {
             sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-            pNext: core::ptr::null(),
+            pNext: (&mut_ci as *const sys::VkMutableDescriptorTypeCreateInfoEXT).cast(),
             bindingCount: n as u32,
             pBindingFlags: flags.as_ptr(),
         };
+        let mut dsl_flags = 0u32;
+        if let Some(&b0) = data.first() {
+            if (b0 & 0x20) != 0 {
+                dsl_flags |= sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+            }
+            if (b0 & 0x40) != 0 {
+                dsl_flags |= sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_HOST_ONLY_POOL_BIT_EXT;
+            }
+        }
         let dsl_ci = sys::VkDescriptorSetLayoutCreateInfo {
             sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             pNext: (&bf_ci as *const sys::VkDescriptorSetLayoutBindingFlagsCreateInfo).cast(),
-            flags: 0,
+            flags: dsl_flags,
             bindingCount: n as u32,
             pBindings: bindings.as_ptr(),
         };
@@ -150,6 +183,14 @@ pub mod fuzz_probes {
             );
         }
         core::hint::black_box((sup.supported, var_sup.maxVariableDescriptorCount));
+
+        // Exercise VK_EXT_extended_dynamic_state3 / VK_EXT_color_write_enable helpers on fuzz bytes.
+        let mut enables = [0u32; 12];
+        for (i, slot) in enables.iter_mut().enumerate() {
+            *slot = data.get(i).map_or(0, |&b| u32::from((b & 1) != 0));
+        }
+        let cwe_bits = crate::entry::color_write_disable_bits(&enables);
+        core::hint::black_box(cwe_bits);
     }
 }
 
@@ -177,15 +218,18 @@ use graphics::{
     BufferViewState, ColorBlendState, DescriptorSetExtStorage, FramebufferState,
     GraphicsPipelineLibraryPart, GraphicsPipelineState, ImageState, ImageViewState, RawStageDesc,
     RenderPassState, SubpassState, VertexAttrDesc, VertexBindingDesc,
-    DYN_ALPHA_TO_COVERAGE_ENABLE_EXT, DYN_ALPHA_TO_ONE_ENABLE_EXT, DYN_BLEND_ATTACHMENT_STATE,
-    DYN_BLEND_CONSTANTS, DYN_COLOR_BLEND_ENABLE_EXT, DYN_COLOR_BLEND_EQUATION_EXT,
-    DYN_COLOR_WRITE_ENABLE_EXT, DYN_COLOR_WRITE_MASK_EXT, DYN_CULL_MODE, DYN_DEPTH_BIAS,
-    DYN_DEPTH_BIAS_ENABLE, DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE,
-    DYN_DEPTH_CLAMP_ENABLE_EXT, DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE,
-    DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE, DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT,
-    DYN_LINE_WIDTH, DYN_LOGIC_OP_ENABLE_EXT, DYN_LOGIC_OP_EXT, DYN_PATCH_CONTROL_POINTS_EXT,
-    DYN_POLYGON_MODE_EXT, DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY,
-    DYN_RASTERIZER_DISCARD_ENABLE, DYN_SAMPLE_LOCATIONS_EXT, DYN_SAMPLE_MASK_EXT, DYN_SCISSOR,
+    DYN_ALPHA_TO_COVERAGE_ENABLE_EXT, DYN_ALPHA_TO_ONE_ENABLE_EXT,
+    DYN_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT, DYN_BLEND_ATTACHMENT_STATE, DYN_BLEND_CONSTANTS,
+    DYN_COLOR_BLEND_ENABLE_EXT, DYN_COLOR_BLEND_EQUATION_EXT, DYN_COLOR_WRITE_ENABLE_EXT,
+    DYN_COLOR_WRITE_MASK_EXT, DYN_CULL_MODE, DYN_DEPTH_BIAS, DYN_DEPTH_BIAS_ENABLE,
+    DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE, DYN_DEPTH_CLAMP_ENABLE_EXT,
+    DYN_DEPTH_CLIP_ENABLE_EXT, DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT, DYN_DEPTH_COMPARE_OP,
+    DYN_DEPTH_TEST_ENABLE, DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE, DYN_LINE_RASTERIZATION_MODE_EXT,
+    DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT, DYN_LINE_WIDTH, DYN_LOGIC_OP_ENABLE_EXT,
+    DYN_LOGIC_OP_EXT, DYN_PATCH_CONTROL_POINTS_EXT, DYN_POLYGON_MODE_EXT,
+    DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY, DYN_PROVOKING_VERTEX_MODE_EXT,
+    DYN_RASTERIZATION_SAMPLES_EXT, DYN_RASTERIZATION_STREAM_EXT, DYN_RASTERIZER_DISCARD_ENABLE,
+    DYN_SAMPLE_LOCATIONS_ENABLE_EXT, DYN_SAMPLE_LOCATIONS_EXT, DYN_SAMPLE_MASK_EXT, DYN_SCISSOR,
     DYN_SCISSOR_WITH_COUNT, DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_OP, DYN_STENCIL_REFERENCE,
     DYN_STENCIL_TEST_ENABLE, DYN_STENCIL_WRITE_MASK, DYN_VERTEX_INPUT_BINDING_STRIDE,
     DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT, DYN_VIEWPORT_WITH_COUNT, MAX_COLOR_ATTACHMENTS,
@@ -251,7 +295,7 @@ pub const VROOOM_DRIVER_VERSION_MAJOR: u32 =
 pub const VROOOM_DRIVER_VERSION_MINOR: u32 =
     parse_pkg_version_part(option_env!("CARGO_PKG_VERSION_MINOR"), 1);
 pub const VROOOM_DRIVER_VERSION_PATCH: u32 =
-    parse_pkg_version_part(option_env!("CARGO_PKG_VERSION_PATCH"), 1);
+    parse_pkg_version_part(option_env!("CARGO_PKG_VERSION_PATCH"), 2);
 pub const VROOOM_DRIVER_VERSION: u32 = vk_make_api_version(
     0,
     VROOOM_DRIVER_VERSION_MAJOR,
@@ -274,8 +318,8 @@ pub const VROOOM_PIPELINE_CACHE_UUID: [u8; 16] = [
     VROOOM_DRIVER_VERSION_MINOR as u8,
     VROOOM_DRIVER_VERSION_PATCH as u8,
     b'B',
-    b'0',
-    b'9',
+    b'1',
+    b'2',
 ];
 /// Google PCI-SIG vendor ID (distinct from SwiftShader's 0xC0DE deviceID and Mesa's 0x10005,
 /// preventing Chromium from matching ancient Mesa `< 19.3.5` GPU driver bug workarounds against
@@ -372,6 +416,7 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_primitive_topology_list_restart",
     "VK_EXT_4444_formats",
     "VK_EXT_depth_clip_control",
+    "VK_EXT_depth_clip_enable",
     "VK_EXT_custom_border_color",
     "VK_EXT_border_color_swizzle",
     "VK_EXT_extended_dynamic_state",
@@ -411,6 +456,10 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_line_rasterization",
     "VK_IMG_relaxed_line_rasterization",
     "VK_KHR_dynamic_rendering_local_read",
+    "VK_EXT_dynamic_rendering_unused_attachments",
+    "VK_EXT_attachment_feedback_loop_layout",
+    "VK_EXT_attachment_feedback_loop_dynamic_state",
+    "VK_EXT_sampler_filter_minmax",
     "VK_EXT_host_image_copy",
     "VK_EXT_subgroup_size_control",
     "VK_EXT_image_robustness",
@@ -477,10 +526,12 @@ const DEVICE_EXTENSIONS: &[&str] = &[
     "VK_EXT_shader_viewport_index_layer",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_mutable_descriptor_type",
+    #[cfg(not(feature = "hardened"))]
     "VK_EXT_descriptor_buffer",
     "VK_KHR_deferred_host_operations",
     "VK_KHR_acceleration_structure",
     "VK_KHR_ray_query",
+    "VK_KHR_ray_tracing_position_fetch",
     #[cfg(target_os = "android")]
     "VK_ANDROID_native_buffer",
     #[cfg(target_os = "android")]
@@ -506,6 +557,7 @@ const HOST_IMAGE_COPY_LAYOUTS: &[sys::VkImageLayout] = &[
     sys::VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
     sys::VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
     sys::VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+    sys::VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
     sys::VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
 ];
 
@@ -852,6 +904,7 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     get_calibrated_timestamps_khr,
     flush_mapped_memory_ranges,
     invalidate_mapped_memory_ranges,
+    get_device_memory_commitment,
     create_buffer,
     destroy_buffer,
     get_buffer_memory_requirements,
@@ -863,6 +916,8 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     destroy_image,
     get_image_memory_requirements,
     get_image_memory_requirements2,
+    get_image_sparse_memory_requirements,
+    get_image_sparse_memory_requirements2,
     get_device_image_memory_requirements,
     get_device_image_sparse_memory_requirements,
     get_image_subresource_layout,
@@ -992,6 +1047,14 @@ vrooom_vk::delegate_vulkan_driver!(VrooomDriver {
     cmd_set_stencil_op,
     cmd_set_rasterizer_discard_enable,
     cmd_set_depth_clamp_enable_ext,
+    cmd_set_depth_clip_enable_ext,
+    cmd_set_rasterization_samples_ext,
+    cmd_set_rasterization_stream_ext,
+    cmd_set_sample_locations_enable_ext,
+    cmd_set_provoking_vertex_mode_ext,
+    cmd_set_line_rasterization_mode_ext,
+    cmd_set_depth_clip_negative_one_to_one_ext,
+    cmd_set_attachment_feedback_loop_enable_ext,
     cmd_set_polygon_mode_ext,
     cmd_set_color_write_mask_ext,
     cmd_set_sample_mask_ext,
@@ -3392,5 +3455,510 @@ mod tests {
             (z - 0.95).abs() < 1e-5,
             "POINT polygon mode must add poly_bias before depth clamp: got {z}, want 0.95"
         );
+    }
+
+    #[test]
+    fn maintenance9_10_extended_flags_stubs_and_global_priority() {
+        let mut inst: sys::VkInstance = core::ptr::null_mut();
+        let ici = sys::VkInstanceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&ici, core::ptr::null(), &mut inst) },
+            sys::VK_SUCCESS
+        );
+        let mut pd: sys::VkPhysicalDevice = core::ptr::null_mut();
+        let mut cnt = 1u32;
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut cnt, &mut pd) },
+            sys::VK_SUCCESS
+        );
+
+        // Maintenance 9: QueueFamilyOwnershipTransferPropertiesKHR reports queue family 0 bitmask.
+        let mut ot = sys::VkQueueFamilyOwnershipTransferPropertiesKHR {
+            sType: sys::VK_STRUCTURE_TYPE_QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR,
+            ..Default::default()
+        };
+        let mut qfp2 = sys::VkQueueFamilyProperties2 {
+            sType: sys::VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2,
+            pNext: (&mut ot as *mut sys::VkQueueFamilyOwnershipTransferPropertiesKHR).cast(),
+            ..Default::default()
+        };
+        let mut qcnt = 1u32;
+        unsafe {
+            VrooomDriver::get_physical_device_queue_family_properties2(pd, &mut qcnt, &mut qfp2)
+        };
+        assert_eq!(qcnt, 1);
+        assert_eq!(ot.optimalImageTransferToQueueFamilies, 1);
+
+        // Maintenance 10: Depth/Stencil copy on compute/transfer queue bits populated on D/S formats.
+        let query_fp3 = |fmt: sys::VkFormat| -> u64 {
+            let mut fp3 = sys::VkFormatProperties3 {
+                sType: sys::VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3,
+                ..Default::default()
+            };
+            let mut fp2 = sys::VkFormatProperties2 {
+                sType: sys::VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                pNext: (&mut fp3 as *mut sys::VkFormatProperties3).cast(),
+                ..Default::default()
+            };
+            unsafe { VrooomDriver::get_physical_device_format_properties2(pd, fmt, &mut fp2) };
+            fp3.optimalTilingFeatures
+        };
+        let d32_f = query_fp3(sys::VK_FORMAT_D32_SFLOAT);
+        assert_ne!(
+            d32_f & sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR,
+            0
+        );
+        assert_ne!(
+            d32_f & sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_TRANSFER_QUEUE_BIT_KHR,
+            0
+        );
+        assert_eq!(
+            d32_f & sys::VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT_KHR,
+            0
+        );
+        let d24s8_f = query_fp3(sys::VK_FORMAT_D24_UNORM_S8_UINT);
+        assert_ne!(
+            d24s8_f & sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR,
+            0
+        );
+        assert_ne!(
+            d24s8_f & sys::VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_TRANSFER_QUEUE_BIT_KHR,
+            0
+        );
+        let rgba_f = query_fp3(sys::VK_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(
+            rgba_f & sys::VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR,
+            0
+        );
+        assert_eq!(
+            rgba_f & sys::VK_FORMAT_FEATURE_2_STENCIL_COPY_ON_COMPUTE_QUEUE_BIT_KHR,
+            0
+        );
+
+        // Global priority: invalid priority value rejected with VK_ERROR_NOT_PERMITTED.
+        let bad_gp = sys::VkDeviceQueueGlobalPriorityCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO,
+            pNext: core::ptr::null(),
+            globalPriority: 0xDEAD_BEEF as sys::VkQueueGlobalPriority,
+        };
+        let prio = 1.0f32;
+        let bad_qci = sys::VkDeviceQueueCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            pNext: (&bad_gp as *const sys::VkDeviceQueueGlobalPriorityCreateInfo).cast(),
+            queueFamilyIndex: 0,
+            queueCount: 1,
+            pQueuePriorities: &prio,
+            ..Default::default()
+        };
+        let bad_dci = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &bad_qci,
+            ..Default::default()
+        };
+        let mut bad_dev: sys::VkDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pd, &bad_dci, core::ptr::null(), &mut bad_dev) },
+            sys::VK_ERROR_NOT_PERMITTED
+        );
+
+        let mut dev: sys::VkDevice = core::ptr::null_mut();
+        let dci = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pd, &dci, core::ptr::null(), &mut dev) },
+            sys::VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(dev as *const VrooomDevice) };
+
+        // Core 1.0/1.1 stubs implemented cleanly (no trace_unimplemented).
+        let mut commit = 0x1234u64;
+        unsafe {
+            VrooomDriver::get_device_memory_commitment(dev, core::ptr::null_mut(), &mut commit)
+        };
+        assert_eq!(commit, 0);
+        let mut sparse_cnt = 99u32;
+        unsafe {
+            VrooomDriver::get_image_sparse_memory_requirements(
+                dev,
+                core::ptr::null_mut(),
+                &mut sparse_cnt,
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(sparse_cnt, 0);
+        sparse_cnt = 77;
+        let smri = sys::VkImageSparseMemoryRequirementsInfo2 {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2,
+            ..Default::default()
+        };
+        unsafe {
+            VrooomDriver::get_image_sparse_memory_requirements2(
+                dev,
+                &smri,
+                &mut sparse_cnt,
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(sparse_cnt, 0);
+
+        // Maintenance 5 + Extended flags: 64-bit upper bits preserved on Buffer, Image, ImageView.
+        let hi_bit = 1u64 << 40;
+        let bu2 = sys::VkBufferUsageFlags2CreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO,
+            pNext: core::ptr::null(),
+            usage: (sys::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT as u64) | hi_bit,
+        };
+        let bci = sys::VkBufferCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            pNext: (&bu2 as *const sys::VkBufferUsageFlags2CreateInfo).cast(),
+            size: 64,
+            ..Default::default()
+        };
+        let mut buf: sys::VkBuffer = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_buffer(dev, &bci, core::ptr::null(), &mut buf) },
+            sys::VK_SUCCESS
+        );
+        let bh = GenHandle::from_raw_handle(buf);
+        assert_eq!(
+            dev_ref
+                .pools
+                .buffers
+                .lock()
+                .unpoisoned()
+                .get(bh.slot(), bh.generation())
+                .unwrap()
+                .usage,
+            bu2.usage
+        );
+
+        let iu2 = sys::VkImageUsageFlags2CreateInfoKHR {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_USAGE_FLAGS_2_CREATE_INFO_KHR,
+            pNext: core::ptr::null_mut(),
+            usage: (sys::VK_IMAGE_USAGE_SAMPLED_BIT as u64) | (1u64 << 37),
+        };
+        let if2 = sys::VkImageCreateFlags2CreateInfoKHR {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_FLAGS_2_CREATE_INFO_KHR,
+            pNext: (&iu2 as *const sys::VkImageUsageFlags2CreateInfoKHR) as *mut c_void,
+            flags: 1u64 << 38,
+        };
+        let img_ci = sys::VkImageCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            pNext: (&if2 as *const sys::VkImageCreateFlags2CreateInfoKHR).cast(),
+            imageType: sys::VK_IMAGE_TYPE_2D,
+            format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+            extent: sys::VkExtent3D {
+                width: 4,
+                height: 4,
+                depth: 1,
+            },
+            mipLevels: 1,
+            arrayLayers: 1,
+            samples: sys::VK_SAMPLE_COUNT_1_BIT,
+            ..Default::default()
+        };
+        let mut img: sys::VkImage = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_image(dev, &img_ci, core::ptr::null(), &mut img) },
+            sys::VK_SUCCESS
+        );
+        let ih = GenHandle::from_raw_handle(img);
+        {
+            let g = dev_ref.pools.images.lock().unpoisoned();
+            let ist = g.get(ih.slot(), ih.generation()).unwrap();
+            assert_eq!(ist.usage, iu2.usage);
+            assert_eq!(ist.flags, if2.flags);
+        }
+
+        let ivu2 = sys::VkImageViewUsage2CreateInfoKHR {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR,
+            pNext: core::ptr::null_mut(),
+            usage: (sys::VK_IMAGE_USAGE_SAMPLED_BIT as u64) | (1u64 << 39),
+        };
+        let iv_ci = sys::VkImageViewCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            pNext: (&ivu2 as *const sys::VkImageViewUsage2CreateInfoKHR).cast(),
+            image: img,
+            viewType: sys::VK_IMAGE_VIEW_TYPE_2D,
+            format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+            subresourceRange: sys::VkImageSubresourceRange {
+                aspectMask: sys::VK_IMAGE_ASPECT_COLOR_BIT,
+                baseMipLevel: 0,
+                levelCount: 1,
+                baseArrayLayer: 0,
+                layerCount: 1,
+            },
+            ..Default::default()
+        };
+        let mut iv: sys::VkImageView = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_image_view(dev, &iv_ci, core::ptr::null(), &mut iv) },
+            sys::VK_SUCCESS
+        );
+        let ivh = GenHandle::from_raw_handle(iv);
+        assert_eq!(
+            dev_ref
+                .pools
+                .image_views
+                .lock()
+                .unpoisoned()
+                .get(ivh.slot(), ivh.generation())
+                .unwrap()
+                .usage,
+            ivu2.usage
+        );
+
+        // Maintenance 9: VK_QUERY_POOL_CREATE_RESET_BIT_KHR starts queries reset (unavailable, 0).
+        let qpci = sys::VkQueryPoolCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            flags: sys::VK_QUERY_POOL_CREATE_RESET_BIT_KHR,
+            queryType: sys::VK_QUERY_TYPE_OCCLUSION,
+            queryCount: 2,
+            ..Default::default()
+        };
+        let mut qp: sys::VkQueryPool = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_query_pool(dev, &qpci, core::ptr::null(), &mut qp) },
+            sys::VK_SUCCESS
+        );
+        let mut qres = [999u64; 2];
+        assert_eq!(
+            unsafe {
+                VrooomDriver::get_query_pool_results(
+                    dev,
+                    qp,
+                    0,
+                    2,
+                    core::mem::size_of_val(&qres),
+                    qres.as_mut_ptr().cast(),
+                    8,
+                    sys::VK_QUERY_RESULT_64_BIT,
+                )
+            },
+            sys::VK_NOT_READY
+        );
+
+        unsafe {
+            VrooomDriver::destroy_query_pool(dev, qp, core::ptr::null());
+            VrooomDriver::destroy_image_view(dev, iv, core::ptr::null());
+            VrooomDriver::destroy_image(dev, img, core::ptr::null());
+            VrooomDriver::destroy_buffer(dev, buf, core::ptr::null());
+            VrooomDriver::destroy_device(dev, core::ptr::null());
+            VrooomDriver::destroy_instance(inst, core::ptr::null());
+        }
+    }
+
+    #[test]
+    fn quick_win_extensions_features_properties_formats_and_sampler_reduction() {
+        let inst_ci = sys::VkInstanceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            ..Default::default()
+        };
+        let mut inst: sys::VkInstance = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&inst_ci, core::ptr::null(), &mut inst) },
+            sys::VK_SUCCESS
+        );
+        let mut pd_count = 1u32;
+        let mut pd: sys::VkPhysicalDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut pd_count, &mut pd) },
+            sys::VK_SUCCESS
+        );
+
+        // Query all 4 new feature structs + Vulkan 1.2 samplerFilterMinmax.
+        let mut rt_pos = sys::VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR,
+            ..Default::default()
+        };
+        let mut unused_att = sys::VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT,
+            pNext: (&mut rt_pos as *mut sys::VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR).cast(),
+            ..Default::default()
+        };
+        let mut fb_layout = sys::VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT {
+            sType:
+                sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+            pNext: (&mut unused_att
+                as *mut sys::VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT)
+                .cast(),
+            ..Default::default()
+        };
+        let mut fb_dyn = sys::VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT,
+            pNext: (&mut fb_layout as *mut sys::VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT).cast(),
+            ..Default::default()
+        };
+        let mut f12 = sys::VkPhysicalDeviceVulkan12Features {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            pNext: (&mut fb_dyn
+                as *mut sys::VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT)
+                .cast(),
+            ..Default::default()
+        };
+        let mut f2 = sys::VkPhysicalDeviceFeatures2 {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            pNext: (&mut f12 as *mut sys::VkPhysicalDeviceVulkan12Features).cast(),
+            ..Default::default()
+        };
+        unsafe { VrooomDriver::get_physical_device_features2(pd, &mut f2) };
+        assert_eq!(rt_pos.rayTracingPositionFetch, sys::VK_TRUE);
+        assert_eq!(unused_att.dynamicRenderingUnusedAttachments, sys::VK_TRUE);
+        assert_eq!(fb_layout.attachmentFeedbackLoopLayout, sys::VK_TRUE);
+        assert_eq!(fb_dyn.attachmentFeedbackLoopDynamicState, sys::VK_TRUE);
+        assert_eq!(f12.samplerFilterMinmax, sys::VK_TRUE);
+
+        // Query Vulkan 1.2 + standalone sampler filter minmax properties.
+        let mut mm_props = sys::VkPhysicalDeviceSamplerFilterMinmaxProperties {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES,
+            ..Default::default()
+        };
+        let mut p12 = sys::VkPhysicalDeviceVulkan12Properties {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
+            pNext: (&mut mm_props as *mut sys::VkPhysicalDeviceSamplerFilterMinmaxProperties)
+                .cast(),
+            ..Default::default()
+        };
+        let mut p2 = sys::VkPhysicalDeviceProperties2 {
+            sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            pNext: (&mut p12 as *mut sys::VkPhysicalDeviceVulkan12Properties).cast(),
+            ..Default::default()
+        };
+        unsafe { VrooomDriver::get_physical_device_properties2(pd, &mut p2) };
+        assert_eq!(p12.filterMinmaxSingleComponentFormats, sys::VK_TRUE);
+        assert_eq!(p12.filterMinmaxImageComponentMapping, sys::VK_TRUE);
+        assert_eq!(mm_props.filterMinmaxSingleComponentFormats, sys::VK_TRUE);
+        assert_eq!(mm_props.filterMinmaxImageComponentMapping, sys::VK_TRUE);
+
+        // Verify mandatory CTS formats advertise VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT
+        // while integer, stencil-only, and YCbCr formats omit it.
+        let mandatory_minmax = [
+            sys::VK_FORMAT_R8_UNORM,
+            sys::VK_FORMAT_R8_SNORM,
+            sys::VK_FORMAT_R16_UNORM,
+            sys::VK_FORMAT_R16_SNORM,
+            sys::VK_FORMAT_R16_SFLOAT,
+            sys::VK_FORMAT_R32_SFLOAT,
+            sys::VK_FORMAT_D16_UNORM,
+            sys::VK_FORMAT_X8_D24_UNORM_PACK32,
+            sys::VK_FORMAT_D32_SFLOAT,
+            sys::VK_FORMAT_D16_UNORM_S8_UINT,
+            sys::VK_FORMAT_D24_UNORM_S8_UINT,
+            sys::VK_FORMAT_D32_SFLOAT_S8_UINT,
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            sys::VK_FORMAT_BC1_RGBA_UNORM_BLOCK,
+        ];
+        for fmt in mandatory_minmax {
+            let mut fp2 = sys::VkFormatProperties2 {
+                sType: sys::VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                ..Default::default()
+            };
+            unsafe { VrooomDriver::get_physical_device_format_properties2(pd, fmt, &mut fp2) };
+            assert_ne!(
+                fp2.formatProperties.optimalTilingFeatures
+                    & sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT,
+                0,
+                "format {fmt} missing SAMPLED_IMAGE_FILTER_MINMAX_BIT"
+            );
+        }
+        for fmt in [
+            sys::VK_FORMAT_R32_UINT,
+            sys::VK_FORMAT_R8G8B8A8_SINT,
+            sys::VK_FORMAT_S8_UINT,
+            sys::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+        ] {
+            let mut fp2 = sys::VkFormatProperties2 {
+                sType: sys::VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+                ..Default::default()
+            };
+            unsafe { VrooomDriver::get_physical_device_format_properties2(pd, fmt, &mut fp2) };
+            assert_eq!(
+                fp2.formatProperties.optimalTilingFeatures
+                    & sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT,
+                0,
+                "format {fmt} must not advertise SAMPLED_IMAGE_FILTER_MINMAX_BIT"
+            );
+        }
+
+        // Create device with all 4 new feature structs enabled and verify VkSampler reductionMode.
+        let prio = 1.0f32;
+        let qci = sys::VkDeviceQueueCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            queueFamilyIndex: 0,
+            queueCount: 1,
+            pQueuePriorities: &prio,
+            ..Default::default()
+        };
+        let dci = sys::VkDeviceCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            pNext: (&f12 as *const sys::VkPhysicalDeviceVulkan12Features).cast(),
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            ..Default::default()
+        };
+        let mut dev: sys::VkDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pd, &dci, core::ptr::null(), &mut dev) },
+            sys::VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(dev as *const VrooomDevice) };
+        for &(vk_mode, expected_u8) in &[
+            (
+                sys::VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE,
+                vrooom_jit::SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
+            ),
+            (
+                sys::VK_SAMPLER_REDUCTION_MODE_MIN,
+                vrooom_jit::SAMPLER_REDUCTION_MIN,
+            ),
+            (
+                sys::VK_SAMPLER_REDUCTION_MODE_MAX,
+                vrooom_jit::SAMPLER_REDUCTION_MAX,
+            ),
+        ] {
+            let rm_ci = sys::VkSamplerReductionModeCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
+                reductionMode: vk_mode,
+                ..Default::default()
+            };
+            let sci = sys::VkSamplerCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+                pNext: (&rm_ci as *const sys::VkSamplerReductionModeCreateInfo).cast(),
+                magFilter: sys::VK_FILTER_LINEAR,
+                minFilter: sys::VK_FILTER_LINEAR,
+                ..Default::default()
+            };
+            let mut samp: sys::VkSampler = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_sampler(dev, &sci, core::ptr::null(), &mut samp) },
+                sys::VK_SUCCESS
+            );
+            let sh = GenHandle::from_raw_handle(samp);
+            let got = dev_ref
+                .pools
+                .samplers
+                .lock()
+                .unpoisoned()
+                .get(sh.slot(), sh.generation())
+                .unwrap()
+                .0
+                .reduction_mode;
+            assert_eq!(got, expected_u8);
+            unsafe { VrooomDriver::destroy_sampler(dev, samp, core::ptr::null()) };
+        }
+
+        assert!(HOST_IMAGE_COPY_LAYOUTS
+            .contains(&sys::VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT));
+
+        unsafe {
+            VrooomDriver::destroy_device(dev, core::ptr::null());
+            VrooomDriver::destroy_instance(inst, core::ptr::null());
+        }
     }
 }

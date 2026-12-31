@@ -76,6 +76,7 @@ struct Desc {
     provoking: VkPipelineRasterizationProvokingVertexStateCreateInfoEXT,
     stream: VkPipelineRasterizationStateStreamCreateInfoEXT,
     line: VkPipelineRasterizationLineStateCreateInfo,
+    depth_clip_state: VkPipelineRasterizationDepthClipStateCreateInfoEXT,
     rs: VkPipelineRasterizationStateCreateInfo,
     viewports: Vec<VkViewport>,
     scissors: Vec<VkRect2D>,
@@ -198,6 +199,11 @@ impl Desc {
                 lineStipplePattern: 0x0F0F,
                 ..Default::default()
             },
+            depth_clip_state: VkPipelineRasterizationDepthClipStateCreateInfoEXT {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT,
+                depthClipEnable: VK_TRUE,
+                ..Default::default()
+            },
             rs: VkPipelineRasterizationStateCreateInfo {
                 sType: VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
                 polygonMode: VK_POLYGON_MODE_FILL,
@@ -318,6 +324,7 @@ impl Desc {
             chain(&mut rs_next, &mut self.provoking, |s| &mut s.pNext);
             chain(&mut rs_next, &mut self.stream, |s| &mut s.pNext);
             chain(&mut rs_next, &mut self.line, |s| &mut s.pNext);
+            chain(&mut rs_next, &mut self.depth_clip_state, |s| &mut s.pNext);
             chain(&mut vp_next, &mut self.depth_clip, |s| &mut s.pNext);
             self.sample_locations
                 .sampleLocationsInfo
@@ -1085,6 +1092,46 @@ const DYNAMIC_STATE_VALUES: &[(VkDynamicState, &str, Edit)] = &[
             a.alphaBlendOp = VK_BLEND_OP_MAX;
         },
     ),
+    (
+        VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
+        "DEPTH_CLIP_ENABLE_EXT",
+        |d| d.depth_clip_state.depthClipEnable = VK_FALSE,
+    ),
+    (
+        VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT,
+        "RASTERIZATION_SAMPLES_EXT",
+        |d| d.ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+    ),
+    (
+        VK_DYNAMIC_STATE_RASTERIZATION_STREAM_EXT,
+        "RASTERIZATION_STREAM_EXT",
+        |d| d.stream.rasterizationStream = 1,
+    ),
+    (
+        VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT,
+        "SAMPLE_LOCATIONS_ENABLE_EXT",
+        |d| d.sample_locations.sampleLocationsEnable = VK_FALSE,
+    ),
+    (
+        VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT,
+        "PROVOKING_VERTEX_MODE_EXT",
+        |d| d.provoking.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
+    ),
+    (
+        VK_DYNAMIC_STATE_LINE_RASTERIZATION_MODE_EXT,
+        "LINE_RASTERIZATION_MODE_EXT",
+        |d| d.line.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_BRESENHAM,
+    ),
+    (
+        VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
+        "DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT",
+        |d| d.depth_clip.negativeOneToOne = VK_TRUE,
+    ),
+    (
+        VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT,
+        "ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT",
+        |d| d.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT,
+    ),
 ];
 
 #[test]
@@ -1196,14 +1243,15 @@ fn with_dangling_state(ci: &VkGraphicsPipelineCreateInfo) -> VkGraphicsPipelineC
 #[test]
 fn pipeline_key_skips_state_outside_the_library_subset() {
     let dev = device();
-    let groups: [(&str, &[(&str, Edit)]); 7] = [
+    let groups: [(&str, &[(&str, Edit)]); 8] = [
         ("vertex input", VERTEX_INPUT_FIELDS),
         ("viewport", VIEWPORT_FIELDS),
         ("rasterization", RASTERIZATION_FIELDS),
         ("depth/stencil", DEPTH_STENCIL_FIELDS),
         ("multisample", MULTISAMPLE_FIELDS),
         ("color blend", COLOR_BLEND_FIELDS),
-        ("formats", &RENDERING_FIELDS[1..4]),
+        ("color formats", &RENDERING_FIELDS[1..2]),
+        ("ds formats", &RENDERING_FIELDS[2..4]),
     ];
     let subsets: [(Edit, &[&str]); 4] = [
         (
@@ -1216,11 +1264,11 @@ fn pipeline_key_skips_state_outside_the_library_subset() {
         ),
         (
             |d| d.gpl.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,
-            &["depth/stencil", "multisample"],
+            &["depth/stencil", "multisample", "ds formats"],
         ),
         (
             |d| d.gpl.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT,
-            &["multisample", "color blend", "formats"],
+            &["multisample", "color blend", "color formats", "ds formats"],
         ),
     ];
     for (subset, (setup, owned)) in subsets.into_iter().enumerate() {
@@ -2252,4 +2300,336 @@ fn color_write_disable_bits_stops_at_the_attachment_limit() {
     let mut enables = [VK_TRUE; MAX_COLOR_ATTACHMENTS + 1];
     enables[MAX_COLOR_ATTACHMENTS] = VK_FALSE;
     assert_eq!(color_write_disable_bits(&enables), 0);
+}
+
+#[test]
+fn gpl_disabled_sample_locations_ignores_dangling_ptr_and_omitted_rendering_marks_unused() {
+    let dev = device();
+    // 1. GPL fragment-output library with sampleLocationsEnable = VK_FALSE and dangling
+    //    pSampleLocations must not dereference pSampleLocations in either key hashing or extraction.
+    let mut d = Desc::baseline();
+    d.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    d.gpl.flags = FO;
+    d.sample_locations.sampleLocationsEnable = VK_FALSE;
+    d.sample_locations
+        .sampleLocationsInfo
+        .sampleLocationsPerPixel = VK_SAMPLE_COUNT_4_BIT;
+    d.sample_locations.sampleLocationsInfo.sampleLocationsCount = 4;
+    d.sample_points.clear();
+    let mut ms = d.ms;
+    let mut sl = d.sample_locations;
+    sl.sampleLocationsInfo.pSampleLocations = dangling();
+    ms.pNext = (&sl as *const VkPipelineSampleLocationsStateCreateInfoEXT).cast();
+    let ci = VkGraphicsPipelineCreateInfo {
+        sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        pNext: (&d.gpl as *const VkGraphicsPipelineLibraryCreateInfoEXT).cast(),
+        flags: VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+        pMultisampleState: &ms,
+        ..Default::default()
+    };
+    let _k = unsafe { hash_graphics_pipeline_key(dev, &ci, &[]) };
+    let (part, _) = unsafe { extract_graphics_part_uncompiled(dev, &ci, true) }.unwrap();
+    assert!(!part.sample_locations_enable);
+    assert!(part.static_sample_locations.is_none());
+    // 2. GPL fragment-output library with renderPass == NULL and omitted
+    //    VkPipelineRenderingCreateInfo must mark dynamic rendering with all attachments unused.
+    assert!(part.is_dynamic_rendering);
+    assert_eq!(part.dyn_color_format_mask, 0);
+    assert!(!part.dyn_has_depth_format);
+    assert!(!part.dyn_has_stencil_format);
+}
+
+#[test]
+fn gpl_fs_depth_stencil_rendering_formats_survive_omitted_fo_link_and_affect_key() {
+    let dev = device();
+    let gpl_fs = VkGraphicsPipelineLibraryCreateInfoEXT {
+        sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+        pNext: core::ptr::null(),
+        flags: FS,
+    };
+    let rend_fs = VkPipelineRenderingCreateInfo {
+        sType: VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        pNext: (&gpl_fs as *const VkGraphicsPipelineLibraryCreateInfoEXT).cast(),
+        viewMask: 0,
+        colorAttachmentCount: 1,
+        pColorAttachmentFormats: dangling(), // ignored for FS-only libraries
+        depthAttachmentFormat: VK_FORMAT_D32_SFLOAT,
+        stencilAttachmentFormat: VK_FORMAT_S8_UINT,
+    };
+    let rend_fs_none = VkPipelineRenderingCreateInfo {
+        depthAttachmentFormat: VK_FORMAT_UNDEFINED,
+        stencilAttachmentFormat: VK_FORMAT_UNDEFINED,
+        ..rend_fs
+    };
+    let ci_fs = VkGraphicsPipelineCreateInfo {
+        sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        pNext: (&rend_fs as *const VkPipelineRenderingCreateInfo).cast(),
+        flags: VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+        ..Default::default()
+    };
+    let ci_fs_none = VkGraphicsPipelineCreateInfo {
+        pNext: (&rend_fs_none as *const VkPipelineRenderingCreateInfo).cast(),
+        ..ci_fs
+    };
+    let k1 = unsafe { hash_graphics_pipeline_key(dev, &ci_fs, &[]) };
+    let k2 = unsafe { hash_graphics_pipeline_key(dev, &ci_fs_none, &[]) };
+    assert_ne!(
+        k1, k2,
+        "FS library depth/stencil rendering formats must affect pipeline cache key"
+    );
+
+    let (part_fs, _) = unsafe { extract_graphics_part_uncompiled(dev, &ci_fs, true) }.unwrap();
+    assert!(part_fs.is_dynamic_rendering);
+    assert!(part_fs.fs_dyn_has_depth_format);
+    assert!(part_fs.fs_dyn_has_stencil_format);
+
+    // Fragment-output library omitting VkPipelineRenderingCreateInfo.
+    let gpl_fo = VkGraphicsPipelineLibraryCreateInfoEXT {
+        sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+        pNext: core::ptr::null(),
+        flags: FO,
+    };
+    let ci_fo = VkGraphicsPipelineCreateInfo {
+        sType: VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        pNext: (&gpl_fo as *const VkGraphicsPipelineLibraryCreateInfoEXT).cast(),
+        flags: VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+        ..Default::default()
+    };
+    let (part_fo, _) = unsafe { extract_graphics_part_uncompiled(dev, &ci_fo, true) }.unwrap();
+    assert!(!part_fo.dyn_has_depth_format);
+    assert!(!part_fo.dyn_has_stencil_format);
+
+    // Linking in either order preserves FS depth/stencil formats.
+    for (first, second) in [(&part_fs, &part_fo), (&part_fo, &part_fs)] {
+        let mut linked = GraphicsPipelineLibraryPart::default();
+        linked.merge_from(first);
+        linked.merge_from(second);
+        assert!(linked.is_dynamic_rendering);
+        assert!(linked.dyn_has_depth_format || linked.fs_dyn_has_depth_format);
+        assert!(linked.dyn_has_stencil_format || linked.fs_dyn_has_stencil_format);
+    }
+
+    // Pipeline binary round-trip preserves fs_dyn_has_* flags.
+    let bin = crate::pipeline_bin::serialize_graphics_binary(&part_fs);
+    let dec = crate::pipeline_bin::deserialize_graphics_binary(&bin).expect("valid binary");
+    assert!(dec.fs_dyn_has_depth_format);
+    assert!(dec.fs_dyn_has_stencil_format);
+}
+
+#[test]
+fn precomputed_spirv_hash_matches_inline_module_and_gates_pipeline_binary_cache() {
+    let dev = device();
+    // 1. ShaderModule precomputed FNV-1a hash matches inline maintenance5 module (aligned + unaligned).
+    let spv_words: [u32; 7] = [0x0723_0203, 0x0001_0500, 0, 1, 0, (2 << 16) | 17, 1];
+    let sm_ci = VkShaderModuleCreateInfo {
+        sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        pNext: core::ptr::null(),
+        flags: 0,
+        codeSize: core::mem::size_of_val(&spv_words),
+        pCode: spv_words.as_ptr(),
+    };
+    let mut sm: VkShaderModule = core::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            VrooomDriver::create_shader_module(raw_device(dev), &sm_ci, core::ptr::null(), &mut sm)
+        },
+        VK_SUCCESS
+    );
+
+    let stage_sm = VkPipelineShaderStageCreateInfo {
+        sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        stage: VK_SHADER_STAGE_VERTEX_BIT,
+        module: sm,
+        pName: c"main".as_ptr(),
+        ..Default::default()
+    };
+    let stage_inline = VkPipelineShaderStageCreateInfo {
+        sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        pNext: (&sm_ci as *const VkShaderModuleCreateInfo).cast(),
+        stage: VK_SHADER_STAGE_VERTEX_BIT,
+        module: core::ptr::null_mut(),
+        pName: c"main".as_ptr(),
+        ..Default::default()
+    };
+    // Unaligned copy of the exact same SPIR-V bytes.
+    let mut unaligned_buf = vec![0u8; core::mem::size_of_val(&spv_words) + 1];
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            spv_words.as_ptr() as *const u8,
+            unaligned_buf.as_mut_ptr().add(1),
+            core::mem::size_of_val(&spv_words),
+        );
+    }
+    let sm_ci_unaligned = VkShaderModuleCreateInfo {
+        pCode: unsafe { unaligned_buf.as_ptr().add(1) as *const u32 },
+        ..sm_ci
+    };
+    let stage_inline_unaligned = VkPipelineShaderStageCreateInfo {
+        pNext: (&sm_ci_unaligned as *const VkShaderModuleCreateInfo).cast(),
+        ..stage_inline
+    };
+    let h_sm = unsafe { extract_stage_spirv_hash(dev, &stage_sm) }.expect("sm hash");
+    let h_in = unsafe { extract_stage_spirv_hash(dev, &stage_inline) }.expect("inline hash");
+    let h_un =
+        unsafe { extract_stage_spirv_hash(dev, &stage_inline_unaligned) }.expect("unaligned hash");
+    assert_eq!(h_sm, h_in);
+    assert_eq!(h_sm, h_un);
+    assert_eq!(h_sm, fnv1a_words(&spv_words));
+
+    unsafe {
+        VrooomDriver::destroy_shader_module(raw_device(dev), sm, core::ptr::null());
+    }
+
+    // 2. When `VK_KHR_pipeline_binary` is NOT enabled on the device, creating a pipeline without
+    //    CAPTURE_DATA_BIT_KHR does not populate `pipeline_binary_cache` (avoids serialize + SHA-256).
+    dev.pools.pipeline_binary_cache.lock().unpoisoned().clear();
+    assert!(!dev.pipeline_binary_enabled);
+    let _lib = library(dev, VI, |_| {});
+    assert!(
+        dev.pools
+            .pipeline_binary_cache
+            .lock()
+            .unpoisoned()
+            .is_empty(),
+        "pipeline_binary_cache must stay empty when VK_KHR_pipeline_binary is not enabled"
+    );
+}
+
+#[test]
+fn pipeline_binary_internal_cache_enabled_vs_disabled() {
+    let mut inst: VkInstance = core::ptr::null_mut();
+    let app_info = VkApplicationInfo {
+        sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        apiVersion: (1u32 << 22) | (4u32 << 12),
+        ..Default::default()
+    };
+    let inst_ci = VkInstanceCreateInfo {
+        sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        pApplicationInfo: &app_info,
+        ..Default::default()
+    };
+    assert_eq!(
+        unsafe { VrooomDriver::create_instance(&inst_ci, core::ptr::null(), &mut inst) },
+        VK_SUCCESS
+    );
+    let mut pd_count = 1u32;
+    let mut pd: VkPhysicalDevice = core::ptr::null_mut();
+    assert_eq!(
+        unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut pd_count, &mut pd) },
+        VK_SUCCESS
+    );
+    assert_eq!(pd_count, 1);
+
+    let ext_name = c"VK_KHR_pipeline_binary".as_ptr();
+    let prio = 1.0f32;
+    let qci = VkDeviceQueueCreateInfo {
+        sType: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        queueFamilyIndex: 0,
+        queueCount: 1,
+        pQueuePriorities: &prio,
+        ..Default::default()
+    };
+
+    for disable_internal_cache in [false, true] {
+        let mut pb_feat = VkPhysicalDevicePipelineBinaryFeaturesKHR {
+            sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR,
+            pipelineBinaries: VK_TRUE,
+            ..Default::default()
+        };
+        let mut cache_ctrl = VkDevicePipelineBinaryInternalCacheControlKHR {
+            sType: VK_STRUCTURE_TYPE_DEVICE_PIPELINE_BINARY_INTERNAL_CACHE_CONTROL_KHR,
+            pNext: (&mut pb_feat as *mut VkPhysicalDevicePipelineBinaryFeaturesKHR).cast(),
+            disableInternalCache: u32::from(disable_internal_cache),
+        };
+        let dev_ci = VkDeviceCreateInfo {
+            sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            pNext: (&mut cache_ctrl as *mut VkDevicePipelineBinaryInternalCacheControlKHR).cast(),
+            queueCreateInfoCount: 1,
+            pQueueCreateInfos: &qci,
+            enabledExtensionCount: 1,
+            ppEnabledExtensionNames: &ext_name,
+            ..Default::default()
+        };
+        let mut vk_dev: VkDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pd, &dev_ci, core::ptr::null(), &mut vk_dev) },
+            VK_SUCCESS
+        );
+        let dev_ref = unsafe { &*(vk_dev as *const VrooomDevice) };
+        assert!(dev_ref.pipeline_binary_enabled);
+        assert_eq!(
+            dev_ref.disable_pipeline_binary_internal_cache,
+            disable_internal_cache
+        );
+
+        let mut d = Desc::baseline();
+        d.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        d.gpl.flags = VI;
+        let (create_res, pipe) = d.with_ci(|ci| create_ci(dev_ref, core::ptr::null_mut(), ci));
+        assert_eq!(create_res, VK_SUCCESS);
+
+        let lookup_res = d.with_ci(|gfx_ci| {
+            let p_ci = VkPipelineCreateInfoKHR {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR,
+                pNext: (gfx_ci as *const VkGraphicsPipelineCreateInfo)
+                    .cast_mut()
+                    .cast(),
+            };
+            let bin_ci = VkPipelineBinaryCreateInfoKHR {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR,
+                pPipelineCreateInfo: &p_ci,
+                ..Default::default()
+            };
+            let mut bin: VkPipelineBinaryKHR = core::ptr::null_mut();
+            let mut handles = VkPipelineBinaryHandlesInfoKHR {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR,
+                pipelineBinaryCount: 1,
+                pPipelineBinaries: &mut bin,
+                ..Default::default()
+            };
+            let res = unsafe {
+                VrooomDriver::create_pipeline_binaries_khr(
+                    vk_dev,
+                    &bin_ci,
+                    core::ptr::null(),
+                    &mut handles,
+                )
+            };
+            if res == VK_SUCCESS {
+                assert_eq!(handles.pipelineBinaryCount, 1);
+                assert!(!bin.is_null());
+                unsafe {
+                    VrooomDriver::destroy_pipeline_binary_khr(vk_dev, bin, core::ptr::null());
+                }
+            }
+            res
+        });
+
+        if disable_internal_cache {
+            assert_eq!(lookup_res, VK_PIPELINE_BINARY_MISSING_KHR);
+            assert!(dev_ref
+                .pools
+                .pipeline_binary_cache
+                .lock()
+                .unpoisoned()
+                .is_empty());
+        } else {
+            assert_eq!(lookup_res, VK_SUCCESS);
+            assert!(!dev_ref
+                .pools
+                .pipeline_binary_cache
+                .lock()
+                .unpoisoned()
+                .is_empty());
+        }
+
+        unsafe {
+            VrooomDriver::destroy_pipeline(vk_dev, pipe, core::ptr::null());
+            VrooomDriver::destroy_device(vk_dev, core::ptr::null());
+        }
+    }
+
+    unsafe {
+        VrooomDriver::destroy_instance(inst, core::ptr::null());
+    }
 }

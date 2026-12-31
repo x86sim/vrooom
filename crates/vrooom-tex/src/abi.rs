@@ -452,6 +452,11 @@ impl Default for DescriptorImageBinding {
 unsafe impl Send for DescriptorImageBinding {}
 unsafe impl Sync for DescriptorImageBinding {}
 
+/// `VkSamplerReductionMode` values stored in [`DescriptorSamplerBinding::reduction_mode`].
+pub const SAMPLER_REDUCTION_WEIGHTED_AVERAGE: u8 = 0;
+pub const SAMPLER_REDUCTION_MIN: u8 = 1;
+pub const SAMPLER_REDUCTION_MAX: u8 = 2;
+
 /// Resolved `VkSampler` parameters inside a `DescriptorTable` (64 bytes, 1 cache line, pure POD,
 /// zero pointers).
 #[repr(C, align(16))]
@@ -484,7 +489,9 @@ pub struct DescriptorSamplerBinding {
     pub ycbcr_force_explicit: u8,
     /// Non-zero when `VkSamplerBorderColorComponentMappingCreateInfoEXT` was provided.
     pub border_swizzle_enable: u8,
-    pub _pad0: [u8; 2],
+    /// `VkSamplerReductionMode` (`0` = weighted average, `1` = min, `2` = max).
+    pub reduction_mode: u8,
+    pub _pad0: u8,
     pub ycbcr_components: [u8; 4],
     /// Component mapping from `VkSamplerBorderColorComponentMappingCreateInfoEXT`.
     pub border_swizzle: [u8; 4],
@@ -517,7 +524,8 @@ impl DescriptorSamplerBinding {
             ycbcr_chroma_filter: 0,
             ycbcr_force_explicit: 0,
             border_swizzle_enable: 0,
-            _pad0: [0; 2],
+            reduction_mode: SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
+            _pad0: 0,
             ycbcr_components: [0; 4],
             border_swizzle: [0; 4],
         }

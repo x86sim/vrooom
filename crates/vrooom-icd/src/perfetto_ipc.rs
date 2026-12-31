@@ -1066,7 +1066,7 @@ impl TracedClient {
         init_args.write_uint32(2, HINT_SMB_SIZE_BYTES);
         init_args.write_str(3, "vrooom");
         init_args.write_uint32(4, 1); // SMB_SCRAPING_ENABLED
-        init_args.write_str(8, "vrooom-0.1");
+        init_args.write_str(8, concat!("vrooom-", env!("CARGO_PKG_VERSION")));
         init_args.write_uint32(9, 1); // PROTOCOL_ABI_VERSION_V1
 
         if let Some(req_id) = self.invoke_method("InitializeConnection", &init_args, false) {
@@ -1265,8 +1265,12 @@ impl TracedClient {
             }
             let frame_bytes = self.rx_buf[consumed + 4..consumed + 4 + payload_len].to_vec();
             consumed += 4 + payload_len;
+            let had_active = !self.instances.is_empty();
             self.handle_ipc_frame(&frame_bytes, events);
             if self.fd < 0 {
+                if had_active {
+                    events.push(IpcEvent::StateChanged);
+                }
                 return;
             }
         }

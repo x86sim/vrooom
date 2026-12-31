@@ -150,9 +150,9 @@ else
     echo "WARNING: glslangValidator not found in PATH; skipping in-tree GLSL shader compilation." >&2
 fi
 
-# 2. Seed valid-magic headers for `fuzz_binary_deserializers` (`VROOMBC5` / `VROOMBG8`).
+# 2. Seed valid-magic headers for `fuzz_binary_deserializers` (`VROOMBC5` / `VROOMBGB`).
 printf 'VROOMBC5\x00\x00\x00\x00\x00\x00\x00\x00' > "${CORPUS_BIN}/seed_vroombc5.bin"
-printf 'VROOMBG8\x00\x00\x00\x00\x00\x00\x00\x00' > "${CORPUS_BIN}/seed_vroombg8.bin"
+printf 'VROOMBGB\x00\x00\x00\x00\x00\x00\x00\x00' > "${CORPUS_BIN}/seed_vroombgb.bin"
 
 # 3. Copy prebuilt .spv seeds from in-tree tests/ and any caller-supplied directories.
 for dir in "${ROOT}/tests/shaders" "$@"; do

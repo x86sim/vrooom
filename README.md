@@ -24,7 +24,7 @@ Each archive (`vrooom-<version>-linux-<arch>.tar.gz`) contains `libvulkan_vrooom
 ### Per-Command Use (No Root Required)
 ```bash
 mkdir -p "$HOME/.local/lib/vrooom"
-tar -xzf vrooom-v0.1.0-linux-x86_64.tar.gz -C "$HOME/.local/lib/vrooom"
+tar -xzf vrooom-v0.1.1-linux-x86_64.tar.gz -C "$HOME/.local/lib/vrooom"
 
 VK_DRIVER_FILES="$HOME/.local/lib/vrooom/vrooom_icd.x86_64.json" vulkaninfo --summary
 ```

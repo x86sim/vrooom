@@ -413,7 +413,6 @@ pub fn gather_vertex_inputs_soa_descs(
                     continue;
                 }
                 sys::VK_FORMAT_R8G8B8A8_UNORM => {
-                    const INV255: f32 = 1.0 / 255.0;
                     for lane in 0..lanes {
                         let vidx = vertex_indices[lane];
                         let off = if vidx >= 0 {
@@ -427,10 +426,10 @@ pub fn gather_vertex_inputs_soa_descs(
                             let p = unsafe {
                                 core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32)
                             };
-                            in_attrs[s0 + lane] = (p & 0xFF) as f32 * INV255;
-                            in_attrs[s1 + lane] = ((p >> 8) & 0xFF) as f32 * INV255;
-                            in_attrs[s2 + lane] = ((p >> 16) & 0xFF) as f32 * INV255;
-                            in_attrs[s3 + lane] = (p >> 24) as f32 * INV255;
+                            in_attrs[s0 + lane] = (p & 0xFF) as f32 / 255.0;
+                            in_attrs[s1 + lane] = ((p >> 8) & 0xFF) as f32 / 255.0;
+                            in_attrs[s2 + lane] = ((p >> 16) & 0xFF) as f32 / 255.0;
+                            in_attrs[s3 + lane] = (p >> 24) as f32 / 255.0;
                         } else {
                             in_attrs[s0 + lane] = 0.0;
                             in_attrs[s1 + lane] = 0.0;
@@ -566,17 +565,17 @@ pub(super) fn decode_vertex_attr(
                 if rem >= (n as u64) {
                     let p = vb.ptr.add(off as usize);
                     for c in 0..n {
-                        out[c] = (*p.add(c)) as f32 * (1.0 / 255.0);
+                        out[c] = (*p.add(c)) as f32 / 255.0;
                     }
                 }
             }
             sys::VK_FORMAT_B8G8R8A8_UNORM => {
                 if rem >= 4 {
                     let p = vb.ptr.add(off as usize);
-                    out[0] = (*p.add(2)) as f32 * (1.0 / 255.0);
-                    out[1] = (*p.add(1)) as f32 * (1.0 / 255.0);
-                    out[2] = (*p) as f32 * (1.0 / 255.0);
-                    out[3] = (*p.add(3)) as f32 * (1.0 / 255.0);
+                    out[0] = (*p.add(2)) as f32 / 255.0;
+                    out[1] = (*p.add(1)) as f32 / 255.0;
+                    out[2] = (*p) as f32 / 255.0;
+                    out[3] = (*p.add(3)) as f32 / 255.0;
                 }
             }
             sys::VK_FORMAT_R8_SNORM
@@ -671,19 +670,19 @@ pub(super) fn decode_vertex_attr(
             sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 => {
                 if rem >= 4 {
                     let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
-                    out[0] = (v & 0x3FF) as f32 * (1.0 / 1023.0);
-                    out[1] = ((v >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
-                    out[2] = ((v >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
-                    out[3] = ((v >> 30) & 0x3) as f32 * (1.0 / 3.0);
+                    out[0] = (v & 0x3FF) as f32 / 1023.0;
+                    out[1] = ((v >> 10) & 0x3FF) as f32 / 1023.0;
+                    out[2] = ((v >> 20) & 0x3FF) as f32 / 1023.0;
+                    out[3] = ((v >> 30) & 0x3) as f32 / 3.0;
                 }
             }
             sys::VK_FORMAT_A2R10G10B10_UNORM_PACK32 => {
                 if rem >= 4 {
                     let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
-                    out[0] = ((v >> 20) & 0x3FF) as f32 * (1.0 / 1023.0);
-                    out[1] = ((v >> 10) & 0x3FF) as f32 * (1.0 / 1023.0);
-                    out[2] = (v & 0x3FF) as f32 * (1.0 / 1023.0);
-                    out[3] = ((v >> 30) & 0x3) as f32 * (1.0 / 3.0);
+                    out[0] = ((v >> 20) & 0x3FF) as f32 / 1023.0;
+                    out[1] = ((v >> 10) & 0x3FF) as f32 / 1023.0;
+                    out[2] = (v & 0x3FF) as f32 / 1023.0;
+                    out[3] = ((v >> 30) & 0x3) as f32 / 3.0;
                 }
             }
             sys::VK_FORMAT_A2B10G10R10_SNORM_PACK32 => {
@@ -754,7 +753,7 @@ pub(super) fn decode_vertex_attr(
                 if rem >= (n as u64) * 2 {
                     let h = vb.ptr.add(off as usize) as *const u16;
                     for c in 0..n {
-                        out[c] = core::ptr::read_unaligned(h.add(c)) as f32 * (1.0 / 65535.0);
+                        out[c] = core::ptr::read_unaligned(h.add(c)) as f32 / 65535.0;
                     }
                 }
             }

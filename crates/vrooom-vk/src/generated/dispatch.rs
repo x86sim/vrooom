@@ -18600,9 +18600,7 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             as_pfn(trampoline_vkQueuePresentKHR::<D> as *const core::ffi::c_void)
         },
         "vkGetDeviceGroupPresentCapabilitiesKHR"
-            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
-                || has_ext("VK_KHR_device_group"))
-                && has_ext("VK_KHR_surface"))
+            if (has_ext("VK_KHR_device_group") && has_ext("VK_KHR_surface"))
                 || (has_ext("VK_KHR_swapchain")
                     && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
@@ -18611,9 +18609,7 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             )
         },
         "vkGetDeviceGroupSurfacePresentModesKHR"
-            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
-                || has_ext("VK_KHR_device_group"))
-                && has_ext("VK_KHR_surface"))
+            if (has_ext("VK_KHR_device_group") && has_ext("VK_KHR_surface"))
                 || (has_ext("VK_KHR_swapchain")
                     && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
@@ -18622,9 +18618,7 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             )
         },
         "vkGetPhysicalDevicePresentRectanglesKHR"
-            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
-                || has_ext("VK_KHR_device_group"))
-                && has_ext("VK_KHR_surface"))
+            if (has_ext("VK_KHR_device_group") && has_ext("VK_KHR_surface"))
                 || (has_ext("VK_KHR_swapchain")
                     && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
@@ -18633,9 +18627,7 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             )
         },
         "vkAcquireNextImage2KHR"
-            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
-                || has_ext("VK_KHR_device_group"))
-                && has_ext("VK_KHR_swapchain"))
+            if (has_ext("VK_KHR_device_group") && has_ext("VK_KHR_swapchain"))
                 || (has_ext("VK_KHR_swapchain")
                     && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe { as_pfn(trampoline_vkAcquireNextImage2KHR::<D> as *const core::ffi::c_void) },
@@ -20958,9 +20950,7 @@ pub fn lookup_physical_device_proc<D: VulkanDriver>(
             )
         },
         "vkGetPhysicalDevicePresentRectanglesKHR"
-            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
-                || has_ext("VK_KHR_device_group"))
-                && has_ext("VK_KHR_surface"))
+            if (has_ext("VK_KHR_device_group") && has_ext("VK_KHR_surface"))
                 || (has_ext("VK_KHR_swapchain")
                     && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
@@ -21965,9 +21955,7 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             as_pfn(trampoline_vkQueuePresentKHR::<D> as *const core::ffi::c_void)
         },
         "vkGetDeviceGroupPresentCapabilitiesKHR"
-            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
-                || has_ext("VK_KHR_device_group"))
-                && has_ext("VK_KHR_surface"))
+            if (has_ext("VK_KHR_device_group") && has_ext("VK_KHR_surface"))
                 || (has_ext("VK_KHR_swapchain")
                     && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
@@ -21976,9 +21964,7 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             )
         },
         "vkGetDeviceGroupSurfacePresentModesKHR"
-            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
-                || has_ext("VK_KHR_device_group"))
-                && has_ext("VK_KHR_surface"))
+            if (has_ext("VK_KHR_device_group") && has_ext("VK_KHR_surface"))
                 || (has_ext("VK_KHR_swapchain")
                     && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
@@ -21987,9 +21973,7 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             )
         },
         "vkAcquireNextImage2KHR"
-            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
-                || has_ext("VK_KHR_device_group"))
-                && has_ext("VK_KHR_swapchain"))
+            if (has_ext("VK_KHR_device_group") && has_ext("VK_KHR_swapchain"))
                 || (has_ext("VK_KHR_swapchain")
                     && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe { as_pfn(trampoline_vkAcquireNextImage2KHR::<D> as *const core::ffi::c_void) },

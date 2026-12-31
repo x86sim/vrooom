@@ -624,9 +624,9 @@ impl<'a> WaveLowerer<'a> {
                     let dx0 = self.fb.ins().fsub(px_q0, x0_v);
                     let dy0 = self.fb.ins().fsub(py_q0, y0_v);
                     let b1_t0 = self.fb.ins().fmul(dx0, db1_dx_v);
-                    let b1_q0 = self.fb.ins().fma(dy0, db1_dy_v, b1_t0);
+                    let b1_q0 = self.fast_fma(dy0, db1_dy_v, b1_t0);
                     let b2_t0 = self.fb.ins().fmul(dx0, db2_dx_v);
-                    let b2_q0 = self.fb.ins().fma(dy0, db2_dy_v, b2_t0);
+                    let b2_q0 = self.fast_fma(dy0, db2_dy_v, b2_t0);
                     self.fs_b1_quad0_v = b1_q0;
                     self.fs_b2_quad0_v = b2_q0;
 
@@ -1445,10 +1445,10 @@ impl<'a> WaveLowerer<'a> {
                         let db1_dy_v = self.fb.ins().splat(types::F32X4, db1_dy_s);
                         let db2_dx_v = self.fb.ins().splat(types::F32X4, db2_dx_s);
                         let db2_dy_v = self.fb.ins().splat(types::F32X4, db2_dy_s);
-                        let b1_t = self.fb.ins().fma(ox_v, db1_dx_v, self.fs_b1_quad0_v);
-                        let b1 = self.fb.ins().fma(oy_v, db1_dy_v, b1_t);
-                        let b2_t = self.fb.ins().fma(ox_v, db2_dx_v, self.fs_b2_quad0_v);
-                        let b2 = self.fb.ins().fma(oy_v, db2_dy_v, b2_t);
+                        let b1_t = self.fast_fma(ox_v, db1_dx_v, self.fs_b1_quad0_v);
+                        let b1 = self.fast_fma(oy_v, db1_dy_v, b1_t);
+                        let b2_t = self.fast_fma(ox_v, db2_dx_v, self.fs_b2_quad0_v);
+                        let b2 = self.fast_fma(oy_v, db2_dy_v, b2_t);
                         self.fs_b1_v = b1;
                         self.fs_b2_v = b2;
                         self.fs_bary_inited = true;

@@ -22,8 +22,8 @@ pub mod color_math;
 pub mod generated;
 
 pub use color_math::{
-    f16_to_f32_bits, f32_to_f16_bits, f32_to_f16_rtz_bits, linear_to_srgb_u8, srgb_u8_to_linear,
-    SRGB_TO_LINEAR_TABLE,
+    f16_to_f32_bits, f32_to_f16_bits, f32_to_f16_rtz_bits, linear_to_srgb_lut, linear_to_srgb_u8,
+    srgb_u8_to_linear, SRGB_TO_LINEAR_TABLE,
 };
 pub use generated::{cmd_opcodes, dispatch, extensions, formats, handles, sys};
 

@@ -1524,6 +1524,7 @@ impl<'a> WaveLowerer<'a> {
                                     *cond_id,
                                     *true_block,
                                     *false_block,
+                                    Some(merge_block),
                                     inner_ctx,
                                     None,
                                 )?;
@@ -1816,6 +1817,7 @@ impl<'a> WaveLowerer<'a> {
                             *cond_id,
                             *true_block,
                             *false_block,
+                            stop_label,
                             loop_ctx.unwrap(),
                             switch_ctx,
                         )?;
@@ -1852,6 +1854,12 @@ impl<'a> WaveLowerer<'a> {
                         let old_c = self.fb.use_var(lc.loop_cont_var);
                         let new_c = self.fb.ins().bor(old_c, cont_mask);
                         self.fb.def_var(lc.loop_cont_var, new_c);
+                        if let Some(sc) = switch_ctx {
+                            let not_c = self.fb.ins().bnot(cont_mask);
+                            let old_sa = self.fb.use_var(sc.active_var);
+                            let new_sa = self.fb.ins().band(old_sa, not_c);
+                            self.fb.def_var(sc.active_var, new_sa);
+                        }
 
                         let clif_body = self.fb.create_block();
                         let clif_done = self.fb.create_block();
@@ -2149,12 +2157,14 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_loop_branch(
         &mut self,
         from_label: u32,
         cond_id: u32,
         true_block: u32,
         false_block: u32,
+        stop_label: Option<u32>,
         lc: LoopCtx,
         switch_ctx: Option<&SwitchCtx>,
     ) -> Result<(), CompileError> {
@@ -2193,12 +2203,22 @@ impl<'a> WaveLowerer<'a> {
         self.update_target_phis(from_label, lc.merge_label)?;
 
         let bar_start = self.barriers.len();
+        let stay_is_immediate = stay_blk == lc.continue_label
+            || stay_blk == lc.header_label
+            || Some(stay_blk) == stop_label
+            || switch_ctx.is_some_and(|sc| {
+                stay_blk == sc.merge_label || sc.target_masks.contains_key(&stay_blk)
+            });
         let sync_stay = self.has_cross_strip_subgroup_ops
-            && stay_blk != lc.continue_label
-            && stay_blk != lc.header_label
+            && !stay_is_immediate
             && self.region_has_subgroup_sync(
                 &[stay_blk],
-                &[lc.merge_label, lc.continue_label, lc.header_label],
+                &[
+                    lc.merge_label,
+                    lc.continue_label,
+                    lc.header_label,
+                    stop_label.unwrap_or(lc.merge_label),
+                ],
             );
         let (stay_mask_var, stay_idx) =
             self.new_scoped_tracked_var(types::I32X4, stay_mask, bar_start);
@@ -2217,15 +2237,11 @@ impl<'a> WaveLowerer<'a> {
         let sm = self.fb.use_var(stay_mask_var);
         self.fb.def_var(self.exec_mask_var, sm);
         self.update_target_phis(from_label, stay_blk)?;
-        if stay_blk == lc.continue_label {
-            let old_c = self.fb.use_var(lc.loop_cont_var);
-            let new_c = self.fb.ins().bor(old_c, sm);
-            self.fb.def_var(lc.loop_cont_var, new_c);
-        } else if stay_blk == lc.header_label {
-            // Conditional back-edge from continue block (e.g. do-while loop):
+        if stay_blk == lc.header_label && lc.continue_label != lc.header_label {
+            // Conditional back-edge from a separate continue block (e.g. do-while loop):
             // header phis are already updated above; clif_cont_exec jumps to clif_hdr.
         } else {
-            self.emit_region(stay_blk, Some(lc.merge_label), Some(lc), None)?;
+            self.emit_branch_arm(stay_blk, stop_label, Some(lc), switch_ctx)?;
         }
         self.pop_cf_arm();
         self.fb.ins().jump(clif_done, &[]);

@@ -1106,12 +1106,20 @@ impl CpTokenSink<'_> {
         &self,
         pipe: &GraphicsPipelineState,
     ) -> (SampleLocations, bool) {
-        let default_locs = if pipe.rasterization_samples > 1 {
+        let eff_samples = self.effective_rasterization_samples(pipe);
+        let eff_sl_enable = if (pipe.dynamic_state_mask & DYN_SAMPLE_LOCATIONS_ENABLE_EXT) != 0 {
+            self.state
+                .dynamic_sample_locations_enable
+                .unwrap_or(pipe.sample_locations_enable)
+        } else {
+            pipe.sample_locations_enable
+        };
+        let default_locs = if eff_samples > 1 {
             SampleLocations::STANDARD_4X
         } else {
             SampleLocations::SINGLE_CENTER
         };
-        if !pipe.sample_locations_enable {
+        if !eff_sl_enable {
             return (default_locs, false);
         }
         let chosen = if (pipe.dynamic_state_mask & DYN_SAMPLE_LOCATIONS_EXT) != 0 {

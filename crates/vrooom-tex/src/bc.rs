@@ -1538,8 +1538,10 @@ mod tests {
             0,
             out_rgba.as_mut_ptr(),
         );
+        // BC7 has an alpha channel, so robust OOB fallback returns `[0, 0, 0, 0]` consistently
+        // across both compressed fast paths and the scalar fallback (`P1-9`).
         assert_eq!(&out_rgba[0..4], &[0.0; 4]);
-        assert_eq!(&out_rgba[12..16], &[1.0; 4]);
+        assert_eq!(&out_rgba[12..16], &[0.0; 4]);
 
         let coords_x = [0i32; 4];
         let coords_y = [0i32; 4];
@@ -1555,7 +1557,7 @@ mod tests {
             out_rgba.as_mut_ptr(),
         );
         assert_eq!(&out_rgba[0..4], &[0.0; 4]);
-        assert_eq!(&out_rgba[12..16], &[1.0; 4]);
+        assert_eq!(&out_rgba[12..16], &[0.0; 4]);
 
         // Also check BC4 (1-ch) and BC1_RGB (3-ch) CLAMP_TO_BORDER opaque white leaves missing
         // channels at (0, 0, 1) per Vulkan §16.8.1.

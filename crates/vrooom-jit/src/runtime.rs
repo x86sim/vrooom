@@ -26,7 +26,8 @@ pub use vrooom_tex::abi::{
     IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE,
     IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS,
     MAX_DYNAMIC_BUFFERS_PER_SET, MAX_MIP_LEVELS, MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES,
-    MAX_WAVE_LANES, VIEW_TYPE_BUFFER,
+    MAX_WAVE_LANES, SAMPLER_REDUCTION_MAX, SAMPLER_REDUCTION_MIN,
+    SAMPLER_REDUCTION_WEIGHTED_AVERAGE, VIEW_TYPE_BUFFER,
 };
 
 /// Compile-time metadata for one Vulkan binding inside a `VK_EXT_descriptor_buffer` set layout.
@@ -1598,6 +1599,7 @@ pub unsafe extern "C" fn vrooom_image_fetch_quad_nu_db(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vrooom_image_write_quad_db(
     img: *const DescriptorImageBinding,
     x4: *const i32,
@@ -1606,6 +1608,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_db(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     #[cfg(feature = "hardened")]
     {
@@ -1618,6 +1621,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_db(
             rgba4,
             layer_or_z4,
             sample4,
+            flags,
         );
     }
     #[cfg(not(feature = "hardened"))]
@@ -1630,10 +1634,12 @@ pub unsafe extern "C" fn vrooom_image_write_quad_db(
             rgba4,
             layer_or_z4,
             sample4,
+            flags,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vrooom_image_write_quad_nu_db(
     img_ptrs4: *const *const DescriptorImageBinding,
     x4: *const i32,
@@ -1642,6 +1648,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_nu_db(
     rgba4: *const f32,
     layer_or_z4: *const i32,
     sample4: *const i32,
+    flags: u32,
 ) {
     #[cfg(feature = "hardened")]
     {
@@ -1660,6 +1667,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_nu_db(
             rgba4,
             layer_or_z4,
             sample4,
+            flags,
         );
     }
     #[cfg(not(feature = "hardened"))]
@@ -1672,6 +1680,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_nu_db(
             rgba4,
             layer_or_z4,
             sample4,
+            flags,
         );
     }
 }
@@ -1691,7 +1700,7 @@ pub unsafe extern "C" fn vrooom_image_texel_ptr_db(
     }
     #[cfg(not(feature = "hardened"))]
     {
-        crate::texture::vrooom_image_texel_ptr_raw(img, x, y, z_or_layer, sample, flags)
+        crate::texture::vrooom_image_texel_ptr_db_checked(img, x, y, z_or_layer, sample, flags)
     }
 }
 

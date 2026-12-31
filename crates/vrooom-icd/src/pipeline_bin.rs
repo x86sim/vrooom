@@ -27,12 +27,12 @@ use crate::graphics::{
 /// Global key encoding target architecture and serialization format version so cached
 /// binaries never silently mismatch across ISA/ABI/format upgrades.
 pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
-    *b"VROOOM-PIPEBIN-AARCH64-CL136-V09"
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V12"
 } else {
-    *b"VROOOM-PIPEBIN-X86_64--CL136-V09"
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V12"
 };
 pub(crate) const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC5";
-pub(crate) const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG8";
+pub(crate) const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBGB";
 
 pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
     vrooom_jit::sha256_tagged(tag, payload)
@@ -78,7 +78,7 @@ impl BinWriter {
                 self.bool(true);
                 self.str(&s.entry_name);
                 self.u32(s.words.len() as u32);
-                for &w in &s.words {
+                for &w in s.words.iter() {
                     self.u32(w);
                 }
                 self.u32(s.spec_overrides.len() as u32);
@@ -250,7 +250,7 @@ impl<'a> BinReader<'a> {
             spec_overrides.push((self.u32()?, self.u64()?));
         }
         Some(Some(RawStageDesc {
-            words,
+            words: std::sync::Arc::from(words),
             entry_name,
             spec_overrides,
         }))
@@ -373,25 +373,9 @@ impl<'a> BinReader<'a> {
                         SAMP_SZ,
                     );
                 }
-                // Sanitize float fields so crafted pipeline binaries can never trigger NaN
-                // clamp panics on sampler LOD or anisotropy bounds.
-                sb.max_anisotropy = if sb.max_anisotropy.is_finite() {
-                    sb.max_anisotropy.clamp(1.0, 16.0)
-                } else {
-                    1.0
-                };
-                if !sb.mip_lod_bias.is_finite() {
-                    sb.mip_lod_bias = 0.0;
-                }
-                if !sb.min_lod.is_finite() {
-                    sb.min_lod = 0.0;
-                }
-                if !sb.max_lod.is_finite() {
-                    sb.max_lod = 1000.0;
-                }
-                if sb.max_lod < sb.min_lod {
-                    sb.max_lod = sb.min_lod;
-                }
+                // Sanitize POD fields so crafted pipeline binaries can never inject NaN
+                // LOD/anisotropy bounds or out-of-range reduction_mode values.
+                vrooom_jit::texture::sanitize_sampler_binding_fields(&mut sb);
                 v.push(sb);
             }
             *slot = Some(std::sync::Arc::from(v));
@@ -553,6 +537,8 @@ pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> 
     w.u32(part.polygon_mode as u32);
     w.bool(part.rasterizer_discard_enable);
     w.bool(part.depth_clamp_enable);
+    w.bool(part.has_explicit_depth_clip);
+    w.bool(part.depth_clip_enable);
     w.bool(part.negative_one_to_one);
     w.bool(part.depth_bias_enable);
     w.f32(part.depth_bias_constant);
@@ -679,6 +665,13 @@ pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> 
     w.bool(part.alpha_to_one_enable);
     w.bool(part.sample_locations_enable);
     w.sample_locs(&part.static_sample_locations);
+    w.bool(part.is_dynamic_rendering);
+    w.u8(part.dyn_color_format_mask);
+    w.bool(part.dyn_has_depth_format);
+    w.bool(part.dyn_has_stencil_format);
+    w.bool(part.fs_dyn_has_depth_format);
+    w.bool(part.fs_dyn_has_stencil_format);
+    w.u32(part.feedback_loop_aspects);
     w.u64(part.dynamic_state_mask);
     w.bool(part.is_descriptor_buffer);
     w.db_layout(part.db_layout.as_deref());
@@ -714,6 +707,8 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.polygon_mode = r.u32()? as sys::VkPolygonMode;
     part.rasterizer_discard_enable = r.bool()?;
     part.depth_clamp_enable = r.bool()?;
+    part.has_explicit_depth_clip = r.bool()?;
+    part.depth_clip_enable = r.bool()?;
     part.negative_one_to_one = r.bool()?;
     part.depth_bias_enable = r.bool()?;
     part.depth_bias_constant = r.f32()?;
@@ -844,6 +839,16 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.alpha_to_one_enable = r.bool()?;
     part.sample_locations_enable = r.bool()?;
     part.static_sample_locations = r.sample_locs()?;
+    part.is_dynamic_rendering = r.bool()?;
+    part.dyn_color_format_mask = r.u8()?;
+    part.dyn_has_depth_format = r.bool()?;
+    part.dyn_has_stencil_format = r.bool()?;
+    part.fs_dyn_has_depth_format = r.bool()?;
+    part.fs_dyn_has_stencil_format = r.bool()?;
+    part.feedback_loop_aspects = r.u32()?
+        & (sys::VK_IMAGE_ASPECT_COLOR_BIT
+            | sys::VK_IMAGE_ASPECT_DEPTH_BIT
+            | sys::VK_IMAGE_ASPECT_STENCIL_BIT);
     part.dynamic_state_mask = r.u64()?;
     part.is_descriptor_buffer = r.bool()?;
     part.db_layout = r.db_layout()?;
@@ -900,7 +905,7 @@ mod tests {
     fn dynamic_state_mask_bit_meanings_and_high_bits_round_trip() {
         use crate::graphics::*;
         // Snapshot: widening the mask must not renumber any existing state.
-        let bits: [u64; 40] = [
+        let bits: [u64; 48] = [
             DYN_VIEWPORT,
             DYN_SCISSOR,
             DYN_LINE_WIDTH,
@@ -941,6 +946,14 @@ mod tests {
             DYN_LOGIC_OP_ENABLE_EXT,
             DYN_COLOR_BLEND_ENABLE_EXT,
             DYN_COLOR_BLEND_EQUATION_EXT,
+            DYN_DEPTH_CLIP_ENABLE_EXT,
+            DYN_RASTERIZATION_SAMPLES_EXT,
+            DYN_RASTERIZATION_STREAM_EXT,
+            DYN_SAMPLE_LOCATIONS_ENABLE_EXT,
+            DYN_PROVOKING_VERTEX_MODE_EXT,
+            DYN_LINE_RASTERIZATION_MODE_EXT,
+            DYN_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT,
+            DYN_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT,
         ];
         for (i, bit) in bits.iter().enumerate() {
             assert_eq!(*bit, 1u64 << i, "bit {i} renumbered");
@@ -951,14 +964,77 @@ mod tests {
         part.dynamic_state_mask =
             DYN_POLYGON_MODE_EXT | DYN_COLOR_WRITE_MASK_EXT | (1u64 << 33) | (1u64 << 63);
         part.color_write_disable = 0x82;
+        part.is_dynamic_rendering = true;
+        part.dyn_color_format_mask = 0x05;
+        part.dyn_has_depth_format = true;
+        part.dyn_has_stencil_format = false;
+        part.feedback_loop_aspects = sys::VK_IMAGE_ASPECT_COLOR_BIT;
         let encoded = serialize_graphics_binary(&part);
         let decoded = deserialize_graphics_binary(&encoded).expect("valid graphics binary");
         assert_eq!(decoded.dynamic_state_mask, part.dynamic_state_mask);
         assert_eq!(decoded.color_write_disable, part.color_write_disable);
+        assert!(decoded.is_dynamic_rendering);
+        assert_eq!(decoded.dyn_color_format_mask, 0x05);
+        assert!(decoded.dyn_has_depth_format);
+        assert!(!decoded.dyn_has_stencil_format);
+        assert_eq!(
+            decoded.feedback_loop_aspects,
+            sys::VK_IMAGE_ASPECT_COLOR_BIT
+        );
         // Linking a fragment-output library carries the disable bits over.
         part.flags = sys::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
         let mut linked = GraphicsPipelineLibraryPart::default();
         linked.merge_from(&part);
         assert_eq!(linked.color_write_disable, part.color_write_disable);
+        assert!(linked.is_dynamic_rendering);
+        assert_eq!(linked.dyn_color_format_mask, 0x05);
+        assert_eq!(linked.feedback_loop_aspects, sys::VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+
+    #[test]
+    fn graphics_binary_round_trips_depth_clip_and_sanitizes_crafted_fields() {
+        // Non-default explicit depth-clip state round-trips and merges from pre-raster GPL.
+        let mut pre = GraphicsPipelineLibraryPart::default();
+        pre.flags = sys::VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+        pre.has_explicit_depth_clip = true;
+        pre.depth_clip_enable = false;
+        // Crafted invalid aspect bits and crafted DB immutable sampler fields must be sanitized
+        // on deserialize.
+        pre.feedback_loop_aspects =
+            sys::VK_IMAGE_ASPECT_COLOR_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT | 0xFFFF_0000;
+        let mut bad_samp = vrooom_jit::DescriptorSamplerBinding::default();
+        bad_samp.reduction_mode = 99;
+        bad_samp.max_anisotropy = f32::NAN;
+        bad_samp.mip_lod_bias = f32::INFINITY;
+        bad_samp.min_lod = 5.0;
+        bad_samp.max_lod = 2.0;
+        pre.db_immutable_samplers[0] = Some(std::sync::Arc::from([bad_samp]));
+
+        let encoded = serialize_graphics_binary(&pre);
+        let decoded = deserialize_graphics_binary(&encoded).expect("valid graphics binary");
+        assert!(decoded.has_explicit_depth_clip);
+        assert!(!decoded.depth_clip_enable);
+        assert_eq!(
+            decoded.feedback_loop_aspects,
+            sys::VK_IMAGE_ASPECT_COLOR_BIT | sys::VK_IMAGE_ASPECT_STENCIL_BIT
+        );
+        let s = decoded.db_immutable_samplers[0]
+            .as_ref()
+            .expect("db immutable sampler")[0];
+        assert_eq!(
+            s.reduction_mode,
+            vrooom_jit::SAMPLER_REDUCTION_WEIGHTED_AVERAGE
+        );
+        assert_eq!(s.max_anisotropy, 1.0);
+        assert_eq!(s.mip_lod_bias, 0.0);
+        assert_eq!(s.min_lod, 5.0);
+        assert_eq!(s.max_lod, 5.0);
+
+        let mut linked = GraphicsPipelineLibraryPart::default();
+        assert!(!linked.has_explicit_depth_clip);
+        assert!(linked.depth_clip_enable);
+        linked.merge_from(&decoded);
+        assert!(linked.has_explicit_depth_clip);
+        assert!(!linked.depth_clip_enable);
     }
 }

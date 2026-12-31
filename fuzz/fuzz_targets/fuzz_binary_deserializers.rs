@@ -95,4 +95,50 @@ fuzz_target!(|data: &[u8]| {
         let _ = vrooom_jit::rt::query_compacted_size_bounded(dst_buf.as_ptr(), dst_size);
         vrooom_jit::rt::finalize_as_aabb_flag(dst_buf.as_mut_ptr(), dst_size);
     }
+
+    // 4. VK_EXT_descriptor_buffer hardened descriptor sanitizers & loaders (`sanitize_db_*`,
+    //    `vrooom_hardened_load_db_{buf,as}`) on arbitrary untrusted descriptor bytes (both raw
+    //    and with `ptr` patched into the registered `src_buf` range so deep field validation runs).
+    let img_sz = core::mem::size_of::<vrooom_tex::abi::DescriptorImageBinding>();
+    let mut raw_img = [0u8; 256];
+    let n_img = data.len().min(img_sz);
+    raw_img[..n_img].copy_from_slice(&data[..n_img]);
+    let img_ptr = raw_img
+        .as_ptr()
+        .cast::<vrooom_tex::abi::DescriptorImageBinding>();
+    unsafe {
+        let _ = vrooom_tex::texture::sanitize_db_image_copy(img_ptr, |addr, len| {
+            vrooom_jit::validate_device_addr_range(addr, len)
+        });
+        // Patch `ptr` to point inside registered `src_buf` to stress format/bpp/mip/YCbCr checks.
+        raw_img[..8].copy_from_slice(&(src_buf.as_ptr() as u64).to_ne_bytes());
+        let _ = vrooom_tex::texture::sanitize_db_image_copy(img_ptr, |addr, len| {
+            vrooom_jit::validate_device_addr_range(addr, len)
+        });
+    }
+
+    let samp_sz = core::mem::size_of::<vrooom_tex::abi::DescriptorSamplerBinding>();
+    let mut raw_samp = [0u8; 128];
+    let n_samp = data.len().min(samp_sz);
+    raw_samp[..n_samp].copy_from_slice(&data[..n_samp]);
+    let samp_ptr = raw_samp
+        .as_ptr()
+        .cast::<vrooom_tex::abi::DescriptorSamplerBinding>();
+    unsafe {
+        let _ = vrooom_tex::texture::sanitize_db_sampler_copy(samp_ptr);
+    }
+
+    let mut raw_buf_desc = [0u8; 16];
+    let n_bd = data.len().min(16);
+    raw_buf_desc[..n_bd].copy_from_slice(&data[..n_bd]);
+    let mut out_ptr = 0u64;
+    unsafe {
+        let _ =
+            vrooom_jit::runtime::vrooom_hardened_load_db_buf(raw_buf_desc.as_ptr(), &mut out_ptr);
+        let _ = vrooom_jit::runtime::vrooom_hardened_load_db_as(raw_buf_desc.as_ptr());
+        raw_buf_desc[..8].copy_from_slice(&(src_buf.as_ptr() as u64).to_ne_bytes());
+        let _ =
+            vrooom_jit::runtime::vrooom_hardened_load_db_buf(raw_buf_desc.as_ptr(), &mut out_ptr);
+        let _ = vrooom_jit::runtime::vrooom_hardened_load_db_as(raw_buf_desc.as_ptr());
+    }
 });

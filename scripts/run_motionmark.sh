@@ -527,7 +527,12 @@ def run_driver(drv):
         print(f"[run_motionmark] Renderer : {gl_renderer}", flush=True)
 
         # Verify expected ICD and hardware Vulkan acceleration (no silent SwiftShader fallback!).
-        if audit["vulkan"] != "enabled_on" or audit["2d_canvas"] != "enabled" or audit["gpu_compositing"] != "enabled":
+        # Under Skia GraphiteDawnVulkan, Chrome reports featureStatus.vulkan = disabled_off
+        # because Dawn owns Vulkan directly rather than legacy Ganesh Vulkan.
+        vk_ok = (audit["vulkan"] == "enabled_on") or (
+            enable_graphite and "GraphiteDawnVulkan" in skia_backend
+        )
+        if not vk_ok or audit["2d_canvas"] != "enabled" or audit["gpu_compositing"] != "enabled":
             raise RuntimeError(f"GPU/Vulkan acceleration not enabled: {audit}")
         if drv == "vrooom" and "VROOOM" not in gl_renderer:
             raise RuntimeError(f"Expected VROOOM renderer, got: {gl_renderer}")
@@ -717,7 +722,10 @@ def run_driver(drv):
         post_c2d = post_fs.get("2d_canvas")
         post_comp = post_fs.get("gpu_compositing")
         expected_substr = "VROOOM" if drv == "vrooom" else "llvmpipe"
-        if (post_vk != "enabled_on" or post_c2d != "enabled" or post_comp != "enabled"
+        post_vk_ok = (post_vk == "enabled_on") or (
+            enable_graphite and "GraphiteDawnVulkan" in post_skia
+        )
+        if (not post_vk_ok or post_c2d != "enabled" or post_comp != "enabled"
                 or expected_substr not in post_renderer or gpu_restarts > 0):
             gpu_fallback = True
             print(f"  [{drv:<8}] *** GPU CRASH / FALLBACK DETECTED (restarts={gpu_restarts}, first_at={first_crash_test}) ***", flush=True)

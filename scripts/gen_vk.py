@@ -279,13 +279,21 @@ def cmd_gate_expr(cmd, vk_extensions: dict) -> str:
                 owner_expr = f'has_ext("{owner}")'
                 # Canonical (non-alias) extension commands gated on another extension via
                 # `<require depends="...">` (e.g. VK_KHR_maintenance6's *2EXT descriptor-buffer
-                # commands) remain available when the owner extension is promoted to core Vulkan.
+                # commands) remain available when the owner extension is promoted to core Vulkan,
+                # UNLESS another `<require>` block already explicitly spells out the promoted-
+                # version availability (e.g. VK_KHR_swapchain + VK_VERSION_1_1 for
+                # vkGetDeviceGroupPresentCapabilitiesKHR, which is NOT enabled by VK_VERSION_1_1 +
+                # VK_KHR_surface alone).
                 ext_obj = vk_extensions.get(owner)
                 if (
                     cmd.alias is None
                     and dep
                     and ext_obj is not None
                     and ext_obj.promotedTo in VERSION_MAP
+                    and not any(
+                        other_dep and ext_obj.promotedTo in other_dep
+                        for other_dep in cmd.definingRequirements.values()
+                    )
                 ):
                     pmaj, pmin = VERSION_MAP[ext_obj.promotedTo]
                     owner_expr = (

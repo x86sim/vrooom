@@ -961,16 +961,11 @@ pub unsafe fn build_blas_ext(
                     let mut p1 = read_vertex_pos(vbase_unindexed.add(o1 as usize), vertex_format);
                     let mut p2 = read_vertex_pos(vbase_unindexed.add(o2 as usize), vertex_format);
 
-                    // Vulkan spec §38.2.1: NaN in any vertex position marks the triangle inactive.
-                    if p0[0].is_nan()
-                        || p0[1].is_nan()
-                        || p0[2].is_nan()
-                        || p1[0].is_nan()
-                        || p1[1].is_nan()
-                        || p1[2].is_nan()
-                        || p2[0].is_nan()
-                        || p2[1].is_nan()
-                        || p2[2].is_nan()
+                    // Vulkan spec §38.2.1: NaN or Inf in any vertex position marks the triangle
+                    // inactive (prevents NaN centroids `(-Inf + Inf) * 0.5` and infinite BVH boxes).
+                    if !p0.iter().all(|v| v.is_finite())
+                        || !p1.iter().all(|v| v.is_finite())
+                        || !p2.iter().all(|v| v.is_finite())
                     {
                         continue;
                     }
@@ -1258,7 +1253,7 @@ pub unsafe fn build_tlas_ext(
             if blas_ptr == 0 || (raw.custom_index_and_mask >> 24) == 0 {
                 continue;
             }
-            if !is_host {
+            if !is_host || cfg!(feature = "hardened") {
                 let Some(blas_sz) = crate::runtime::validate_as_ptr(blas_ptr) else {
                     continue;
                 };
@@ -3375,6 +3370,9 @@ pub unsafe extern "C" fn vrooom_ray_query_generate_quad(
             lane.comm_front_face = 0;
             lane.comm_obj_origin = lane.cand_obj_origin;
             lane.comm_obj_dir = lane.cand_obj_dir;
+            lane.comm_tri_v0 = [0.0; 3];
+            lane.comm_tri_v1 = [0.0; 3];
+            lane.comm_tri_v2 = [0.0; 3];
             if (lane.ray_flags & RAY_FLAG_TERMINATE_ON_FIRST_HIT) != 0 {
                 lane.state_flags |= RQ_STATE_DONE;
             }

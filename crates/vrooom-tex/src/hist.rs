@@ -388,6 +388,7 @@ pub fn pack_tex_sample_key(
     if samp.ycbcr_enable != 0 {
         k1 |= 1 << 4;
     }
+    k1 |= ((samp.reduction_mode as u64) & 0x3) << 5;
     (k0, k1)
 }
 

@@ -345,7 +345,8 @@ impl SwapchainState {
         let count = requested_count.clamp(2, MAX_SWAPCHAIN_IMAGES as u32);
         let use_vsync = i32::from(
             present_mode == sys::VK_PRESENT_MODE_FIFO_KHR
-                || present_mode == sys::VK_PRESENT_MODE_FIFO_RELAXED_KHR,
+                || present_mode == sys::VK_PRESENT_MODE_FIFO_RELAXED_KHR
+                || present_mode == sys::VK_PRESENT_MODE_FIFO_LATEST_READY_KHR,
         );
         let opaque = i32::from(composite_alpha == sys::VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
         let force_shm = i32::from(

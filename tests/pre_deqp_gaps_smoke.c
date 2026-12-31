@@ -344,18 +344,27 @@ static int test_physical_device_queries(const Ctx* c) {
     memset(&sfmp, 0xCD, sizeof(sfmp));
     sfmp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES;
     sfmp.pNext = sfmp_next;
+#ifdef VK_EXT_extended_dynamic_state3
+    VkPhysicalDeviceExtendedDynamicState3PropertiesEXT eds3p;
+    memset(&eds3p, 0xCD, sizeof(eds3p));
+    eds3p.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT;
+    eds3p.pNext = &sfmp;
+    void* props_head = &eds3p;
+#else
+    void* props_head = &sfmp;
+#endif
 #ifdef VK_VERSION_1_4
     VkPhysicalDeviceVulkan14Properties p14;
     memset(&p14, 0xCD, sizeof(p14));
     p14.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES;
-    p14.pNext = &sfmp;
+    p14.pNext = props_head;
     p14.copySrcLayoutCount = 0;
     p14.pCopySrcLayouts = NULL;
     p14.copyDstLayoutCount = 0;
     p14.pCopyDstLayouts = NULL;
     void* p12_next = &p14;
 #else
-    void* p12_next = &sfmp;
+    void* p12_next = props_head;
 #endif
     VkPhysicalDeviceVulkan12Properties p12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES,
@@ -377,7 +386,11 @@ static int test_physical_device_queries(const Ctx* c) {
     CHECK_TRUE(strcmp(p12.driverName, "VROOOM") == 0 ||
                    p12.driverID == VK_DRIVER_ID_MESA_LLVMPIPE,
                "v12 driver properties populated");
-    CHECK_EQ(sfmp.filterMinmaxSingleComponentFormats, VK_FALSE, "sentinel-zeroed SamplerFilterMinmaxProperties");
+    CHECK_EQ(sfmp.filterMinmaxSingleComponentFormats, VK_TRUE, "SamplerFilterMinmaxProperties single-component");
+    CHECK_EQ(sfmp.filterMinmaxImageComponentMapping, VK_TRUE, "SamplerFilterMinmaxProperties component-mapping");
+#ifdef VK_EXT_extended_dynamic_state3
+    CHECK_EQ(eds3p.dynamicPrimitiveTopologyUnrestricted, VK_FALSE, "sentinel-zeroed EDS3Properties");
+#endif
 #if defined(VK_KHR_maintenance5) && defined(VK_VERSION_1_4)
     CHECK_EQ(m5p.nonStrictWideLinesUseParallelogram, p14.nonStrictWideLinesUseParallelogram,
              "Maintenance5 matches Vulkan14Properties");

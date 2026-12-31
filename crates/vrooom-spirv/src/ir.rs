@@ -308,6 +308,8 @@ pub struct SpirvModule {
     pub uses_float_controls: bool,
     /// The module declares the `UntypedPointersKHR` capability.
     pub untyped_pointers: bool,
+    /// The module declares the unsupported `Float64` capability.
+    pub has_float64_capability: bool,
 }
 
 /// Convert IEEE-754 binary16 bits to `f32`.
@@ -385,6 +387,38 @@ fn f64_to_f16_bits(v: f64) -> u16 {
             return sign | (((hexp + 1) << 10) as u16);
         }
     }
+    sign | ((hexp << 10) as u16) | (hmant as u16)
+}
+
+/// Convert `f64` directly to IEEE-754 binary16 bits using round-toward-zero (RTZ),
+/// avoiding double rounding through `f32` and clamping finite overflow to `±65504.0` (`0x7BFF`).
+fn f64_to_f16_rtz_bits(v: f64) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    let mant = bits & 0x000F_FFFF_FFFF_FFFF;
+    if exp == 0x7FF {
+        return if mant != 0 {
+            sign | 0x7E00 | ((mant >> 42) as u16)
+        } else {
+            sign | 0x7C00
+        };
+    }
+    let unbiased = exp - 1023;
+    if unbiased > 15 {
+        return sign | 0x7BFF;
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let shift = (-14 - unbiased) as u32;
+        let full_mant = mant | (1u64 << 52);
+        let hmant = full_mant >> (42 + shift);
+        return sign | (hmant as u16);
+    }
+    let hexp = (unbiased + 15) as u32;
+    let hmant = mant >> 42;
     sign | ((hexp << 10) as u16) | (hmant as u16)
 }
 
@@ -636,6 +670,7 @@ impl SpirvModule {
             has_control_barrier: false,
             uses_float_controls: false,
             untyped_pointers: false,
+            has_float64_capability: false,
         };
 
         let mut local_sizes: HashMap<u32, [u32; 3]> = HashMap::new();
@@ -676,6 +711,8 @@ impl SpirvModule {
                 Op::Capability => {
                     if ops.first() == Some(&(Capability::UntypedPointersKHR as u32)) {
                         module.untyped_pointers = true;
+                    } else if ops.first() == Some(&(Capability::Float64 as u32)) {
+                        module.has_float64_capability = true;
                     }
                 }
                 Op::ExtInstImport => {
@@ -980,16 +1017,20 @@ impl SpirvModule {
                 }
                 Op::ConstantTrue if ops.len() >= 2 => {
                     module.consts.insert(ops[1], SpirvConst::Bool(true));
+                    val_types.insert(ops[1], ops[0]);
                 }
                 Op::ConstantFalse if ops.len() >= 2 => {
                     module.consts.insert(ops[1], SpirvConst::Bool(false));
+                    val_types.insert(ops[1], ops[0]);
                 }
                 Op::SpecConstantTrue if ops.len() >= 2 => {
                     module.consts.insert(ops[1], SpirvConst::Bool(true));
+                    val_types.insert(ops[1], ops[0]);
                     spec_const_ids.push(ops[1]);
                 }
                 Op::SpecConstantFalse if ops.len() >= 2 => {
                     module.consts.insert(ops[1], SpirvConst::Bool(false));
+                    val_types.insert(ops[1], ops[0]);
                     spec_const_ids.push(ops[1]);
                 }
                 Op::Constant | Op::SpecConstant if ops.len() >= 3 => {
@@ -1001,6 +1042,7 @@ impl SpirvModule {
                         ops[2] as u64
                     };
                     module.consts.insert(id, SpirvConst::Scalar { ty_id, bits });
+                    val_types.insert(id, ty_id);
                     if inst.op == Op::SpecConstant {
                         spec_const_ids.push(id);
                     }
@@ -1018,19 +1060,23 @@ impl SpirvModule {
                             constituents: ops[2..].to_vec(),
                         },
                     );
+                    val_types.insert(ops[1], ops[0]);
                 }
                 Op::SpecConstantOp if ops.len() >= 3 => {
+                    val_types.insert(ops[1], ops[0]);
                     spec_ops.push((ops[0], ops[1], ops[2], ops[3..].to_vec()));
                 }
                 Op::ConstantNull if ops.len() >= 2 => {
                     module
                         .consts
                         .insert(ops[1], SpirvConst::Null { ty_id: ops[0] });
+                    val_types.insert(ops[1], ops[0]);
                 }
                 Op::Undef if ops.len() >= 2 => {
                     module
                         .consts
                         .insert(ops[1], SpirvConst::Undef { ty_id: ops[0] });
+                    val_types.insert(ops[1], ops[0]);
                 }
                 Op::Variable | Op::UntypedVariableKHR if ops.len() >= 3 => {
                     let ptr_ty = ops[0];
@@ -1131,12 +1177,10 @@ impl SpirvModule {
                 Op::Switch if ops.len() >= 2 => {
                     if let Some(ref mut b) = cur_block {
                         let sel_id = ops[0];
-                        let sel_ty = val_types.get(&sel_id).copied().or_else(|| {
-                            match module.consts.get(&sel_id) {
-                                Some(SpirvConst::Scalar { ty_id, .. }) => Some(*ty_id),
-                                _ => None,
-                            }
-                        });
+                        let sel_ty = val_types
+                            .get(&sel_id)
+                            .copied()
+                            .or_else(|| module.consts.get(&sel_id).and_then(|c| c.ty_id(None)));
                         let is_64bit = sel_ty.is_some_and(|tid| {
                             matches!(
                                 module.types.get(&tid),
@@ -1262,12 +1306,23 @@ impl SpirvModule {
             .types
             .iter()
             .find_map(|(&id, t)| matches!(t, SpirvType::Bool).then_some(id));
+        let default_rtz_16 = !rtz_16_eps.is_empty();
         for (res_ty, res_id, raw_op, op_args) in spec_ops {
+            let rtz_16 = match module
+                .decorations
+                .get(&res_id)
+                .and_then(|d| d.fp_rounding_mode)
+            {
+                Some(1) => true,
+                Some(0) => false,
+                _ => default_rtz_16,
+            };
             if let Some(val) = module.eval_spec_constant_op(
                 res_ty,
                 raw_op,
                 &op_args,
                 spec_bool_ty,
+                rtz_16,
                 &mut spec_constituent_budget,
                 &mut next_syn_id,
                 &mut syn_id_budget,
@@ -1881,7 +1936,13 @@ impl SpirvModule {
     /// Pure scalar evaluator shared by scalar `OpSpecConstantOp`s and per-lane
     /// `eval_spec_vector_op` folding. Taking `&self` guarantees failed lane evaluations
     /// cannot mutate `self.consts`, `header.bound`, or budgets.
-    fn eval_spec_scalar_op(&self, res_ty: u32, op: Op, args: &[u32]) -> Option<SpirvConst> {
+    fn eval_spec_scalar_op(
+        &self,
+        res_ty: u32,
+        op: Op,
+        args: &[u32],
+        rtz_16: bool,
+    ) -> Option<SpirvConst> {
         let res_type = self.types.get(&res_ty)?;
         let res_is_bool = matches!(res_type, SpirvType::Bool);
         let res_is_int = matches!(res_type, SpirvType::Int { .. });
@@ -1897,9 +1958,16 @@ impl SpirvModule {
             ty_id: res_ty,
             bits: v & res_mask,
         };
+        let f64_to_f16 = |v: f64| -> u16 {
+            if rtz_16 {
+                f64_to_f16_rtz_bits(v)
+            } else {
+                f64_to_f16_bits(v)
+            }
+        };
         let make_float = |v: f64| {
             let bits = match res_type {
-                SpirvType::Float { width: 16 } => f64_to_f16_bits(v) as u64,
+                SpirvType::Float { width: 16 } => f64_to_f16(v) as u64,
                 SpirvType::Float { width: 64 } => v.to_bits(),
                 _ => (v as f32).to_bits() as u64,
             };
@@ -1963,7 +2031,7 @@ impl SpirvModule {
             Op::ConvertSToF if !args.is_empty() && res_is_float => {
                 let v = self.const_as_i64(args[0])?;
                 let bits = match res_type {
-                    SpirvType::Float { width: 16 } => f64_to_f16_bits(v as f64) as u64,
+                    SpirvType::Float { width: 16 } => f64_to_f16(v as f64) as u64,
                     SpirvType::Float { width: 64 } => (v as f64).to_bits(),
                     _ => (v as f32).to_bits() as u64,
                 };
@@ -1975,7 +2043,7 @@ impl SpirvModule {
             Op::ConvertUToF if !args.is_empty() && res_is_float => {
                 let v = self.const_as_u64(args[0])?;
                 let bits = match res_type {
-                    SpirvType::Float { width: 16 } => f64_to_f16_bits(v as f64) as u64,
+                    SpirvType::Float { width: 16 } => f64_to_f16(v as f64) as u64,
                     SpirvType::Float { width: 64 } => (v as f64).to_bits(),
                     _ => (v as f32).to_bits() as u64,
                 };
@@ -2151,6 +2219,7 @@ impl SpirvModule {
         res_ty: u32,
         op: Op,
         args: &[u32],
+        rtz_16: bool,
         constituent_budget: &mut usize,
         next_syn_id: &mut u32,
         syn_id_budget: &mut usize,
@@ -2193,7 +2262,7 @@ impl SpirvModule {
                     _ => return None,
                 };
             }
-            *slot = Some(self.eval_spec_scalar_op(elem_ty, op, lane_args)?);
+            *slot = Some(self.eval_spec_scalar_op(elem_ty, op, lane_args, rtz_16)?);
         }
         // All lanes succeeded: atomically commit the `count` synthetic output constants.
         let mut constituents = Vec::with_capacity(count_usize);
@@ -2304,6 +2373,142 @@ impl SpirvModule {
         })
     }
 
+    /// Encode a numeric scalar or vector constant into little-endian bytes for cross-width
+    /// `OpSpecConstantOp OpBitcast`.
+    fn spec_const_to_le_bytes(&self, id: u32, out: &mut [u8; 32]) -> Option<usize> {
+        let scalar_bytes = |ty_id: u32| -> Option<usize> {
+            match self.types.get(&ty_id) {
+                Some(SpirvType::Int { width, .. }) if matches!(*width, 8 | 16 | 32 | 64) => {
+                    Some((*width / 8) as usize)
+                }
+                Some(SpirvType::Float { width }) if matches!(*width, 16 | 32 | 64) => {
+                    Some((*width / 8) as usize)
+                }
+                _ => None,
+            }
+        };
+        let c = self.consts.get(&id)?;
+        let ty_id = c.ty_id(None)?;
+        match self.types.get(&ty_id)? {
+            SpirvType::Vector { elem_ty, count } if (2..=4).contains(count) => {
+                let elem_sz = scalar_bytes(*elem_ty)?;
+                let count_usize = *count as usize;
+                let total = count_usize * elem_sz;
+                if total > out.len() {
+                    return None;
+                }
+                match c {
+                    SpirvConst::Composite { constituents, .. }
+                        if constituents.len() == count_usize =>
+                    {
+                        for (i, &cid) in constituents.iter().enumerate() {
+                            let bits = if cid == 0 {
+                                0u64
+                            } else {
+                                match self.consts.get(&cid)? {
+                                    SpirvConst::Scalar { bits, .. } => *bits,
+                                    SpirvConst::Null { .. } | SpirvConst::Undef { .. } => 0u64,
+                                    _ => return None,
+                                }
+                            };
+                            let le = bits.to_le_bytes();
+                            out[i * elem_sz..(i + 1) * elem_sz].copy_from_slice(&le[..elem_sz]);
+                        }
+                        Some(total)
+                    }
+                    SpirvConst::Null { .. } | SpirvConst::Undef { .. } => {
+                        out[..total].fill(0);
+                        Some(total)
+                    }
+                    _ => None,
+                }
+            }
+            _ => {
+                let elem_sz = scalar_bytes(ty_id)?;
+                let bits = match c {
+                    SpirvConst::Scalar { bits, .. } => *bits,
+                    SpirvConst::Null { .. } | SpirvConst::Undef { .. } => 0u64,
+                    _ => return None,
+                };
+                let le = bits.to_le_bytes();
+                out[..elem_sz].copy_from_slice(&le[..elem_sz]);
+                Some(elem_sz)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_spec_bitcast(
+        &mut self,
+        res_ty: u32,
+        src_id: u32,
+        constituent_budget: &mut usize,
+        next_syn_id: &mut u32,
+        syn_id_budget: &mut usize,
+    ) -> Option<SpirvConst> {
+        let scalar_bytes = |ty_id: u32| -> Option<usize> {
+            match self.types.get(&ty_id) {
+                Some(SpirvType::Int { width, .. }) if matches!(*width, 8 | 16 | 32 | 64) => {
+                    Some((*width / 8) as usize)
+                }
+                Some(SpirvType::Float { width }) if matches!(*width, 16 | 32 | 64) => {
+                    Some((*width / 8) as usize)
+                }
+                _ => None,
+            }
+        };
+        let mut buf = [0u8; 32];
+        let nbytes = self.spec_const_to_le_bytes(src_id, &mut buf)?;
+        match *self.types.get(&res_ty)? {
+            SpirvType::Vector { elem_ty, count } if (2..=4).contains(&count) => {
+                let elem_sz = scalar_bytes(elem_ty)?;
+                let count_usize = count as usize;
+                if nbytes != count_usize * elem_sz
+                    || count_usize > *constituent_budget
+                    || count_usize > *syn_id_budget
+                {
+                    return None;
+                }
+                let end = next_syn_id.checked_add(count)?;
+                let mut constituents = Vec::with_capacity(count_usize);
+                for i in 0..count_usize {
+                    let mut le = [0u8; 8];
+                    le[..elem_sz].copy_from_slice(&buf[i * elem_sz..(i + 1) * elem_sz]);
+                    let bits = u64::from_le_bytes(le);
+                    let id = *next_syn_id + i as u32;
+                    self.consts.insert(
+                        id,
+                        SpirvConst::Scalar {
+                            ty_id: elem_ty,
+                            bits,
+                        },
+                    );
+                    constituents.push(id);
+                }
+                *next_syn_id = end;
+                self.header.bound = self.header.bound.max(end);
+                *syn_id_budget -= count_usize;
+                *constituent_budget -= count_usize;
+                Some(SpirvConst::Composite {
+                    ty_id: res_ty,
+                    constituents,
+                })
+            }
+            _ => {
+                let elem_sz = scalar_bytes(res_ty)?;
+                if nbytes != elem_sz {
+                    return None;
+                }
+                let mut le = [0u8; 8];
+                le[..elem_sz].copy_from_slice(&buf[..elem_sz]);
+                Some(SpirvConst::Scalar {
+                    ty_id: res_ty,
+                    bits: u64::from_le_bytes(le),
+                })
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn eval_spec_constant_op(
         &mut self,
@@ -2311,11 +2516,21 @@ impl SpirvModule {
         raw_op: u32,
         args: &[u32],
         bool_ty: Option<u32>,
+        rtz_16: bool,
         constituent_budget: &mut usize,
         next_syn_id: &mut u32,
         syn_id_budget: &mut usize,
     ) -> Option<SpirvConst> {
         let op = Op::from_u16(raw_op as u16)?;
+        if op == Op::Bitcast && !args.is_empty() {
+            return self.eval_spec_bitcast(
+                res_ty,
+                args[0],
+                constituent_budget,
+                next_syn_id,
+                syn_id_budget,
+            );
+        }
         if matches!(self.types.get(&res_ty), Some(SpirvType::Vector { .. }))
             && matches!(
                 op,
@@ -2323,9 +2538,14 @@ impl SpirvModule {
                     | Op::UConvert
                     | Op::FConvert
                     | Op::QuantizeToF16
+                    | Op::ConvertFToS
+                    | Op::ConvertFToU
+                    | Op::ConvertSToF
+                    | Op::ConvertUToF
                     | Op::SNegate
                     | Op::Not
                     | Op::LogicalNot
+                    | Op::FNegate
                     | Op::IAdd
                     | Op::ISub
                     | Op::IMul
@@ -2334,6 +2554,12 @@ impl SpirvModule {
                     | Op::UMod
                     | Op::SRem
                     | Op::SMod
+                    | Op::FAdd
+                    | Op::FSub
+                    | Op::FMul
+                    | Op::FDiv
+                    | Op::FRem
+                    | Op::FMod
                     | Op::ShiftLeftLogical
                     | Op::ShiftRightLogical
                     | Op::ShiftRightArithmetic
@@ -2360,6 +2586,7 @@ impl SpirvModule {
                 res_ty,
                 op,
                 args,
+                rtz_16,
                 constituent_budget,
                 next_syn_id,
                 syn_id_budget,
@@ -2570,7 +2797,7 @@ impl SpirvModule {
                 }
                 self.clone_const_budgeted(c, constituent_budget)
             }
-            _ => self.eval_spec_scalar_op(res_ty, op, args),
+            _ => self.eval_spec_scalar_op(res_ty, op, args, rtz_16),
         }
     }
 
@@ -2591,6 +2818,12 @@ impl SpirvModule {
             }
             Ok(())
         };
+
+        if self.has_float64_capability {
+            return Err(SpirvValidationError::UnsupportedCapability(
+                Capability::Float64 as u32,
+            ));
+        }
 
         if self.header.bound >= MAX_VALID_SPIRV_ID {
             return Err(SpirvValidationError::InvalidId(self.header.bound));
@@ -2733,7 +2966,7 @@ impl SpirvModule {
                 SpirvType::Int { width, .. } if !matches!(*width, 8 | 16 | 32 | 64) => {
                     return Err(SpirvValidationError::InvalidScalarWidth(tid, *width));
                 }
-                SpirvType::Float { width } if !matches!(*width, 16 | 32 | 64) => {
+                SpirvType::Float { width } if !matches!(*width, 16 | 32) => {
                     return Err(SpirvValidationError::InvalidScalarWidth(tid, *width));
                 }
                 _ => {}
@@ -5109,6 +5342,7 @@ pub enum SpirvValidationError {
     TypeMismatch { op: Op, id: u32 },
     GeometryLimitsExceeded { max_vertices: u32, invocations: u32 },
     ComputeWorkgroupSizeExceeded { local_size: [u32; 3] },
+    UnsupportedCapability(u32),
 }
 
 #[cfg(test)]
@@ -5142,7 +5376,9 @@ mod tests {
             w.extend(mk_inst(Op::TypeFloat, &[14, 32]));
             w.extend(mk_inst(Op::TypeInt, &[15, 16, 0]));
             w.extend(mk_inst(Op::TypeVector, &[16, 3, 3]));
-            w.extend(mk_inst(Op::TypeFloat, &[17, 64]));
+            if result_ty == 17 {
+                w.extend(mk_inst(Op::TypeFloat, &[17, 64]));
+            }
             if result_ty == 13 {
                 w.extend(mk_inst(Op::TypeMatrix, &[13, 3, 2]));
             }
@@ -6681,7 +6917,7 @@ mod tests {
         ));
         w_refract.extend(mk_inst(Op::TypeVoid, &[1]));
         w_refract.extend(mk_inst(Op::TypeFunction, &[2, 1]));
-        w_refract.extend(mk_inst(Op::TypeFloat, &[3, 64]));
+        w_refract.extend(mk_inst(Op::TypeFloat, &[3, 16]));
         w_refract.extend(mk_inst(Op::TypeVector, &[4, 3, 3]));
         w_refract.extend(mk_inst(Op::TypeFloat, &[5, 32]));
         w_refract.extend(mk_inst(Op::ConstantNull, &[4, 6]));
@@ -7369,6 +7605,154 @@ mod tests {
         assert!(matches!(
             SpirvModule::from_words(&w_orphan),
             Err(SpirvDecodeError::InvalidUntypedPointer { .. })
+        ));
+    }
+
+    #[test]
+    fn switch_64bit_spec_op_and_null_decode_triples_and_float64_rejected() {
+        // 1. 64-bit OpSwitch on OpSpecConstantOp and OpConstantNull parses 3-word (lo, hi, label).
+        let mut w = base_header(32);
+        w.extend(mk_inst(Op::TypeVoid, &[1]));
+        w.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(mk_inst(Op::TypeInt, &[3, 64, 0]));
+        w.extend(mk_inst(Op::SpecConstant, &[3, 4, 1, 0]));
+        w.extend(mk_inst(Op::SpecConstantOp, &[3, 5, Op::IAdd as u32, 4, 4]));
+        w.extend(mk_inst(Op::ConstantNull, &[3, 6]));
+        w.extend(mk_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(mk_inst(Op::Label, &[11]));
+        // Switch on OpSpecConstantOp %5 with 64-bit literal 0x0000_0002_0000_0001 -> label %12
+        w.extend(mk_inst(Op::Switch, &[5, 13, 1, 2, 12]));
+        w.extend(mk_inst(Op::Label, &[12]));
+        w.extend(mk_inst(Op::Switch, &[6, 13, 0, 0, 13]));
+        w.extend(mk_inst(Op::Label, &[13]));
+        w.extend(mk_inst(Op::Return, &[]));
+        w.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m = SpirvModule::from_words(&w).expect("parse 64-bit switch");
+        let f = &m.functions[&10];
+        assert!(matches!(
+            &f.blocks[0].terminator,
+            BlockTerminator::Switch {
+                selector_id: 5,
+                default_block: 13,
+                targets,
+            } if targets.as_slice() == [(0x0000_0002_0000_0001u64, 12)]
+        ));
+        assert!(matches!(
+            &f.blocks[1].terminator,
+            BlockTerminator::Switch {
+                selector_id: 6,
+                default_block: 13,
+                targets,
+            } if targets.as_slice() == [(0u64, 13)]
+        ));
+
+        // 2. Float64 capability and OpTypeFloat 64 are rejected by validate_for_jit.
+        let mut wf = base_header(8);
+        wf.extend(mk_inst(Op::Capability, &[Capability::Float64 as u32]));
+        let mf = SpirvModule::from_words(&wf).expect("parse cap float64");
+        assert_eq!(
+            mf.validate_for_jit(),
+            Err(SpirvValidationError::UnsupportedCapability(
+                Capability::Float64 as u32
+            ))
+        );
+
+        let mut wt = base_header(8);
+        wt.extend(mk_inst(Op::TypeFloat, &[1, 64]));
+        let mt = SpirvModule::from_words(&wt).expect("parse type f64");
+        assert_eq!(
+            mt.validate_for_jit(),
+            Err(SpirvValidationError::InvalidScalarWidth(1, 64))
+        );
+    }
+
+    #[test]
+    fn spec_const_cross_width_bitcast_and_f16_rtz_rounding() {
+        // Cross-width OpBitcast: u64 -> uvec2 -> u64 and u32 -> u16vec2 -> u32, plus f16 RTZ.
+        let mut w = base_header(40);
+        w.extend(mk_inst(Op::TypeVoid, &[1]));
+        w.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(mk_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::GLCompute as u32, 30, 0x6E69_616D, 0],
+        ));
+        w.extend(mk_inst(
+            Op::ExecutionMode,
+            &[30, ExecutionMode::RoundingModeRTZ as u32, 16],
+        ));
+        w.extend(mk_inst(Op::TypeInt, &[3, 64, 0]));
+        w.extend(mk_inst(Op::TypeInt, &[4, 32, 0]));
+        w.extend(mk_inst(Op::TypeVector, &[5, 4, 2])); // uvec2
+        w.extend(mk_inst(Op::TypeInt, &[6, 16, 0]));
+        w.extend(mk_inst(Op::TypeVector, &[7, 6, 2])); // u16vec2
+        w.extend(mk_inst(Op::TypeFloat, &[8, 16]));
+        w.extend(mk_inst(Op::TypeFloat, &[9, 32]));
+
+        w.extend(mk_inst(
+            Op::SpecConstant,
+            &[3, 10, 0xDEAD_BEEF, 0x1234_5678],
+        ));
+        w.extend(mk_inst(
+            Op::SpecConstantOp,
+            &[5, 11, Op::Bitcast as u32, 10],
+        ));
+        w.extend(mk_inst(
+            Op::SpecConstantOp,
+            &[3, 12, Op::Bitcast as u32, 11],
+        ));
+
+        w.extend(mk_inst(Op::SpecConstant, &[4, 13, 0xCAFE_BABE]));
+        w.extend(mk_inst(
+            Op::SpecConstantOp,
+            &[7, 14, Op::Bitcast as u32, 13],
+        ));
+        w.extend(mk_inst(
+            Op::SpecConstantOp,
+            &[4, 15, Op::Bitcast as u32, 14],
+        ));
+
+        // f16 RTZ: 2.0h + (-2^-24h) must truncate to 1.9990234375h (0x3FFF), not RTE 2.0h (0x4000).
+        w.extend(mk_inst(Op::SpecConstant, &[8, 16, 0x4000])); // 2.0h
+        w.extend(mk_inst(Op::SpecConstant, &[8, 17, 0x8001])); // -2^-24h
+        w.extend(mk_inst(
+            Op::SpecConstantOp,
+            &[8, 18, Op::FAdd as u32, 16, 17],
+        ));
+        // f32 -> f16 RTZ: 100000.0f must saturate to 65504.0h (0x7BFF), not +Inf (0x7C00).
+        w.extend(mk_inst(Op::SpecConstant, &[9, 19, 100_000.0f32.to_bits()]));
+        w.extend(mk_inst(
+            Op::SpecConstantOp,
+            &[8, 20, Op::FConvert as u32, 19],
+        ));
+
+        let m = SpirvModule::from_words(&w).expect("parse cross-width bitcast & f16 rtz");
+        assert!(matches!(
+            m.consts.get(&12),
+            Some(SpirvConst::Scalar {
+                ty_id: 3,
+                bits: 0x1234_5678_DEAD_BEEF
+            })
+        ));
+        assert!(matches!(
+            m.consts.get(&15),
+            Some(SpirvConst::Scalar {
+                ty_id: 4,
+                bits: 0xCAFE_BABE
+            })
+        ));
+        assert!(matches!(
+            m.consts.get(&18),
+            Some(SpirvConst::Scalar {
+                ty_id: 8,
+                bits: 0x3FFF
+            })
+        ));
+        assert!(matches!(
+            m.consts.get(&20),
+            Some(SpirvConst::Scalar {
+                ty_id: 8,
+                bits: 0x7BFF
+            })
         ));
     }
 }

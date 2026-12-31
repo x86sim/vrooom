@@ -861,6 +861,12 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
     match job {
         AsCmdJob::Build { entries } => {
             for entry in entries {
+                if !entry
+                    .dst_as
+                    .matches_kind(HandleKind::AccelerationStructureKHR)
+                {
+                    continue;
+                }
                 let dst_opt = {
                     let guard = pools.accel_structs.lock().unpoisoned();
                     guard
@@ -872,6 +878,13 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 };
                 let (dst_ptr, dst_size) = resolve_as_ptr_size(pools, &dst);
                 if dst_ptr.is_null() {
+                    continue;
+                }
+                #[cfg(feature = "hardened")]
+                let range_valid = vrooom_jit::validate_device_addr_range(dst_ptr as u64, dst_size);
+                #[cfg(not(feature = "hardened"))]
+                let range_valid = true;
+                if !range_valid {
                     continue;
                 }
                 if dst.ptr.is_null() {
@@ -956,12 +969,29 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                                             raw.acceleration_structure_reference
                                                 as sys::VkAccelerationStructureKHR,
                                         );
-                                        raw.acceleration_structure_reference = as_guard
-                                            .get(bh.slot(), bh.generation())
-                                            .map(|a| {
-                                                resolve_as_ptr_size_with_bufs(a, &bufs).0 as u64
-                                            })
-                                            .unwrap_or(0);
+                                        raw.acceleration_structure_reference = if bh
+                                            .matches_kind(HandleKind::AccelerationStructureKHR)
+                                        {
+                                            as_guard
+                                                .get(bh.slot(), bh.generation())
+                                                .and_then(|a| {
+                                                    let (p, sz) =
+                                                        resolve_as_ptr_size_with_bufs(a, &bufs);
+                                                    let addr = p as u64;
+                                                    if !p.is_null()
+                                                        && sz >= 64
+                                                        && vrooom_jit::validate_as_ptr(addr)
+                                                            .is_some_and(|vs| vs >= 64)
+                                                    {
+                                                        Some(addr)
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                                .unwrap_or(0)
+                                        } else {
+                                            0
+                                        };
                                     }
                                     resolved.push(raw);
                                 }
@@ -1072,6 +1102,11 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             }
         }
         AsCmdJob::Copy { src, dst, mode: _ } => {
+            if !src.matches_kind(HandleKind::AccelerationStructureKHR)
+                || !dst.matches_kind(HandleKind::AccelerationStructureKHR)
+            {
+                return;
+            }
             let (src_opt, dst_opt) = {
                 let guard = pools.accel_structs.lock().unpoisoned();
                 (
@@ -1083,6 +1118,13 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 let (s_ptr, s_size) = resolve_as_ptr_size(pools, &s);
                 let (d_ptr, d_size) = resolve_as_ptr_size(pools, &d);
                 if !d_ptr.is_null() {
+                    #[cfg(feature = "hardened")]
+                    let range_valid = vrooom_jit::validate_device_addr_range(d_ptr as u64, d_size);
+                    #[cfg(not(feature = "hardened"))]
+                    let range_valid = true;
+                    if !range_valid {
+                        return;
+                    }
                     if d.ptr.is_null() {
                         let mut guard = pools.accel_structs.lock().unpoisoned();
                         if let Some(a) = guard.get_mut(dst.slot(), dst.generation()) {
@@ -1102,7 +1144,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             dst_addr,
             is_host,
         } => {
-            if *dst_addr == 0 {
+            if *dst_addr == 0 || !src.matches_kind(HandleKind::AccelerationStructureKHR) {
                 return;
             }
             let src_opt = {
@@ -1130,7 +1172,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             dst,
             is_host,
         } => {
-            if *src_addr == 0 {
+            if *src_addr == 0 || !dst.matches_kind(HandleKind::AccelerationStructureKHR) {
                 return;
             }
             let dst_opt = {
@@ -1140,6 +1182,13 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             if let Some(d) = dst_opt {
                 let (d_ptr, d_size) = resolve_as_ptr_size(pools, &d);
                 if !d_ptr.is_null() {
+                    #[cfg(feature = "hardened")]
+                    let range_valid = vrooom_jit::validate_device_addr_range(d_ptr as u64, d_size);
+                    #[cfg(not(feature = "hardened"))]
+                    let range_valid = true;
+                    if !range_valid {
+                        return;
+                    }
                     if d.ptr.is_null() {
                         let mut guard = pools.accel_structs.lock().unpoisoned();
                         if let Some(a) = guard.get_mut(dst.slot(), dst.generation()) {
@@ -1165,6 +1214,9 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
             query_pool,
             first_query,
         } => {
+            if !query_pool.matches_kind(HandleKind::QueryPool) {
+                return;
+            }
             let qp_opt = {
                 let guard = pools.query_pools.lock().unpoisoned();
                 guard
@@ -1181,20 +1233,24 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                 if q >= qp.available.len() || q >= qp.values.len() {
                     break;
                 }
-                let val = if let Some(a) = as_guard.get(as_h.slot(), as_h.generation()) {
-                    let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
-                    match *query_type {
-                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
-                        | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => unsafe {
-                            vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size)
-                        },
-                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => unsafe {
-                            vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
-                        },
-                        sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => unsafe {
-                            vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
-                        },
-                        _ => unsafe { vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size) },
+                let val = if as_h.matches_kind(HandleKind::AccelerationStructureKHR) {
+                    if let Some(a) = as_guard.get(as_h.slot(), as_h.generation()) {
+                        let (a_ptr, a_size) = resolve_as_ptr_size_with_bufs(a, &bufs);
+                        match *query_type {
+                            sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
+                            | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => unsafe {
+                                vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size)
+                            },
+                            sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => unsafe {
+                                vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
+                            },
+                            sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => unsafe {
+                                vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
+                            },
+                            _ => unsafe { vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size) },
+                        }
+                    } else {
+                        0
                     }
                 } else {
                     0

@@ -35,8 +35,10 @@ pub(super) fn alpha_to_coverage_mask(alpha: f32, n_samples: usize) -> u8 {
         0
     } else if alpha >= 1.0 {
         full
+    } else if s == 1 {
+        u8::from(alpha >= 0.5)
     } else {
-        let n = (alpha * (s as f32) + 0.5) as u32;
+        let n = (alpha * (s as f32)).round() as u32;
         ((1u32 << n.min(s)) - 1) as u8
     }
 }

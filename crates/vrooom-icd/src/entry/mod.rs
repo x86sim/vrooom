@@ -34,6 +34,7 @@ mod sync_debug;
 mod wsi_rt;
 
 pub(crate) use self::phys_dev::*;
+pub(crate) use self::pipelines::fnv1a_words;
 pub(crate) use self::resources::*;
 
 /// Advertised `maxPerSetDescriptors`. A layout within it must be reported

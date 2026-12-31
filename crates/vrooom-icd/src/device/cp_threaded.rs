@@ -474,6 +474,95 @@ pub(super) unsafe fn cp_cmd_set_depth_clamp_enable_ext(
     cp_tail_next(sink, next_pc, budget)
 }
 
+pub(super) unsafe fn cp_cmd_set_depth_clip_enable_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.state.dynamic_depth_clip_enable = Some(raw != 0);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_rasterization_samples_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.exec_set_rasterization_samples_ext(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_rasterization_stream_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.state.dynamic_rasterization_stream = Some(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_sample_locations_enable_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.exec_set_sample_locations_enable_ext(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_provoking_vertex_mode_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.state.dynamic_provoking_vertex_last =
+        Some(raw == sys::VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT as u32);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_line_rasterization_mode_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.exec_set_line_rasterization_mode_ext(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_depth_clip_negative_one_to_one_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.state.dynamic_negative_one_to_one = Some(raw != 0);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_attachment_feedback_loop_enable_ext(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let raw = cp_read_pod::<u32>(pc);
+    sink.exec_set_attachment_feedback_loop_enable_ext(raw);
+    cp_tail_next(sink, next_pc, budget)
+}
+
 pub(super) unsafe fn cp_cmd_set_polygon_mode_ext(
     sink: &mut CpTokenSink<'_>,
     pc: *const u8,
@@ -898,6 +987,22 @@ pub(super) const fn build_cp_dispatch_table() -> [CmdFnPtr; CmdOpcode::COUNT] {
     t[CmdOpcode::SetDepthBiasEnable as usize] = CmdFnPtr(cp_cmd_set_depth_bias_enable as *const ());
     t[CmdOpcode::SetDepthClampEnableEXT as usize] =
         CmdFnPtr(cp_cmd_set_depth_clamp_enable_ext as *const ());
+    t[CmdOpcode::SetDepthClipEnableEXT as usize] =
+        CmdFnPtr(cp_cmd_set_depth_clip_enable_ext as *const ());
+    t[CmdOpcode::SetRasterizationSamplesEXT as usize] =
+        CmdFnPtr(cp_cmd_set_rasterization_samples_ext as *const ());
+    t[CmdOpcode::SetRasterizationStreamEXT as usize] =
+        CmdFnPtr(cp_cmd_set_rasterization_stream_ext as *const ());
+    t[CmdOpcode::SetSampleLocationsEnableEXT as usize] =
+        CmdFnPtr(cp_cmd_set_sample_locations_enable_ext as *const ());
+    t[CmdOpcode::SetProvokingVertexModeEXT as usize] =
+        CmdFnPtr(cp_cmd_set_provoking_vertex_mode_ext as *const ());
+    t[CmdOpcode::SetLineRasterizationModeEXT as usize] =
+        CmdFnPtr(cp_cmd_set_line_rasterization_mode_ext as *const ());
+    t[CmdOpcode::SetDepthClipNegativeOneToOneEXT as usize] =
+        CmdFnPtr(cp_cmd_set_depth_clip_negative_one_to_one_ext as *const ());
+    t[CmdOpcode::SetAttachmentFeedbackLoopEnableEXT as usize] =
+        CmdFnPtr(cp_cmd_set_attachment_feedback_loop_enable_ext as *const ());
     t[CmdOpcode::SetPolygonModeEXT as usize] = CmdFnPtr(cp_cmd_set_polygon_mode_ext as *const ());
     t[CmdOpcode::SetSampleMaskEXT as usize] = CmdFnPtr(cp_cmd_set_sample_mask_ext as *const ());
     t[CmdOpcode::SetAlphaToCoverageEnableEXT as usize] =

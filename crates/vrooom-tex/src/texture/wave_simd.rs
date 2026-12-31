@@ -146,6 +146,9 @@ fn floor_to_i32_sat<S: Simd>(simd: S, fl: S::f32s) -> S::i32s {
     // Map NaN -> 0.0 (matching `fast_floor_i32` / `fcvt_to_sint_sat`) and clamp floored
     // coords strictly inside `[i32::MIN + 128, i32::MAX - 255]` so `truncate_from` never
     // yields x86 `0x8000_0000` on `+Inf`/large values and subsequent `x0 + 1` never wraps.
+    // Note: for non-power-of-two `REPEAT`/`MIRRORED_REPEAT` with out-of-`i32` / `±Inf`
+    // coordinates, clamping at `2_147_483_392` vs scalar `i32::MAX` (`2_147_483_647`)
+    // intentionally shifts modulo residue (Vulkan coordinates from `±Inf` are undefined).
     // `fl_n` is guaranteed non-NaN, so plain `.min/.max` emits single `vminps`/`vmaxps` ops.
     let zero = S::f32s::splat(simd, 0.0);
     let fl_n = fl.simd_eq(fl).select(fl, zero);
@@ -660,16 +663,20 @@ fn bilerp_rgba8_unorm_lowreg<S: Simd, const BGRA: bool>(
     }
 }
 
-/// 4-lane (2×2 quad) RGBA8/BGRA8 UNORM fast sampler avoiding 8-wide stack bounce on single-quad
-/// partial chunks (`bits.count_ones() == 1` on AVX2 / AVX-512) and divergent mip quads.
+/// 4-lane (2×2 quad) RGBA8/BGRA8 (`UNORM` or `SRGB`) fast sampler avoiding 8-wide stack bounce
+/// on single-quad partial chunks (`bits.count_ones() == 1` on AVX2 / AVX-512) and divergent mip
+/// quads. When `UNNORM == true`, `uv`/`vv` are already in texel coordinates (Vulkan
+/// `unnormalizedCoordinates = VK_TRUE`), skipping `* mw` / `* mh` with zero precision drift.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn sample_quad4_rgba8_unorm<
+unsafe fn sample_quad4_rgba8<
     S: Simd,
     const BGRA: bool,
+    const SRGB: bool,
     const LINEAR: bool,
     const ADDR: u8,
     const POW2: bool,
+    const UNNORM: bool,
 >(
     simd: S,
     base_ptr: *const u8,
@@ -728,8 +735,13 @@ unsafe fn sample_quad4_rgba8_unorm<
     }
 
     if !LINEAR {
-        let ix_raw = floor_to_i32x4_sat(simd, (uv * mw_f).floor());
-        let iy_raw = floor_to_i32x4_sat(simd, (vv * mh_f).floor());
+        let (fu, fv) = if UNNORM {
+            (uv, vv)
+        } else {
+            (uv * mw_f, vv * mh_f)
+        };
+        let ix_raw = floor_to_i32x4_sat(simd, fu.floor());
+        let iy_raw = floor_to_i32x4_sat(simd, fv.floor());
         let (ix_v, iy_v, oob) = if ADDR == ADDR_CLAMP_BORDER {
             let (ix_s, ox) = if au == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER {
                 (
@@ -783,6 +795,9 @@ unsafe fn sample_quad4_rgba8_unorm<
         if ADDR == ADDR_CLAMP_BORDER && oob.any_true() {
             pv = oob.select(u32x4::splat(simd, border_u32), pv);
         }
+        if SRGB {
+            return unpack_rgba8_quad4::<S, BGRA, true>(simd, pv);
+        }
         let c = unpack_rgba8_quad4::<S, BGRA, false>(simd, pv);
         let inv = 1.0f32 / 255.0;
         return [c[0] * inv, c[1] * inv, c[2] * inv, c[3] * inv];
@@ -790,8 +805,11 @@ unsafe fn sample_quad4_rgba8_unorm<
 
     let one_i = i32x4::splat(simd, 1);
     let half = f32x4::splat(simd, 0.5);
-    let su = uv.mul_add(mw_f, -half);
-    let sv = vv.mul_add(mh_f, -half);
+    let (su, sv) = if UNNORM {
+        (uv - half, vv - half)
+    } else {
+        (uv.mul_add(mw_f, -half), vv.mul_add(mh_f, -half))
+    };
     let flu = su.floor();
     let flv = sv.floor();
     let fx = bilinear_frac_x4(simd, su, flu);
@@ -988,6 +1006,32 @@ unsafe fn sample_quad4_rgba8_unorm<
         (bot - top).mul_add(fy, top) * inv
     }
 
+    if SRGB {
+        #[inline(always)]
+        fn ch4_srgb<S: Simd, const SHIFT: u32>(
+            simd: S,
+            p00: u32x4<S>,
+            p10: u32x4<S>,
+            p01: u32x4<S>,
+            p11: u32x4<S>,
+            fx: f32x4<S>,
+            fy: f32x4<S>,
+        ) -> f32x4<S> {
+            let c00 = srgb_ch4::<S, SHIFT>(simd, p00);
+            let c10 = srgb_ch4::<S, SHIFT>(simd, p10);
+            let c01 = srgb_ch4::<S, SHIFT>(simd, p01);
+            let c11 = srgb_ch4::<S, SHIFT>(simd, p11);
+            let top = (c10 - c00).mul_add(fx, c00);
+            let bot = (c11 - c01).mul_add(fx, c01);
+            (bot - top).mul_add(fy, top)
+        }
+        let c0 = ch4_srgb::<S, 0>(simd, p00, p10, p01, p11, fx, fy);
+        let g = ch4_srgb::<S, 8>(simd, p00, p10, p01, p11, fx, fy);
+        let c2 = ch4_srgb::<S, 16>(simd, p00, p10, p01, p11, fx, fy);
+        let a = ch4::<S, 24>(p00, p10, p01, p11, ff, fx, fy, inv);
+        return if BGRA { [c2, g, c0, a] } else { [c0, g, c2, a] };
+    }
+
     let c0 = ch4::<S, 0>(p00, p10, p01, p11, ff, fx, fy, inv);
     let g = ch4::<S, 8>(p00, p10, p01, p11, ff, fx, fy, inv);
     let c2 = ch4::<S, 16>(p00, p10, p01, p11, ff, fx, fy, inv);
@@ -1006,6 +1050,23 @@ trait WaveTexelFormat<S: Simd> {
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn sample_quad4<const LINEAR: bool, const ADDR: u8, const POW2: bool>(
+        _simd: S,
+        _base_ptr: *const u8,
+        _mw: i32,
+        _mh: i32,
+        _stride: usize,
+        _au: u8,
+        _av: u8,
+        _border_u32: u32,
+        _uv: f32x4<S>,
+        _vv: f32x4<S>,
+    ) -> [f32x4<S>; 4] {
+        unreachable!()
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sample_quad4_unnorm<const LINEAR: bool, const ADDR: u8>(
         _simd: S,
         _base_ptr: *const u8,
         _mw: i32,
@@ -1119,7 +1180,25 @@ impl<S: Simd, const BGRA: bool> WaveTexelFormat<S> for FmtRgba8Unorm<BGRA> {
         uv: f32x4<S>,
         vv: f32x4<S>,
     ) -> [f32x4<S>; 4] {
-        sample_quad4_rgba8_unorm::<S, BGRA, LINEAR, ADDR, POW2>(
+        sample_quad4_rgba8::<S, BGRA, false, LINEAR, ADDR, POW2, false>(
+            simd, base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn sample_quad4_unnorm<const LINEAR: bool, const ADDR: u8>(
+        simd: S,
+        base_ptr: *const u8,
+        mw: i32,
+        mh: i32,
+        stride: usize,
+        au: u8,
+        av: u8,
+        border_u32: u32,
+        uv: f32x4<S>,
+        vv: f32x4<S>,
+    ) -> [f32x4<S>; 4] {
+        sample_quad4_rgba8::<S, BGRA, false, LINEAR, ADDR, false, true>(
             simd, base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
         )
     }
@@ -1197,6 +1276,43 @@ impl<S: Simd, const BGRA: bool> WaveTexelFormat<S> for FmtRgba8Unorm<BGRA> {
 struct FmtRgba8Srgb<const BGRA: bool>;
 impl<S: Simd, const BGRA: bool> WaveTexelFormat<S> for FmtRgba8Srgb<BGRA> {
     const BPP: usize = 4;
+    const HAS_QUAD4_FAST: bool = true;
+
+    #[inline(always)]
+    unsafe fn sample_quad4<const LINEAR: bool, const ADDR: u8, const POW2: bool>(
+        simd: S,
+        base_ptr: *const u8,
+        mw: i32,
+        mh: i32,
+        stride: usize,
+        au: u8,
+        av: u8,
+        border_u32: u32,
+        uv: f32x4<S>,
+        vv: f32x4<S>,
+    ) -> [f32x4<S>; 4] {
+        sample_quad4_rgba8::<S, BGRA, true, LINEAR, ADDR, POW2, false>(
+            simd, base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn sample_quad4_unnorm<const LINEAR: bool, const ADDR: u8>(
+        simd: S,
+        base_ptr: *const u8,
+        mw: i32,
+        mh: i32,
+        stride: usize,
+        au: u8,
+        av: u8,
+        border_u32: u32,
+        uv: f32x4<S>,
+        vv: f32x4<S>,
+    ) -> [f32x4<S>; 4] {
+        sample_quad4_rgba8::<S, BGRA, true, LINEAR, ADDR, false, true>(
+            simd, base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
+        )
+    }
 
     #[inline(always)]
     unsafe fn unpack_offs(simd: S, base_ptr: *const u8, offs: &[usize]) -> [S::f32s; 4] {
@@ -1648,14 +1764,43 @@ unsafe fn sample_level_vec<
     uv: S::f32s,
     vv: S::f32s,
 ) -> [S::f32s; 4] {
+    sample_level_vec_impl::<S, F, LINEAR, ADDR, POW2, false>(
+        simd, base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample_level_vec_impl<
+    S: Simd,
+    F: WaveTexelFormat<S>,
+    const LINEAR: bool,
+    const ADDR: u8,
+    const POW2: bool,
+    const UNNORM: bool,
+>(
+    simd: S,
+    base_ptr: *const u8,
+    mw: i32,
+    mh: i32,
+    stride: usize,
+    au: u8,
+    av: u8,
+    border_u32: u32,
+    uv: S::f32s,
+    vv: S::f32s,
+) -> [S::f32s; 4] {
     let zero_i = S::i32s::splat(simd, 0);
     let max_w_i = S::i32s::splat(simd, mw - 1);
     let max_h_i = S::i32s::splat(simd, mh - 1);
     let mw_f = S::f32s::splat(simd, mw as f32);
     let mh_f = S::f32s::splat(simd, mh as f32);
     if !LINEAR {
-        let fu = uv * mw_f;
-        let fv = vv * mh_f;
+        let (fu, fv) = if UNNORM {
+            (uv, vv)
+        } else {
+            (uv * mw_f, vv * mh_f)
+        };
         let ix_raw = floor_to_i32_sat(simd, fu.floor());
         let iy_raw = floor_to_i32_sat(simd, fv.floor());
         let (ix_v, iy_v, oob) = if ADDR == ADDR_CLAMP_BORDER {
@@ -1685,8 +1830,11 @@ unsafe fn sample_level_vec<
 
     let one_i = S::i32s::splat(simd, 1);
     let half = S::f32s::splat(simd, 0.5);
-    let su = uv.mul_add(mw_f, -half);
-    let sv = vv.mul_add(mh_f, -half);
+    let (su, sv) = if UNNORM {
+        (uv - half, vv - half)
+    } else {
+        (uv.mul_add(mw_f, -half), vv.mul_add(mh_f, -half))
+    };
     let flu = su.floor();
     let flv = sv.floor();
     let fx = bilinear_frac_simd(simd, su, flu);
@@ -1743,6 +1891,39 @@ unsafe fn run_single_level_wave<
     n_lanes: usize,
     qmask: u16,
 ) {
+    run_single_level_wave_impl::<S, F, LINEAR, ADDR, POW2, false>(
+        simd, base_ptr, mw, mh, stride, au, av, border_u32, u_ptr, v_ptr, out_r, out_g, out_b,
+        out_a, n_lanes, qmask,
+    );
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_single_level_wave_impl<
+    S: Simd,
+    F: WaveTexelFormat<S>,
+    const LINEAR: bool,
+    const ADDR: u8,
+    const POW2: bool,
+    const UNNORM: bool,
+>(
+    simd: S,
+    base_ptr: *const u8,
+    mw: i32,
+    mh: i32,
+    stride: usize,
+    au: u8,
+    av: u8,
+    border_u32: u32,
+    u_ptr: *const f32,
+    v_ptr: *const f32,
+    out_r: *mut f32,
+    out_g: *mut f32,
+    out_b: *mut f32,
+    out_a: *mut f32,
+    n_lanes: usize,
+    qmask: u16,
+) {
     let w = S::f32s::LEN;
     let qpv = w >> 2;
     let full = ((1u32 << qpv) - 1) as u16;
@@ -1760,7 +1941,7 @@ unsafe fn run_single_level_wave<
         if bits == full {
             let uv = S::f32s::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(base), w));
             let vv = S::f32s::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(base), w));
-            let rgba = sample_level_vec::<S, F, LINEAR, ADDR, POW2>(
+            let rgba = sample_level_vec_impl::<S, F, LINEAR, ADDR, POW2, UNNORM>(
                 simd, base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
             );
             rgba[0].store_slice(core::slice::from_raw_parts_mut(out_r.add(base), w));
@@ -1772,16 +1953,22 @@ unsafe fn run_single_level_wave<
                 let q_off = base + (bits.trailing_zeros() as usize) * 4;
                 let uv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(q_off), 4));
                 let vv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(q_off), 4));
-                let rgba4 = F::sample_quad4::<LINEAR, ADDR, POW2>(
-                    simd, base_ptr, mw, mh, stride, au, av, border_u32, uv4, vv4,
-                );
+                let rgba4 = if UNNORM {
+                    F::sample_quad4_unnorm::<LINEAR, ADDR>(
+                        simd, base_ptr, mw, mh, stride, au, av, border_u32, uv4, vv4,
+                    )
+                } else {
+                    F::sample_quad4::<LINEAR, ADDR, POW2>(
+                        simd, base_ptr, mw, mh, stride, au, av, border_u32, uv4, vv4,
+                    )
+                };
                 rgba4[0].store_slice(core::slice::from_raw_parts_mut(out_r.add(q_off), 4));
                 rgba4[1].store_slice(core::slice::from_raw_parts_mut(out_g.add(q_off), 4));
                 rgba4[2].store_slice(core::slice::from_raw_parts_mut(out_b.add(q_off), 4));
                 rgba4[3].store_slice(core::slice::from_raw_parts_mut(out_a.add(q_off), 4));
             } else {
                 let (uv, vv) = load_uv_chunk(simd, u_ptr, v_ptr, base, bits, full);
-                let rgba = sample_level_vec::<S, F, LINEAR, ADDR, POW2>(
+                let rgba = sample_level_vec_impl::<S, F, LINEAR, ADDR, POW2, UNNORM>(
                     simd, base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
                 );
                 store_rgba_chunk::<S>(out_r, out_g, out_b, out_a, base, bits, full, rgba);
@@ -1797,6 +1984,7 @@ unsafe fn sample_single_mip_wave_impl<
     F: WaveTexelFormat<S>,
     const LINEAR: bool,
     const ADDR: u8,
+    const UNNORM: bool,
 >(
     simd: S,
     req: *mut TexWaveRequest,
@@ -1812,7 +2000,7 @@ unsafe fn sample_single_mip_wave_impl<
         return;
     }
     let samp = &*r.samp;
-    let Some((base_ptr, mw, mh, stride)) = wave_level_info(img, 0, 0) else {
+    let Some((base_ptr, mw, mh, stride)) = wave_level_info(img, 0, 0, F::BPP) else {
         fill_wave_default(req);
         return;
     };
@@ -1829,13 +2017,13 @@ unsafe fn sample_single_mip_wave_impl<
     let out_g = r.data[1].as_mut_ptr();
     let out_b = r.data[2].as_mut_ptr();
     let out_a = r.data[3].as_mut_ptr();
-    if ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0 {
-        run_single_level_wave::<S, F, LINEAR, ADDR_REPEAT, true>(
+    if !UNNORM && ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0 {
+        run_single_level_wave_impl::<S, F, LINEAR, ADDR_REPEAT, true, false>(
             simd, base_ptr, mw, mh, stride, au, av, 0, out_r, out_g, out_r, out_g, out_b, out_a,
             n_lanes, qmask,
         );
     } else {
-        run_single_level_wave::<S, F, LINEAR, ADDR, false>(
+        run_single_level_wave_impl::<S, F, LINEAR, ADDR, false, UNNORM>(
             simd, base_ptr, mw, mh, stride, au, av, border_u32, out_r, out_g, out_r, out_g, out_b,
             out_a, n_lanes, qmask,
         );
@@ -1915,7 +2103,7 @@ unsafe fn run_mipmapped_wave<
     };
 
     if plan.uniform && (!MIP_LINEAR || !plan.any_blend) {
-        let Some((bp, mw, mh, st)) = wave_level_info(img, plan.u_m0, layer) else {
+        let Some((bp, mw, mh, st)) = wave_level_info(img, plan.u_m0, layer, F::BPP) else {
             fill_oob_lanes(img, out_r, out_g, out_b, out_a, valid_qmask);
             return;
         };
@@ -2002,8 +2190,8 @@ unsafe fn run_mipmapped_wave<
     let full = ((1u32 << qpv) - 1) as u16;
 
     if plan.uniform {
-        let lvl0 = wave_level_info(img, plan.u_m0, layer);
-        let lvl1 = wave_level_info(img, plan.u_m1, layer);
+        let lvl0 = wave_level_info(img, plan.u_m0, layer, F::BPP);
+        let lvl1 = wave_level_info(img, plan.u_m1, layer, F::BPP);
         if lvl0.is_none() && lvl1.is_none() {
             fill_oob_lanes(img, out_r, out_g, out_b, out_a, valid_qmask);
             return;
@@ -2103,9 +2291,9 @@ unsafe fn run_mipmapped_wave<
             let uv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(b), 4));
             let vv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(b), 4));
             let blend_mips = MIP_LINEAR && plan.m0[q] != plan.m1[q];
-            let lvl0 = wave_level_info(img, plan.m0[q], layer);
+            let lvl0 = wave_level_info(img, plan.m0[q], layer, F::BPP);
             let lvl1 = if blend_mips {
-                wave_level_info(img, plan.m1[q], layer)
+                wave_level_info(img, plan.m1[q], layer, F::BPP)
             } else {
                 lvl0
             };
@@ -2182,9 +2370,9 @@ unsafe fn run_mipmapped_wave<
         let uv = S::f32s::from_slice(simd, &u_rep[..w]);
         let vv = S::f32s::from_slice(simd, &v_rep[..w]);
         let blend_mips = MIP_LINEAR && plan.m0[q] != plan.m1[q];
-        let lvl0 = wave_level_info(img, plan.m0[q], layer);
+        let lvl0 = wave_level_info(img, plan.m0[q], layer, F::BPP);
         let lvl1 = if blend_mips {
-            wave_level_info(img, plan.m1[q], layer)
+            wave_level_info(img, plan.m1[q], layer, F::BPP)
         } else {
             lvl0
         };
@@ -2280,6 +2468,10 @@ unsafe fn resolve_nearest_mip_fast_simd<S: Simd>(
     while q_base < 16 {
         let mc = (valid_qmask >> q_base) & chunk_mask;
         if mc != 0 {
+            if mc != chunk_mask {
+                // Avoid loading uninitialized `TexWaveRequest.data` stack lanes on partial chunks.
+                return resolve_nearest_mip_fast(img, u_ptr, v_ptr, valid_qmask, max_mip_idx);
+            }
             let l_base = q_base * 4;
             let u0 = S::f32s::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(l_base), w));
             let u1 =
@@ -2407,7 +2599,7 @@ unsafe fn sample_mip_wave_impl<
         };
         match resolve_nearest_mip_fast_simd(simd, img, out_r, out_g, valid_qmask, max_mip_idx) {
             NearestMipFast::Uniform(m0) => {
-                if let Some((bp, mw, mh, st)) = wave_level_info(img, m0, 0) {
+                if let Some((bp, mw, mh, st)) = wave_level_info(img, m0, 0, F::BPP) {
                     let pow2 = ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0;
                     if mag_lin {
                         if pow2 {
@@ -2500,7 +2692,8 @@ unsafe fn sample_mip_wave_impl<
                     let q = rem.trailing_zeros() as usize;
                     rem &= rem - 1;
                     let b = q * 4;
-                    let Some((bp, mw, mh, st)) = wave_level_info(img, m0_arr[q] as u32, 0) else {
+                    let Some((bp, mw, mh, st)) = wave_level_info(img, m0_arr[q] as u32, 0, F::BPP)
+                    else {
                         fill_oob_quad(img, out_r, out_g, out_b, out_a, b);
                         continue;
                     };
@@ -2681,7 +2874,6 @@ unsafe fn project_cube_wave_uniform_face<S: Simd>(
     let c3 = S::u32s::splat(simd, 3);
     let c4 = S::u32s::splat(simd, 4);
     let c5 = S::u32s::splat(simd, 5);
-    let max_layer_v = S::u32s::splat(simd, max_layer);
 
     let n_quads = n_lanes >> 2;
     let valid_qmask = if n_quads >= 16 {
@@ -2751,15 +2943,16 @@ unsafe fn project_cube_wave_uniform_face<S: Simd>(
             let fy = y_pos.select(c2, c3);
             let fz = z_pos.select(c4, c5);
             let face = is_x.select(fx, is_y.select(fy, fz));
-            let layer_v = face.min(max_layer_v);
 
+            // Check uniformity on raw `face` (not clamped `layer_v`) so views with
+            // `layer_count < 6` never mix different cube faces' UVs into one quad derivative.
             if common_face == u32::MAX {
-                let mut lbuf = [0u32; 16];
-                layer_v.store_slice(&mut lbuf[..w]);
-                common_face = lbuf[0];
+                let mut fbuf = [0u32; 16];
+                face.store_slice(&mut fbuf[..w]);
+                common_face = fbuf[0];
                 common_v = S::u32s::splat(simd, common_face);
             }
-            if !layer_v.simd_eq(common_v).all_true() {
+            if !face.simd_eq(common_v).all_true() {
                 return None;
             }
             let valid_ma = ma.simd_gt(eps);
@@ -2771,7 +2964,10 @@ unsafe fn project_cube_wave_uniform_face<S: Simd>(
         }
         base += w;
     }
-    Some(common_face)
+    if common_face == u32::MAX {
+        return None;
+    }
+    Some(common_face.min(max_layer))
 }
 
 #[inline(always)]
@@ -2845,7 +3041,7 @@ unsafe fn sample_cube_wave_impl<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR
         } else {
             plan.u_m0
         };
-        let Some((_, mw, mh, _)) = wave_level_info(img, max_mip_used, common_face) else {
+        let Some((_, mw, mh, _)) = wave_level_info(img, max_mip_used, common_face, F::BPP) else {
             sample_wave_fallback_nonuniform(req);
             return;
         };
@@ -3790,10 +3986,49 @@ define_extern_c_simd_entries! {
         req: *mut TexWaveRequest,
     ) => |s| {
         if SRGB {
-            sample_single_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, LINEAR, ADDR>(s, req);
+            sample_single_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, LINEAR, ADDR, false>(s, req);
         } else {
-            sample_single_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, LINEAR, ADDR>(s, req);
+            sample_single_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, LINEAR, ADDR, false>(s, req);
         }
+    }
+}
+
+define_extern_c_simd_entries! {
+    mod single_rgba8_unnorm <const BGRA: bool, const SRGB: bool, const LINEAR: bool, const ADDR: u8>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        if SRGB {
+            sample_single_mip_wave_impl::<_, FmtRgba8Srgb<BGRA>, LINEAR, ADDR, true>(s, req);
+        } else {
+            sample_single_mip_wave_impl::<_, FmtRgba8Unorm<BGRA>, LINEAR, ADDR, true>(s, req);
+        }
+    }
+}
+
+pub fn select_wave_2d_single_unnorm(
+    bgra: bool,
+    srgb: bool,
+    linear: bool,
+    has_border: bool,
+) -> WaveSampleFn {
+    macro_rules! by_addr {
+        ($b:tt, $s:tt, $l:tt) => {
+            if has_border {
+                wave_entry_for_level!(single_rgba8_unnorm::<$b, $s, $l, ADDR_CLAMP_BORDER>)
+            } else {
+                wave_entry_for_level!(single_rgba8_unnorm::<$b, $s, $l, ADDR_CLAMP>)
+            }
+        };
+    }
+    match (bgra, srgb, linear) {
+        (false, false, false) => by_addr!(false, false, false),
+        (false, false, true) => by_addr!(false, false, true),
+        (true, false, false) => by_addr!(true, false, false),
+        (true, false, true) => by_addr!(true, false, true),
+        (false, true, false) => by_addr!(false, true, false),
+        (false, true, true) => by_addr!(false, true, true),
+        (true, true, false) => by_addr!(true, true, false),
+        (true, true, true) => by_addr!(true, true, true),
     }
 }
 
@@ -3891,7 +4126,24 @@ define_extern_c_simd_entries! {
     mod single_r8 <const IS_ALPHA: bool, const LINEAR: bool, const ADDR: u8>(
         req: *mut TexWaveRequest,
     ) => |s| {
-        sample_single_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, LINEAR, ADDR>(s, req);
+        sample_single_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, LINEAR, ADDR, false>(s, req);
+    }
+}
+
+define_extern_c_simd_entries! {
+    mod single_r8_unnorm <const IS_ALPHA: bool, const LINEAR: bool>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        sample_single_mip_wave_impl::<_, FmtR8Unorm<IS_ALPHA>, LINEAR, ADDR_CLAMP, true>(s, req);
+    }
+}
+
+pub fn select_wave_2d_single_r8_unnorm(is_alpha: bool, linear: bool) -> WaveSampleFn {
+    match (is_alpha, linear) {
+        (false, false) => wave_entry_for_level!(single_r8_unnorm::<false, false>),
+        (false, true) => wave_entry_for_level!(single_r8_unnorm::<false, true>),
+        (true, false) => wave_entry_for_level!(single_r8_unnorm::<true, false>),
+        (true, true) => wave_entry_for_level!(single_r8_unnorm::<true, true>),
     }
 }
 
@@ -3944,7 +4196,7 @@ define_extern_c_simd_entries! {
     mod single_a2b10 <const LINEAR: bool, const ADDR: u8>(
         req: *mut TexWaveRequest,
     ) => |s| {
-        sample_single_mip_wave_impl::<_, FmtA2B10G10R10Unorm, LINEAR, ADDR>(s, req);
+        sample_single_mip_wave_impl::<_, FmtA2B10G10R10Unorm, LINEAR, ADDR, false>(s, req);
     }
 }
 
@@ -4190,7 +4442,7 @@ mod mirror_tests {
         fearless_simd::dispatch!(crate::simd_level(), simd => {
             for mode in [REPEAT, CLAMP] {
                 let rgba = unsafe {
-                    sample_quad4_rgba8_unorm::<_, false, true, ADDR_GENERAL, false>(
+                    sample_quad4_rgba8::<_, false, false, true, ADDR_GENERAL, false, false>(
                         simd, texels.as_ptr().cast(), 4, 1, 16, mode, mode, 0,
                         f32x4::from_slice(simd, &u), f32x4::splat(simd, 0.5),
                     )

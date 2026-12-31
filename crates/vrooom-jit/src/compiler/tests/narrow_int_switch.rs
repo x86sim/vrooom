@@ -410,3 +410,238 @@ fn switch_on_narrow_mixed_sign_bitwise_takes_spec_branch() {
         ]
     );
 }
+
+/// Regression for `OpSMulExtended` on unsigned `u8`/`u16` (must preserve zero-extension)
+/// and `GlslStd450Op::Ldexp` with unsigned `u8`/`u16` exponent (must sign-extend to signed int).
+const FOLLOWUP_NARROW_SHADER: &str = r#"
+    OpCapability Shader
+    OpCapability Int8
+    OpCapability Int16
+    %ext = OpExtInstImport "GLSL.std.450"
+    OpMemoryModel Logical GLSL450
+    OpEntryPoint GLCompute %main "main" %lane_var %in %out
+    OpExecutionMode %main LocalSize 4 1 1
+    OpDecorate %lane_var BuiltIn LocalInvocationIndex
+    OpDecorate %array ArrayStride 4
+    OpDecorate %block Block
+    OpMemberDecorate %block 0 Offset 0
+    OpDecorate %in DescriptorSet 0
+    OpDecorate %in Binding 0
+    OpDecorate %out DescriptorSet 0
+    OpDecorate %out Binding 1
+    %void = OpTypeVoid
+    %main_type = OpTypeFunction %void
+    %uint = OpTypeInt 32 0
+    %uchar = OpTypeInt 8 0
+    %ushort = OpTypeInt 16 0
+    %float = OpTypeFloat 32
+    %st_u8 = OpTypeStruct %uchar %uchar
+    %st_u16 = OpTypeStruct %ushort %ushort
+    %array = OpTypeRuntimeArray %uint
+    %block = OpTypeStruct %array
+    %ptr_block = OpTypePointer StorageBuffer %block
+    %ptr_uint = OpTypePointer StorageBuffer %uint
+    %ptr_in = OpTypePointer Input %uint
+    %lane_var = OpVariable %ptr_in Input
+    %in = OpVariable %ptr_block StorageBuffer
+    %out = OpVariable %ptr_block StorageBuffer
+    %u0 = OpConstant %uint 0
+    %u1 = OpConstant %uint 1
+    %u2 = OpConstant %uint 2
+    %u3 = OpConstant %uint 3
+    %u4 = OpConstant %uint 4
+    %u5 = OpConstant %uint 5
+    %u8_1 = OpConstant %uchar 1
+    %u16_1 = OpConstant %ushort 1
+    %main = OpFunction %void None %main_type
+    %entry = OpLabel
+    %lane = OpLoad %uint %lane_var
+    %in_ptr = OpAccessChain %ptr_uint %in %u0 %lane
+    %raw = OpLoad %uint %in_ptr
+    %x8 = OpUConvert %uchar %raw
+    %x16 = OpUConvert %ushort %raw
+    %f4 = OpConvertUToF %float %u4
+
+    ; 1. OpSMulExtended on unsigned u8/u16: (-1 * 1) = (0xff, 0xff) / (0xffff, 0xffff)
+    %sm8 = OpSMulExtended %st_u8 %x8 %u8_1
+    %sm8_lo = OpCompositeExtract %uchar %sm8 0
+    %sm8_hi = OpCompositeExtract %uchar %sm8 1
+    OpSelectionMerge %m_sm8 None
+    OpSwitch %sm8_lo %d_sm8 255 %h_sm8
+    %h_sm8 = OpLabel
+    OpBranch %m_sm8
+    %d_sm8 = OpLabel
+    OpBranch %m_sm8
+    %m_sm8 = OpLabel
+    %r_sm8 = OpPhi %uint %u1 %h_sm8 %u0 %d_sm8
+
+    OpSelectionMerge %m_sm8h None
+    OpSwitch %sm8_hi %d_sm8h 255 %h_sm8h
+    %h_sm8h = OpLabel
+    OpBranch %m_sm8h
+    %d_sm8h = OpLabel
+    OpBranch %m_sm8h
+    %m_sm8h = OpLabel
+    %r_sm8h = OpPhi %uint %u1 %h_sm8h %u0 %d_sm8h
+
+    %sm16 = OpSMulExtended %st_u16 %x16 %u16_1
+    %sm16_hi = OpCompositeExtract %ushort %sm16 1
+    OpSelectionMerge %m_sm16 None
+    OpSwitch %sm16_hi %d_sm16 65535 %h_sm16
+    %h_sm16 = OpLabel
+    OpBranch %m_sm16
+    %d_sm16 = OpLabel
+    OpBranch %m_sm16
+    %m_sm16 = OpLabel
+    %r_sm16 = OpPhi %uint %u1 %h_sm16 %u0 %d_sm16
+
+    ; 2. Ldexp(4.0, u8(0xff) / u16(0xffff)) -> 4.0 * 2^(-1) = 2.0 (GLSL.std.450 opcode 53)
+    %ld8 = OpExtInst %float %ext 53 %f4 %x8
+    %r_ld8 = OpBitcast %uint %ld8
+    %ld16 = OpExtInst %float %ext 53 %f4 %x16
+    %r_ld16 = OpBitcast %uint %ld16
+
+    %base = OpIMul %uint %lane %u5
+    %idx0 = OpIAdd %uint %base %u0
+    %idx1 = OpIAdd %uint %base %u1
+    %idx2 = OpIAdd %uint %base %u2
+    %idx3 = OpIAdd %uint %base %u3
+    %idx4 = OpIAdd %uint %base %u4
+    %p0 = OpAccessChain %ptr_uint %out %u0 %idx0
+    OpStore %p0 %r_sm8
+    %p1 = OpAccessChain %ptr_uint %out %u0 %idx1
+    OpStore %p1 %r_sm8h
+    %p2 = OpAccessChain %ptr_uint %out %u0 %idx2
+    OpStore %p2 %r_sm16
+    %p3 = OpAccessChain %ptr_uint %out %u0 %idx3
+    OpStore %p3 %r_ld8
+    %p4 = OpAccessChain %ptr_uint %out %u0 %idx4
+    OpStore %p4 %r_ld16
+    OpReturn
+    OpFunctionEnd
+"#;
+
+#[test]
+fn smul_extended_and_ldexp_narrow_unsigned_ops() {
+    let cs = compile_compute_shader(&assemble(FOLLOWUP_NARROW_SHADER), "main").unwrap();
+    // lane 0: 0xffff -> x8=255(-1), x16=65535(-1) -> sm8=(1,1), sm16_hi=1, ld8=2.0, ld16=2.0
+    // lane 1: 0x0000 -> x8=0,       x16=0         -> sm8=(0,0), sm16_hi=0, ld8=4.0, ld16=4.0
+    // lane 2: 0x00fe -> x8=254(-2), x16=254(+254) -> sm8=(0,1), sm16_hi=0, ld8=1.0, ld16=+Inf
+    // lane 3: 0xfffe -> x8=254(-2), x16=65534(-2) -> sm8=(0,1), sm16_hi=1, ld8=1.0, ld16=1.0
+    let inputs: [u32; 4] = [0xffff, 0x0000, 0x00fe, 0xfffe];
+    let mut input = bytes(&inputs);
+    let mut out = bytes(&[0u32; 20]);
+    run_compiled(&cs, &mut [&mut input, &mut out], &[], &mut []);
+    let got = words(&out);
+    assert_eq!(
+        got,
+        vec![
+            1,
+            1,
+            1,
+            2.0f32.to_bits(),
+            2.0f32.to_bits(),
+            0,
+            0,
+            0,
+            4.0f32.to_bits(),
+            4.0f32.to_bits(),
+            0,
+            1,
+            0,
+            1.0f32.to_bits(),
+            f32::INFINITY.to_bits(),
+            0,
+            1,
+            1,
+            1.0f32.to_bits(),
+            1.0f32.to_bits(),
+        ]
+    );
+}
+
+/// Conditional loop exit inside an `if` without an inner `OpSelectionMerge`: the stay arm must
+/// stop at `%if_merge` instead of falling through and executing `%if_merge` twice.
+const COND_LOOP_EXIT_IN_IF_SHADER: &str = r#"
+    OpCapability Shader
+    OpMemoryModel Logical GLSL450
+    OpEntryPoint GLCompute %main "main" %lane_var %out
+    OpExecutionMode %main LocalSize 4 1 1
+    OpDecorate %lane_var BuiltIn LocalInvocationIndex
+    OpDecorate %array ArrayStride 4
+    OpDecorate %block Block
+    OpMemberDecorate %block 0 Offset 0
+    OpDecorate %out DescriptorSet 0
+    OpDecorate %out Binding 0
+    %void = OpTypeVoid
+    %main_type = OpTypeFunction %void
+    %uint = OpTypeInt 32 0
+    %bool = OpTypeBool
+    %array = OpTypeRuntimeArray %uint
+    %block = OpTypeStruct %array
+    %ptr_block = OpTypePointer StorageBuffer %block
+    %ptr_uint = OpTypePointer StorageBuffer %uint
+    %ptr_in = OpTypePointer Input %uint
+    %ptr_fn = OpTypePointer Function %uint
+    %lane_var = OpVariable %ptr_in Input
+    %out = OpVariable %ptr_block StorageBuffer
+    %u0 = OpConstant %uint 0
+    %u1 = OpConstant %uint 1
+    %u2 = OpConstant %uint 2
+    %u3 = OpConstant %uint 3
+    %u10 = OpConstant %uint 10
+    %u100 = OpConstant %uint 100
+    %main = OpFunction %void None %main_type
+    %entry = OpLabel
+    %acc = OpVariable %ptr_fn Function
+    OpStore %acc %u0
+    %lane = OpLoad %uint %lane_var
+    OpBranch %loop_hdr
+    %loop_hdr = OpLabel
+    %i = OpPhi %uint %u0 %entry %i_next %loop_cont
+    %in_range = OpULessThan %bool %i %u3
+    OpLoopMerge %loop_merge %loop_cont None
+    OpBranchConditional %in_range %loop_body %loop_merge
+    %loop_body = OpLabel
+    %take_then = OpULessThan %bool %lane %u2
+    OpSelectionMerge %if_merge None
+    OpBranchConditional %take_then %then %if_merge
+    %then = OpLabel
+    ; Lane 0 breaks on i == 1; lane 1 stays in %then and runs %after_break -> %if_merge.
+    %is_lane0 = OpIEqual %bool %lane %u0
+    %is_i1 = OpIEqual %bool %i %u1
+    %do_break = OpLogicalAnd %bool %is_lane0 %is_i1
+    OpBranchConditional %do_break %loop_merge %after_break
+    %after_break = OpLabel
+    %v0 = OpLoad %uint %acc
+    %v1 = OpIAdd %uint %v0 %u10
+    OpStore %acc %v1
+    OpBranch %if_merge
+    %if_merge = OpLabel
+    ; Must execute ONCE per active iteration, never twice for lane 1!
+    %v2 = OpLoad %uint %acc
+    %v3 = OpIAdd %uint %v2 %u100
+    OpStore %acc %v3
+    OpBranch %loop_cont
+    %loop_cont = OpLabel
+    %i_next = OpIAdd %uint %i %u1
+    OpBranch %loop_hdr
+    %loop_merge = OpLabel
+    %res = OpLoad %uint %acc
+    %dst = OpAccessChain %ptr_uint %out %u0 %lane
+    OpStore %dst %res
+    OpReturn
+    OpFunctionEnd
+"#;
+
+#[test]
+fn conditional_loop_exit_inside_if_stops_at_if_merge() {
+    let cs = compile_compute_shader(&assemble(COND_LOOP_EXIT_IN_IF_SHADER), "main").unwrap();
+    let mut out = bytes(&[0u32; 4]);
+    run_compiled(&cs, &mut [&mut out], &[], &mut []);
+    let got = words(&out);
+    // lane 0: i=0 -> +10 +100 = 110; i=1 -> breaks out of loop => 110
+    // lane 1: i=0,1,2 -> (+10 +100) * 3 = 330 (if %if_merge ran twice, would be 630!)
+    // lane 2,3: i=0,1,2 -> +100 * 3 = 300
+    assert_eq!(got, vec![110, 330, 300, 300]);
+}

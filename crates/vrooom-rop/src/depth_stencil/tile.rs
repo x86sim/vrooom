@@ -100,17 +100,11 @@ fn tile_z_plane(tri: &TriangleSetup, tile_px_x: i32, tile_px_y: i32) -> (f32, f3
 
 #[inline(always)]
 fn clamp_f32_fast<S: Simd>(z: S::f32s, lo: S::f32s, hi: S::f32s) -> S::f32s {
-    #[cfg(target_arch = "x86_64")]
-    {
-        z.max(lo).min(hi)
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        // Sanitize NaN (including signaling NaN, which NEON `FMAXNM` quiets to qNaN before
-        // `FMINNM` would map it to `hi`) to `lo` first, then single-op `.max(lo).min(hi)`.
-        let z_n = z.simd_eq(z).select(z, lo);
-        z_n.max(lo).min(hi)
-    }
+    // Propagate NaN unchanged (matching Rust `f32::clamp`, scalar/border, and MSAA4):
+    // D32F keeps NaN for depth compares, and D24/D16 map NaN -> 0 after `.max(0)` even
+    // when `z_clamp_min > 0.0`.
+    let clamped = z.max(lo).min(hi);
+    z.simd_eq(z).select(clamped, z)
 }
 
 #[inline(always)]
