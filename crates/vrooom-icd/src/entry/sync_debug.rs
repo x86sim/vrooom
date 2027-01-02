@@ -502,6 +502,7 @@ impl VrooomDriver {
             return;
         }
         let dev = &*(device as *const VrooomDevice);
+        dev.pools.pump_xpresent_swapchains();
         let h = GenHandle::from_raw_handle(fence);
         dev.pools.remove_object_name(sys::VK_OBJECT_TYPE_FENCE, h.0);
         if h.matches_kind(HandleKind::Fence) {
@@ -521,6 +522,7 @@ impl VrooomDriver {
             return sys::VK_ERROR_DEVICE_LOST;
         }
         let dev = &*(device as *const VrooomDevice);
+        dev.pools.pump_xpresent_swapchains();
         let h = GenHandle::from_raw_handle(fence);
         let fences = dev.pools.fences.lock().unpoisoned();
         match fences.get(h.slot(), h.generation()) {
@@ -593,23 +595,71 @@ impl VrooomDriver {
                 }
             }
         }
-        let ok = if (fence_count as usize) <= 8 {
-            if stack_len == 1 {
-                stack_list[0].as_ref().unwrap().wait_ns(timeout)
+        dev.pools.pump_xpresent_swapchains();
+        let wait_once = |dur_ns: u64| -> bool {
+            if (fence_count as usize) <= 8 {
+                if stack_len == 1 {
+                    stack_list[0].as_ref().unwrap().wait_ns(dur_ns)
+                } else {
+                    let slice: Vec<Arc<FenceState>> = stack_list[..stack_len]
+                        .iter()
+                        .filter_map(|o| o.clone())
+                        .collect();
+                    FenceState::wait_many(&slice, wait_all != 0, dur_ns, &dev.cp_shared.wake_notify)
+                }
             } else {
-                let slice: Vec<Arc<FenceState>> = stack_list[..stack_len]
-                    .iter()
-                    .filter_map(|o| o.clone())
-                    .collect();
-                FenceState::wait_many(&slice, wait_all != 0, timeout, &dev.cp_shared.wake_notify)
+                FenceState::wait_many(
+                    &heap_list,
+                    wait_all != 0,
+                    dur_ns,
+                    &dev.cp_shared.wake_notify,
+                )
             }
+        };
+        let ok = if dev.pools.pending_wsi_fences.load(Ordering::Acquire) == 0 || timeout == 0 {
+            wait_once(timeout)
         } else {
-            FenceState::wait_many(
-                &heap_list,
-                wait_all != 0,
-                timeout,
-                &dev.cp_shared.wake_notify,
-            )
+            let start = std::time::Instant::now();
+            let deadline = if timeout == u64::MAX {
+                None
+            } else {
+                start.checked_add(std::time::Duration::from_nanos(timeout))
+            };
+            let mut last_probe = start;
+            loop {
+                dev.pools.pump_xpresent_swapchains();
+                let slice_ns = if let Some(dl) = deadline {
+                    let now = std::time::Instant::now();
+                    if now >= dl {
+                        break wait_once(0);
+                    }
+                    let rem = dl
+                        .saturating_duration_since(now)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64;
+                    rem.min(5_000_000)
+                } else {
+                    5_000_000
+                };
+                if wait_once(slice_ns) {
+                    break true;
+                }
+                if dev.pools.pending_wsi_fences.load(Ordering::Acquire) == 0 {
+                    // Remaining waits are pure GPU fences; wait the rest of the timeout directly.
+                    let rem = match deadline {
+                        None => u64::MAX,
+                        Some(dl) => dl
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_nanos()
+                            .min(u64::MAX as u128) as u64,
+                    };
+                    break wait_once(rem);
+                }
+                if last_probe.elapsed() >= std::time::Duration::from_millis(50) {
+                    dev.pools.probe_xpresent_swapchains_liveness();
+                    last_probe = std::time::Instant::now();
+                }
+            }
         };
         let res = if ok { sys::VK_SUCCESS } else { sys::VK_TIMEOUT };
         if let Some(t0) = prof_t0 {

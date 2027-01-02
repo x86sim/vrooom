@@ -18,11 +18,10 @@ use std::process::Command;
 
 fn env_for_target(base: &str, target: &str) -> Option<String> {
     let target_us = target.replace('-', "_");
-    env::var(format!("{base}_{target_us}"))
-        .ok()
-        .or_else(|| env::var(format!("{base}_{}", target_us.to_ascii_uppercase())).ok())
-        .or_else(|| env::var(base).ok())
-        .filter(|v| !v.trim().is_empty())
+    let non_empty = |k: String| env::var(k).ok().filter(|v| !v.trim().is_empty());
+    non_empty(format!("{base}_{target_us}"))
+        .or_else(|| non_empty(format!("{base}_{}", target_us.to_ascii_uppercase())))
+        .or_else(|| non_empty(base.to_string()))
 }
 
 fn find_wayland_protocols_dir() -> Option<PathBuf> {
@@ -50,6 +49,93 @@ fn find_wayland_protocols_dir() -> Option<PathBuf> {
     fallback.is_dir().then_some(fallback)
 }
 
+struct XcbPresentProbe {
+    available: bool,
+    cflags: Vec<String>,
+    link_dirs: Vec<String>,
+}
+
+fn probe_xcb_present(
+    cc: &str,
+    extra_cflags: &[String],
+    target: &str,
+    host: &str,
+) -> XcbPresentProbe {
+    let mut cflags = Vec::new();
+    let mut link_dirs = Vec::new();
+    let pkg_config = env_for_target("PKG_CONFIG", target).unwrap_or_else(|| "pkg-config".into());
+    let native_or_pkg_cfg = target.is_empty()
+        || target == host
+        || env_for_target("PKG_CONFIG", target).is_some()
+        || env::var_os("PKG_CONFIG_LIBDIR").is_some()
+        || env::var_os("PKG_CONFIG_SYSROOT_DIR").is_some();
+    if native_or_pkg_cfg {
+        if let Ok(out) = Command::new(&pkg_config)
+            .args(["--cflags", "xcb-present"])
+            .output()
+        {
+            if out.status.success() {
+                cflags.extend(
+                    String::from_utf8_lossy(&out.stdout)
+                        .split_whitespace()
+                        .map(str::to_string),
+                );
+            }
+        }
+        if let Ok(out) = Command::new(&pkg_config)
+            .args(["--libs-only-L", "xcb-present"])
+            .output()
+        {
+            if out.status.success() {
+                let mut iter = String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+                    .into_iter();
+                while let Some(tok) = iter.next() {
+                    if tok == "-L" {
+                        if let Some(dir) = iter.next() {
+                            if !dir.is_empty() {
+                                link_dirs.push(dir);
+                            }
+                        }
+                    } else if let Some(dir) = tok.strip_prefix("-L") {
+                        if !dir.is_empty() {
+                            link_dirs.push(dir.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Always verify that the configured target C compiler can actually preprocess
+    // `<xcb/present.h>` (with both `CFLAGS` and any `pkg-config --cflags` forwarded), so
+    // cross-compiles never mistakenly enable XPresent from host-only pkg-config metadata.
+    let mut available = false;
+    if let Ok(mut child) = Command::new(cc)
+        .args(extra_cflags)
+        .args(&cflags)
+        .args(["-E", "-x", "c", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(b"#include <xcb/present.h>\n");
+        }
+        if let Ok(st) = child.wait() {
+            available = st.success();
+        }
+    }
+    XcbPresentProbe {
+        available,
+        cflags,
+        link_dirs,
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/wsi_wayland.c");
@@ -60,7 +146,10 @@ fn main() {
         "CC",
         "AR",
         "CFLAGS",
+        "PKG_CONFIG",
         "PKG_CONFIG_PATH",
+        "PKG_CONFIG_LIBDIR",
+        "PKG_CONFIG_SYSROOT_DIR",
         "WAYLAND_PROTOCOLS_DIR",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
@@ -81,7 +170,7 @@ fn main() {
     let target = env::var("TARGET").unwrap_or_default();
     let target_under = target.replace('-', "_");
     let target_under_upper = target_under.to_ascii_uppercase();
-    for var in ["CC", "AR", "CFLAGS"] {
+    for var in ["CC", "AR", "CFLAGS", "PKG_CONFIG"] {
         if !target.is_empty() {
             println!("cargo:rerun-if-env-changed={var}_{target_under}");
             println!("cargo:rerun-if-env-changed={var}_{target_under_upper}");
@@ -187,9 +276,16 @@ fn main() {
         .expect("failed to compile src/wsi_wayland.c");
     assert!(st.success(), "{cc} failed on src/wsi_wayland.c");
 
-    let st = Command::new(&cc)
-        .args(base_flags)
-        .args(&extra_cflags)
+    let xcb_present = probe_xcb_present(&cc, &extra_cflags, &target, &host);
+
+    let mut xcb_cmd = Command::new(&cc);
+    xcb_cmd.args(base_flags).args(&extra_cflags);
+    if xcb_present.available {
+        xcb_cmd
+            .args(&xcb_present.cflags)
+            .arg("-DVROOOM_HAVE_XCB_PRESENT=1");
+    }
+    let st = xcb_cmd
         .args(["-c", "src/wsi_xcb.c", "-o"])
         .arg(&xcb_o)
         .status()
@@ -200,6 +296,12 @@ fn main() {
     println!("cargo:rustc-link-lib=wayland-client");
     println!("cargo:rustc-link-lib=xcb");
     println!("cargo:rustc-link-lib=xcb-shm");
+    if xcb_present.available {
+        for dir in &xcb_present.link_dirs {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
+        println!("cargo:rustc-link-lib=xcb-present");
+    }
 }
 
 /// Link the C objects into the driver.

@@ -15884,3 +15884,1755 @@ fn f16_fconvert_explicit_rte_decoration_overrides_rtz_exec_mode() {
     assert_eq!(out[2], 0x7BFF, "undecorated FConvert inherits RTZ on 65520");
     assert_eq!(out[3], 0x7C00, "FPRoundingMode(RTE) overrides RTZ on 65520");
 }
+
+#[test]
+fn jit_fast_color_source_classification() {
+    let spv_lit = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vec4(0.25, 0.5, 0.75, 1.0); }"#,
+    );
+    let fs_lit = compile_fragment_shader(&spv_lit, "main").unwrap();
+    assert_eq!(
+        fs_lit.fast_color_source,
+        Some(FastColorSource::Literal([0.25, 0.5, 0.75, 1.0]))
+    );
+
+    let spv_pc = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(push_constant) uniform PC { vec4 pad; vec3 rgb; } pc;
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vec4(pc.rgb, 1.0); }"#,
+    );
+    let fs_pc = compile_fragment_shader(&spv_pc, "main").unwrap();
+    assert_eq!(
+        fs_pc.fast_color_source,
+        Some(FastColorSource::PushConstant {
+            offsets: [Some(16), Some(20), Some(24), None],
+            fallback: [0.0, 0.0, 0.0, 1.0],
+        })
+    );
+
+    let spv_var = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(location = 0) in vec4 vCol;
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vCol; }"#,
+    );
+    let fs_var = compile_fragment_shader(&spv_var, "main").unwrap();
+    assert_eq!(
+        fs_var.fast_color_source,
+        Some(FastColorSource::Varying {
+            slots: [Some(0), Some(1), Some(2), Some(3)],
+            fallback: [0.0; 4],
+            flat_mask: 0,
+            nopersp_mask: 0,
+        })
+    );
+
+    let spv_flat_np = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(location = 0) flat in vec3 vFlat;
+        layout(location = 1) noperspective in float vNp;
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vec4(vFlat.x, 0.5, vFlat.z, vNp); }"#,
+    );
+    let fs_flat_np = compile_fragment_shader(&spv_flat_np, "main").unwrap();
+    assert_eq!(
+        fs_flat_np.fast_color_source,
+        Some(FastColorSource::Varying {
+            slots: [Some(0), None, Some(2), Some(4)],
+            fallback: [0.0, 0.5, 0.0, 0.0],
+            flat_mask: 0b0101,
+            nopersp_mask: 0b1000,
+        })
+    );
+
+    // Negative cases: MUST return None (fail-closed).
+    let negative_shaders = [
+        // discard
+        r#"#version 450
+        layout(location = 0) out vec4 outColor;
+        void main() { discard; outColor = vec4(1.0); }"#,
+        // gl_FragDepth write
+        r#"#version 450
+        layout(location = 0) out vec4 outColor;
+        void main() { gl_FragDepth = 0.5; outColor = vec4(1.0); }"#,
+        // SSBO side effect
+        r#"#version 450
+        layout(std430, set = 0, binding = 0) buffer B { uint x; } b;
+        layout(location = 0) out vec4 outColor;
+        void main() { b.x = 1u; outColor = vec4(1.0); }"#,
+        // MRT (2 outputs)
+        r#"#version 450
+        layout(location = 0) out vec4 c0;
+        layout(location = 1) out vec4 c1;
+        void main() { c0 = vec4(1.0); c1 = vec4(0.5); }"#,
+        // dual-source output (index = 1)
+        r#"#version 450
+        layout(location = 0, index = 0) out vec4 c0;
+        layout(location = 0, index = 1) out vec4 c1;
+        void main() { c0 = vec4(1.0); c1 = vec4(0.5); }"#,
+        // centroid varying
+        r#"#version 450
+        layout(location = 0) centroid in vec4 vCol;
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vCol; }"#,
+        // arithmetic on varying
+        r#"#version 450
+        layout(location = 0) in vec4 vCol;
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = vCol * 0.5; }"#,
+        // conditional control flow
+        r#"#version 450
+        layout(location = 0) in vec4 vCol;
+        layout(location = 0) out vec4 outColor;
+        void main() { if (vCol.x > 0.5) outColor = vec4(1.0); else outColor = vec4(0.0); }"#,
+        // gl_FragCoord
+        r#"#version 450
+        layout(location = 0) out vec4 outColor;
+        void main() { outColor = gl_FragCoord; }"#,
+    ];
+    for (idx, src) in negative_shaders.iter().enumerate() {
+        let spv = compile_glsl("frag", src);
+        let fs = compile_fragment_shader(&spv, "main").unwrap();
+        assert_eq!(
+            fs.fast_color_source, None,
+            "negative case {idx} must not classify as FastColorSource"
+        );
+    }
+}
+
+#[test]
+fn jit_simd_transcendentals_nminmax_and_pow2_fmod_parity() {
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        layout(local_size_x = 16) in;
+        layout(std430, set = 0, binding = 0) buffer InBuf { vec4 inp[]; };
+        layout(std430, set = 0, binding = 1) buffer OutBuf { vec4 outp[]; };
+        void main() {
+            uint i = gl_GlobalInvocationID.x;
+            vec4 v = inp[i];
+            float a2 = atan(v.y, v.x);
+            float a1 = atan(v.x);
+            float t1 = tan(clamp(v.x, -1.2, 1.2));
+            float as1 = asin(clamp(v.x, -1.0, 1.0));
+            float ac1 = acos(clamp(v.x, -1.0, 1.0));
+            float p025 = pow(max(v.z, 0.001), 0.25);
+            float p180 = pow(clamp(v.z, 0.5, 1.0), 180.0);
+            float fm = mod(v.w, 4.0);
+            outp[i * 2u] = vec4(a2, a1, t1, as1);
+            outp[i * 2u + 1u] = vec4(ac1, p025, p180, fm);
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+    let inputs: [[f32; 4]; 16] = [
+        [1.0, 0.0, 0.81, 5.25],
+        [-1.0, 0.0, 0.99, -3.5],
+        [0.0, 1.0, 0.5, 4.0],
+        [0.0, -1.0, 1.0, -4.0],
+        [1.0, 1.0, 0.95, 17.75],
+        [-1.0, 1.0, 0.7, 0.125],
+        [-1.0, -1.0, 0.6, -0.125],
+        [1.0, -1.0, 0.995, 100.5],
+        [0.25, 0.75, 0.51, 3.99],
+        [-0.75, 0.25, 0.88, -7.25],
+        [0.5, -0.5, 0.92, 8.0],
+        [-0.5, -0.5, 0.97, -8.0],
+        [0.001, 3.5, 0.999, 12.25],
+        [-3.5, 0.001, 0.625, -12.75],
+        [0.999, -0.999, 0.85, 0.0],
+        [-0.999, 0.999, 0.77, 15.5],
+    ];
+    let mut outputs = [[0.0f32; 4]; 32];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: inputs.as_ptr() as *mut u8,
+        size: core::mem::size_of_val(&inputs) as u64,
+    };
+    desc.buffers[0][1] = DescriptorBufferBinding {
+        ptr: outputs.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&outputs) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 16,
+        exec_mask: 0xFFFF,
+        local_size: [16, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    for (i, v) in inputs.iter().enumerate() {
+        let o0 = outputs[i * 2];
+        let o1 = outputs[i * 2 + 1];
+        let exp_a2 = v[1].atan2(v[0]);
+        let exp_a1 = v[0].atan();
+        let exp_t1 = v[0].clamp(-1.2, 1.2).tan();
+        let exp_as = v[0].clamp(-1.0, 1.0).asin();
+        let exp_ac = v[0].clamp(-1.0, 1.0).acos();
+        let exp_p025 = v[2].max(0.001).powf(0.25);
+        let exp_p180 = v[2].clamp(0.5, 1.0).powf(180.0);
+        let exp_fm = v[3] - 4.0 * (v[3] / 4.0).floor();
+        assert!(
+            (o0[0] - exp_a2).abs() < 1e-5,
+            "atan2[{i}]: got {} exp {}",
+            o0[0],
+            exp_a2
+        );
+        assert!(
+            (o0[1] - exp_a1).abs() < 1e-5,
+            "atan[{i}]: got {} exp {}",
+            o0[1],
+            exp_a1
+        );
+        assert!(
+            (o0[2] - exp_t1).abs() < 1e-4,
+            "tan[{i}]: got {} exp {}",
+            o0[2],
+            exp_t1
+        );
+        assert!(
+            (o0[3] - exp_as).abs() < 1e-5,
+            "asin[{i}]: got {} exp {}",
+            o0[3],
+            exp_as
+        );
+        assert!(
+            (o1[0] - exp_ac).abs() < 1e-5,
+            "acos[{i}]: got {} exp {}",
+            o1[0],
+            exp_ac
+        );
+        assert!(
+            (o1[1] - exp_p025).abs() < 1e-5,
+            "pow025[{i}]: got {} exp {}",
+            o1[1],
+            exp_p025
+        );
+        assert!(
+            (o1[2] - exp_p180).abs() < 1e-4,
+            "pow180[{i}]: got {} exp {}",
+            o1[2],
+            exp_p180
+        );
+        assert_eq!(
+            o1[3].to_bits(),
+            exp_fm.to_bits(),
+            "fmod pow2[{i}] must be bit-exact"
+        );
+    }
+}
+
+#[test]
+fn jit_coalesced_vec2_vec4_f16_ssbo_and_bda_roundtrip() {
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        #extension GL_EXT_shader_16bit_storage : require
+        #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+        #extension GL_EXT_buffer_reference : require
+        layout(local_size_x = 8) in;
+        layout(std430, set = 0, binding = 0) buffer Vec4In { vec4 v4_in[]; };
+        layout(std430, set = 0, binding = 1) buffer Vec4Out { vec4 v4_out[]; };
+        layout(std430, set = 0, binding = 2) buffer F16In { f16vec4 h4_in[]; };
+        layout(std430, set = 0, binding = 3) buffer F16Out { float16_t h1_out[]; };
+        layout(buffer_reference, std430, buffer_reference_align = 2) buffer BdaF16 { float16_t v[]; };
+        layout(push_constant) uniform PC { BdaF16 bda_in; BdaF16 bda_out; } pc;
+        void main() {
+            uint i = gl_GlobalInvocationID.x;
+            vec4 v = v4_in[i];
+            f16vec4 h = h4_in[i];
+            v4_out[i] = v + vec4(h);
+            h1_out[i] = float16_t(v.x + float(h.y));
+            float16_t bv = pc.bda_in.v[i];
+            pc.bda_out.v[i] = float16_t(float(bv) * 2.0);
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+    let v4_in: [[f32; 4]; 8] =
+        core::array::from_fn(|i| [i as f32 + 0.5, -(i as f32), (i as f32) * 0.25, 1.0]);
+    let mut v4_out = [[0.0f32; 4]; 8];
+    let h4_in: [[u16; 4]; 8] = core::array::from_fn(|i| {
+        [
+            crate::f32_to_f16_bits((i as f32) * 0.5),
+            crate::f32_to_f16_bits(1.25),
+            crate::f32_to_f16_bits(-0.5),
+            crate::f32_to_f16_bits(2.0),
+        ]
+    });
+    let mut h1_out = [0u16; 8];
+    let bda_in: [u16; 8] = core::array::from_fn(|i| crate::f32_to_f16_bits((i as f32) - 3.5));
+    let mut bda_out = [0u16; 8];
+    #[cfg(feature = "hardened")]
+    {
+        crate::register_device_memory_range(
+            bda_in.as_ptr() as u64,
+            core::mem::size_of_val(&bda_in) as u64,
+        );
+        crate::register_device_memory_range(
+            bda_out.as_ptr() as u64,
+            core::mem::size_of_val(&bda_out) as u64,
+        );
+    }
+    let mut pc = [0u8; 16];
+    pc[0..8].copy_from_slice(&(bda_in.as_ptr() as u64).to_le_bytes());
+    pc[8..16].copy_from_slice(&(bda_out.as_mut_ptr() as u64).to_le_bytes());
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: v4_in.as_ptr() as *mut u8,
+        size: core::mem::size_of_val(&v4_in) as u64,
+    };
+    desc.buffers[0][1] = DescriptorBufferBinding {
+        ptr: v4_out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&v4_out) as u64,
+    };
+    desc.buffers[0][2] = DescriptorBufferBinding {
+        ptr: h4_in.as_ptr() as *mut u8,
+        size: core::mem::size_of_val(&h4_in) as u64,
+    };
+    desc.buffers[0][3] = DescriptorBufferBinding {
+        ptr: h1_out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&h1_out) as u64,
+    };
+    // Run with partial mask (6 of 8 lanes active: strip 0 full, strip 1 partial!)
+    let mut ctx = ComputeWaveContext {
+        wave_width: 8,
+        exec_mask: 0b0011_1111,
+        local_size: [8, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        push_constants: pc.as_ptr(),
+        push_constants_size: 16,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    #[cfg(feature = "hardened")]
+    {
+        crate::unregister_device_memory_range(
+            bda_in.as_ptr() as u64,
+            core::mem::size_of_val(&bda_in) as u64,
+        );
+        crate::unregister_device_memory_range(
+            bda_out.as_ptr() as u64,
+            core::mem::size_of_val(&bda_out) as u64,
+        );
+    }
+    for i in 0..6usize {
+        assert_eq!(v4_out[i][0], v4_in[i][0] + (i as f32) * 0.5);
+        assert_eq!(v4_out[i][1], v4_in[i][1] + 1.25);
+        assert_eq!(v4_out[i][2], v4_in[i][2] - 0.5);
+        assert_eq!(v4_out[i][3], v4_in[i][3] + 2.0);
+        assert_eq!(h1_out[i], crate::f32_to_f16_bits(v4_in[i][0] + 1.25));
+        assert_eq!(bda_out[i], crate::f32_to_f16_bits(((i as f32) - 3.5) * 2.0));
+    }
+    // Inactive lanes 6, 7 MUST remain untouched (zero)!
+    for i in 6..8usize {
+        assert_eq!(v4_out[i], [0.0; 4]);
+        assert_eq!(h1_out[i], 0);
+        assert_eq!(bda_out[i], 0);
+    }
+}
+
+#[test]
+fn jit_uniform_cf_scalar_if_switch_fallthrough_loop_and_dead_tail_short_circuit() {
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        layout(local_size_x = 8) in;
+        layout(std140, set = 0, binding = 0) uniform Ubo { vec4 tbl[8]; };
+        layout(std430, set = 0, binding = 1) readonly buffer RoIn { float ro_in[]; };
+        layout(std430, set = 0, binding = 2) buffer Out { float out_val[]; };
+        layout(std430, set = 0, binding = 3) buffer SideFx { uint dead_tail_hits[]; };
+        layout(push_constant) uniform PC {
+            uint mode;
+            uint tbl_idx;
+            uint count;
+            uint sparse_sel;
+        } pc;
+
+        float wave_helper(float x) {
+            float acc = x;
+            for (int k = 0; k < 4; k++) {
+                acc = sin(acc * 0.5) + cos(acc * 0.25) + 0.5;
+            }
+            return acc;
+        }
+
+        void main() {
+            uint id = gl_GlobalInvocationID.x;
+            float base = wave_helper(ro_in[0] + tbl[pc.tbl_idx].x);
+            float res = 0.0;
+            // Uniform if/else
+            if (pc.mode > 0u) {
+                res += base;
+            } else {
+                res -= base;
+            }
+            // Dense uniform switch with fallthrough (case 0 -> case 1)
+            switch (pc.mode) {
+                case 0u:
+                    res += 10.0;
+                    // fallthrough
+                case 1u:
+                    res += 20.0;
+                    break;
+                case 2u:
+                    res += 30.0;
+                    break;
+                default:
+                    res += 40.0;
+                    break;
+            }
+            // Sparse uniform switch (binary search path)
+            switch (pc.sparse_sel) {
+                case 10u:
+                    res += 1.0;
+                    break;
+                case 1000u:
+                    res += 2.0;
+                    break;
+                case 50000u:
+                    res += 3.0;
+                    break;
+                case 900000u:
+                    res += 4.0;
+                    break;
+                default:
+                    res += 5.0;
+                    break;
+            }
+            // Uniform counted loop with inner divergent if
+            for (uint i = 0u; i < pc.count; i++) {
+                if ((id & 1u) != 0u) {
+                    res += float(i + 1u);
+                } else {
+                    res += 0.5;
+                }
+            }
+            // Divergent loop with all-lane break inside Selection -> dead tail must NOT run!
+            for (int s = 0; s < 6; s++) {
+                if (s >= 2 && (id < 100u)) {
+                    break;
+                }
+                if (s >= 2) {
+                    // All lanes broke above; dead-lane loop-tail short-circuit skips this!
+                    atomicAdd(dead_tail_hits[0], 1u);
+                }
+                res += 0.25;
+            }
+            out_val[id] = res;
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+
+    let ubo_tbl: [[f32; 4]; 8] = core::array::from_fn(|i| [(i as f32) * 0.5 + 1.0, 0.0, 0.0, 0.0]);
+    let ro_in = [0.75f32; 4];
+
+    let ref_helper = |x: f32| {
+        let mut acc = x;
+        for _ in 0..4 {
+            acc = (acc * 0.5).sin() + (acc * 0.25).cos() + 0.5;
+        }
+        acc
+    };
+
+    for (mode, tbl_idx, count, sparse_sel) in [
+        (0u32, 3u32, 4u32, 10u32),
+        (1u32, 5u32, 3u32, 50000u32),
+        (2u32, 1u32, 5u32, 900000u32),
+        (9u32, 7u32, 2u32, 777u32),
+    ] {
+        let mut out_val = [0.0f32; 8];
+        let mut dead_tail_hits = [0u32; 4];
+        let pc = [mode, tbl_idx, count, sparse_sel];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: ubo_tbl.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&ubo_tbl) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: ro_in.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&ro_in) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: out_val.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out_val) as u64,
+        };
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: dead_tail_hits.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&dead_tail_hits) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 8,
+            exec_mask: 0xFF,
+            local_size: [8, 1, 1],
+            num_workgroups: [1, 1, 1],
+            descriptors: &*desc,
+            push_constants: pc.as_ptr() as *const u8,
+            push_constants_size: 16,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+        assert_eq!(
+            dead_tail_hits[0], 0,
+            "dead loop tail after all-lane break must not execute"
+        );
+        let base = ref_helper(ro_in[0] + ubo_tbl[tbl_idx as usize][0]);
+        for id in 0..8usize {
+            let mut exp = if mode > 0 { base } else { -base };
+            exp += match mode {
+                0 => 30.0,
+                1 => 20.0,
+                2 => 30.0,
+                _ => 40.0,
+            };
+            exp += match sparse_sel {
+                10 => 1.0,
+                1000 => 2.0,
+                50000 => 3.0,
+                900000 => 4.0,
+                _ => 5.0,
+            };
+            for i in 0..count {
+                exp += if (id & 1) != 0 { (i + 1) as f32 } else { 0.5 };
+            }
+            exp += 0.5; // 2 loop iterations before break at s == 2
+            assert!(
+                (out_val[id] - exp).abs() < 1e-4,
+                "mode={mode} id={id}: got {} exp {exp}",
+                out_val[id]
+            );
+        }
+    }
+}
+
+#[cfg(feature = "hardened")]
+#[test]
+fn jit_hardened_uniform_infinite_loop_terminates_via_fuel() {
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        layout(local_size_x = 4) in;
+        layout(std430, set = 0, binding = 0) buffer Out { uint out_val[]; };
+        layout(push_constant) uniform PC { uint flag; } pc;
+        void main() {
+            uint acc = 0u;
+            while (pc.flag != 0u) {
+                acc += 1u;
+            }
+            out_val[gl_GlobalInvocationID.x] = acc;
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+    let mut out_val = [0u32; 4];
+    let pc = [1u32];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out_val.as_mut_ptr() as *mut u8,
+        size: 16,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 0xF,
+        local_size: [4, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        push_constants: pc.as_ptr() as *const u8,
+        push_constants_size: 4,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    assert_eq!(
+        out_val, [1_000_000; 4],
+        "hardened uniform loop must terminate cleanly at strip loop fuel budget"
+    );
+}
+
+#[test]
+fn jit_resolved_quad_sampler_and_partial_quad_bindless_first_active_lane() {
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        #extension GL_EXT_nonuniform_qualifier : require
+        layout(local_size_x = 4) in;
+        layout(set = 0, binding = 0) uniform sampler2D static_tex;
+        layout(set = 0, binding = 1) uniform sampler2D bindless_tex[4];
+        layout(std430, set = 0, binding = 5) readonly buffer IdxBuf { uint idxs[]; };
+        layout(std430, set = 0, binding = 6) buffer Out { vec4 out_c[]; };
+        void main() {
+            uint id = gl_GlobalInvocationID.x;
+            // Static sampler inside a loop -> exercises stack-cached ResolvedQuadSampler!
+            vec4 sum = vec4(0.0);
+            for (int i = 0; i < 3; i++) {
+                sum += textureLod(static_tex, vec2(0.5, 0.5), 0.0);
+            }
+            // Dynamic nonuniform-qualified bindless index where inactive lane 0 has garbage
+            // OOB index (999) while active lanes 1..2 share uniform index 1!
+            uint bi = idxs[id];
+            vec4 bc = textureLod(bindless_tex[nonuniformEXT(bi)], vec2(0.5, 0.5), 0.0);
+            out_c[id] = sum + bc;
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+
+    let px_static: [u32; 4] = [0xFF00_0080; 4]; // R = 128/255
+    let px_b0: [u32; 4] = [0xFF00_FF00; 4]; // G = 1.0
+    let px_b1: [u32; 4] = [0xFFFF_0000; 4]; // B = 1.0
+    let make_img = |ptr: *const u32| {
+        let mut img = DescriptorImageBinding::default();
+        img.ptr = ptr as *mut u8;
+        img.size = 16;
+        img.width = 2;
+        img.height = 2;
+        img.depth = 1;
+        img.mip_count = 1;
+        img.layer_count = 1;
+        img.bpp = 4;
+        img.format = 37; // VK_FORMAT_R8G8B8A8_UNORM
+        img.view_type = 1;
+        img.samples = 1;
+        img.mip0_stride = 8;
+        img.fmt_codec_id = crate::texture::resolve_fmt_codec_id(37, 0);
+        img
+    };
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.mag_filter = 0;
+    samp.min_filter = 0;
+    samp.address_u = 2;
+    samp.address_v = 2;
+
+    let idxs: [u32; 4] = [999, 1, 1, 888];
+    let mut out_c = [[0.0f32; 4]; 4];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.images[0][0] = make_img(px_static.as_ptr());
+    desc.samplers[0][0] = samp;
+    desc.images[0][1] = make_img(px_b0.as_ptr());
+    desc.samplers[0][1] = samp;
+    desc.images[0][2] = make_img(px_b1.as_ptr());
+    desc.samplers[0][2] = samp;
+    desc.buffers[0][5] = DescriptorBufferBinding {
+        ptr: idxs.as_ptr() as *mut u8,
+        size: 16,
+    };
+    desc.buffers[0][6] = DescriptorBufferBinding {
+        ptr: out_c.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out_c) as u64,
+    };
+
+    // Only lanes 1 and 2 active (lane 0 inactive with garbage index 999!)
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 0b0110,
+        local_size: [4, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    let exp_r = 3.0 * (128.0 / 255.0);
+    for lane in [1usize, 2usize] {
+        assert!((out_c[lane][0] - exp_r).abs() < 1e-4);
+        assert!((out_c[lane][1] - 0.0).abs() < 1e-4);
+        assert!((out_c[lane][2] - 1.0).abs() < 1e-4);
+        assert!((out_c[lane][3] - 4.0).abs() < 1e-4);
+    }
+    assert_eq!(out_c[0], [0.0; 4]);
+    assert_eq!(out_c[3], [0.0; 4]);
+}
+
+#[test]
+fn jit_coopmat_f16_f32_muladd_all_subgroup_sizes() {
+    use crate::runtime::{SubgroupScratch, SG_PHASE_BIT};
+    let spv = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        #extension GL_KHR_memory_scope_semantics : enable
+        #extension GL_KHR_cooperative_matrix : enable
+        #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+        layout(constant_id = 0) const uint M = 16;
+        layout(constant_id = 1) const uint N = 16;
+        layout(constant_id = 2) const uint K = 16;
+        layout(local_size_x_id = 3, local_size_y = 1, local_size_z = 1) in;
+        layout(set = 0, binding = 0) readonly buffer BufA { float16_t a[]; };
+        layout(set = 0, binding = 1) readonly buffer BufB { float16_t b[]; };
+        layout(set = 0, binding = 2) readonly buffer BufC { float c[]; };
+        layout(set = 0, binding = 3) writeonly buffer BufD { float d[]; };
+        shared float16_t shA[256];
+
+        coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> scale_add_one(
+            coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> m
+        ) {
+            for (int i = 0; i < m.length(); ++i) {
+                m[i] = m[i] + 1.0;
+            }
+            return m;
+        }
+
+        void main() {
+            uint tid = gl_LocalInvocationIndex;
+            uint stride = gl_WorkGroupSize.x;
+            for (uint i = tid; i < 256u; i += stride) {
+                shA[i] = a[i];
+            }
+            // Also verify coopmat survives across a workgroup OpControlBarrier!
+            coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> mC;
+            coopMatLoad(mC, c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            coopmat<float16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> mB;
+            coopMatLoad(mA, shA, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, b, 0, 16, gl_CooperativeMatrixLayoutColumnMajor);
+            coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> mD =
+                coopMatMulAdd(mA, mB, mC);
+            mD = scale_add_one(mD);
+            coopMatStore(mD, d, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        }"#,
+    );
+
+    let mut a_f32 = [0.0f32; 256];
+    let mut b_f32 = [0.0f32; 256]; // logical B[k][n]
+    let mut a_f16 = [0u16; 256];
+    let mut b_col_f16 = [0u16; 256]; // column-major: col n, row k -> [n*16 + k]
+    let mut c_f32 = [0.0f32; 256];
+    for r in 0..16 {
+        for c in 0..16 {
+            let av = ((r as i32 * 3 - c as i32) % 7) as f32 * 0.25;
+            let bv = ((r as i32 + c as i32 * 2) % 5) as f32 * 0.5 - 1.0;
+            a_f32[r * 16 + c] = av;
+            b_f32[r * 16 + c] = bv;
+            a_f16[r * 16 + c] = crate::f32_to_f16_bits(av);
+            b_col_f16[c * 16 + r] = crate::f32_to_f16_bits(bv);
+            c_f32[r * 16 + c] = (r * 16 + c) as f32 * 0.125;
+        }
+    }
+    let mut expected = [0.0f32; 256];
+    for m in 0..16 {
+        for n in 0..16 {
+            let mut acc = c_f32[m * 16 + n];
+            for k in 0..16 {
+                acc += a_f32[m * 16 + k] * b_f32[k * 16 + n];
+            }
+            expected[m * 16 + n] = acc + 1.0;
+        }
+    }
+
+    for &sg in &[4u32, 8, 16, 32, 64] {
+        let mut spec: HashMap<u32, u64> = HashMap::new();
+        spec.insert(0, 16);
+        spec.insert(1, 16);
+        spec.insert(2, 16);
+        spec.insert(3, sg as u64);
+        let cs = compile_compute_shader_with_subgroup_size(&spv, "main", &spec, &[], sg)
+            .unwrap_or_else(|e| panic!("compile failed for sg={sg}: {e:?}"));
+
+        let mut d_out = [0.0f32; 256];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: a_f16.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&a_f16) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: b_col_f16.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&b_col_f16) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: c_f32.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&c_f32) as u64,
+        };
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: d_out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&d_out) as u64,
+        };
+
+        let mut lds = [0u8; 4096];
+        let mut spill = vec![0u8; (sg as usize / 4).max(1) * cs.spill_frame_bytes.max(16)];
+        let mut scratch = [
+            SubgroupScratch::new_zeroed_box(),
+            SubgroupScratch::new_zeroed_box(),
+        ];
+        let scratch_ptrs = scratch
+            .each_mut()
+            .map(|s| s.as_mut() as *mut SubgroupScratch);
+        let (mut phase, mut flip) = (0u32, 0usize);
+        loop {
+            let mut ctx = ComputeWaveContext {
+                wave_width: sg,
+                exec_mask: if sg == 64 { u64::MAX } else { (1u64 << sg) - 1 },
+                local_size: [sg, 1, 1],
+                num_workgroups: [1; 3],
+                descriptors: &*desc,
+                resume_phase: phase,
+                workgroup_mem: lds.as_mut_ptr(),
+                workgroup_mem_size: lds.len() as u32,
+                spill_stride: cs.spill_frame_bytes as u32,
+                spill_ptr: spill.as_mut_ptr(),
+                sg_scratch_write: scratch_ptrs[flip],
+                sg_scratch_read: scratch_ptrs[flip ^ 1],
+                ..unsafe { core::mem::zeroed() }
+            };
+            phase = unsafe { (cs.entry_fn)(&mut ctx) };
+            if phase == 0 {
+                break;
+            }
+            flip ^= usize::from((phase & SG_PHASE_BIT) != 0);
+        }
+
+        for i in 0..256 {
+            assert!(
+                (d_out[i] - expected[i]).abs() < 1e-3,
+                "sg={sg} idx={i}: got {} expected {}",
+                d_out[i],
+                expected[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn jit_coopmat_i8_saturating_vec4_stride0_and_oob() {
+    use crate::runtime::{SubgroupScratch, SG_PHASE_BIT};
+    let spv = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        #extension GL_KHR_memory_scope_semantics : enable
+        #extension GL_KHR_cooperative_matrix : enable
+        #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+        layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+        layout(set = 0, binding = 0) readonly buffer BufA { int8_t a[]; };
+        layout(set = 0, binding = 1) readonly buffer BufB { uvec4 b[]; };
+        layout(set = 0, binding = 2) readonly buffer BufC { int c[]; };
+        layout(set = 0, binding = 3) writeonly buffer BufD { int d[]; };
+        layout(set = 0, binding = 4) readonly buffer ShortIn { int short_in[]; };
+        layout(set = 0, binding = 5) writeonly buffer ShortOut { int short_out[]; };
+
+        void main() {
+            // 1. i8 x i8 + i32 saturating with stride=0 broadcast on A and uvec4 pointer on B
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC;
+            coopMatLoad(mA, a, 0, 0, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mB, b, 0, 1, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(mC, c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mD =
+                coopMatMulAdd(mA, mB, mC, gl_MatrixOperandsSaturatingAccumulation);
+            coopMatStore(mD, d, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+
+            // 2. Robust OOB clamping on short buffers (only 16 ints = 1 row) + element-wise ops
+            coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mS;
+            coopMatLoad(mS, short_in, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            mS = mS + coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(5);
+            coopMatStore(mS, short_out, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        }"#,
+    );
+
+    // Row 0 of A: all 100s (broadcast to all 16 rows via stride=0); B: all 100s -> dot = 16*10000 = 160000.
+    // With C[0] = i32::MAX - 10, saturating add clamps to i32::MAX!
+    let a_row0 = [100i8; 16];
+    let b_uvec4 = [[0x6464_6464u32; 4]; 16]; // 16 rows * 16 bytes of 100i8 (stride = 1 uvec4)
+    let mut c_in = [0i32; 256];
+    c_in[0] = i32::MAX - 10;
+    c_in[1] = i32::MIN + 5;
+    let short_in: [i32; 16] = core::array::from_fn(|i| (i as i32) * 10);
+
+    for &sg in &[4u32, 16] {
+        let mut spec: HashMap<u32, u64> = HashMap::new();
+        spec.insert(0, sg as u64);
+        let cs = compile_compute_shader_with_subgroup_size(&spv, "main", &spec, &[], sg)
+            .unwrap_or_else(|e| panic!("compile failed for sg={sg}: {e:?}"));
+
+        let mut d_out = [0i32; 256];
+        let mut short_out = [0i32; 16];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: a_row0.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&a_row0) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: b_uvec4.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&b_uvec4) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: c_in.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&c_in) as u64,
+        };
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: d_out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&d_out) as u64,
+        };
+        desc.buffers[0][4] = DescriptorBufferBinding {
+            ptr: short_in.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&short_in) as u64,
+        };
+        desc.buffers[0][5] = DescriptorBufferBinding {
+            ptr: short_out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&short_out) as u64,
+        };
+
+        let mut spill = vec![0u8; (sg as usize / 4).max(1) * cs.spill_frame_bytes.max(16)];
+        let mut scratch = [
+            SubgroupScratch::new_zeroed_box(),
+            SubgroupScratch::new_zeroed_box(),
+        ];
+        let scratch_ptrs = scratch
+            .each_mut()
+            .map(|s| s.as_mut() as *mut SubgroupScratch);
+        let (mut phase, mut flip) = (0u32, 0usize);
+        loop {
+            let mut ctx = ComputeWaveContext {
+                wave_width: sg,
+                exec_mask: (1u64 << sg) - 1,
+                local_size: [sg, 1, 1],
+                num_workgroups: [1; 3],
+                descriptors: &*desc,
+                resume_phase: phase,
+                spill_stride: cs.spill_frame_bytes as u32,
+                spill_ptr: spill.as_mut_ptr(),
+                sg_scratch_write: scratch_ptrs[flip],
+                sg_scratch_read: scratch_ptrs[flip ^ 1],
+                ..unsafe { core::mem::zeroed() }
+            };
+            phase = unsafe { (cs.entry_fn)(&mut ctx) };
+            if phase == 0 {
+                break;
+            }
+            flip ^= usize::from((phase & SG_PHASE_BIT) != 0);
+        }
+
+        assert_eq!(d_out[0], i32::MAX, "sg={sg} saturating overflow failed");
+        assert_eq!(d_out[1], (i32::MIN + 5).saturating_add(160_000), "sg={sg}");
+        assert_eq!(d_out[17], 160_000, "sg={sg} stride=0 broadcast failed");
+        for i in 0..16 {
+            assert_eq!(short_out[i], (i as i32) * 10 + 5, "sg={sg} short_out[{i}]");
+        }
+    }
+}
+
+#[test]
+fn jit_p0_uniformity_private_callee_ptr_arg_and_strip_cf() {
+    // P0 #1: StorageClass::Private global written per-lane and read inside a non-inlined callee
+    // (multiple returns prevent single-exit inlining), plus Strip-uniform CF (`gl_SubgroupID`)
+    // calling a helper.
+    // P0 #2: Divergent `OpAccessChain` (`inout` array element / struct field) passed to a
+    // non-inlined callee must stay Divergent rather than inheriting stale Wave seeding.
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        #extension GL_KHR_shader_subgroup_basic : enable
+        layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+        layout(std430, set = 0, binding = 0) buffer Out { float out_priv[]; };
+        layout(std430, set = 0, binding = 1) buffer OutPtr { float out_ptr[]; };
+        layout(std430, set = 0, binding = 2) buffer OutStrip { float out_strip[]; };
+
+        float g_priv;
+
+        float read_priv_multi_exit() {
+            if (g_priv > 1.5) {
+                return g_priv * 10.0 + 1.0;
+            }
+            return g_priv * 2.0 - 1.0;
+        }
+
+        float read_inout_multi_exit(inout float x) {
+            if (x > 2.5) {
+                x += 100.0;
+                return x;
+            }
+            x += 10.0;
+            return x;
+        }
+
+        float strip_helper(float v) {
+            if (v > 3.5) {
+                return v + 50.0;
+            }
+            return v + 5.0;
+        }
+
+        void main() {
+            uint id = gl_GlobalInvocationID.x;
+            // P0 #1a: Private global written divergently, read inside non-inlined callee.
+            g_priv = float(id);
+            out_priv[id] = read_priv_multi_exit();
+
+            // P0 #2: Divergent OpAccessChain (`inout` into local array) passed to non-inlined callee.
+            float arr[8];
+            for (int i = 0; i < 8; i++) {
+                arr[i] = float(i);
+            }
+            out_ptr[id] = read_inout_multi_exit(arr[id]);
+
+            // P0 #1b: Strip-uniform CF calling helper with per-strip Private global.
+            float sr = 0.0;
+            if (gl_SubgroupID == 1u) {
+                g_priv = 4.0;
+                sr = strip_helper(g_priv);
+            } else {
+                g_priv = 1.0;
+                sr = strip_helper(g_priv);
+            }
+            out_strip[id] = sr;
+        }"#,
+    );
+    let cs = compile_compute_shader_with_subgroup_size(&spv, "main", &HashMap::new(), &[], 4)
+        .expect("compile failed");
+
+    let mut out_priv = [0.0f32; 8];
+    let mut out_ptr = [0.0f32; 8];
+    let mut out_strip = [0.0f32; 8];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out_priv.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out_priv) as u64,
+    };
+    desc.buffers[0][1] = DescriptorBufferBinding {
+        ptr: out_ptr.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out_ptr) as u64,
+    };
+    desc.buffers[0][2] = DescriptorBufferBinding {
+        ptr: out_strip.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out_strip) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 8,
+        exec_mask: 0xFF,
+        local_size: [8, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+
+    for id in 0..8usize {
+        let f = id as f32;
+        let exp_priv = if f > 1.5 {
+            f * 10.0 + 1.0
+        } else {
+            f * 2.0 - 1.0
+        };
+        let exp_ptr = if f > 2.5 { f + 100.0 } else { f + 10.0 };
+        let exp_strip = if id >= 4 { 54.0 } else { 6.0 };
+        assert!(
+            (out_priv[id] - exp_priv).abs() < 1e-4,
+            "P0 #1 private global mismatch lane {id}: got {} exp {exp_priv}",
+            out_priv[id]
+        );
+        assert!(
+            (out_ptr[id] - exp_ptr).abs() < 1e-4,
+            "P0 #2 inout ptr arg mismatch lane {id}: got {} exp {exp_ptr}",
+            out_ptr[id]
+        );
+        assert!(
+            (out_strip[id] - exp_strip).abs() < 1e-4,
+            "P0 #1b strip CF callee mismatch lane {id}: got {} exp {exp_strip}",
+            out_strip[id]
+        );
+    }
+}
+
+#[test]
+fn jit_p0_wave_hoist_tracks_access_chain_local_stores() {
+    // P0 #3: `plan_wave_uniform_hoist` must include `OpStore` dependencies to Function locals
+    // when read back via `OpAccessChain` (both whole-var store and partial field stores),
+    // rather than computing `sin(0.0)` in the wave prologue.
+    let spv = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(std140, set = 0, binding = 0) uniform Ubo { vec4 p; };
+        layout(location = 0) out vec4 outCol;
+        void main() {
+            vec2 v = p.xy;
+            float r1 = sin(v.x) + cos(v.y);
+            vec2 w;
+            w.x = p.z;
+            w.y = p.w;
+            float r2 = sin(w.x) + cos(w.y);
+            outCol = vec4(r1, r2, v.x + w.y, 1.0);
+        }"#,
+    );
+    let fs = compile_fragment_shader(&spv, "main").expect("compile frag failed");
+    let ubo = [0.7f32, 1.2, 0.4, 0.9];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: ubo.as_ptr() as *mut u8,
+        size: core::mem::size_of_val(&ubo) as u64,
+    };
+    let tri = vrooom_rast::TriangleSetup::default();
+    let mut out_color = vec![0.0f32; 4 * 64];
+    let mut out_depth = [0.0f32; 64];
+    let mut fctx = FragmentWaveContext {
+        wave_width: 4,
+        quad_base: 0,
+        tile_px_x: 0,
+        tile_px_y: 0,
+        exec_mask: 0xF,
+        live_mask: 0xF,
+        tri: &tri,
+        z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+        out_color: out_color.as_mut_ptr(),
+        out_depth: out_depth.as_mut_ptr(),
+        descriptors: &*desc,
+        ..Default::default()
+    };
+    unsafe { (fs.entry_fn)(&mut fctx) };
+
+    let exp_r1 = ubo[0].sin() + ubo[1].cos();
+    let exp_r2 = ubo[2].sin() + ubo[3].cos();
+    let exp_sum = ubo[0] + ubo[3];
+    for lane in 0..4usize {
+        assert!(
+            (out_color[lane] - exp_r1).abs() < 1e-4,
+            "lane {lane} r1: got {} exp {exp_r1}",
+            out_color[lane]
+        );
+        assert!(
+            (out_color[64 + lane] - exp_r2).abs() < 1e-4,
+            "lane {lane} r2: got {} exp {exp_r2}",
+            out_color[64 + lane]
+        );
+        assert!(
+            (out_color[128 + lane] - exp_sum).abs() < 1e-4,
+            "lane {lane} sum: got {} exp {exp_sum}",
+            out_color[128 + lane]
+        );
+    }
+}
+
+#[test]
+fn jit_p0_selection_header_direct_loop_break_taints_post_blocks() {
+    // P0 #4: Construct raw SPIR-V where an `OpSelectionMerge` header branches directly to the
+    // enclosing loop merge (`sr.blocks` is empty). `post_blocks` (`%sel_merge`) MUST have
+    // `block_cf == Divergent`, and runtime execution must skip `%sel_merge` for the breaking lane.
+    use vrooom_spirv::{Decoration, ExecutionModel, Op, StorageClass};
+    let inst = |op: Op, ops: &[u32]| -> Vec<u32> {
+        let mut v = Vec::with_capacity(ops.len() + 1);
+        v.push((((ops.len() + 1) as u32) << 16) | (op as u32));
+        v.extend_from_slice(ops);
+        v
+    };
+    let mut w = vec![0x0723_0203, 0x0001_0300, 0, 60, 0];
+    w.extend(inst(Op::Capability, &[1])); // Shader
+    w.extend(inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+    w.extend(inst(
+        Op::EntryPoint,
+        &[
+            ExecutionModel::GLCompute as u32,
+            10,
+            u32::from_le_bytes(*b"main"),
+            0,
+            21,
+        ],
+    ));
+    w.extend(inst(Op::ExecutionMode, &[10, 17, 4, 1, 1])); // LocalSize 4 1 1
+    w.extend(inst(Op::Decorate, &[21, Decoration::BuiltIn as u32, 28])); // GlobalInvocationId
+    w.extend(inst(Op::Decorate, &[23, Decoration::ArrayStride as u32, 4]));
+    w.extend(inst(Op::Decorate, &[24, Decoration::Block as u32]));
+    w.extend(inst(
+        Op::MemberDecorate,
+        &[24, 0, Decoration::Offset as u32, 0],
+    ));
+    w.extend(inst(
+        Op::Decorate,
+        &[26, Decoration::DescriptorSet as u32, 0],
+    ));
+    w.extend(inst(Op::Decorate, &[26, Decoration::Binding as u32, 0]));
+
+    w.extend(inst(Op::TypeVoid, &[1]));
+    w.extend(inst(Op::TypeFunction, &[2, 1]));
+    w.extend(inst(Op::TypeBool, &[3]));
+    w.extend(inst(Op::TypeInt, &[4, 32, 0])); // u32
+    w.extend(inst(Op::TypeVector, &[5, 4, 3])); // uvec3
+    w.extend(inst(Op::Constant, &[4, 6, 0])); // 0u
+    w.extend(inst(Op::Constant, &[4, 7, 1])); // 1u
+    w.extend(inst(Op::Constant, &[4, 8, 99])); // 99u
+    w.extend(inst(Op::TypePointer, &[20, StorageClass::Input as u32, 5]));
+    w.extend(inst(Op::Variable, &[20, 21, StorageClass::Input as u32]));
+    w.extend(inst(Op::TypeRuntimeArray, &[23, 4]));
+    w.extend(inst(Op::TypeStruct, &[24, 23]));
+    w.extend(inst(
+        Op::TypePointer,
+        &[25, StorageClass::StorageBuffer as u32, 24],
+    ));
+    w.extend(inst(
+        Op::Variable,
+        &[25, 26, StorageClass::StorageBuffer as u32],
+    ));
+    w.extend(inst(
+        Op::TypePointer,
+        &[27, StorageClass::StorageBuffer as u32, 4],
+    ));
+
+    // Function main (%10)
+    w.extend(inst(Op::Function, &[1, 10, 0, 2]));
+    w.extend(inst(Op::Label, &[30])); // entry
+    w.extend(inst(Op::Load, &[5, 31, 21]));
+    w.extend(inst(Op::CompositeExtract, &[4, 32, 31, 0])); // lid = gid.x
+    w.extend(inst(Op::IEqual, &[3, 33, 32, 6])); // div_cond = (lid == 0)
+    w.extend(inst(Op::Branch, &[34]));
+
+    // Loop header %34 (one-shot loop: continue %38 branches back once or exits)
+    w.extend(inst(Op::Label, &[34]));
+    w.extend(inst(Op::LoopMerge, &[39, 38, 0]));
+    w.extend(inst(Op::Branch, &[35]));
+
+    // Selection header %35 branching DIRECTLY to %39 (loop_merge) vs %36 (sel_merge)!
+    w.extend(inst(Op::Label, &[35]));
+    w.extend(inst(Op::SelectionMerge, &[36, 0]));
+    w.extend(inst(Op::BranchConditional, &[33, 39, 36]));
+
+    // Post-selection %36: MUST have block_cf == Divergent! Writes 99u to out[lid].
+    w.extend(inst(Op::Label, &[36]));
+    w.extend(inst(Op::AccessChain, &[27, 37, 26, 6, 32]));
+    w.extend(inst(Op::Store, &[37, 8]));
+    w.extend(inst(Op::Branch, &[39])); // break after 1 iteration
+
+    // Continue %38 (unreachable backedge target required by LoopMerge)
+    w.extend(inst(Op::Label, &[38]));
+    w.extend(inst(Op::Branch, &[34]));
+
+    // Loop merge %39
+    w.extend(inst(Op::Label, &[39]));
+    w.extend(inst(Op::Return, &[]));
+    w.extend(inst(Op::FunctionEnd, &[]));
+
+    let spv = vrooom_spirv::SpirvModule::from_words(&w).expect("parse SPIR-V");
+    let main_fn = spv.functions.get(&10).expect("main fn");
+    let unif = prepass::analyze_func_uniformity(
+        &spv,
+        main_fn,
+        CompileStage::Compute,
+        [4, 1, 1],
+        4,
+        true,
+        false,
+        &prepass::OutlinedHelperPlan::default(),
+        prepass::Uniformity::Wave,
+        &[],
+        false,
+    );
+    assert_eq!(
+        unif.block_cf.get(&36).copied(),
+        Some(prepass::Uniformity::Divergent),
+        "P0 #4: post-selection block %36 after direct header->loop_merge jump must be Divergent"
+    );
+
+    let cs = compile_compute_shader(&w, "main").expect("compile failed");
+    let mut out = [7u32; 4];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 0xF,
+        local_size: [4, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    assert_eq!(
+        out,
+        [7, 99, 99, 99],
+        "lane 0 broke out and must not write out[0]"
+    );
+}
+
+#[test]
+fn jit_p1_coherent_ssbo_multidim_sampler_array_and_diamond_struct_memo() {
+    // P1 #5: `coherent` readonly SSBO must NOT be placed in `ro_ssbo_ptrs` / `wave_unif_ro_ptrs`.
+    let coh_spv_words = compile_glsl(
+        "comp",
+        r#"#version 450
+        layout(local_size_x = 4) in;
+        layout(std430, set = 0, binding = 0) coherent readonly buffer CohIn { uint c_in[]; };
+        layout(std430, set = 0, binding = 1) readonly buffer PlainIn { uint p_in[]; };
+        layout(std430, set = 0, binding = 2) writeonly buffer Out { uint out_v[]; };
+        void main() {
+            uint id = gl_GlobalInvocationID.x;
+            out_v[id] = c_in[0] + p_in[0];
+        }"#,
+    );
+    let coh_spv = vrooom_spirv::SpirvModule::from_words(&coh_spv_words).unwrap();
+    let entry_id = coh_spv.entry_points[0].func_id;
+    let unif = prepass::analyze_func_uniformity(
+        &coh_spv,
+        coh_spv.functions.get(&entry_id).unwrap(),
+        CompileStage::Compute,
+        [4, 1, 1],
+        4,
+        false,
+        false,
+        &prepass::OutlinedHelperPlan::default(),
+        prepass::Uniformity::Wave,
+        &[],
+        false,
+    );
+    let coh_var = coh_spv
+        .global_vars
+        .values()
+        .find(|gv| gv.decorations.binding == Some(0))
+        .unwrap()
+        .id;
+    let plain_var = coh_spv
+        .global_vars
+        .values()
+        .find(|gv| gv.decorations.binding == Some(1))
+        .unwrap()
+        .id;
+    assert!(
+        !unif.ro_ssbo_ptrs.contains(&coh_var),
+        "P1 #5: coherent SSBO must not be marked LICM-safe"
+    );
+    assert!(
+        unif.ro_ssbo_ptrs.contains(&plain_var),
+        "plain readonly SSBO should still be marked LICM-safe"
+    );
+
+    // P1 #6: Multi-dimensional UniformConstant array `sampler2D tex[2][3]`:
+    // `tex[1][0]` must resolve to flat array element 3, and `tex[1][2]` to 5 (not 1!).
+    let md_spv_words = compile_glsl(
+        "frag",
+        r#"#version 450
+        layout(set = 0, binding = 0) uniform sampler2D tex[2][3];
+        layout(location = 0) out vec4 outCol;
+        void main() {
+            vec4 a = texture(tex[1][0], vec2(0.5, 0.5));
+            vec4 b = texture(tex[1][2], vec2(0.5, 0.5));
+            outCol = a + b;
+        }"#,
+    );
+    let md_spv = vrooom_spirv::SpirvModule::from_words(&md_spv_words).unwrap();
+    let md_entry = md_spv.entry_points[0].func_id;
+    let md_fn = md_spv.functions.get(&md_entry).unwrap();
+    let rplan = prepass::plan_wave_resolved_samplers(&md_spv, md_fn, &HashSet::new(), None);
+    let mut bindings: Vec<u32> = rplan.keys.iter().map(|s| s.img_binding).collect();
+    bindings.sort_unstable();
+    assert_eq!(
+        bindings,
+        vec![3, 5],
+        "P1 #6 (classic descriptors): tex[1][0] and tex[1][2] must map to bindings [3, 5], got {bindings:?}"
+    );
+    let mut db_layout = crate::DbPipelineLayoutDesc::default();
+    db_layout.sets[0] = Some(crate::DbSetLayoutDesc {
+        is_push_descriptor: false,
+        is_embedded_samplers: false,
+        bindings: Vec::new(),
+    });
+    let rplan_db =
+        prepass::plan_wave_resolved_samplers(&md_spv, md_fn, &HashSet::new(), Some(&db_layout));
+    let mut elems: Vec<u32> = rplan_db.keys.iter().map(|s| s.img_arr_elem).collect();
+    elems.sort_unstable();
+    assert_eq!(
+        elems,
+        vec![3, 5],
+        "P1 #6 (descriptor buffer): tex[1][0] and tex[1][2] must map to arr_elems [3, 5], got {elems:?}"
+    );
+
+    // P1 #7: Deeply nested diamond struct S_30 behind Pointer<Function, S_30> param must complete
+    // instantaneously via memoization instead of 2^30 recursion.
+    use vrooom_spirv::{ExecutionModel, Op, StorageClass};
+    let inst = |op: Op, ops: &[u32]| -> Vec<u32> {
+        let mut v = Vec::with_capacity(ops.len() + 1);
+        v.push((((ops.len() + 1) as u32) << 16) | (op as u32));
+        v.extend_from_slice(ops);
+        v
+    };
+    let mut w = vec![0x0723_0203, 0x0001_0000, 0, 80, 0];
+    w.extend(inst(Op::Capability, &[1]));
+    w.extend(inst(Op::MemoryModel, &[0, 1]));
+    w.extend(inst(
+        Op::EntryPoint,
+        &[
+            ExecutionModel::GLCompute as u32,
+            60,
+            u32::from_le_bytes(*b"main"),
+            0,
+        ],
+    ));
+    w.extend(inst(Op::ExecutionMode, &[60, 17, 1, 1, 1]));
+    w.extend(inst(Op::TypeVoid, &[1]));
+    w.extend(inst(Op::TypeFloat, &[2, 32]));
+    // S_0 = id 10, S_k = id 10+k = struct { S_{k-1}, S_{k-1} } for k=1..=30
+    w.extend(inst(Op::TypeStruct, &[10, 2, 2]));
+    for k in 1..=30u32 {
+        w.extend(inst(Op::TypeStruct, &[10 + k, 10 + k - 1, 10 + k - 1]));
+    }
+    let s30_id = 40u32;
+    w.extend(inst(
+        Op::TypePointer,
+        &[50, StorageClass::Function as u32, s30_id],
+    ));
+    w.extend(inst(Op::TypeFunction, &[51, 1]));
+    w.extend(inst(Op::TypeFunction, &[52, 1, 50]));
+    // Callee taking Pointer<Function, S_30>
+    w.extend(inst(Op::Function, &[1, 55, 0, 52]));
+    w.extend(inst(Op::FunctionParameter, &[50, 56]));
+    w.extend(inst(Op::Label, &[57]));
+    w.extend(inst(Op::Return, &[]));
+    w.extend(inst(Op::FunctionEnd, &[]));
+    // Main
+    w.extend(inst(Op::Function, &[1, 60, 0, 51]));
+    w.extend(inst(Op::Label, &[61]));
+    w.extend(inst(Op::Return, &[]));
+    w.extend(inst(Op::FunctionEnd, &[]));
+
+    let dm_spv = vrooom_spirv::SpirvModule::from_words(&w).expect("parse diamond module");
+    let callee_fn = dm_spv.functions.get(&55).unwrap();
+    let _ = prepass::analyze_func_uniformity(
+        &dm_spv,
+        callee_fn,
+        CompileStage::Compute,
+        [1, 1, 1],
+        4,
+        false,
+        false,
+        &prepass::OutlinedHelperPlan::default(),
+        prepass::Uniformity::Wave,
+        &[prepass::Uniformity::Wave],
+        true,
+    );
+}
+
+#[test]
+fn jit_p1_coopmat_loop_escaping_preserves_exited_strip_values() {
+    // P1 #9: Loop-escaping SsaBinding::CoopMat must only zero its backing once in `pre_init_blk`,
+    // NOT inside the loop body on iteration 2+ (which would wipe strips that exited on iteration 0).
+    use crate::runtime::{SubgroupScratch, SG_PHASE_BIT};
+    let spv = compile_glsl(
+        "comp",
+        r#"#version 450
+        #extension GL_KHR_memory_scope_semantics : enable
+        #extension GL_KHR_cooperative_matrix : enable
+        #extension GL_KHR_shader_subgroup_basic : enable
+        layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+        layout(set = 0, binding = 0) writeonly buffer Out0 { float out0[]; };
+        layout(set = 0, binding = 1) writeonly buffer Out1 { float out1[]; };
+
+        void main() {
+            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> res;
+            uint sg_id = gl_SubgroupID;
+            for (int iter = 0; iter < 3; iter++) {
+                res = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(float(iter + 1) * 10.0);
+                if (sg_id == 0u && iter == 0) {
+                    break;
+                }
+                if (sg_id == 1u && iter == 2) {
+                    break;
+                }
+            }
+            if (sg_id == 0u) {
+                coopMatStore(res, out0, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            } else {
+                coopMatStore(res, out1, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }"#,
+    );
+    let cs = compile_compute_shader_with_subgroup_size(&spv, "main", &HashMap::new(), &[], 4)
+        .expect("compile coopmat loop-escape failed");
+
+    let mut out0 = [0.0f32; 256];
+    let mut out1 = [0.0f32; 256];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out0.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out0) as u64,
+    };
+    desc.buffers[0][1] = DescriptorBufferBinding {
+        ptr: out1.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out1) as u64,
+    };
+    let mut spill = vec![0u8; 2 * cs.spill_frame_bytes.max(16)];
+    let mut scratch = [
+        SubgroupScratch::new_zeroed_box(),
+        SubgroupScratch::new_zeroed_box(),
+    ];
+    let scratch_ptrs = scratch
+        .each_mut()
+        .map(|s| s.as_mut() as *mut SubgroupScratch);
+    let (mut phase, mut flip) = (0u32, 0usize);
+    loop {
+        let mut ctx = ComputeWaveContext {
+            wave_width: 8,
+            exec_mask: 0xFF,
+            local_size: [8, 1, 1],
+            num_workgroups: [1, 1, 1],
+            descriptors: &*desc,
+            resume_phase: phase,
+            spill_stride: cs.spill_frame_bytes as u32,
+            spill_ptr: spill.as_mut_ptr(),
+            sg_scratch_write: scratch_ptrs[flip],
+            sg_scratch_read: scratch_ptrs[flip ^ 1],
+            ..unsafe { core::mem::zeroed() }
+        };
+        phase = unsafe { (cs.entry_fn)(&mut ctx) };
+        if phase == 0 {
+            break;
+        }
+        flip ^= usize::from((phase & SG_PHASE_BIT) != 0);
+    }
+    for i in 0..256 {
+        assert_eq!(
+            out0[i], 10.0,
+            "strip 0 exited at iter=0 and must retain 10.0 at idx {i}, got {}",
+            out0[i]
+        );
+        assert_eq!(
+            out1[i], 30.0,
+            "strip 1 exited at iter=2 and must retain 30.0 at idx {i}, got {}",
+            out1[i]
+        );
+    }
+}
+
+#[test]
+fn jit_p1_coopmat_with_extinst_literal_id_collision_compiles_and_runs() {
+    // P1 #2: CoopMat guard in `alu.rs` must check only actual SPIR-V ID operands via
+    // `spirv_inst_input_ids`, NEVER literal operands like `OpExtInst` opcode 31 (`Sqrt`) or 50
+    // (`Fma`) or `OpVectorShuffle` indices. Construct raw SPIR-V where CoopMat SSA IDs are
+    // literally `%31` and `%50`, then invoke `GlslStd450::Sqrt (31)` and `Fma (50)`!
+    use vrooom_spirv::{Decoration, ExecutionModel, Op, StorageClass};
+    let inst = |op: Op, ops: &[u32]| -> Vec<u32> {
+        let mut v = Vec::with_capacity(ops.len() + 1);
+        v.push((((ops.len() + 1) as u32) << 16) | (op as u32));
+        v.extend_from_slice(ops);
+        v
+    };
+    let glsl_str_words: [u32; 4] = [
+        u32::from_le_bytes(*b"GLSL"),
+        u32::from_le_bytes(*b".std"),
+        u32::from_le_bytes(*b".450"),
+        0,
+    ];
+    let mut w = vec![0x0723_0203, 0x0001_0300, 0, 80, 0];
+    w.extend(inst(Op::Capability, &[1])); // Shader
+    w.extend(inst(Op::Capability, &[6022])); // CooperativeMatrixKHR
+    w.extend(inst(
+        Op::ExtInstImport,
+        &[
+            1,
+            glsl_str_words[0],
+            glsl_str_words[1],
+            glsl_str_words[2],
+            glsl_str_words[3],
+        ],
+    ));
+    w.extend(inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+    w.extend(inst(
+        Op::EntryPoint,
+        &[
+            ExecutionModel::GLCompute as u32,
+            10,
+            u32::from_le_bytes(*b"main"),
+            0,
+        ],
+    ));
+    w.extend(inst(Op::ExecutionMode, &[10, 17, 4, 1, 1])); // LocalSize 4 1 1
+    w.extend(inst(Op::Decorate, &[20, Decoration::ArrayStride as u32, 4]));
+    w.extend(inst(Op::Decorate, &[21, Decoration::Block as u32]));
+    w.extend(inst(
+        Op::MemberDecorate,
+        &[21, 0, Decoration::Offset as u32, 0],
+    ));
+    w.extend(inst(
+        Op::Decorate,
+        &[23, Decoration::DescriptorSet as u32, 0],
+    ));
+    w.extend(inst(Op::Decorate, &[23, Decoration::Binding as u32, 0]));
+
+    w.extend(inst(Op::TypeVoid, &[2]));
+    w.extend(inst(Op::TypeFunction, &[3, 2]));
+    w.extend(inst(Op::TypeInt, &[4, 32, 0])); // u32
+    w.extend(inst(Op::TypeFloat, &[5, 32])); // f32
+    w.extend(inst(Op::Constant, &[4, 6, 3])); // Subgroup scope = 3
+    w.extend(inst(Op::Constant, &[4, 7, 16])); // rows/cols = 16
+    w.extend(inst(Op::Constant, &[4, 8, 2])); // Use = Accumulator (2)
+    w.extend(inst(Op::Constant, &[4, 9, 0])); // 0u (RowMajor / index 0)
+    w.extend(inst(Op::Constant, &[5, 11, 9.0f32.to_bits()])); // 9.0f
+    w.extend(inst(Op::Constant, &[5, 12, 2.0f32.to_bits()])); // 2.0f
+    w.extend(inst(Op::Constant, &[5, 13, 1.0f32.to_bits()])); // 1.0f
+    w.extend(inst(Op::TypeCooperativeMatrixKHR, &[15, 5, 6, 7, 7, 8]));
+    w.extend(inst(Op::TypeRuntimeArray, &[20, 5]));
+    w.extend(inst(Op::TypeStruct, &[21, 20]));
+    w.extend(inst(
+        Op::TypePointer,
+        &[22, StorageClass::StorageBuffer as u32, 21],
+    ));
+    w.extend(inst(
+        Op::Variable,
+        &[22, 23, StorageClass::StorageBuffer as u32],
+    ));
+    w.extend(inst(
+        Op::TypePointer,
+        &[24, StorageClass::StorageBuffer as u32, 5],
+    ));
+
+    // Function main (%10)
+    w.extend(inst(Op::Function, &[2, 10, 0, 3]));
+    w.extend(inst(Op::Label, &[30]));
+    // Deliberately assign CoopMat SSA results to IDs %31 (== Sqrt opcode!) and %50 (== Fma opcode!)
+    w.extend(inst(Op::AccessChain, &[24, 25, 23, 9, 9]));
+    w.extend(inst(Op::CooperativeMatrixLoadKHR, &[15, 31, 25, 9, 7]));
+    w.extend(inst(Op::FAdd, &[15, 50, 31, 31]));
+    // Now invoke GlslStd450 Sqrt (31) and Fma (50) — literals 31 & 50 collide with CoopMat IDs!
+    w.extend(inst(Op::ExtInst, &[5, 60, 1, 31, 11])); // sqrt(9.0) = 3.0
+    w.extend(inst(Op::ExtInst, &[5, 61, 1, 50, 60, 12, 13])); // fma(3.0, 2.0, 1.0) = 7.0
+    w.extend(inst(Op::CompositeConstruct, &[15, 62, 61]));
+    w.extend(inst(Op::FAdd, &[15, 63, 50, 62]));
+    w.extend(inst(Op::CooperativeMatrixStoreKHR, &[25, 63, 9, 7]));
+    w.extend(inst(Op::Return, &[]));
+    w.extend(inst(Op::FunctionEnd, &[]));
+
+    let cs = compile_compute_shader_with_subgroup_size(&w, "main", &HashMap::new(), &[], 4)
+        .expect("P1 #2: CoopMat + OpExtInst(Sqrt=31, Fma=50) collision must compile cleanly");
+    let mut buf = [1.5f32; 256];
+    let mut desc = Box::new(DescriptorTable::default());
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: buf.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&buf) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 0xF,
+        local_size: [4, 1, 1],
+        num_workgroups: [1, 1, 1],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    // (1.5 + 1.5) + fma(sqrt(9.0), 2.0, 1.0) = 3.0 + 7.0 = 10.0
+    for (i, &v) in buf.iter().enumerate() {
+        assert!((v - 10.0).abs() < 1e-4, "idx {i}: got {v} exp 10.0");
+    }
+}
+
+#[test]
+fn jit_p1_image_operands_extended_bits_and_non_semantic_coopmat_debug_info() {
+    use vrooom_spirv::{Decoration, ExecutionModel, Op, SpirvInst, StorageClass};
+
+    // P1: `spirv_inst_input_ids` must preserve ALL operand IDs after the literal `ImageOperands`
+    // bitmask even when SPIR-V 1.4+ extended bits (`ZeroExtend 0x2000`, `MakeTexelVisible 0x0200`,
+    // `NonPrivateTexel 0x0400`) are set.
+    let mut ids = Vec::new();
+    // OpImageFetch %rt %rid %img %coord (Lod | ZeroExtend = 0x2002) %lod_id
+    let fetch_inst = SpirvInst {
+        op: Op::ImageFetch,
+        result_type: Some(1),
+        result_id: Some(2),
+        operands: vec![1, 2, 10, 11, 0x2002, 12],
+    };
+    prepass::spirv_inst_input_ids(&fetch_inst, &mut ids);
+    assert_eq!(ids, vec![10, 11, 12]);
+
+    // OpImageRead %rt %rid %img %coord (Sample | MakeTexelVisible | NonPrivateTexel = 0x0640) %sample %scope
+    let read_inst = SpirvInst {
+        op: Op::ImageRead,
+        result_type: Some(1),
+        result_id: Some(2),
+        operands: vec![1, 2, 20, 21, 0x0640, 22, 23],
+    };
+    prepass::spirv_inst_input_ids(&read_inst, &mut ids);
+    assert_eq!(ids, vec![20, 21, 22, 23]);
+
+    // OpImageSampleExplicitLod %rt %rid %si %coord (Lod | MakeTexelVisible = 0x0202) %lod %scope
+    let sample_inst = SpirvInst {
+        op: Op::ImageSampleExplicitLod,
+        result_type: Some(1),
+        result_id: Some(2),
+        operands: vec![1, 2, 30, 31, 0x0202, 32, 33],
+    };
+    prepass::spirv_inst_input_ids(&sample_inst, &mut ids);
+    assert_eq!(ids, vec![30, 31, 32, 33]);
+
+    // P2: NonSemantic.* `OpExtInst` (e.g. `NonSemantic.Shader.DebugInfo.100` `DebugValue`)
+    // referencing a `CooperativeMatrixKHR` SSA ID must compile cleanly as a no-op.
+    let inst = |op: Op, ops: &[u32]| -> Vec<u32> {
+        let mut v = Vec::with_capacity(ops.len() + 1);
+        v.push((((ops.len() + 1) as u32) << 16) | (op as u32));
+        v.extend_from_slice(ops);
+        v
+    };
+    let str_words = |s: &str| -> Vec<u32> {
+        let mut b = s.as_bytes().to_vec();
+        b.push(0);
+        while !b.len().is_multiple_of(4) {
+            b.push(0);
+        }
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect()
+    };
+    let mut w = vec![0x0723_0203, 0x0001_0300, 0, 60, 0];
+    w.extend(inst(Op::Capability, &[1])); // Shader
+    w.extend(inst(Op::Capability, &[6022])); // CooperativeMatrixKHR
+    let mut dbg_ops = vec![1u32];
+    dbg_ops.extend(str_words("NonSemantic.Shader.DebugInfo.100"));
+    w.extend(inst(Op::ExtInstImport, &dbg_ops));
+    w.extend(inst(Op::MemoryModel, &[0, 1]));
+    w.extend(inst(
+        Op::EntryPoint,
+        &[
+            ExecutionModel::GLCompute as u32,
+            10,
+            u32::from_le_bytes(*b"main"),
+            0,
+        ],
+    ));
+    w.extend(inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+    w.extend(inst(Op::Decorate, &[20, Decoration::ArrayStride as u32, 4]));
+    w.extend(inst(Op::Decorate, &[21, Decoration::Block as u32]));
+    w.extend(inst(
+        Op::MemberDecorate,
+        &[21, 0, Decoration::Offset as u32, 0],
+    ));
+    w.extend(inst(
+        Op::Decorate,
+        &[23, Decoration::DescriptorSet as u32, 0],
+    ));
+    w.extend(inst(Op::Decorate, &[23, Decoration::Binding as u32, 0]));
+    w.extend(inst(Op::TypeVoid, &[2]));
+    w.extend(inst(Op::TypeFunction, &[3, 2]));
+    w.extend(inst(Op::TypeInt, &[4, 32, 0]));
+    w.extend(inst(Op::TypeFloat, &[5, 32]));
+    w.extend(inst(Op::Constant, &[4, 6, 3])); // Subgroup
+    w.extend(inst(Op::Constant, &[4, 7, 16])); // 16
+    w.extend(inst(Op::Constant, &[4, 8, 2])); // Accumulator
+    w.extend(inst(Op::Constant, &[4, 9, 0])); // 0
+    w.extend(inst(Op::TypeCooperativeMatrixKHR, &[15, 5, 6, 7, 7, 8]));
+    w.extend(inst(Op::TypeRuntimeArray, &[20, 5]));
+    w.extend(inst(Op::TypeStruct, &[21, 20]));
+    w.extend(inst(
+        Op::TypePointer,
+        &[22, StorageClass::StorageBuffer as u32, 21],
+    ));
+    w.extend(inst(
+        Op::Variable,
+        &[22, 23, StorageClass::StorageBuffer as u32],
+    ));
+    w.extend(inst(
+        Op::TypePointer,
+        &[24, StorageClass::StorageBuffer as u32, 5],
+    ));
+    w.extend(inst(Op::Function, &[2, 10, 0, 3]));
+    w.extend(inst(Op::Label, &[30]));
+    w.extend(inst(Op::AccessChain, &[24, 25, 23, 9, 9]));
+    w.extend(inst(Op::CooperativeMatrixLoadKHR, &[15, 31, 25, 9, 7]));
+    // NonSemantic.Shader.DebugInfo.100 DebugValue (opcode 29) referencing CoopMat SSA %31
+    w.extend(inst(Op::ExtInst, &[2, 32, 1, 29, 9, 31, 9]));
+    w.extend(inst(Op::CooperativeMatrixStoreKHR, &[25, 31, 9, 7]));
+    w.extend(inst(Op::Return, &[]));
+    w.extend(inst(Op::FunctionEnd, &[]));
+
+    compile_compute_shader_with_subgroup_size(&w, "main", &HashMap::new(), &[], 4)
+        .expect("NonSemantic DebugValue referencing CoopMat SSA must compile cleanly");
+}

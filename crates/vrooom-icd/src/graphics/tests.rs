@@ -988,6 +988,34 @@ fn robust_vertex_oob_components() {
 }
 
 #[test]
+fn a2_10_10_10_scaled_vertex_formats_decode() {
+    // Low 10 bits = 1023 (-1 signed), mid 10 bits = 512 (-512 signed),
+    // high 10 bits = 511 (+511 signed), top 2 bits = 2 (-2 signed).
+    let packed: u32 = 1023 | (512 << 10) | (511 << 20) | (2 << 30);
+    let bytes = packed.to_le_bytes();
+    let vb = ResolvedVertexBuffer {
+        ptr: bytes.as_ptr(),
+        size: bytes.len() as u64,
+    };
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_A2B10G10R10_USCALED_PACK32),
+        [1023.0, 512.0, 511.0, 2.0]
+    );
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_A2R10G10B10_USCALED_PACK32),
+        [511.0, 512.0, 1023.0, 2.0]
+    );
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_A2B10G10R10_SSCALED_PACK32),
+        [-1.0, -512.0, 511.0, -2.0]
+    );
+    assert_eq!(
+        decode_vertex_attr(vb, 0, sys::VK_FORMAT_A2R10G10B10_SSCALED_PACK32),
+        [511.0, -512.0, -1.0, -2.0]
+    );
+}
+
+#[test]
 fn robustness2_null_vertex_binding() {
     let vb = ResolvedVertexBuffer::default();
     assert_eq!(

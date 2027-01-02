@@ -720,6 +720,38 @@ impl Default for DescriptorBufferSetBinding {
 unsafe impl Send for DescriptorBufferSetBinding {}
 unsafe impl Sync for DescriptorBufferSetBinding {}
 
+/// Pointer-based 4-lane (2×2 quad) sampler using pre-resolved per-wave [`ResolvedQuadSampler`].
+/// Fits in 5 ABI argument registers on both System V x86-64 and AAPCS64 (zero stack args).
+pub type ResolvedQuadSampleFn = unsafe extern "C" fn(
+    slot: *const ResolvedQuadSampler,
+    u4: *const f32,
+    v4: *const f32,
+    extra4: *const f32,
+    out_rgba4: *mut f32,
+);
+
+/// Per-wave stack-cached pre-resolved quad sampler state (64 bytes, 16-byte aligned POD).
+///
+/// Populated once per wave in the JIT wave prologue by `vrooom_resolve_quad_sampler` or
+/// `vrooom_resolve_quad_sampler_db`, hoisting 2-level paged descriptor lookup, format/filter/
+/// swizzle/layout validation, and hardened descriptor sanitization out of per-strip and
+/// per-tap loops.
+#[repr(C, align(16))]
+#[derive(Copy, Clone)]
+pub struct ResolvedQuadSampler {
+    pub dispatch_fn: usize,
+    pub img: *const DescriptorImageBinding,
+    pub samp: *const DescriptorSamplerBinding,
+    pub flags: u32,
+    pub _pad0: u32,
+    pub _reserved: [u64; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<ResolvedQuadSampler>() == 64);
+
+unsafe impl Send for ResolvedQuadSampler {}
+unsafe impl Sync for ResolvedQuadSampler {}
+
 /// Immutable snapshot of bound descriptor buffers, images, samplers, and pre-resolved
 /// specialized texture sampler function pointers passed to shader waves.
 #[repr(C, align(64))]

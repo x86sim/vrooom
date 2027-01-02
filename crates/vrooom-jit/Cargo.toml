@@ -34,6 +34,7 @@ cranelift-frontend = "0.136"
 cranelift-jit = "0.136"
 cranelift-module = "0.136"
 cranelift-native = "0.136"
+fearless_simd = "1.4"
 libc = "0.2"
 vrooom-rast = { path = "../vrooom-rast" }
 vrooom-sched = { path = "../vrooom-sched" }

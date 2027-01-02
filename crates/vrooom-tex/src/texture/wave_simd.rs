@@ -29,7 +29,7 @@
 //! - Tile-Cached RO Wave Sampler: `sample_wave_cached_rgba8_inner` / `_impl`.
 //! - 4-Lane Quad RGBA8 SoA Sampler & `#[target_feature]` Selectors: `sample_quad_rgba8_soa_*`, `select_wave_*`.
 
-use fearless_simd::{f32x4, i32x4, prelude::*, u32x4};
+use fearless_simd::{f32x4, i32x4, prelude::*, u32x4, u32x8, u64x4};
 use vrooom_vk::f16_to_f32_bits;
 
 use crate::abi::{
@@ -39,17 +39,18 @@ use crate::abi::{
 use crate::shared_cache::{SharedCachePool, TexTilePin};
 
 use super::formats::{
-    cube_wave_all_interior, decode_ufloat_10, decode_ufloat_11, mip_dim, robust_oob_texel,
-    wrap_fast_2d,
+    aniso_ratio, decode_ufloat_10, decode_ufloat_11, fast_ceil_i32, footprint_log2, mip_dim,
+    nearest_mip_from_lod, robust_oob_texel, wrap_fast_2d,
 };
 use super::quad_fast::{
-    fetch_u32_rolling_tile, fill_wave_default, resolve_nearest_mip_fast, resolve_wave_lod_for_req,
-    sample_wave_fallback_nonuniform, wave_border_u32_standard, wave_level_info, NearestMipFast,
-    WaveLodPlan,
+    fetch_u32_rolling_tile, fill_wave_default, fill_wave_rgba, resolve_nearest_mip_fast,
+    resolve_wave_lod_for_req, sample_lane_rgba8_aniso_fast, sample_wave_fallback_nonuniform,
+    wave_border_u32_standard, wave_level_info, NearestMipFast, WaveLodPlan,
 };
 use super::scalar_ops::lookup_img_samp;
 use super::{
-    SAMPLE_FLAG_BIAS, SAMPLE_FLAG_EXPLICIT_LOD, VK_FILTER_LINEAR,
+    clamp_lod_bias, kill_tex_enabled, trilinear_mip_pair, SAMPLE_FLAG_BIAS,
+    SAMPLE_FLAG_EXPLICIT_LOD, SAMPLE_FLAG_UNIFORM_LOD_OFFSET, VK_FILTER_LINEAR,
     VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_D32_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT,
     VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT,
     VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R5G6B5_UNORM_PACK16,
@@ -423,6 +424,51 @@ unsafe fn gather_bilinear_u32<S: Simd>(
         let stride_sh = stride.trailing_zeros();
         let stride_v = S::i32s::splat(simd, stride as i32);
         let xo_v = x0_v << 2;
+        if w == 16 {
+            // AVX-512 low-reg split-8 pair gather: process row 0 before row 1 to keep
+            // ZMM pressure low without simultaneous 4×16 stack arrays.
+            #[inline(always)]
+            unsafe fn gather_row16<S: Simd>(
+                simd: S,
+                base_ptr: *const u8,
+                off_v: S::i32s,
+            ) -> (S::u32s, S::u32s) {
+                let mut off = [0i32; 16];
+                off_v.store_slice(&mut off);
+                let mut pairs = [0u64; 16];
+                for i in 0..16 {
+                    pairs[i] =
+                        core::ptr::read_unaligned(base_ptr.add(off[i] as usize) as *const u64);
+                }
+                let (p0_lo, p1_lo) = u64x4::from_slice(simd, &pairs[0..4])
+                    .bitcast::<u32x8<S>>()
+                    .deinterleave(u64x4::from_slice(simd, &pairs[4..8]).bitcast::<u32x8<S>>());
+                let (p0_hi, p1_hi) = u64x4::from_slice(simd, &pairs[8..12])
+                    .bitcast::<u32x8<S>>()
+                    .deinterleave(u64x4::from_slice(simd, &pairs[12..16]).bitcast::<u32x8<S>>());
+                let mut a0 = [0u32; 16];
+                let mut a1 = [0u32; 16];
+                p0_lo.combine(p0_hi).store_slice(&mut a0);
+                p1_lo.combine(p1_hi).store_slice(&mut a1);
+                (
+                    S::u32s::from_slice(simd, &a0[..S::u32s::LEN]),
+                    S::u32s::from_slice(simd, &a1[..S::u32s::LEN]),
+                )
+            }
+            let off0_v = if is_pow2_stride {
+                (y0_v << stride_sh) + xo_v
+            } else {
+                y0_v * stride_v + xo_v
+            };
+            let (p00, p10) = gather_row16(simd, base_ptr, off0_v);
+            let off1_v = if is_pow2_stride {
+                (y1_v << stride_sh) + xo_v
+            } else {
+                y1_v * stride_v + xo_v
+            };
+            let (p01, p11) = gather_row16(simd, base_ptr, off1_v);
+            return (p00, p10, p01, p11);
+        }
         if w == 8 {
             // Gather and deinterleave row 0 BEFORE row 1 to keep peak live XMM/YMM registers
             // well below 16 (zero spills of `max_w_i`/`max_h_i` or loaded texel pairs).
@@ -661,6 +707,109 @@ fn bilerp_rgba8_unorm_lowreg<S: Simd, const BGRA: bool>(
     } else {
         [c0, g, c2, a]
     }
+}
+
+/// Channel-by-channel exact f32 bilinear filter for RGBA8/BGRA8 sRGB:
+/// decodes and bilerps one channel at a time (peak ~7 live vectors vs 18 when unpacking
+/// all 4 corners upfront), eliminating register spills on AVX2 and NEON.
+#[inline(always)]
+fn bilerp_rgba8_srgb_lowreg<S: Simd, const BGRA: bool>(
+    simd: S,
+    p00: S::u32s,
+    p10: S::u32s,
+    p01: S::u32s,
+    p11: S::u32s,
+    fx: S::f32s,
+    fy: S::f32s,
+) -> [S::f32s; 4] {
+    #[inline(always)]
+    fn ch_srgb<S: Simd, const SHIFT: u32>(
+        simd: S,
+        p00: S::u32s,
+        p10: S::u32s,
+        p01: S::u32s,
+        p11: S::u32s,
+        fx: S::f32s,
+        fy: S::f32s,
+    ) -> S::f32s {
+        let c00 = srgb_ch_simd::<S, SHIFT>(simd, p00);
+        let c10 = srgb_ch_simd::<S, SHIFT>(simd, p10);
+        let c01 = srgb_ch_simd::<S, SHIFT>(simd, p01);
+        let c11 = srgb_ch_simd::<S, SHIFT>(simd, p11);
+        bilerp_f32::<S>(c00, c10, c01, c11, fx, fy)
+    }
+
+    let c0 = ch_srgb::<S, 0>(simd, p00, p10, p01, p11, fx, fy);
+    let g = ch_srgb::<S, 8>(simd, p00, p10, p01, p11, fx, fy);
+    let c2 = ch_srgb::<S, 16>(simd, p00, p10, p01, p11, fx, fy);
+    let a = bilerp_f32::<S>(
+        S::f32s::float_from((p00 >> 24).bitcast::<S::i32s>()),
+        S::f32s::float_from((p10 >> 24).bitcast::<S::i32s>()),
+        S::f32s::float_from((p01 >> 24).bitcast::<S::i32s>()),
+        S::f32s::float_from((p11 >> 24).bitcast::<S::i32s>()),
+        fx,
+        fy,
+    ) * S::f32s::splat(simd, 1.0 / 255.0);
+    if BGRA {
+        [c2, g, c0, a]
+    } else {
+        [c0, g, c2, a]
+    }
+}
+
+/// Channel-by-channel exact f32 bilinear filter for `A2B10G10R10_UNORM_PACK32`.
+#[inline(always)]
+fn bilerp_a2b10_lowreg<S: Simd>(
+    simd: S,
+    p00: S::u32s,
+    p10: S::u32s,
+    p01: S::u32s,
+    p11: S::u32s,
+    fx: S::f32s,
+    fy: S::f32s,
+) -> [S::f32s; 4] {
+    let m10 = S::u32s::splat(simd, 0x3FF);
+    let inv10 = S::f32s::splat(simd, 1.0 / 1023.0);
+    let inv2 = S::f32s::splat(simd, 1.0 / 3.0);
+
+    #[inline(always)]
+    fn ex_ch10<S: Simd, const SHIFT: u32>(p: S::u32s, m10: S::u32s) -> S::f32s {
+        let b = if SHIFT == 0 {
+            p & m10
+        } else if SHIFT == 30 {
+            p >> 30
+        } else {
+            (p >> SHIFT) & m10
+        };
+        S::f32s::float_from(b.bitcast::<S::i32s>())
+    }
+
+    #[inline(always)]
+    fn ch10<S: Simd, const SHIFT: u32>(
+        p00: S::u32s,
+        p10: S::u32s,
+        p01: S::u32s,
+        p11: S::u32s,
+        m10: S::u32s,
+        fx: S::f32s,
+        fy: S::f32s,
+        inv: S::f32s,
+    ) -> S::f32s {
+        bilerp_f32::<S>(
+            ex_ch10::<S, SHIFT>(p00, m10),
+            ex_ch10::<S, SHIFT>(p10, m10),
+            ex_ch10::<S, SHIFT>(p01, m10),
+            ex_ch10::<S, SHIFT>(p11, m10),
+            fx,
+            fy,
+        ) * inv
+    }
+
+    let r = ch10::<S, 0>(p00, p10, p01, p11, m10, fx, fy, inv10);
+    let g = ch10::<S, 10>(p00, p10, p01, p11, m10, fx, fy, inv10);
+    let b = ch10::<S, 20>(p00, p10, p01, p11, m10, fx, fy, inv10);
+    let a = ch10::<S, 30>(p00, p10, p01, p11, m10, fx, fy, inv2);
+    [r, g, b, a]
 }
 
 /// 4-lane (2×2 quad) RGBA8/BGRA8 (`UNORM` or `SRGB`) fast sampler avoiding 8-wide stack bounce
@@ -1375,11 +1524,7 @@ impl<S: Simd, const BGRA: bool> WaveTexelFormat<S> for FmtRgba8Srgb<BGRA> {
                 p11 = (oob_x1 | oob_y1).select(bv, p11);
             }
         }
-        let c00 = unpack_rgba8_srgb::<S, BGRA>(simd, p00);
-        let c10 = unpack_rgba8_srgb::<S, BGRA>(simd, p10);
-        let c01 = unpack_rgba8_srgb::<S, BGRA>(simd, p01);
-        let c11 = unpack_rgba8_srgb::<S, BGRA>(simd, p11);
-        bilerp_rgba::<S>(c00, c10, c01, c11, fx, fy)
+        bilerp_rgba8_srgb_lowreg::<S, BGRA>(simd, p00, p10, p01, p11, fx, fy)
     }
 }
 
@@ -1441,19 +1586,7 @@ impl<S: Simd> WaveTexelFormat<S> for FmtA2B10G10R10Unorm {
     ) -> [S::f32s; 4] {
         let (p00, p10, p01, p11) =
             gather_bilinear_u32(simd, base_ptr, mw, mh, stride, x0_v, x1_v, y0_v, y1_v);
-        let c00 = unpack_a2b10g10r10_raw(simd, p00);
-        let c10 = unpack_a2b10g10r10_raw(simd, p10);
-        let c01 = unpack_a2b10g10r10_raw(simd, p01);
-        let c11 = unpack_a2b10g10r10_raw(simd, p11);
-        let out = bilerp_rgba::<S>(c00, c10, c01, c11, fx, fy);
-        let inv10 = 1.0f32 / 1023.0;
-        let inv2 = 1.0f32 / 3.0;
-        [
-            out[0] * inv10,
-            out[1] * inv10,
-            out[2] * inv10,
-            out[3] * inv2,
-        ]
+        bilerp_a2b10_lowreg::<S>(simd, p00, p10, p01, p11, fx, fy)
     }
 }
 
@@ -1966,6 +2099,29 @@ unsafe fn run_single_level_wave_impl<
                 rgba4[1].store_slice(core::slice::from_raw_parts_mut(out_g.add(q_off), 4));
                 rgba4[2].store_slice(core::slice::from_raw_parts_mut(out_b.add(q_off), 4));
                 rgba4[3].store_slice(core::slice::from_raw_parts_mut(out_a.add(q_off), 4));
+            } else if F::HAS_QUAD4_FAST && qpv == 4 && bits.count_ones() == 2 {
+                let q0 = bits.trailing_zeros() as usize;
+                let q1 = (bits & (bits - 1)).trailing_zeros() as usize;
+                for q_rel in [q0, q1] {
+                    let q_off = base + q_rel * 4;
+                    let uv4 =
+                        f32x4::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(q_off), 4));
+                    let vv4 =
+                        f32x4::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(q_off), 4));
+                    let rgba4 = if UNNORM {
+                        F::sample_quad4_unnorm::<LINEAR, ADDR>(
+                            simd, base_ptr, mw, mh, stride, au, av, border_u32, uv4, vv4,
+                        )
+                    } else {
+                        F::sample_quad4::<LINEAR, ADDR, POW2>(
+                            simd, base_ptr, mw, mh, stride, au, av, border_u32, uv4, vv4,
+                        )
+                    };
+                    rgba4[0].store_slice(core::slice::from_raw_parts_mut(out_r.add(q_off), 4));
+                    rgba4[1].store_slice(core::slice::from_raw_parts_mut(out_g.add(q_off), 4));
+                    rgba4[2].store_slice(core::slice::from_raw_parts_mut(out_b.add(q_off), 4));
+                    rgba4[3].store_slice(core::slice::from_raw_parts_mut(out_a.add(q_off), 4));
+                }
             } else {
                 let (uv, vv) = load_uv_chunk(simd, u_ptr, v_ptr, base, bits, full);
                 let rgba = sample_level_vec_impl::<S, F, LINEAR, ADDR, POW2, UNNORM>(
@@ -2444,7 +2600,7 @@ unsafe fn resolve_nearest_mip_fast_simd<S: Simd>(
     if max_mip_idx == 0 {
         return NearestMipFast::Uniform(0);
     }
-    if valid_qmask.count_ones() <= 2 {
+    if valid_qmask.count_ones() <= 4 {
         return resolve_nearest_mip_fast(img, u_ptr, v_ptr, valid_qmask, max_mip_idx);
     }
     let w = S::f32s::LEN;
@@ -2468,38 +2624,65 @@ unsafe fn resolve_nearest_mip_fast_simd<S: Simd>(
     while q_base < 16 {
         let mc = (valid_qmask >> q_base) & chunk_mask;
         if mc != 0 {
-            if mc != chunk_mask {
-                // Avoid loading uninitialized `TexWaveRequest.data` stack lanes on partial chunks.
-                return resolve_nearest_mip_fast(img, u_ptr, v_ptr, valid_qmask, max_mip_idx);
-            }
             let l_base = q_base * 4;
-            let u0 = S::f32s::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(l_base), w));
-            let u1 =
-                S::f32s::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(l_base + w), w));
-            let u2 = S::f32s::from_slice(
-                simd,
-                core::slice::from_raw_parts(u_ptr.add(l_base + w * 2), w),
-            );
-            let u3 = S::f32s::from_slice(
-                simd,
-                core::slice::from_raw_parts(u_ptr.add(l_base + w * 3), w),
-            );
+            let (u0, u1, u2, u3, v0, v1, v2, v3) = if mc == chunk_mask {
+                (
+                    S::f32s::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(l_base), w)),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(u_ptr.add(l_base + w), w),
+                    ),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(u_ptr.add(l_base + w * 2), w),
+                    ),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(u_ptr.add(l_base + w * 3), w),
+                    ),
+                    S::f32s::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(l_base), w)),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(v_ptr.add(l_base + w), w),
+                    ),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(v_ptr.add(l_base + w * 2), w),
+                    ),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(v_ptr.add(l_base + w * 3), w),
+                    ),
+                )
+            } else {
+                // Replicate first active quad into inactive slots so uninitialized
+                // `TexWaveRequest.data` stack lanes are never read (zero UB, no scalar bailout).
+                let first_q = mc.trailing_zeros() as usize;
+                let mut ub = [0.0f32; 64];
+                let mut vb = [0.0f32; 64];
+                for k in 0..w {
+                    let src_q = if ((mc >> k) & 1) != 0 { k } else { first_q };
+                    let src = l_base + src_q * 4;
+                    let dst = k * 4;
+                    core::ptr::copy_nonoverlapping(u_ptr.add(src), ub.as_mut_ptr().add(dst), 4);
+                    core::ptr::copy_nonoverlapping(v_ptr.add(src), vb.as_mut_ptr().add(dst), 4);
+                }
+                (
+                    S::f32s::from_slice(simd, &ub[..w]),
+                    S::f32s::from_slice(simd, &ub[w..w * 2]),
+                    S::f32s::from_slice(simd, &ub[w * 2..w * 3]),
+                    S::f32s::from_slice(simd, &ub[w * 3..w * 4]),
+                    S::f32s::from_slice(simd, &vb[..w]),
+                    S::f32s::from_slice(simd, &vb[w..w * 2]),
+                    S::f32s::from_slice(simd, &vb[w * 2..w * 3]),
+                    S::f32s::from_slice(simd, &vb[w * 3..w * 4]),
+                )
+            };
             let (uev0, uod0) = u0.deinterleave(u1);
             let (uev1, uod1) = u2.deinterleave(u3);
             let (u_tl, u_bl) = uev0.deinterleave(uev1);
             let (u_tr, _) = uod0.deinterleave(uod1);
 
-            let v0 = S::f32s::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(l_base), w));
-            let v1 =
-                S::f32s::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(l_base + w), w));
-            let v2 = S::f32s::from_slice(
-                simd,
-                core::slice::from_raw_parts(v_ptr.add(l_base + w * 2), w),
-            );
-            let v3 = S::f32s::from_slice(
-                simd,
-                core::slice::from_raw_parts(v_ptr.add(l_base + w * 3), w),
-            );
             let (vev0, vod0) = v0.deinterleave(v1);
             let (vev1, vod1) = v2.deinterleave(v3);
             let (v_tl, v_bl) = vev0.deinterleave(vev1);
@@ -2539,6 +2722,301 @@ unsafe fn resolve_nearest_mip_fast_simd<S: Simd>(
         }
         NearestMipFast::Divergent(m0_arr)
     }
+}
+
+/// Out-of-line ISA-dispatched wrapper for [`resolve_nearest_mip_fast_simd`]: compiles
+/// exactly once per SIMD ISA with full target features (AVX2+FMA/AVX-512/NEON) while
+/// avoiding 360+ inlined copies across format/mode monomorphizations.
+#[inline(never)]
+unsafe fn resolve_nearest_mip_fast_dispatch(
+    img: &DescriptorImageBinding,
+    u_ptr: *const f32,
+    v_ptr: *const f32,
+    valid_qmask: u16,
+    max_mip_idx: u32,
+) -> NearestMipFast {
+    if max_mip_idx == 0 {
+        return NearestMipFast::Uniform(0);
+    }
+    if valid_qmask.count_ones() <= 4 {
+        return resolve_nearest_mip_fast(img, u_ptr, v_ptr, valid_qmask, max_mip_idx);
+    }
+    fearless_simd::dispatch!(crate::simd_level(), simd => {
+        resolve_nearest_mip_fast_simd(simd, img, u_ptr, v_ptr, valid_qmask, max_mip_idx)
+    })
+}
+
+/// Division-free portable SIMD `log2(x)` for positive finite `x` (`< 1e-7` error, 0 divisions),
+/// matching Vulkan §16.7.1 LOD precision for trilinear mip selection.
+#[inline(always)]
+fn fast_log2_pos_simd<S: Simd>(simd: S, x: S::f32s) -> S::f32s {
+    let bits = x.bitcast::<S::u32s>();
+    let exp_i = (bits >> 23).bitcast::<S::i32s>() - S::i32s::splat(simd, 127);
+    let exp_f = S::f32s::float_from(exp_i);
+    let mant_u = (bits & S::u32s::splat(simd, 0x007F_FFFF)) | S::u32s::splat(simd, 0x3F80_0000);
+    let m0 = mant_u.bitcast::<S::f32s>();
+    let one = S::f32s::splat(simd, 1.0);
+    let gt_sq2 = m0.simd_gt(S::f32s::splat(simd, core::f32::consts::SQRT_2));
+    let m = gt_sq2.select(m0 * S::f32s::splat(simd, 0.5), m0);
+    let e = gt_sq2.select(exp_f + one, exp_f);
+    let u = m - one;
+    let u2 = u * u;
+    let p_hi = u.mul_add(
+        S::f32s::splat(simd, 0.123_109_68),
+        S::f32s::splat(simd, -0.205_861_89),
+    );
+    let p_mid = u.mul_add(
+        S::f32s::splat(simd, 0.216_078_22),
+        S::f32s::splat(simd, -0.239_169_88),
+    );
+    let p_lo1 = u.mul_add(
+        S::f32s::splat(simd, 0.287_903_25),
+        S::f32s::splat(simd, -0.360_693_28),
+    );
+    let p_lo0 = u.mul_add(
+        S::f32s::splat(simd, 0.480_910_75),
+        S::f32s::splat(simd, -0.721_347_45),
+    );
+    let u4 = u2 * u2;
+    let q1 = u2.mul_add(p_hi, p_mid);
+    let q0 = u2.mul_add(p_lo1, p_lo0);
+    let p = u4.mul_add(q1, q0);
+    let p = u.mul_add(p, S::f32s::splat(simd, core::f32::consts::LOG2_E));
+    u.mul_add(p, e)
+}
+
+/// Native-width portable SIMD implicit-LOD resolver for trilinear and general mipmapped waves
+/// (when `!is_explicit && (!has_bias || is_uniform_off)`), replacing scalar per-quad `log2`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn resolve_implicit_wave_lod_simd<S: Simd>(
+    simd: S,
+    img: &DescriptorImageBinding,
+    samp: &DescriptorSamplerBinding,
+    bias_total: f32,
+    u_ptr: *const f32,
+    v_ptr: *const f32,
+    valid_qmask: u16,
+    mip_lin: bool,
+    mag_lin: bool,
+    min_lin: bool,
+) -> WaveLodPlan {
+    let max_mip_idx = (img.mip_count as u32).max(1) - 1;
+    if max_mip_idx == 0 && mag_lin == min_lin {
+        return WaveLodPlan {
+            m0: [0; 16],
+            m1: [0; 16],
+            frac: [0.0; 16],
+            lin: [mag_lin; 16],
+            uniform: true,
+            any_blend: false,
+            u_m0: 0,
+            u_m1: 0,
+            u_lin: mag_lin,
+        };
+    }
+    let max_mip_f = max_mip_idx as f32;
+    let samp_min_lod = samp.min_lod;
+    let samp_max_lod = samp.max_lod.max(samp_min_lod);
+    let w = S::f32s::LEN;
+    let base_w_v = S::f32s::splat(simd, mip_dim(img.width, img.base_mip as u32) as f32);
+    let base_h_v = S::f32s::splat(simd, mip_dim(img.height, img.base_mip as u32) as f32);
+    let half_v = S::f32s::splat(simd, 0.5);
+    let zero_v = S::f32s::splat(simd, 0.0);
+    let min_pos_v = S::f32s::splat(simd, f32::MIN_POSITIVE);
+    let neg_big_v = S::f32s::splat(simd, -1000.0);
+    let bias_v = S::f32s::splat(simd, bias_total);
+    let min_lod_v = S::f32s::splat(simd, samp_min_lod);
+    let max_lod_v = S::f32s::splat(simd, samp_max_lod);
+    let max_mip_fv = S::f32s::splat(simd, max_mip_f);
+    let max_mip_iv = S::i32s::splat(simd, max_mip_idx as i32);
+    let one_i = S::i32s::splat(simd, 1);
+
+    let chunk_mask = if w >= 16 {
+        0xFFFFu16
+    } else {
+        ((1u32 << w) - 1) as u16
+    };
+    let mut plan = WaveLodPlan {
+        m0: [0; 16],
+        m1: [0; 16],
+        frac: [0.0; 16],
+        lin: [false; 16],
+        uniform: true,
+        any_blend: false,
+        u_m0: 0,
+        u_m1: 0,
+        u_lin: false,
+    };
+
+    let mut m0_buf = [0i32; 16];
+    let mut m1_buf = [0i32; 16];
+    let mut fr_buf = [0.0f32; 16];
+    let mut lin_bits = 0u16;
+
+    let mut q_base = 0usize;
+    while q_base < 16 {
+        let mc = (valid_qmask >> q_base) & chunk_mask;
+        if mc != 0 {
+            let l_base = q_base * 4;
+            let (u0, u1, u2, u3, v0, v1, v2, v3) = if mc == chunk_mask {
+                (
+                    S::f32s::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(l_base), w)),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(u_ptr.add(l_base + w), w),
+                    ),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(u_ptr.add(l_base + w * 2), w),
+                    ),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(u_ptr.add(l_base + w * 3), w),
+                    ),
+                    S::f32s::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(l_base), w)),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(v_ptr.add(l_base + w), w),
+                    ),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(v_ptr.add(l_base + w * 2), w),
+                    ),
+                    S::f32s::from_slice(
+                        simd,
+                        core::slice::from_raw_parts(v_ptr.add(l_base + w * 3), w),
+                    ),
+                )
+            } else {
+                let first_q = mc.trailing_zeros() as usize;
+                let mut ub = [0.0f32; 64];
+                let mut vb = [0.0f32; 64];
+                for k in 0..w {
+                    let src_q = if ((mc >> k) & 1) != 0 { k } else { first_q };
+                    let src = l_base + src_q * 4;
+                    let dst = k * 4;
+                    core::ptr::copy_nonoverlapping(u_ptr.add(src), ub.as_mut_ptr().add(dst), 4);
+                    core::ptr::copy_nonoverlapping(v_ptr.add(src), vb.as_mut_ptr().add(dst), 4);
+                }
+                (
+                    S::f32s::from_slice(simd, &ub[..w]),
+                    S::f32s::from_slice(simd, &ub[w..w * 2]),
+                    S::f32s::from_slice(simd, &ub[w * 2..w * 3]),
+                    S::f32s::from_slice(simd, &ub[w * 3..w * 4]),
+                    S::f32s::from_slice(simd, &vb[..w]),
+                    S::f32s::from_slice(simd, &vb[w..w * 2]),
+                    S::f32s::from_slice(simd, &vb[w * 2..w * 3]),
+                    S::f32s::from_slice(simd, &vb[w * 3..w * 4]),
+                )
+            };
+            let (uev0, uod0) = u0.deinterleave(u1);
+            let (uev1, uod1) = u2.deinterleave(u3);
+            let (u_tl, u_bl) = uev0.deinterleave(uev1);
+            let (u_tr, _) = uod0.deinterleave(uod1);
+
+            let (vev0, vod0) = v0.deinterleave(v1);
+            let (vev1, vod1) = v2.deinterleave(v3);
+            let (v_tl, v_bl) = vev0.deinterleave(vev1);
+            let (v_tr, _) = vod0.deinterleave(vod1);
+
+            let dudx = (u_tr - u_tl) * base_w_v;
+            let dudy = (u_bl - u_tl) * base_w_v;
+            let dvdx = (v_tr - v_tl) * base_h_v;
+            let dvdy = (v_bl - v_tl) * base_h_v;
+            let rho2_x = dudx.mul_add(dudx, dvdx * dvdx);
+            let rho2_y = dudy.mul_add(dudy, dvdy * dvdy);
+            let rho2 = rho2_x.max_precise(rho2_y);
+            let pos = rho2.simd_gt(min_pos_v);
+            let safe_rho2 = pos.select(rho2, min_pos_v);
+            let base_lambda = pos.select(half_v * fast_log2_pos_simd(simd, safe_rho2), neg_big_v);
+            let lp = (base_lambda + bias_v)
+                .max_precise(min_lod_v)
+                .min_precise(max_lod_v);
+
+            if mag_lin == min_lin {
+                if mag_lin {
+                    lin_bits |= mc << q_base;
+                }
+            } else {
+                let is_mag = lp.simd_le(zero_v);
+                let ul = if mag_lin { is_mag } else { !is_mag };
+                lin_bits |= ((ul.to_bitmask() as u16) & mc) << q_base;
+            }
+
+            let lod = lp.max_precise(zero_v).min_precise(max_mip_fv);
+            if !mip_lin || max_mip_idx == 0 {
+                // Vulkan §16.9.2: nearest mip level = ceil(lod + 0.5) - 1 (half-integers round DOWN).
+                let ceil_p = -(-(lod + half_v)).floor();
+                let m = (S::i32s::truncate_from(ceil_p) - one_i)
+                    .max(S::i32s::splat(simd, 0))
+                    .min(max_mip_iv);
+                m.store_slice(&mut m0_buf[q_base..q_base + w]);
+                m.store_slice(&mut m1_buf[q_base..q_base + w]);
+            } else {
+                let fl = lod.floor();
+                let lo = S::i32s::truncate_from(fl).min(max_mip_iv);
+                let hi = (lo + one_i).min(max_mip_iv);
+                let fr = lod - fl;
+                let no_blend = fr.simd_le(S::f32s::splat(simd, 1e-5)) | lo.simd_eq(hi);
+                let eff_hi = no_blend.select(lo, hi);
+                let eff_fr = no_blend.select(zero_v, fr);
+                lo.store_slice(&mut m0_buf[q_base..q_base + w]);
+                eff_hi.store_slice(&mut m1_buf[q_base..q_base + w]);
+                eff_fr.store_slice(&mut fr_buf[q_base..q_base + w]);
+            }
+        }
+        q_base += w;
+    }
+
+    let mut first = true;
+    let mut rem = valid_qmask;
+    while rem != 0 {
+        let q = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let m0 = m0_buf[q] as u32;
+        let m1 = m1_buf[q] as u32;
+        let fr = fr_buf[q];
+        let ul = ((lin_bits >> q) & 1) != 0;
+        plan.m0[q] = m0;
+        plan.m1[q] = m1;
+        plan.frac[q] = fr;
+        plan.lin[q] = ul;
+        if m0 != m1 {
+            plan.any_blend = true;
+        }
+        if first {
+            plan.u_m0 = m0;
+            plan.u_m1 = m1;
+            plan.u_lin = ul;
+            first = false;
+        } else if m0 != plan.u_m0 || m1 != plan.u_m1 || ul != plan.u_lin {
+            plan.uniform = false;
+        }
+    }
+    plan
+}
+
+/// Out-of-line ISA-dispatched wrapper for [`resolve_implicit_wave_lod_simd`]: compiles
+/// once per SIMD ISA with full target features (AVX2+FMA/AVX-512/NEON).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn resolve_implicit_wave_lod_dispatch(
+    img: &DescriptorImageBinding,
+    samp: &DescriptorSamplerBinding,
+    bias_total: f32,
+    u_ptr: *const f32,
+    v_ptr: *const f32,
+    valid_qmask: u16,
+    mip_lin: bool,
+    mag_lin: bool,
+    min_lin: bool,
+) -> WaveLodPlan {
+    fearless_simd::dispatch!(crate::simd_level(), simd => {
+        resolve_implicit_wave_lod_simd(
+            simd, img, samp, bias_total, u_ptr, v_ptr, valid_qmask, mip_lin, mag_lin, min_lin,
+        )
+    })
 }
 
 #[inline(always)]
@@ -2597,7 +3075,7 @@ unsafe fn sample_mip_wave_impl<
         } else {
             0
         };
-        match resolve_nearest_mip_fast_simd(simd, img, out_r, out_g, valid_qmask, max_mip_idx) {
+        match resolve_nearest_mip_fast_dispatch(img, out_r, out_g, valid_qmask, max_mip_idx) {
             NearestMipFast::Uniform(m0) => {
                 if let Some((bp, mw, mh, st)) = wave_level_info(img, m0, 0, F::BPP) {
                     let pow2 = ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0;
@@ -2758,27 +3236,56 @@ unsafe fn sample_mip_wave_general<
         #[inline(always)]
         move || {
             let r = &*req;
-            let plan = match resolve_wave_lod_for_req(
-                img,
-                samp,
-                r.flags,
-                r.lod_offset,
-                out_r,
-                out_g,
-                out_a,
-                n_lanes,
-                qmask,
-                MIP_LINEAR,
-                mag_lin,
-                min_lin,
-            ) {
-                Ok(Some(p)) => p,
-                Ok(None) => return,
-                Err(()) => {
-                    sample_wave_fallback_nonuniform(req);
-                    return;
-                }
+            let n_quads = n_lanes >> 2;
+            let valid_qmask = if n_quads >= 16 {
+                qmask
+            } else {
+                qmask & (((1u32 << n_quads) - 1) as u16)
             };
+            if valid_qmask == 0 {
+                return;
+            }
+            let is_explicit = (r.flags & SAMPLE_FLAG_EXPLICIT_LOD) != 0;
+            let has_bias = (r.flags & SAMPLE_FLAG_BIAS) != 0;
+            let is_uniform_off = (r.flags & SAMPLE_FLAG_UNIFORM_LOD_OFFSET) != 0;
+            let plan =
+                if !is_explicit && (!has_bias || is_uniform_off) && valid_qmask.count_ones() > 4 {
+                    let extra_bias = if has_bias { r.lod_offset } else { 0.0 };
+                    let bias_total = clamp_lod_bias(samp.mip_lod_bias, extra_bias);
+                    resolve_implicit_wave_lod_dispatch(
+                        img,
+                        samp,
+                        bias_total,
+                        out_r,
+                        out_g,
+                        valid_qmask,
+                        MIP_LINEAR,
+                        mag_lin,
+                        min_lin,
+                    )
+                } else {
+                    match resolve_wave_lod_for_req(
+                        img,
+                        samp,
+                        r.flags,
+                        r.lod_offset,
+                        out_r,
+                        out_g,
+                        out_a,
+                        n_lanes,
+                        qmask,
+                        MIP_LINEAR,
+                        mag_lin,
+                        min_lin,
+                    ) {
+                        Ok(Some(p)) => p,
+                        Ok(None) => return,
+                        Err(()) => {
+                            sample_wave_fallback_nonuniform(req);
+                            return;
+                        }
+                    }
+                };
             run_mipmapped_wave::<S, F, MIP_LINEAR, ADDR>(
                 simd, img, samp, 0, out_r, out_g, out_r, out_g, out_b, out_a, n_lanes, qmask, &plan,
             );
@@ -2861,7 +3368,7 @@ unsafe fn project_cube_wave_uniform_face<S: Simd>(
     max_layer: u32,
     cu: *mut f32,
     cv: *mut f32,
-) -> Option<u32> {
+) -> Option<(u32, f32, f32)> {
     let w = S::f32s::LEN;
     let qpv = w >> 2;
     let full = ((1u32 << qpv) - 1) as u16;
@@ -2883,6 +3390,9 @@ unsafe fn project_cube_wave_uniform_face<S: Simd>(
     };
     let mut common_face = u32::MAX;
     let mut common_v = c0;
+    let mut min_uv_v = S::f32s::splat(simd, f32::INFINITY);
+    let mut max_uv_v = S::f32s::splat(simd, f32::NEG_INFINITY);
+    let mut any_nan = S::mask32s::splat(simd, false);
     let mut base = 0usize;
     let mut rem = valid_qmask;
     while base < n_lanes {
@@ -2959,6 +3469,9 @@ unsafe fn project_cube_wave_uniform_face<S: Simd>(
             let inv_ma = valid_ma.select(half / ma, zero);
             let u_out = sc.mul_add(inv_ma, half);
             let v_out = tc.mul_add(inv_ma, half);
+            any_nan |= u_out.is_nan() | v_out.is_nan();
+            min_uv_v = min_uv_v.min(u_out).min(v_out);
+            max_uv_v = max_uv_v.max(u_out).max(v_out);
             u_out.store_slice(core::slice::from_raw_parts_mut(cu.add(base), w));
             v_out.store_slice(core::slice::from_raw_parts_mut(cv.add(base), w));
         }
@@ -2967,7 +3480,12 @@ unsafe fn project_cube_wave_uniform_face<S: Simd>(
     if common_face == u32::MAX {
         return None;
     }
-    Some(common_face.min(max_layer))
+    let (uv_min, uv_max) = if any_nan.any_true() {
+        (f32::NAN, f32::NAN)
+    } else {
+        (min_uv_v.reduce_min(), max_uv_v.reduce_max())
+    };
+    Some((common_face.min(max_layer), uv_min, uv_max))
 }
 
 #[inline(always)]
@@ -2991,7 +3509,7 @@ unsafe fn sample_cube_wave_impl<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR
     let max_layer = (img.layer_count as u32).max(1) - 1;
     let mut cu = [0.0f32; 64];
     let mut cv = [0.0f32; 64];
-    let Some(common_face) = project_cube_wave_uniform_face(
+    let Some((common_face, uv_min, uv_max)) = project_cube_wave_uniform_face(
         simd,
         r.data[0].as_ptr(),
         r.data[1].as_ptr(),
@@ -3010,25 +3528,108 @@ unsafe fn sample_cube_wave_impl<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR
     }
     let mag_lin = samp.mag_filter == VK_FILTER_LINEAR;
     let min_lin = samp.min_filter == VK_FILTER_LINEAR;
-    let plan = match resolve_wave_lod_for_req(
-        img,
-        samp,
-        r.flags,
-        r.lod_offset,
-        cu.as_ptr(),
-        cv.as_ptr(),
-        r.data[3].as_ptr(),
-        n_lanes,
-        qmask,
-        MIP_LINEAR,
-        mag_lin,
-        min_lin,
-    ) {
-        Ok(Some(p)) => p,
-        Ok(None) => return,
-        Err(()) => {
+    let max_mip_idx = (img.mip_count as u32).max(1) - 1;
+    if max_mip_idx == 0 && mag_lin == min_lin {
+        let Some((bp, mw, mh, st)) = wave_level_info(img, 0, common_face, F::BPP) else {
             sample_wave_fallback_nonuniform(req);
             return;
+        };
+        if mag_lin {
+            let min_dim = mw.min(mh);
+            let margin = 0.5 / (min_dim as f32) + 1e-5;
+            if min_dim <= 1 || !(uv_min >= margin && uv_max <= 1.0 - margin) {
+                sample_wave_fallback_nonuniform(req);
+                return;
+            }
+            run_single_level_wave::<S, F, true, ADDR_CLAMP, false>(
+                simd,
+                bp,
+                mw,
+                mh,
+                st,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                0,
+                cu.as_ptr(),
+                cv.as_ptr(),
+                r.data[0].as_mut_ptr(),
+                r.data[1].as_mut_ptr(),
+                r.data[2].as_mut_ptr(),
+                r.data[3].as_mut_ptr(),
+                n_lanes,
+                qmask,
+            );
+        } else {
+            run_single_level_wave::<S, F, false, ADDR_CLAMP, false>(
+                simd,
+                bp,
+                mw,
+                mh,
+                st,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                0,
+                cu.as_ptr(),
+                cv.as_ptr(),
+                r.data[0].as_mut_ptr(),
+                r.data[1].as_mut_ptr(),
+                r.data[2].as_mut_ptr(),
+                r.data[3].as_mut_ptr(),
+                n_lanes,
+                qmask,
+            );
+        }
+        crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveSimd);
+        return;
+    }
+
+    let n_quads = n_lanes >> 2;
+    let valid_qmask = if n_quads >= 16 {
+        qmask
+    } else {
+        qmask & (((1u32 << n_quads) - 1) as u16)
+    };
+    if valid_qmask == 0 {
+        return;
+    }
+    let is_explicit = (r.flags & SAMPLE_FLAG_EXPLICIT_LOD) != 0;
+    let has_bias = (r.flags & SAMPLE_FLAG_BIAS) != 0;
+    let is_uniform_off = (r.flags & SAMPLE_FLAG_UNIFORM_LOD_OFFSET) != 0;
+    let plan = if !is_explicit && (!has_bias || is_uniform_off) && valid_qmask.count_ones() > 4 {
+        let extra_bias = if has_bias { r.lod_offset } else { 0.0 };
+        let bias_total = clamp_lod_bias(samp.mip_lod_bias, extra_bias);
+        resolve_implicit_wave_lod_dispatch(
+            img,
+            samp,
+            bias_total,
+            cu.as_ptr(),
+            cv.as_ptr(),
+            valid_qmask,
+            MIP_LINEAR,
+            mag_lin,
+            min_lin,
+        )
+    } else {
+        match resolve_wave_lod_for_req(
+            img,
+            samp,
+            r.flags,
+            r.lod_offset,
+            cu.as_ptr(),
+            cv.as_ptr(),
+            r.data[3].as_ptr(),
+            n_lanes,
+            qmask,
+            MIP_LINEAR,
+            mag_lin,
+            min_lin,
+        ) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(()) => {
+                sample_wave_fallback_nonuniform(req);
+                return;
+            }
         }
     };
     if !plan.uniform {
@@ -3045,7 +3646,9 @@ unsafe fn sample_cube_wave_impl<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR
             sample_wave_fallback_nonuniform(req);
             return;
         };
-        if !cube_wave_all_interior(cu.as_ptr(), cv.as_ptr(), n_lanes, qmask, mw.min(mh)) {
+        let min_dim = mw.min(mh);
+        let margin = 0.5 / (min_dim as f32) + 1e-5;
+        if min_dim <= 1 || !(uv_min >= margin && uv_max <= 1.0 - margin) {
             sample_wave_fallback_nonuniform(req);
             return;
         }
@@ -3074,18 +3677,7 @@ unsafe fn sample_cube_wave_impl<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR
 
 #[inline(always)]
 fn hmin_hmax_u32<S: Simd>(min_v: S::u32s, max_v: S::u32s) -> (u32, u32) {
-    let w = S::u32s::LEN;
-    let mut mn = [0u32; 16];
-    let mut mx = [0u32; 16];
-    min_v.store_slice(&mut mn[..w]);
-    max_v.store_slice(&mut mx[..w]);
-    let mut lo = u32::MAX;
-    let mut hi = 0u32;
-    for i in 0..w {
-        lo = lo.min(mn[i]);
-        hi = hi.max(mx[i]);
-    }
-    (lo, hi)
+    (min_v.reduce_min(), max_v.reduce_max())
 }
 
 #[inline(always)]
@@ -3114,19 +3706,9 @@ fn filter_cached_bilinear_vec<S: Simd, const BGRA: bool, const SRGB: bool>(
     fy: S::f32s,
 ) -> [S::f32s; 4] {
     if SRGB {
-        let c00 = unpack_rgba8_srgb::<S, BGRA>(simd, p00);
-        let c10 = unpack_rgba8_srgb::<S, BGRA>(simd, p10);
-        let c01 = unpack_rgba8_srgb::<S, BGRA>(simd, p01);
-        let c11 = unpack_rgba8_srgb::<S, BGRA>(simd, p11);
-        bilerp_rgba::<S>(c00, c10, c01, c11, fx, fy)
+        bilerp_rgba8_srgb_lowreg::<S, BGRA>(simd, p00, p10, p01, p11, fx, fy)
     } else {
-        let c00 = unpack_rgba8_unorm_raw::<S, BGRA>(simd, p00);
-        let c10 = unpack_rgba8_unorm_raw::<S, BGRA>(simd, p10);
-        let c01 = unpack_rgba8_unorm_raw::<S, BGRA>(simd, p01);
-        let c11 = unpack_rgba8_unorm_raw::<S, BGRA>(simd, p11);
-        let out = bilerp_rgba::<S>(c00, c10, c01, c11, fx, fy);
-        let inv = 1.0f32 / 255.0;
-        [out[0] * inv, out[1] * inv, out[2] * inv, out[3] * inv]
+        bilerp_rgba8_unorm_lowreg::<S, BGRA>(simd, p00, p10, p01, p11, fx, fy)
     }
 }
 
@@ -4334,6 +4916,296 @@ pub fn select_sample_2d_single_mip_fast(
     }
 }
 
+// --- 9. Hoisted Anisotropic 2D RGBA8/BGRA8 Wave Entrypoints ---
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn aniso_tap_loop<
+    S: Simd,
+    const BGRA: bool,
+    const SRGB: bool,
+    const LINEAR: bool,
+    const ADDR: u8,
+    const POW2: bool,
+>(
+    simd: S,
+    bp: *const u8,
+    mw: i32,
+    mh: i32,
+    st: usize,
+    au: u8,
+    av: u8,
+    border_u32: u32,
+    uv0: f32x4<S>,
+    vv0: f32x4<S>,
+    axis_u: f32,
+    axis_v: f32,
+    aniso_n: u32,
+) -> [f32x4<S>; 4] {
+    if aniso_n <= 1 {
+        return sample_quad4_rgba8::<S, BGRA, SRGB, LINEAR, ADDR, POW2, false>(
+            simd, bp, mw, mh, st, au, av, border_u32, uv0, vv0,
+        );
+    }
+    let inv_n = 1.0 / (aniso_n as f32);
+    let step_u = f32x4::splat(simd, axis_u * inv_n);
+    let step_v = f32x4::splat(simd, axis_v * inv_n);
+    let start_off = 0.5 * inv_n - 0.5;
+    let mut cu = uv0 + f32x4::splat(simd, start_off * axis_u);
+    let mut cv = vv0 + f32x4::splat(simd, start_off * axis_v);
+    let mut acc0 = f32x4::splat(simd, 0.0);
+    let mut acc1 = f32x4::splat(simd, 0.0);
+    let mut acc2 = f32x4::splat(simd, 0.0);
+    let mut acc3 = f32x4::splat(simd, 0.0);
+    for _ in 0..aniso_n {
+        let tap = sample_quad4_rgba8::<S, BGRA, SRGB, LINEAR, ADDR, POW2, false>(
+            simd, bp, mw, mh, st, au, av, border_u32, cu, cv,
+        );
+        acc0 += tap[0];
+        acc1 += tap[1];
+        acc2 += tap[2];
+        acc3 += tap[3];
+        cu += step_u;
+        cv += step_v;
+    }
+    let inv_v = f32x4::splat(simd, inv_n);
+    [acc0 * inv_v, acc1 * inv_v, acc2 * inv_v, acc3 * inv_v]
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample_quad4_rgba8_aniso_level_simd<S: Simd, const BGRA: bool, const SRGB: bool>(
+    simd: S,
+    img: &DescriptorImageBinding,
+    samp: &DescriptorSamplerBinding,
+    mip: u32,
+    layer: u32,
+    uv0: f32x4<S>,
+    vv0: f32x4<S>,
+    axis_u: f32,
+    axis_v: f32,
+    aniso_n: u32,
+    linear: bool,
+) -> [f32x4<S>; 4] {
+    let Some((bp, mw, mh, st)) = wave_level_info(img, mip, layer, 4) else {
+        let c = robust_oob_texel(img, false);
+        return [
+            f32x4::splat(simd, c[0]),
+            f32x4::splat(simd, c[1]),
+            f32x4::splat(simd, c[2]),
+            f32x4::splat(simd, c[3]),
+        ];
+    };
+    let au = samp.address_u;
+    let av = samp.address_v;
+    let has_border = au == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+        || av == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    let border_u32 = if has_border {
+        wave_border_u32_standard(samp.border_color)
+    } else {
+        0
+    };
+    let both_rep = au == VK_SAMPLER_ADDRESS_MODE_REPEAT && av == VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    let both_clamp =
+        au == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE && av == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    let pow2 = both_rep && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0;
+
+    if linear {
+        if pow2 {
+            aniso_tap_loop::<S, BGRA, SRGB, true, ADDR_REPEAT, true>(
+                simd, bp, mw, mh, st, au, av, 0, uv0, vv0, axis_u, axis_v, aniso_n,
+            )
+        } else if both_clamp {
+            aniso_tap_loop::<S, BGRA, SRGB, true, ADDR_CLAMP, false>(
+                simd, bp, mw, mh, st, au, av, 0, uv0, vv0, axis_u, axis_v, aniso_n,
+            )
+        } else if has_border {
+            aniso_tap_loop::<S, BGRA, SRGB, true, ADDR_CLAMP_BORDER, false>(
+                simd, bp, mw, mh, st, au, av, border_u32, uv0, vv0, axis_u, axis_v, aniso_n,
+            )
+        } else {
+            aniso_tap_loop::<S, BGRA, SRGB, true, ADDR_GENERAL, false>(
+                simd, bp, mw, mh, st, au, av, 0, uv0, vv0, axis_u, axis_v, aniso_n,
+            )
+        }
+    } else if has_border {
+        aniso_tap_loop::<S, BGRA, SRGB, false, ADDR_CLAMP_BORDER, false>(
+            simd, bp, mw, mh, st, au, av, border_u32, uv0, vv0, axis_u, axis_v, aniso_n,
+        )
+    } else {
+        aniso_tap_loop::<S, BGRA, SRGB, false, ADDR_GENERAL, false>(
+            simd, bp, mw, mh, st, au, av, 0, uv0, vv0, axis_u, axis_v, aniso_n,
+        )
+    }
+}
+
+#[inline(always)]
+unsafe fn sample_wave_rgba8_aniso_impl<S: Simd, const BGRA: bool, const SRGB: bool>(
+    simd: S,
+    req: *mut TexWaveRequest,
+) {
+    if kill_tex_enabled() {
+        fill_wave_rgba(req, 0.5, 0.5, 0.5, 1.0);
+        return;
+    }
+    let r = &mut *req;
+    if r.img.is_null() || r.samp.is_null() {
+        fill_wave_default(req);
+        return;
+    }
+    let img = &*r.img;
+    let samp = &*r.samp;
+    if img.ptr.is_null() {
+        fill_wave_default(req);
+        return;
+    }
+    let flags = r.flags;
+    crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveAniso);
+    let has_bias = (flags & SAMPLE_FLAG_BIAS) != 0;
+    let uniform_lod = (flags & SAMPLE_FLAG_UNIFORM_LOD_OFFSET) != 0;
+    let base_w = mip_dim(img.width, img.base_mip as u32) as f32;
+    let base_h = mip_dim(img.height, img.base_mip as u32) as f32;
+    let inv_w = 1.0 / base_w.max(1.0);
+    let inv_h = 1.0 / base_h.max(1.0);
+    let max_mip_idx = (img.mip_count as u32).max(1) - 1;
+    let max_mip_f = max_mip_idx as f32;
+    let samp_min_lod = samp.min_lod;
+    let samp_max_lod = samp.max_lod.max(samp_min_lod);
+    let max_aniso = samp.max_anisotropy.clamp(1.0, 16.0);
+    let mag_lin = samp.mag_filter == VK_FILTER_LINEAR;
+    let min_lin = samp.min_filter == VK_FILTER_LINEAR;
+    let mip_lin = samp.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR;
+
+    let n_quads = ((r.lane_count as usize).min(64)) >> 2;
+    let mut qmask = r.active_quad_mask;
+    for q in 0..n_quads {
+        if (qmask & 1) != 0 {
+            let base = q * 4;
+            let u = [
+                r.data[0][base],
+                r.data[0][base + 1],
+                r.data[0][base + 2],
+                r.data[0][base + 3],
+            ];
+            let v = [
+                r.data[1][base],
+                r.data[1][base + 1],
+                r.data[1][base + 2],
+                r.data[1][base + 3],
+            ];
+            let dudx = (u[1] - u[0]) * base_w;
+            let dvdx = (v[1] - v[0]) * base_h;
+            let dudy = (u[2] - u[0]) * base_w;
+            let dvdy = (v[2] - v[0]) * base_h;
+
+            let px = (dudx * dudx + dvdx * dvdx).sqrt();
+            let py = (dudy * dudy + dvdy * dvdy).sqrt();
+            let p_max = px.max(py);
+            let p_min = px.min(py);
+            let eta = aniso_ratio(p_max, p_min, max_aniso);
+            let n = (fast_ceil_i32(eta).max(1) as u32).min(16);
+            let (ax_u, ax_v) = if n > 1 {
+                if px >= py {
+                    (dudx * inv_w, dvdx * inv_h)
+                } else {
+                    (dudy * inv_w, dvdy * inv_h)
+                }
+            } else {
+                (0.0, 0.0)
+            };
+            let rho = p_max / eta.max(1.0);
+            let base_lambda = footprint_log2(rho);
+
+            if !has_bias || uniform_lod {
+                let bias = if has_bias { r.lod_offset } else { 0.0 };
+                let lambda_prime = (base_lambda + clamp_lod_bias(samp.mip_lod_bias, bias))
+                    .clamp(samp_min_lod, samp_max_lod);
+                let use_linear = if lambda_prime <= 0.0 {
+                    mag_lin
+                } else {
+                    min_lin
+                };
+                let lod = lambda_prime.clamp(0.0, max_mip_f);
+                let uv4 = f32x4::from_slice(simd, &u);
+                let vv4 = f32x4::from_slice(simd, &v);
+                let (m0, m1, frac) = if max_mip_idx == 0 || !mip_lin {
+                    let m = nearest_mip_from_lod(lod, max_mip_idx);
+                    (m, m, 0.0)
+                } else {
+                    trilinear_mip_pair(lod, max_mip_idx)
+                };
+                let c0 = sample_quad4_rgba8_aniso_level_simd::<S, BGRA, SRGB>(
+                    simd, img, samp, m0, 0, uv4, vv4, ax_u, ax_v, n, use_linear,
+                );
+                let q_vec = if m0 == m1 {
+                    c0
+                } else {
+                    let c1 = sample_quad4_rgba8_aniso_level_simd::<S, BGRA, SRGB>(
+                        simd, img, samp, m1, 0, uv4, vv4, ax_u, ax_v, n, use_linear,
+                    );
+                    let fv = f32x4::splat(simd, frac);
+                    [
+                        (c1[0] - c0[0]).mul_add(fv, c0[0]),
+                        (c1[1] - c0[1]).mul_add(fv, c0[1]),
+                        (c1[2] - c0[2]).mul_add(fv, c0[2]),
+                        (c1[3] - c0[3]).mul_add(fv, c0[3]),
+                    ]
+                };
+                q_vec[0].store_slice(&mut r.data[0][base..base + 4]);
+                q_vec[1].store_slice(&mut r.data[1][base..base + 4]);
+                q_vec[2].store_slice(&mut r.data[2][base..base + 4]);
+                q_vec[3].store_slice(&mut r.data[3][base..base + 4]);
+            } else {
+                for l in 0..4 {
+                    let lambda_prime = (base_lambda
+                        + clamp_lod_bias(samp.mip_lod_bias, r.data[3][base + l]))
+                    .clamp(samp_min_lod, samp_max_lod);
+                    let use_linear = if lambda_prime <= 0.0 {
+                        mag_lin
+                    } else {
+                        min_lin
+                    };
+                    let lod = lambda_prime.clamp(0.0, max_mip_f);
+                    let rgba = sample_lane_rgba8_aniso_fast::<BGRA, SRGB>(
+                        img,
+                        samp,
+                        0,
+                        u[l],
+                        v[l],
+                        ax_u,
+                        ax_v,
+                        n,
+                        lod,
+                        use_linear,
+                        max_mip_idx,
+                    );
+                    r.data[0][base + l] = rgba[0];
+                    r.data[1][base + l] = rgba[1];
+                    r.data[2][base + l] = rgba[2];
+                    r.data[3][base + l] = rgba[3];
+                }
+            }
+        }
+        qmask >>= 1;
+    }
+}
+
+define_extern_c_simd_entries! {
+    mod aniso_rgba8 <const BGRA: bool, const SRGB: bool>(
+        req: *mut TexWaveRequest,
+    ) => |s| {
+        sample_wave_rgba8_aniso_impl::<_, BGRA, SRGB>(s, req);
+    }
+}
+
+pub fn select_wave_rgba8_aniso_simd(bgra: bool, srgb: bool) -> WaveSampleFn {
+    match (bgra, srgb) {
+        (false, false) => wave_entry_for_level!(aniso_rgba8::<false, false>),
+        (true, false) => wave_entry_for_level!(aniso_rgba8::<true, false>),
+        (false, true) => wave_entry_for_level!(aniso_rgba8::<false, true>),
+        (true, true) => wave_entry_for_level!(aniso_rgba8::<true, true>),
+    }
+}
+
 /// Test helper: evaluate `srgb_ch_simd` across all 256 byte values on the active SIMD backend.
 #[cfg(test)]
 pub(super) fn test_srgb_ch_all_256(out: &mut [f32; 256]) {
@@ -4453,5 +5325,149 @@ mod mirror_tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn fast_log2_and_lowreg_bilerp_parity_all_levels() {
+        let mut levels = Vec::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            let cur = fearless_simd::Level::new();
+            if let Some(l) = cur.as_sse2() {
+                levels.push(fearless_simd::Level::Sse2(l));
+            }
+            if let Some(l) = cur.as_sse4_2() {
+                levels.push(fearless_simd::Level::Sse4_2(l));
+            }
+            if let Some(l) = cur.as_avx2() {
+                levels.push(fearless_simd::Level::Avx2(l));
+            }
+            if let Some(l) = cur.as_avx512() {
+                levels.push(fearless_simd::Level::Avx512(l));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if let Some(l) = fearless_simd::Level::new().as_neon() {
+                levels.push(fearless_simd::Level::Neon(l));
+            }
+        }
+        if levels.is_empty() {
+            levels.push(fearless_simd::Level::new());
+        }
+
+        let xs: [f32; 16] = [
+            1e-6, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.7, 4.0, 15.9, 16.0, 64.0, 255.5, 1024.0,
+            65536.0, 1e12,
+        ];
+        let p00_a: [u32; 16] =
+            core::array::from_fn(|i| 0x1020_3040u32.wrapping_add((i as u32) * 0x0705_0301));
+        let p10_a: [u32; 16] =
+            core::array::from_fn(|i| 0x8040_2010u32.wrapping_add((i as u32) * 0x0307_0502));
+        let p01_a: [u32; 16] =
+            core::array::from_fn(|i| 0xF0E0_D0C0u32.wrapping_sub((i as u32) * 0x0102_0304));
+        let p11_a: [u32; 16] =
+            core::array::from_fn(|i| 0x3366_99CCu32.wrapping_add((i as u32) * 0x0501_0203));
+        let fx_a: [f32; 16] = core::array::from_fn(|i| (i as f32) / 15.0);
+        let fy_a: [f32; 16] = core::array::from_fn(|i| 1.0 - (i as f32) / 15.0);
+
+        fn check<S: Simd>(
+            simd: S,
+            xs: &[f32; 16],
+            p00_a: &[u32; 16],
+            p10_a: &[u32; 16],
+            p01_a: &[u32; 16],
+            p11_a: &[u32; 16],
+            fx_a: &[f32; 16],
+            fy_a: &[f32; 16],
+            label: &str,
+        ) {
+            let w = S::f32s::LEN;
+            let mut off = 0usize;
+            while off < 16 {
+                let lg = fast_log2_pos_simd(simd, S::f32s::from_slice(simd, &xs[off..off + w]));
+                let mut out = [0.0f32; 16];
+                lg.store_slice(&mut out[..w]);
+                for i in 0..w {
+                    let exp = xs[off + i].log2();
+                    assert!(
+                        (out[i] - exp).abs() < 5e-6,
+                        "fast_log2 mismatch on {label} x={}: got {} exp {}",
+                        xs[off + i],
+                        out[i],
+                        exp
+                    );
+                }
+                // sRGB lowreg vs reference unpack+bilerp.
+                let p00 = S::u32s::from_slice(simd, &p00_a[off..off + w]);
+                let p10 = S::u32s::from_slice(simd, &p10_a[off..off + w]);
+                let p01 = S::u32s::from_slice(simd, &p01_a[off..off + w]);
+                let p11 = S::u32s::from_slice(simd, &p11_a[off..off + w]);
+                let fx = S::f32s::from_slice(simd, &fx_a[off..off + w]);
+                let fy = S::f32s::from_slice(simd, &fy_a[off..off + w]);
+                let got_srgb =
+                    bilerp_rgba8_srgb_lowreg::<S, false>(simd, p00, p10, p01, p11, fx, fy);
+                let ref_srgb = bilerp_rgba::<S>(
+                    unpack_rgba8_srgb::<S, false>(simd, p00),
+                    unpack_rgba8_srgb::<S, false>(simd, p10),
+                    unpack_rgba8_srgb::<S, false>(simd, p01),
+                    unpack_rgba8_srgb::<S, false>(simd, p11),
+                    fx,
+                    fy,
+                );
+                for c in 0..4 {
+                    let mut g = [0.0f32; 16];
+                    let mut r = [0.0f32; 16];
+                    got_srgb[c].store_slice(&mut g[..w]);
+                    ref_srgb[c].store_slice(&mut r[..w]);
+                    for i in 0..w {
+                        if c < 3 {
+                            assert_eq!(
+                                g[i].to_bits(),
+                                r[i].to_bits(),
+                                "srgb lowreg {label} c={c} i={i}"
+                            );
+                        } else {
+                            assert!(
+                                (g[i] - r[i]).abs() <= 1e-6,
+                                "srgb lowreg alpha {label} i={i}: got {} ref {}",
+                                g[i],
+                                r[i]
+                            );
+                        }
+                    }
+                }
+                let got_a2 = bilerp_a2b10_lowreg::<S>(simd, p00, p10, p01, p11, fx, fy);
+                let ref_a2_raw = bilerp_rgba::<S>(
+                    unpack_a2b10g10r10_raw(simd, p00),
+                    unpack_a2b10g10r10_raw(simd, p10),
+                    unpack_a2b10g10r10_raw(simd, p01),
+                    unpack_a2b10g10r10_raw(simd, p11),
+                    fx,
+                    fy,
+                );
+                let scales = [1.0f32 / 1023.0, 1.0 / 1023.0, 1.0 / 1023.0, 1.0 / 3.0];
+                for c in 0..4 {
+                    let mut g = [0.0f32; 16];
+                    let mut r = [0.0f32; 16];
+                    got_a2[c].store_slice(&mut g[..w]);
+                    (ref_a2_raw[c] * scales[c]).store_slice(&mut r[..w]);
+                    for i in 0..w {
+                        assert_eq!(
+                            g[i].to_bits(),
+                            r[i].to_bits(),
+                            "a2b10 lowreg {label} c={c} i={i}"
+                        );
+                    }
+                }
+                off += w;
+            }
+        }
+        for lvl in levels {
+            let label = format!("{lvl:?}");
+            fearless_simd::dispatch!(lvl, simd => {
+                check(simd, &xs, &p00_a, &p10_a, &p01_a, &p11_a, &fx_a, &fy_a, &label);
+            });
+        }
     }
 }

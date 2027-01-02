@@ -564,92 +564,145 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().store(MemFlagsData::new(), oz_v, out_ptr, 240);
         }
 
-        if is_db_op {
+        let resolved_slot_opt =
+            if self.call_depth == 0 && img_dyn_binding.is_none() && samp_dyn_binding.is_none() {
+                self.resolved_samplers.get(&rid).copied()
+            } else {
+                None
+            };
+        let static_uni_res = self
+            .func_unif
+            .resource_unif
+            .get(&ops[2])
+            .copied()
+            .unwrap_or(Uniformity::Divergent)
+            <= Uniformity::Strip;
+
+        if let Some(rslot) = resolved_slot_opt {
+            let slot_ptr = self.fb.ins().stack_addr(self.ptr_ty, rslot, 0);
+            let fn_ptr = self.fb.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                slot_ptr,
+                offset_of!(vrooom_tex::ResolvedQuadSampler, dispatch_fn) as i32,
+            );
+            self.fb.ins().call_indirect(
+                self.math.resolved_quad_sample_sig,
+                fn_ptr,
+                &[slot_ptr, u4_ptr, v4_ptr, extra4_ptr, out_ptr],
+            );
+        } else if is_db_op {
             if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
-                let mask_v = self.fb.use_var(self.exec_mask_var);
-                let img_diff = if let Some(dv) = img_dyn_binding {
-                    let v = self.fb.use_var(dv);
-                    let l0 = self.fb.ins().extractlane(v, 0);
-                    let s0 = self.fb.ins().splat(types::I32X4, l0);
-                    let ne = self.fb.ins().icmp(IntCC::NotEqual, v, s0);
-                    self.fb.ins().vany_true(ne)
+                if static_uni_res {
+                    let img_ptr0 = self.emit_any_img_ptr_lane(
+                        img_set,
+                        img_binding,
+                        img_arr_elem,
+                        img_dyn_binding,
+                        0,
+                    );
+                    let samp_ptr0 = self.emit_any_samp_ptr_lane(
+                        samp_set,
+                        samp_binding,
+                        samp_arr_elem,
+                        samp_dyn_binding,
+                        0,
+                        samp_is_combined,
+                    );
+                    self.fb.ins().call(
+                        self.math.sample_2d_db,
+                        &[
+                            img_ptr0, samp_ptr0, u4_ptr, v4_ptr, extra4_ptr, flags_v, out_ptr,
+                        ],
+                    );
                 } else {
-                    self.fb.ins().iconst(types::I8, 0)
-                };
-                let samp_diff = if let Some(dv) = samp_dyn_binding {
-                    let v = self.fb.use_var(dv);
-                    let l0 = self.fb.ins().extractlane(v, 0);
-                    let s0 = self.fb.ins().splat(types::I32X4, l0);
-                    let ne = self.fb.ins().icmp(IntCC::NotEqual, v, s0);
-                    self.fb.ins().vany_true(ne)
-                } else {
-                    self.fb.ins().iconst(types::I8, 0)
-                };
-                let any_diff = self.fb.ins().bor(img_diff, samp_diff);
-                let no_diff = self.fb.ins().icmp_imm_u(IntCC::Equal, any_diff, 0);
-                let all_active = self.fb.ins().vall_true(mask_v);
-                let uniform_fast = self.fb.ins().band(all_active, no_diff);
-                let uni_blk = self.fb.create_block();
-                let nu_blk = self.fb.create_block();
-                let join_blk = self.fb.create_block();
-                self.fb.ins().brif(uniform_fast, uni_blk, &[], nu_blk, &[]);
+                    let mask_v = self.fb.use_var(self.exec_mask_var);
+                    let hb = self.fb.ins().vhigh_bits(types::I8, mask_v);
+                    let any_act = self.fb.ins().icmp_imm_u(IntCC::NotEqual, hb, 0);
+                    let first_lane = self.fb.ins().ctz(hb);
+                    let (img_idx_first, img_diff) = if let Some(dv) = img_dyn_binding {
+                        let v = self.fb.use_var(dv);
+                        let lf = self.extract_lane_dyn_i32(v, first_lane);
+                        let sf = self.fb.ins().splat(types::I32X4, lf);
+                        let ne = self.fb.ins().icmp(IntCC::NotEqual, v, sf);
+                        let act_ne = self.fb.ins().band(mask_v, ne);
+                        (Some(lf), self.fb.ins().vany_true(act_ne))
+                    } else {
+                        (None, self.fb.ins().iconst(types::I8, 0))
+                    };
+                    let (samp_idx_first, samp_diff) = if let Some(dv) = samp_dyn_binding {
+                        let v = self.fb.use_var(dv);
+                        let lf = self.extract_lane_dyn_i32(v, first_lane);
+                        let sf = self.fb.ins().splat(types::I32X4, lf);
+                        let ne = self.fb.ins().icmp(IntCC::NotEqual, v, sf);
+                        let act_ne = self.fb.ins().band(mask_v, ne);
+                        (Some(lf), self.fb.ins().vany_true(act_ne))
+                    } else {
+                        (None, self.fb.ins().iconst(types::I8, 0))
+                    };
+                    let any_diff = self.fb.ins().bor(img_diff, samp_diff);
+                    let no_diff = self.fb.ins().icmp_imm_u(IntCC::Equal, any_diff, 0);
+                    let uniform_fast = self.fb.ins().band(any_act, no_diff);
+                    let uni_blk = self.fb.create_block();
+                    let nu_blk = self.fb.create_block();
+                    let join_blk = self.fb.create_block();
+                    self.fb.ins().brif(uniform_fast, uni_blk, &[], nu_blk, &[]);
 
-                self.fb.switch_to_block(uni_blk);
-                self.maybe_seal(uni_blk);
-                let img_ptr0 = self.emit_any_img_ptr_lane(
-                    img_set,
-                    img_binding,
-                    img_arr_elem,
-                    img_dyn_binding,
-                    0,
-                );
-                let samp_ptr0 = self.emit_any_samp_ptr_lane(
-                    samp_set,
-                    samp_binding,
-                    samp_arr_elem,
-                    samp_dyn_binding,
-                    0,
-                    samp_is_combined,
-                );
-                self.fb.ins().call(
-                    self.math.sample_2d_db,
-                    &[
-                        img_ptr0, samp_ptr0, u4_ptr, v4_ptr, extra4_ptr, flags_v, out_ptr,
-                    ],
-                );
-                self.fb.ins().jump(join_blk, &[]);
+                    self.fb.switch_to_block(uni_blk);
+                    self.maybe_seal(uni_blk);
+                    let img_ptr0 = self.emit_any_img_ptr_scalar(
+                        img_set,
+                        img_binding,
+                        img_arr_elem,
+                        img_idx_first,
+                    );
+                    let samp_ptr0 = self.emit_any_samp_ptr_scalar(
+                        samp_set,
+                        samp_binding,
+                        samp_arr_elem,
+                        samp_idx_first,
+                        samp_is_combined,
+                    );
+                    self.fb.ins().call(
+                        self.math.sample_2d_db,
+                        &[
+                            img_ptr0, samp_ptr0, u4_ptr, v4_ptr, extra4_ptr, flags_v, out_ptr,
+                        ],
+                    );
+                    self.fb.ins().jump(join_blk, &[]);
 
-                self.fb.switch_to_block(nu_blk);
-                self.maybe_seal(nu_blk);
-                let (img_ptrs4_ptr, samp_ptrs4_ptr, mask4_ptr) = self.emit_db_img_samp_ptrs4(
-                    img_set,
-                    img_binding,
-                    img_arr_elem,
-                    img_dyn_binding,
-                    samp_set,
-                    samp_binding,
-                    samp_arr_elem,
-                    samp_dyn_binding,
-                    samp_is_combined,
-                    mask_v,
-                );
-                self.fb.ins().call(
-                    self.math.sample_2d_nu_db,
-                    &[
-                        img_ptrs4_ptr,
-                        samp_ptrs4_ptr,
-                        mask4_ptr,
-                        u4_ptr,
-                        v4_ptr,
-                        extra4_ptr,
-                        flags_v,
-                        out_ptr,
-                    ],
-                );
-                self.fb.ins().jump(join_blk, &[]);
+                    self.fb.switch_to_block(nu_blk);
+                    self.maybe_seal(nu_blk);
+                    let (img_ptrs4_ptr, samp_ptrs4_ptr, mask4_ptr) = self.emit_db_img_samp_ptrs4(
+                        img_set,
+                        img_binding,
+                        img_arr_elem,
+                        img_dyn_binding,
+                        samp_set,
+                        samp_binding,
+                        samp_arr_elem,
+                        samp_dyn_binding,
+                        samp_is_combined,
+                        mask_v,
+                    );
+                    self.fb.ins().call(
+                        self.math.sample_2d_nu_db,
+                        &[
+                            img_ptrs4_ptr,
+                            samp_ptrs4_ptr,
+                            mask4_ptr,
+                            u4_ptr,
+                            v4_ptr,
+                            extra4_ptr,
+                            flags_v,
+                            out_ptr,
+                        ],
+                    );
+                    self.fb.ins().jump(join_blk, &[]);
 
-                self.fb.switch_to_block(join_blk);
-                self.maybe_seal(join_blk);
+                    self.fb.switch_to_block(join_blk);
+                    self.maybe_seal(join_blk);
+                }
             } else {
                 let img_ptr = self.emit_any_img_ptr_static(img_set, img_binding, img_arr_elem);
                 let samp_ptr = self.emit_any_samp_ptr_static(
@@ -668,7 +721,7 @@ impl<'a> WaveLowerer<'a> {
         } else if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
             let img_sb4_v = self.emit_sb_i32x4(img_set, img_binding, img_dyn_binding);
             let samp_sb4_v = self.emit_sb_i32x4(samp_set, samp_binding, samp_dyn_binding);
-            if self.is_uniform(img_sb4_v) && self.is_uniform(samp_sb4_v) {
+            if static_uni_res || self.is_uniform(img_sb4_v) && self.is_uniform(samp_sb4_v) {
                 let img_sb = self.fb.ins().extractlane(img_sb4_v, 0);
                 let samp_sb = self.fb.ins().extractlane(samp_sb4_v, 0);
                 if let (Some(plans), Some(planned)) = (self.tex_plans, self.math.sample_2d_planned) {
@@ -696,26 +749,38 @@ impl<'a> WaveLowerer<'a> {
                 }
             } else {
                 let mask_v = self.fb.use_var(self.exec_mask_var);
-                let img_sb0 = self.fb.ins().extractlane(img_sb4_v, 0);
-                let samp_sb0 = self.fb.ins().extractlane(samp_sb4_v, 0);
+                let hb = self.fb.ins().vhigh_bits(types::I8, mask_v);
+                let any_act = self.fb.ins().icmp_imm_u(IntCC::NotEqual, hb, 0);
+                let first_lane = self.fb.ins().ctz(hb);
+                let img_sbf = if img_dyn_binding.is_some() {
+                    self.extract_lane_dyn_i32(img_sb4_v, first_lane)
+                } else {
+                    self.fb.ins().extractlane(img_sb4_v, 0)
+                };
+                let samp_sbf = if samp_dyn_binding.is_some() {
+                    self.extract_lane_dyn_i32(samp_sb4_v, first_lane)
+                } else {
+                    self.fb.ins().extractlane(samp_sb4_v, 0)
+                };
                 let img_diff = if img_dyn_binding.is_some() {
-                    let s0 = self.fb.ins().splat(types::I32X4, img_sb0);
-                    let ne = self.fb.ins().icmp(IntCC::NotEqual, img_sb4_v, s0);
-                    self.fb.ins().vany_true(ne)
+                    let sf = self.fb.ins().splat(types::I32X4, img_sbf);
+                    let ne = self.fb.ins().icmp(IntCC::NotEqual, img_sb4_v, sf);
+                    let act_ne = self.fb.ins().band(mask_v, ne);
+                    self.fb.ins().vany_true(act_ne)
                 } else {
                     self.fb.ins().iconst(types::I8, 0)
                 };
                 let samp_diff = if samp_dyn_binding.is_some() {
-                    let s0 = self.fb.ins().splat(types::I32X4, samp_sb0);
-                    let ne = self.fb.ins().icmp(IntCC::NotEqual, samp_sb4_v, s0);
-                    self.fb.ins().vany_true(ne)
+                    let sf = self.fb.ins().splat(types::I32X4, samp_sbf);
+                    let ne = self.fb.ins().icmp(IntCC::NotEqual, samp_sb4_v, sf);
+                    let act_ne = self.fb.ins().band(mask_v, ne);
+                    self.fb.ins().vany_true(act_ne)
                 } else {
                     self.fb.ins().iconst(types::I8, 0)
                 };
                 let any_diff = self.fb.ins().bor(img_diff, samp_diff);
                 let no_diff = self.fb.ins().icmp_imm_u(IntCC::Equal, any_diff, 0);
-                let all_active = self.fb.ins().vall_true(mask_v);
-                let uniform_fast = self.fb.ins().band(all_active, no_diff);
+                let uniform_fast = self.fb.ins().band(any_act, no_diff);
                 let uni_blk = self.fb.create_block();
                 let nu_blk = self.fb.create_block();
                 let join_blk = self.fb.create_block();
@@ -729,15 +794,15 @@ impl<'a> WaveLowerer<'a> {
                     let plan = self.fb.ins().stack_addr(self.ptr_ty, plans, offset);
                     self.fb.ins().call(
                         planned,
-                        &[plan, self.desc_table_ptr, img_sb0, samp_sb0, flags_v, u4_ptr],
+                        &[plan, self.desc_table_ptr, img_sbf, samp_sbf, flags_v, u4_ptr],
                     );
                 } else {
                     self.fb.ins().call(
                         self.math.sample_2d_uniform_dyn,
                         &[
                             self.desc_table_ptr,
-                            img_sb0,
-                            samp_sb0,
+                            img_sbf,
+                            samp_sbf,
                             u4_ptr,
                             v4_ptr,
                             extra4_ptr,
@@ -754,10 +819,10 @@ impl<'a> WaveLowerer<'a> {
                     .fb
                     .ins()
                     .stack_addr(self.ptr_ty, self.tex_scratch_slot, 192);
-                let samp_sb4_ptr = self
-                    .fb
-                    .ins()
-                    .stack_addr(self.ptr_ty, self.tex_scratch_slot, 208);
+                let samp_sb4_ptr =
+                    self.fb
+                        .ins()
+                        .stack_addr(self.ptr_ty, self.tex_scratch_slot, 208);
                 let mask4_ptr = self
                     .fb
                     .ins()
@@ -2542,6 +2607,56 @@ impl<'a> WaveLowerer<'a> {
             self.emit_db_samp_ptr_scalar(set, binding, idx_c, samp_is_combined)
         } else {
             self.emit_static_samp_ptr(set, binding).0
+        }
+    }
+
+    fn extract_lane_dyn_i32(&mut self, v: Value, lane_i8: Value) -> Value {
+        let l0 = self.fb.ins().extractlane(v, 0);
+        let l1 = self.fb.ins().extractlane(v, 1);
+        let l2 = self.fb.ins().extractlane(v, 2);
+        let l3 = self.fb.ins().extractlane(v, 3);
+        let is1 = self.fb.ins().icmp_imm_u(IntCC::Equal, lane_i8, 1);
+        let is2 = self.fb.ins().icmp_imm_u(IntCC::Equal, lane_i8, 2);
+        let is3 = self.fb.ins().icmp_imm_u(IntCC::Equal, lane_i8, 3);
+        let s01 = self.fb.ins().select(is1, l1, l0);
+        let s012 = self.fb.ins().select(is2, l2, s01);
+        self.fb.ins().select(is3, l3, s012)
+    }
+
+    fn emit_any_img_ptr_scalar(
+        &mut self,
+        set: u32,
+        binding: u32,
+        arr_elem: u32,
+        idx_opt: Option<Value>,
+    ) -> Value {
+        if let Some(idx_s) = idx_opt {
+            if self.is_db_set(set) {
+                self.emit_db_img_ptr_scalar(set, binding, idx_s)
+            } else {
+                self.emit_trad_dyn_img_ptr(set, idx_s)
+            }
+        } else {
+            self.emit_any_img_ptr_static(set, binding, arr_elem)
+        }
+    }
+
+    fn emit_any_samp_ptr_scalar(
+        &mut self,
+        set: u32,
+        binding: u32,
+        arr_elem: u32,
+        idx_opt: Option<Value>,
+        samp_is_combined: bool,
+    ) -> Value {
+        if let Some(idx_s) = idx_opt {
+            if self.is_db_set(set) {
+                self.emit_db_samp_ptr_scalar(set, binding, idx_s, samp_is_combined)
+            } else {
+                self.emit_trad_dyn_samp_ptr(set, idx_s)
+            }
+        } else {
+            self.emit_any_samp_ptr_static(set, binding, arr_elem, samp_is_combined)
         }
     }
 

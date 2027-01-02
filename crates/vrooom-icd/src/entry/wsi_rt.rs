@@ -223,8 +223,32 @@ impl VrooomDriver {
             }
         };
         // Match Mesa's Wayland WSI (`WSI_WL_BUMPED_NUM_IMAGES = 4`) so compositors holding the
-        // currently scanned-out buffer don't stall `vkAcquireNextImageKHR` in non-FIFO modes.
-        #[cfg(not(target_os = "android"))]
+        // currently scanned-out buffer don't stall `vkAcquireNextImageKHR` in non-FIFO modes,
+        // and require >= 3 images on X11 when XPresent is active so tear-free MAILBOX never
+        // stalls on vblank.
+        #[cfg(all(not(target_os = "android"), feature = "wsi"))]
+        let min_image_count = match surf.base.platform {
+            sys::VK_ICD_WSI_PLATFORM_WAYLAND => 4,
+            sys::VK_ICD_WSI_PLATFORM_XCB
+                if !surf.xcb.connection.is_null()
+                    && surf.xcb.window != 0
+                    && wsi::xcb_query_present_supported(surf.xcb.connection, surf.xcb.window) =>
+            {
+                3
+            }
+            sys::VK_ICD_WSI_PLATFORM_XLIB if !surf.xlib.dpy.is_null() && surf.xlib.window != 0 => {
+                let conn = wsi::xlib_display_to_xcb(surf.xlib.dpy);
+                if !conn.is_null()
+                    && wsi::xcb_query_present_supported(conn, surf.xlib.window as sys::xcb_window_t)
+                {
+                    3
+                } else {
+                    2
+                }
+            }
+            _ => 2,
+        };
+        #[cfg(all(not(target_os = "android"), not(feature = "wsi")))]
         let min_image_count = if surf.base.platform == sys::VK_ICD_WSI_PLATFORM_WAYLAND {
             4
         } else {
@@ -641,6 +665,7 @@ impl VrooomDriver {
                 ci.imageFormat,
                 ci.minImageCount,
                 has_scaling,
+                ci.presentMode,
             ),
             #[cfg(all(not(target_os = "android"), feature = "wsi"))]
             sys::VK_ICD_WSI_PLATFORM_XLIB => {
@@ -653,6 +678,7 @@ impl VrooomDriver {
                     ci.imageFormat,
                     ci.minImageCount,
                     has_scaling,
+                    ci.presentMode,
                 )
             }
             #[cfg(target_os = "android")]
@@ -690,7 +716,9 @@ impl VrooomDriver {
                         }
                     }
                     sys::VK_ICD_WSI_PLATFORM_XCB | sys::VK_ICD_WSI_PLATFORM_XLIB => {
-                        if sc.using_dmabuf {
+                        if sc.using_present {
+                            "xcb_shm_present"
+                        } else if sc.using_dmabuf {
                             "xcb_shm"
                         } else {
                             "xcb_put_image"
@@ -826,6 +854,10 @@ impl VrooomDriver {
             dev.pools.drain_hardened_host_readers();
             vrooom_jit::SharedCachePool::invalidate_textures_if_init();
             dev.cp_shared.graphics_arena.bump_track_epoch();
+            // Explicitly tear down the native WSI handle before returning so concurrent
+            // `pump_xpresent_swapchains()` callers cannot UAF `xcb_connection_t *` after
+            // `vkDestroySurfaceKHR` / `xcb_disconnect`.
+            sc.teardown_backend();
             drop(sc);
         }
     }
@@ -1007,6 +1039,8 @@ impl VrooomDriver {
 
         let mut present_fences: *const sys::VkFence = core::ptr::null();
         let mut present_fence_cnt = 0usize;
+        let mut present_modes: *const sys::VkPresentModeKHR = core::ptr::null();
+        let mut present_mode_cnt = 0usize;
         let mut present_ids: *const u64 = core::ptr::null();
         let mut present_id_cnt = 0usize;
         let mut google_times: *const sys::VkPresentTimeGOOGLE = core::ptr::null();
@@ -1016,6 +1050,11 @@ impl VrooomDriver {
                 let pf = &*(node as *const sys::VkSwapchainPresentFenceInfoKHR);
                 present_fences = pf.pFences;
                 present_fence_cnt = pf.swapchainCount as usize;
+            }
+            sys::VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR => {
+                let pm = &*(node as *const sys::VkSwapchainPresentModeInfoKHR);
+                present_modes = pm.pPresentModes;
+                present_mode_cnt = pm.swapchainCount as usize;
             }
             sys::VK_STRUCTURE_TYPE_PRESENT_ID_KHR => {
                 let pid = &*(node as *const sys::VkPresentIdKHR);
@@ -1053,9 +1092,24 @@ impl VrooomDriver {
                     let scs = dev.pools.swapchains.lock().unpoisoned();
                     scs.get(sc_h.slot(), sc_h.generation()).cloned()
                 };
+                let fence_arc = if !present_fences.is_null() && i < present_fence_cnt {
+                    let fh_raw = *present_fences.add(i);
+                    if !fh_raw.is_null() {
+                        let fh = GenHandle::from_raw_handle(fh_raw);
+                        let fences = dev.pools.fences.lock().unpoisoned();
+                        fences.get(fh.slot(), fh.generation()).cloned()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let res = match sc_arc {
                     Some(sc) => {
-                        let r = sc.present(img_idx);
+                        if !present_modes.is_null() && i < present_mode_cnt {
+                            sc.set_present_mode(*present_modes.add(i));
+                        }
+                        let (r, serial) = sc.present_with_serial(img_idx);
                         if r == sys::VK_SUCCESS {
                             let pid = if !present_ids.is_null() && i < present_id_cnt {
                                 let v = *present_ids.add(i);
@@ -1069,22 +1123,21 @@ impl VrooomDriver {
                             } else {
                                 None
                             };
-                            sc.record_present(pid, gt, now_ns);
+                            let pf =
+                                fence_arc.map(|f| (f, Arc::clone(&dev.pools.pending_wsi_fences)));
+                            sc.record_present_with_fence(img_idx, serial, pid, gt, pf, now_ns);
+                        } else if let Some(f) = fence_arc {
+                            f.signal();
                         }
                         r
                     }
-                    None => sys::VK_ERROR_OUT_OF_DATE_KHR,
-                };
-                if !present_fences.is_null() && i < present_fence_cnt {
-                    let fh_raw = *present_fences.add(i);
-                    if !fh_raw.is_null() {
-                        let fh = GenHandle::from_raw_handle(fh_raw);
-                        let fences = dev.pools.fences.lock().unpoisoned();
-                        if let Some(f) = fences.get(fh.slot(), fh.generation()) {
+                    None => {
+                        if let Some(f) = fence_arc {
                             f.signal();
                         }
+                        sys::VK_ERROR_OUT_OF_DATE_KHR
                     }
-                }
+                };
                 if !pi.pResults.is_null() {
                     *pi.pResults.add(i) = res;
                 }

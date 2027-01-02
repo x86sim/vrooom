@@ -15,7 +15,7 @@
 //! Half-space edge equations, conservative super-tile coverage, and portable `fearless_simd`
 //! 8×8 tile coverage evaluators (1×, subpixel, and 4× MSAA).
 
-use fearless_simd::{i32x8, Simd, SimdBase, SimdMask};
+use fearless_simd::{i32x16, i32x8, Simd, SimdBase, SimdCombine, SimdMask};
 
 use crate::{define_simd_dispatch, Fixed24_8, PixelRect, SampleLocations, Z_ORDER_QUAD_OFFSETS};
 
@@ -364,6 +364,30 @@ pub(crate) fn eval_rows_8x8_simd<S: Simd>(
     dx2: i32,
     dy2: i32,
 ) -> [u8; 8] {
+    if S::i32s::LEN >= 16 {
+        let ramp = i32x16::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]);
+        let zero = i32x16::splat(simd, 0);
+        let dy0_2 = i32x16::splat(simd, dy0.wrapping_mul(2));
+        let dy1_2 = i32x16::splat(simd, dy1.wrapping_mul(2));
+        let dy2_2 = i32x16::splat(simd, dy2.wrapping_mul(2));
+        let mut r0 = i32x8::splat(simd, e0).combine(i32x8::splat(simd, e0.wrapping_add(dy0)))
+            + ramp * i32x16::splat(simd, dx0);
+        let mut r1 = i32x8::splat(simd, e1).combine(i32x8::splat(simd, e1.wrapping_add(dy1)))
+            + ramp * i32x16::splat(simd, dx1);
+        let mut r2 = i32x8::splat(simd, e2).combine(i32x8::splat(simd, e2.wrapping_add(dy2)))
+            + ramp * i32x16::splat(simd, dx2);
+        let mut rows = [0u8; 8];
+        for pair in 0..4usize {
+            let inside = r0 | r1 | r2;
+            let bits = (!inside.simd_lt(zero).to_bitmask()) as u16;
+            rows[pair * 2] = bits as u8;
+            rows[pair * 2 + 1] = (bits >> 8) as u8;
+            r0 += dy0_2;
+            r1 += dy1_2;
+            r2 += dy2_2;
+        }
+        return rows;
+    }
     let ramp = i32x8::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7]);
     let zero = i32x8::splat(simd, 0);
     let dy0_v = i32x8::splat(simd, dy0);
@@ -415,6 +439,38 @@ pub(crate) fn eval_rows_8x8_msaa4_simd<S: Simd>(
     dy2: i32,
     s2_off: [i32; 4],
 ) -> [[u8; 8]; 4] {
+    if S::i32s::LEN >= 16 {
+        let ramp = i32x16::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]);
+        let zero = i32x16::splat(simd, 0);
+        let dy0_2 = i32x16::splat(simd, dy0.wrapping_mul(2));
+        let dy1_2 = i32x16::splat(simd, dy1.wrapping_mul(2));
+        let dy2_2 = i32x16::splat(simd, dy2.wrapping_mul(2));
+        let base0 = ramp * i32x16::splat(simd, dx0);
+        let base1 = ramp * i32x16::splat(simd, dx1);
+        let base2 = ramp * i32x16::splat(simd, dx2);
+        let mut rows = [[0u8; 8]; 4];
+        for s in 0..4 {
+            let b0 = e0.wrapping_add(s0_off[s]);
+            let b1 = e1.wrapping_add(s1_off[s]);
+            let b2 = e2.wrapping_add(s2_off[s]);
+            let mut r0 =
+                base0 + i32x8::splat(simd, b0).combine(i32x8::splat(simd, b0.wrapping_add(dy0)));
+            let mut r1 =
+                base1 + i32x8::splat(simd, b1).combine(i32x8::splat(simd, b1.wrapping_add(dy1)));
+            let mut r2 =
+                base2 + i32x8::splat(simd, b2).combine(i32x8::splat(simd, b2.wrapping_add(dy2)));
+            for pair in 0..4usize {
+                let inside = r0 | r1 | r2;
+                let bits = (!inside.simd_lt(zero).to_bitmask()) as u16;
+                rows[s][pair * 2] = bits as u8;
+                rows[s][pair * 2 + 1] = (bits >> 8) as u8;
+                r0 += dy0_2;
+                r1 += dy1_2;
+                r2 += dy2_2;
+            }
+        }
+        return rows;
+    }
     let ramp = i32x8::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7]);
     let zero = i32x8::splat(simd, 0);
     let dy0_v = i32x8::splat(simd, dy0);
@@ -474,15 +530,15 @@ pub(crate) fn apply_clip_rows(
     } else {
         0u8
     };
-    let cy0 = (clip_rect.min_y - tile_px_y).clamp(0, 8) as usize;
-    let cy1 = (clip_rect.max_y - tile_px_y).clamp(0, 8) as usize;
-    for (y, row) in rows.iter_mut().enumerate() {
-        if y < cy0 || y >= cy1 {
-            *row = 0;
-        } else {
-            *row &= clip_x_mask;
-        }
-    }
+    let cy0 = (clip_rect.min_y - tile_px_y).clamp(0, 8) as u32;
+    let cy1 = (clip_rect.max_y - tile_px_y).clamp(0, 8) as u32;
+    let y_mask = if cy0 < cy1 {
+        (u64::MAX >> ((8 - (cy1 - cy0)) * 8)) << (cy0 * 8)
+    } else {
+        0u64
+    };
+    let x_rep = u64::from_le_bytes([clip_x_mask; 8]);
+    *rows = (u64::from_le_bytes(*rows) & x_rep & y_mask).to_le_bytes();
 }
 
 /// Evaluate all 16 Z-order 2×2 quads in an 8×8 tile at pixel origin `(tile_px_x, tile_px_y)`

@@ -806,6 +806,14 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
         }
     }
 
+    pub fn for_each_live(&self, mut f: impl FnMut(&T)) {
+        for entry in &self.entries {
+            if entry.occupied {
+                f(unsafe { entry.value.assume_init_ref() });
+            }
+        }
+    }
+
     pub fn get_mut(&mut self, slot: u32, generation: u32) -> Option<&mut T> {
         let entry = self.entries.get_mut(slot as usize)?;
         if entry.occupied && entry.generation == generation {
@@ -1800,6 +1808,9 @@ impl DeviceScheduler {
             };
             let spawn_res = thread::Builder::new()
                 .name(format!("vrooom-w{idx}"))
+                // Explicit 4 MiB stack prevents stack overflow on Android (1 MiB default)
+                // and Linux (2 MiB default) when executing shaders with local/coopmat/ray-query stack slots.
+                .stack_size(4 * 1024 * 1024)
                 .spawn(move || {
                     while !sched.shutdown.load(Ordering::Acquire) {
                         let tile_pressure = tiles_clone

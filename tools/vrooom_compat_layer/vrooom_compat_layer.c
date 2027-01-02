@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #if defined(__GNUC__)
 #define LAYER_EXPORT __attribute__((visibility("default")))
@@ -68,6 +69,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_external_memory",
     "VK_KHR_external_memory_fd",
     "VK_EXT_external_memory_dma_buf",
+    "VK_EXT_external_memory_host",
     "VK_EXT_image_drm_format_modifier",
     "VK_KHR_external_semaphore",
     "VK_KHR_external_semaphore_fd",
@@ -204,6 +206,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_present_wait2",
     "VK_GOOGLE_display_timing",
     "VK_KHR_workgroup_memory_explicit_layout",
+    "VK_KHR_cooperative_matrix",
     "VK_KHR_shader_untyped_pointers",
     "VK_KHR_variable_pointers",
     "VK_KHR_multiview",
@@ -246,6 +249,10 @@ typedef struct InstanceData {
     PFN_vkGetPhysicalDeviceImageFormatProperties2 GetPhysicalDeviceImageFormatProperties2;
     PFN_vkGetPhysicalDeviceImageFormatProperties2KHR GetPhysicalDeviceImageFormatProperties2KHR;
     PFN_vkGetPhysicalDeviceMultisamplePropertiesEXT GetPhysicalDeviceMultisamplePropertiesEXT;
+#ifdef VK_KHR_cooperative_matrix
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR
+        GetPhysicalDeviceCooperativeMatrixPropertiesKHR;
+#endif
     struct InstanceData* next;
 } InstanceData;
 
@@ -1183,6 +1190,24 @@ static void clamp_properties_pnext(void* pNext) {
                 (VkPhysicalDeviceMaintenance10PropertiesKHR*)s;
             m10->resolveSrgbFormatSupportsTransferFunctionControl = VK_FALSE;
 #endif
+#ifdef VK_EXT_external_memory_host
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT) {
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT* emh =
+                (VkPhysicalDeviceExternalMemoryHostPropertiesEXT*)s;
+            long ps = sysconf(_SC_PAGESIZE);
+            VkDeviceSize min_align = (ps > 4096) ? (VkDeviceSize)ps : (VkDeviceSize)4096;
+            if (emh->minImportedHostPointerAlignment < min_align) {
+                emh->minImportedHostPointerAlignment = min_align;
+            }
+#endif
+#ifdef VK_KHR_cooperative_matrix
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR) {
+            VkPhysicalDeviceCooperativeMatrixPropertiesKHR* cm =
+                (VkPhysicalDeviceCooperativeMatrixPropertiesKHR*)s;
+            cm->cooperativeMatrixSupportedStages &= VK_SHADER_STAGE_COMPUTE_BIT;
+#endif
 #ifdef VK_EXT_descriptor_buffer
         } else if (s->sType ==
                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT) {
@@ -1559,6 +1584,97 @@ static VKAPI_ATTR void VKAPI_CALL compat_GetPhysicalDeviceMultisamplePropertiesE
     }
 }
 
+#ifdef VK_KHR_cooperative_matrix
+static int is_supported_coopmat_prop(const VkCooperativeMatrixPropertiesKHR* p) {
+    if (!p || p->MSize != 16 || p->NSize != 16 || p->KSize != 16 ||
+        p->scope != VK_SCOPE_SUBGROUP_KHR) {
+        return 0;
+    }
+    if (p->AType == VK_COMPONENT_TYPE_FLOAT16_KHR && p->BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+        p->CType == VK_COMPONENT_TYPE_FLOAT32_KHR && p->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+        !p->saturatingAccumulation) {
+        return 1;
+    }
+    if (p->AType == VK_COMPONENT_TYPE_FLOAT16_KHR && p->BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+        p->CType == VK_COMPONENT_TYPE_FLOAT16_KHR && p->ResultType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+        !p->saturatingAccumulation) {
+        return 1;
+    }
+    if (p->AType == VK_COMPONENT_TYPE_FLOAT32_KHR && p->BType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+        p->CType == VK_COMPONENT_TYPE_FLOAT32_KHR && p->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+        !p->saturatingAccumulation) {
+        return 1;
+    }
+    if (p->AType == VK_COMPONENT_TYPE_SINT8_KHR && p->BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+        p->CType == VK_COMPONENT_TYPE_SINT32_KHR && p->ResultType == VK_COMPONENT_TYPE_SINT32_KHR) {
+        return 1;
+    }
+    if (p->AType == VK_COMPONENT_TYPE_UINT8_KHR && p->BType == VK_COMPONENT_TYPE_UINT8_KHR &&
+        p->CType == VK_COMPONENT_TYPE_UINT32_KHR && p->ResultType == VK_COMPONENT_TYPE_UINT32_KHR) {
+        return 1;
+    }
+    return 0;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL compat_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    VkPhysicalDevice physicalDevice,
+    uint32_t* pPropertyCount,
+    VkCooperativeMatrixPropertiesKHR* pProperties) {
+    if (!pPropertyCount) return VK_SUCCESS;
+    InstanceData* id = find_instance(physicalDevice);
+    if (!id || !id->GetPhysicalDeviceCooperativeMatrixPropertiesKHR) {
+        *pPropertyCount = 0;
+        return VK_SUCCESS;
+    }
+    uint32_t raw_count = 0;
+    VkResult res = id->GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+        physicalDevice, &raw_count, NULL);
+    if (res != VK_SUCCESS || raw_count == 0) {
+        *pPropertyCount = 0;
+        return res;
+    }
+    VkCooperativeMatrixPropertiesKHR* raw = (VkCooperativeMatrixPropertiesKHR*)calloc(
+        raw_count, sizeof(VkCooperativeMatrixPropertiesKHR));
+    if (!raw) {
+        *pPropertyCount = 0;
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    for (uint32_t i = 0; i < raw_count; ++i) {
+        raw[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+    }
+    res = id->GetPhysicalDeviceCooperativeMatrixPropertiesKHR(physicalDevice, &raw_count, raw);
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+        free(raw);
+        *pPropertyCount = 0;
+        return res;
+    }
+    uint32_t matched = 0;
+    for (uint32_t i = 0; i < raw_count; ++i) {
+        if (is_supported_coopmat_prop(&raw[i])) {
+            ++matched;
+        }
+    }
+    if (!pProperties) {
+        *pPropertyCount = matched;
+        free(raw);
+        return VK_SUCCESS;
+    }
+    uint32_t cap = *pPropertyCount;
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < raw_count && written < cap; ++i) {
+        if (is_supported_coopmat_prop(&raw[i])) {
+            void* caller_pnext = pProperties[written].pNext;
+            pProperties[written] = raw[i];
+            pProperties[written].pNext = caller_pnext;
+            ++written;
+        }
+    }
+    *pPropertyCount = written;
+    free(raw);
+    return (cap < matched) ? VK_INCOMPLETE : VK_SUCCESS;
+}
+#endif
+
 static VKAPI_ATTR VkResult VKAPI_CALL compat_GetPhysicalDeviceImageFormatProperties(
     VkPhysicalDevice physicalDevice,
     VkFormat format,
@@ -1691,6 +1807,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_CreateInstance(
     id->GetPhysicalDeviceMultisamplePropertiesEXT =
         (PFN_vkGetPhysicalDeviceMultisamplePropertiesEXT)next_gipa(
             *pInstance, "vkGetPhysicalDeviceMultisamplePropertiesEXT");
+#ifdef VK_KHR_cooperative_matrix
+    id->GetPhysicalDeviceCooperativeMatrixPropertiesKHR =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)next_gipa(
+            *pInstance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+#endif
 
     pthread_mutex_lock(&g_lock);
     id->next = g_instances;
@@ -1812,6 +1933,11 @@ LAYER_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL compat_GetInstanceProcAddr
     if (strcmp(pName, "vkGetPhysicalDeviceMultisamplePropertiesEXT") == 0) {
         return (PFN_vkVoidFunction)compat_GetPhysicalDeviceMultisamplePropertiesEXT;
     }
+#ifdef VK_KHR_cooperative_matrix
+    if (strcmp(pName, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") == 0) {
+        return (PFN_vkVoidFunction)compat_GetPhysicalDeviceCooperativeMatrixPropertiesKHR;
+    }
+#endif
 
     InstanceData* id = instance ? find_instance(instance) : NULL;
     if (!id || !id->next_gipa) return NULL;

@@ -548,6 +548,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "fearless_simd",
  "libc",
  "vrooom-rast",
  "vrooom-sched",

@@ -55,6 +55,7 @@ pub use tile::{
 #[cfg(test)]
 pub use wave::write_rt_tile_u32;
 pub use wave::{
-    classify_rop_mode, is_noop_alpha_over_wave, resolve_rt_tile_fn, resolve_rt_wave_fn, RtTileFn,
-    RtWaveFn,
+    classify_rop_mode, is_noop_alpha_over_wave, is_noop_solid_color, resolve_rt_tile_fn,
+    resolve_rt_wave_fn, rt_tile_gouraud_u32, rt_tile_solid_u32, tile_bounds_zmask, GouraudPlane,
+    RtTileFn, RtWaveFn,
 };

@@ -527,12 +527,13 @@
       camState.goalRadius = camState.defaultRadius;
       camState.goalTarget.copy(camState.defaultTarget);
 
-      // Build interactive controls for this scene
-      if (controlsEl) {
-        controlsEl.innerHTML = "";
+      // Reuse each scene's buttons so their state stays in sync with the scene.
+      if (controlsEl && !entry.controlButtons) {
+        entry.controlButtons = [];
         if (Array.isArray(def.controls)) {
           def.controls.forEach((ctrl) => {
             if (ctrl.type === "segment") {
+              const buttons = [];
               ctrl.options.forEach((opt) => {
                 const b = document.createElement("button");
                 b.type = "button";
@@ -540,15 +541,14 @@
                 b.textContent = opt.label;
                 b.addEventListener("click", () => {
                   // Deactivate sibling segment buttons
-                  ctrl._buttons.forEach((sb) => sb.classList.remove("active"));
+                  buttons.forEach((sb) => sb.classList.remove("active"));
                   b.classList.add("active");
                   if (entry.api && typeof entry.api.onControl === "function") {
                     entry.api.onControl(ctrl.id, opt.value);
                   }
                 });
-                ctrl._buttons = ctrl._buttons || [];
-                ctrl._buttons.push(b);
-                controlsEl.appendChild(b);
+                buttons.push(b);
+                entry.controlButtons.push(b);
               });
             } else if (ctrl.type === "toggle") {
               let on = !!ctrl.initial;
@@ -564,7 +564,7 @@
                   entry.api.onControl(ctrl.id, on);
                 }
               });
-              controlsEl.appendChild(b);
+              entry.controlButtons.push(b);
             } else if (ctrl.type === "action") {
               const b = document.createElement("button");
               b.type = "button";
@@ -575,11 +575,13 @@
                   entry.api.onControl(ctrl.id, true);
                 }
               });
-              controlsEl.appendChild(b);
+              entry.controlButtons.push(b);
             }
           });
         }
       }
+
+      if (controlsEl) controlsEl.replaceChildren(...entry.controlButtons);
 
       // Build legend
       if (legendEl) {

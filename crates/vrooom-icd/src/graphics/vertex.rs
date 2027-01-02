@@ -703,6 +703,42 @@ pub(super) fn decode_vertex_attr(
                     out[3] = decode_snorm2((v >> 30) & 0x3);
                 }
             }
+            sys::VK_FORMAT_A2B10G10R10_USCALED_PACK32 => {
+                if rem >= 4 {
+                    let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
+                    out[0] = (v & 0x3FF) as f32;
+                    out[1] = ((v >> 10) & 0x3FF) as f32;
+                    out[2] = ((v >> 20) & 0x3FF) as f32;
+                    out[3] = ((v >> 30) & 0x3) as f32;
+                }
+            }
+            sys::VK_FORMAT_A2R10G10B10_USCALED_PACK32 => {
+                if rem >= 4 {
+                    let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
+                    out[0] = ((v >> 20) & 0x3FF) as f32;
+                    out[1] = ((v >> 10) & 0x3FF) as f32;
+                    out[2] = (v & 0x3FF) as f32;
+                    out[3] = ((v >> 30) & 0x3) as f32;
+                }
+            }
+            sys::VK_FORMAT_A2B10G10R10_SSCALED_PACK32 => {
+                if rem >= 4 {
+                    let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
+                    out[0] = sign_extend_10(v & 0x3FF) as f32;
+                    out[1] = sign_extend_10((v >> 10) & 0x3FF) as f32;
+                    out[2] = sign_extend_10((v >> 20) & 0x3FF) as f32;
+                    out[3] = sign_extend_2((v >> 30) & 0x3) as f32;
+                }
+            }
+            sys::VK_FORMAT_A2R10G10B10_SSCALED_PACK32 => {
+                if rem >= 4 {
+                    let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);
+                    out[0] = sign_extend_10((v >> 20) & 0x3FF) as f32;
+                    out[1] = sign_extend_10((v >> 10) & 0x3FF) as f32;
+                    out[2] = sign_extend_10(v & 0x3FF) as f32;
+                    out[3] = sign_extend_2((v >> 30) & 0x3) as f32;
+                }
+            }
             sys::VK_FORMAT_A2B10G10R10_UINT_PACK32 => {
                 if rem >= 4 {
                     let v = core::ptr::read_unaligned(vb.ptr.add(off as usize) as *const u32);

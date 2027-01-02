@@ -71,6 +71,7 @@ static const FeatureStruct kFeatureStructs[] = {
     ROW(VkPhysicalDeviceDescriptorIndexingFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES, runtimeDescriptorArray),
     ROW(VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT, mutableDescriptorType),
     ROW(VkPhysicalDeviceDescriptorBufferFeaturesEXT, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT, descriptorBufferPushDescriptors),
+    ROW(VkPhysicalDeviceCooperativeMatrixFeaturesKHR, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, cooperativeMatrixRobustBufferAccess),
     ROW(VkPhysicalDeviceImagelessFramebufferFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES, imagelessFramebuffer),
     ROW(VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES, separateDepthStencilLayouts),
     ROW(VkPhysicalDeviceTimelineSemaphoreFeatures, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, timelineSemaphore),
@@ -336,8 +337,11 @@ static int check_extensions(VkPhysicalDevice gpu) {
     if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, listed) != VK_SUCCESS) ++failures;
 
     for (uint32_t i = 0; i < count; ++i) {
-        if (hardened && strcmp(listed[i].extensionName, "VK_EXT_descriptor_buffer") == 0) {
-            fprintf(stderr, "FAIL: hardened driver must not advertise VK_EXT_descriptor_buffer\n");
+        if (hardened &&
+            (strcmp(listed[i].extensionName, "VK_EXT_descriptor_buffer") == 0 ||
+             strcmp(listed[i].extensionName, "VK_EXT_external_memory_host") == 0)) {
+            fprintf(stderr, "FAIL: hardened driver must not advertise %s\n",
+                    listed[i].extensionName);
             ++failures;
         }
         if (!is_allowed_device_ext(listed[i].extensionName)) {
@@ -346,7 +350,9 @@ static int check_extensions(VkPhysicalDevice gpu) {
         }
     }
     for (size_t i = 0; i < kAllowedDeviceExtensionsCount; ++i) {
-        if (hardened && strcmp(kAllowedDeviceExtensions[i], "VK_EXT_descriptor_buffer") == 0) {
+        if (hardened &&
+            (strcmp(kAllowedDeviceExtensions[i], "VK_EXT_descriptor_buffer") == 0 ||
+             strcmp(kAllowedDeviceExtensions[i], "VK_EXT_external_memory_host") == 0)) {
             continue;
         }
         uint32_t j = 0;

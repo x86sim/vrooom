@@ -2023,6 +2023,9 @@ impl CpTokenSink<'_> {
                     continue;
                 }
                 let b = e.buffer as usize;
+                if b >= 4 || !layout.buffer_used[b] || (e.size != 2 && e.size != 4) {
+                    continue;
+                }
                 let stride = layout.buffer_strides[b] as u64;
                 if stride == 0 {
                     continue;

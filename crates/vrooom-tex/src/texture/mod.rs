@@ -51,8 +51,9 @@ pub use formats::{
     CODEC_ID_UNSUPPORTED, CODEC_TABLE,
 };
 pub use quad_fast::{
-    sample_2d_quad_fast_resolved, select_wave_compressed_8bit, select_wave_compressed_bc_8bit,
-    select_wave_rgba8_aniso, select_wave_sampler_for_binding, vrooom_sample_2d_mip_rgba8_fast,
+    resolve_quad_sampler_into, sample_2d_quad_fast_resolved, select_wave_compressed_8bit,
+    select_wave_compressed_bc_8bit, select_wave_rgba8_aniso, select_wave_sampler_for_binding,
+    vrooom_resolve_quad_sampler, vrooom_resolve_quad_sampler_ptr, vrooom_sample_2d_mip_rgba8_fast,
     vrooom_sample_2d_mip_rgba8_swizzled, vrooom_sample_2d_quad_fast_ptr,
     vrooom_sample_2d_quad_uniform_dyn, vrooom_sample_2d_single_mip_cached,
     vrooom_sample_2d_single_mip_fast, vrooom_sample_2d_single_mip_swizzled,

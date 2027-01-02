@@ -43,7 +43,7 @@ Pre-generated Vulkan 1.4 / SPIR-V bindings are checked into the repo, so you do 
 
 ### Prerequisites
 - Rust toolchain (`cargo`, `rustc` **1.96.0+**, MSRV required by Cranelift 0.136)
-- For default desktop WSI build: `clang`, `wayland-scanner`, `wayland-protocols`, `libwayland-dev`, `libxcb1-dev`, `libxcb-shm0-dev`
+- For default desktop WSI build: `clang`, `wayland-scanner`, `wayland-protocols`, `libwayland-dev`, `libxcb1-dev`, `libxcb-shm0-dev`, `libxcb-present-dev` (optional; falls back to `xcb_shm_put_image` if absent)
 - For pure offscreen/headless Linux builds (`cargo build --release -p vrooom-icd --no-default-features`): Rust toolchain only (no Wayland/XCB headers or libraries required; `VK_EXT_headless_surface` remains enabled)
 - For E2E tests / inspection: `libvulkan-dev`, `vulkan-tools` (`vulkaninfo`), `glslang-tools` (`glslangValidator`)
 
