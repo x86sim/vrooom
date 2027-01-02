@@ -126,6 +126,12 @@ pub struct SubgroupScratch {
     pub data32: [[u32; 64]; 4],
     /// 64-bit lane/strip payloads (`comp ∈ 0..4`, `lane_or_strip ∈ 0..64`).
     pub data64: [[u64; 64]; 4],
+    /// Staging buffers for cross-strip (`G ∈ {8, 16, 32, 64}`) `OpCooperativeMatrixMulAddKHR`
+    /// (`16×16` tiles, max 4 bytes/element = 1024 B each).
+    pub coopmat_a: [u32; 256],
+    pub coopmat_b: [u32; 256],
+    pub coopmat_c: [u32; 256],
+    pub coopmat_out: [u32; 256],
 }
 
 impl SubgroupScratch {
@@ -766,6 +772,14 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         crate::texture::vrooom_sample_2d_quad_uniform_dyn as *const u8,
     ),
     (
+        "vrooom_resolve_quad_sampler",
+        crate::texture::vrooom_resolve_quad_sampler as *const u8,
+    ),
+    (
+        "vrooom_resolve_quad_sampler_db",
+        vrooom_resolve_quad_sampler_db as *const u8,
+    ),
+    (
         "vrooom_sample_2d_quad_fast_ptr",
         crate::texture::vrooom_sample_2d_quad_fast_ptr as *const u8,
     ),
@@ -834,6 +848,46 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
     (
         "vrooom_copy_memory_sized",
         vrooom_copy_memory_sized as *const u8,
+    ),
+    (
+        "vrooom_coopmat_muladd_f32",
+        crate::coopmat::vrooom_coopmat_muladd_f32 as *const u8,
+    ),
+    (
+        "vrooom_coopmat_muladd_f16_f32",
+        crate::coopmat::vrooom_coopmat_muladd_f16_f32 as *const u8,
+    ),
+    (
+        "vrooom_coopmat_muladd_f16_f16",
+        crate::coopmat::vrooom_coopmat_muladd_f16_f16 as *const u8,
+    ),
+    (
+        "vrooom_coopmat_muladd_i8_i32",
+        crate::coopmat::vrooom_coopmat_muladd_i8_i32 as *const u8,
+    ),
+    (
+        "vrooom_coopmat_load_store",
+        crate::coopmat::vrooom_coopmat_load_store as *const u8,
+    ),
+    (
+        "vrooom_coopmat_splat",
+        crate::coopmat::vrooom_coopmat_splat as *const u8,
+    ),
+    (
+        "vrooom_coopmat_masked_copy",
+        crate::coopmat::vrooom_coopmat_masked_copy as *const u8,
+    ),
+    (
+        "vrooom_coopmat_select",
+        crate::coopmat::vrooom_coopmat_select as *const u8,
+    ),
+    (
+        "vrooom_coopmat_ewise_unop",
+        crate::coopmat::vrooom_coopmat_ewise_unop as *const u8,
+    ),
+    (
+        "vrooom_coopmat_ewise_binop",
+        crate::coopmat::vrooom_coopmat_ewise_binop as *const u8,
     ),
     #[cfg(feature = "hardened")]
     (
@@ -927,6 +981,36 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
     (
         "vrooom_ray_query_get_quad",
         crate::rt::vrooom_ray_query_get_quad as *const u8,
+    ),
+    // Read-only sentinel pages/directories referenced via Cranelift imported DataId symbols
+    // so cached VkPipelineCache machine code relinks cleanly across ASLR process layouts.
+    (
+        "vrooom_zero_page",
+        crate::compiler::RELOCATED_ZERO_PAGE.0.as_ptr(),
+    ),
+    (
+        "vrooom_empty_buf_page",
+        vrooom_tex::abi::EMPTY_BUF_PAGE.as_ptr() as *const u8,
+    ),
+    (
+        "vrooom_empty_buf_dir",
+        vrooom_tex::abi::EMPTY_BUF_DIR.as_ptr() as *const u8,
+    ),
+    (
+        "vrooom_empty_img_page",
+        vrooom_tex::abi::EMPTY_IMG_PAGE.as_ptr() as *const u8,
+    ),
+    (
+        "vrooom_empty_img_dir",
+        vrooom_tex::abi::EMPTY_IMG_DIR.as_ptr() as *const u8,
+    ),
+    (
+        "vrooom_empty_samp_page",
+        vrooom_tex::abi::EMPTY_SAMP_PAGE.as_ptr() as *const u8,
+    ),
+    (
+        "vrooom_empty_samp_dir",
+        vrooom_tex::abi::EMPTY_SAMP_DIR.as_ptr() as *const u8,
     ),
 ];
 
@@ -1283,6 +1367,38 @@ unsafe fn sanitize_db_samp_quad(
         base.add(slot_idx[2]),
         base.add(slot_idx[3]),
     ]
+}
+
+pub unsafe extern "C" fn vrooom_resolve_quad_sampler_db(
+    img: *const DescriptorImageBinding,
+    samp: *const DescriptorSamplerBinding,
+    flags: u32,
+    out_slot: *mut vrooom_tex::ResolvedQuadSampler,
+    hardened_copy_buf: *mut u8,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        if out_slot.is_null() {
+            return;
+        }
+        if hardened_copy_buf.is_null() {
+            crate::texture::resolve_quad_sampler_into(None, None, flags, &mut *out_slot);
+            return;
+        }
+        let img_c = sanitize_db_img_slot(img);
+        let samp_c = crate::texture::sanitize_db_sampler_copy(samp);
+        let img_dst = hardened_copy_buf as *mut DescriptorImageBinding;
+        let samp_dst = hardened_copy_buf.add(core::mem::size_of::<DescriptorImageBinding>())
+            as *mut DescriptorSamplerBinding;
+        core::ptr::write(img_dst, img_c);
+        core::ptr::write(samp_dst, samp_c);
+        crate::texture::vrooom_resolve_quad_sampler_ptr(img_dst, samp_dst, flags, out_slot);
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        let _ = hardened_copy_buf;
+        crate::texture::vrooom_resolve_quad_sampler_ptr(img, samp, flags, out_slot);
+    }
 }
 
 pub unsafe extern "C" fn vrooom_sample_2d_quad_db(

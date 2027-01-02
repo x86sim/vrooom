@@ -99,6 +99,7 @@ const FEATURE_STRUCTS: &[FeatureStruct] = &[
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES, &["VK_EXT_descriptor_indexing"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT, &["VK_EXT_mutable_descriptor_type"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT, &["VK_EXT_descriptor_buffer"]),
+    ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, &["VK_KHR_cooperative_matrix"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES, &["VK_KHR_imageless_framebuffer"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES, &["VK_KHR_separate_depth_stencil_layouts"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, &["VK_KHR_timeline_semaphore"]),
@@ -188,6 +189,7 @@ const FEATURE_STRUCTS: &[FeatureStruct] = &[
 const NO_FEATURE_STRUCT: &[&str] = &[
     "VK_KHR_swapchain", "VK_KHR_incremental_present", "VK_KHR_external_memory",
     "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
+    "VK_EXT_external_memory_host",
     "VK_EXT_image_drm_format_modifier", "VK_KHR_external_semaphore", "VK_KHR_external_semaphore_fd",
     "VK_EXT_sample_locations", "VK_KHR_image_format_list", "VK_KHR_create_renderpass2",
     "VK_KHR_depth_stencil_resolve", "VK_KHR_driver_properties", "VK_KHR_maintenance1",

@@ -1417,7 +1417,7 @@ pub(super) unsafe fn apply_logic_op_pixel_const<const FMT: u32>(
                     dst[3]
                 },
             ];
-            write_rt_const::<FMT>(ptr, out);
+            write_rt_const_masked::<FMT>(ptr, out, write_mask);
         }
         return;
     }

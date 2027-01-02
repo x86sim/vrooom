@@ -74,6 +74,7 @@ pub(super) struct FsStaticInfo {
     /// Deduplicated `(scalar_slot, flat, no_perspective)` for actually-referenced `StorageClass::Input` globals.
     pub(super) pulled_input_slots: Vec<(usize, bool, bool)>,
     pub(super) can_compile_fast_variant: bool,
+    pub(super) fast_color_source: Option<FastColorSource>,
 }
 
 #[inline]
@@ -529,23 +530,14 @@ pub(super) fn spirv_inst_input_ids(inst: &SpirvInst, out: &mut Vec<u32>) {
         if is_dref && ops.len() > 4 {
             out.push(ops[4]);
         }
+        // Per SPIR-V `spirv.core.grammar.json`, `ops[mask_idx]` is the literal ImageOperands
+        // bitmask and EVERY subsequent operand (`Lod`, `Grad`, `ConstOffset`, `Offset`,
+        // `ConstOffsets`, `Sample`, `MinLod`, `MakeTexelAvailable`/`Visible` Scope, `Offsets`)
+        // is an ID (`IdRef` or `IdScope`). Skipping only `mask_idx` preserves all IDs even when
+        // extended SPIR-V 1.4+ bits (`SignExtend`, `ZeroExtend`, `NonPrivateTexel`, etc.) are set.
         let mask_idx = if is_dref { 5 } else { 4 };
-        if ops.len() > mask_idx {
-            let mask = ops[mask_idx];
-            let mut c = mask_idx + 1;
-            for bit in [
-                0x0001u32, 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0040, 0x0080,
-            ] {
-                if (mask & bit) != 0 {
-                    let cnt = if bit == 0x0004 { 2 } else { 1 };
-                    for _ in 0..cnt {
-                        if c < ops.len() {
-                            out.push(ops[c]);
-                            c += 1;
-                        }
-                    }
-                }
-            }
+        if ops.len() > mask_idx + 1 {
+            out.extend_from_slice(&ops[mask_idx + 1..]);
         }
         return;
     }
@@ -605,6 +597,140 @@ pub(super) fn spirv_inst_input_ids(inst: &SpirvInst, out: &mut Vec<u32>) {
             }
         }
         Op::SDotAccSat | Op::UDotAccSat | Op::SUDotAccSat => {
+            if ops.len() > 4 {
+                out.push(ops[2]);
+                out.push(ops[3]);
+                out.push(ops[4]);
+            }
+        }
+        Op::ImageFetch | Op::ImageRead | Op::ImageSparseFetch | Op::ImageSparseRead => {
+            if ops.len() > 2 {
+                out.push(ops[2]);
+            }
+            if ops.len() > 3 {
+                out.push(ops[3]);
+            }
+            // ops[4] is the literal ImageOperands bitmask; every subsequent operand is an ID.
+            if ops.len() > 5 {
+                out.extend_from_slice(&ops[5..]);
+            }
+        }
+        Op::ImageGather
+        | Op::ImageDrefGather
+        | Op::ImageSparseGather
+        | Op::ImageSparseDrefGather => {
+            if ops.len() > 2 {
+                out.push(ops[2]);
+            }
+            if ops.len() > 3 {
+                out.push(ops[3]);
+            }
+            if ops.len() > 4 {
+                out.push(ops[4]);
+            }
+            // ops[5] is the literal ImageOperands bitmask; every subsequent operand is an ID.
+            if ops.len() > 6 {
+                out.extend_from_slice(&ops[6..]);
+            }
+        }
+        Op::ImageWrite => {
+            for &op in ops.iter().take(3) {
+                out.push(op);
+            }
+            // ops[3] is the literal ImageOperands bitmask; every subsequent operand is an ID.
+            if ops.len() > 4 {
+                out.extend_from_slice(&ops[4..]);
+            }
+        }
+        Op::GroupNonUniformBallotBitCount
+        | Op::GroupNonUniformIAdd
+        | Op::GroupNonUniformFAdd
+        | Op::GroupNonUniformIMul
+        | Op::GroupNonUniformFMul
+        | Op::GroupNonUniformSMin
+        | Op::GroupNonUniformUMin
+        | Op::GroupNonUniformFMin
+        | Op::GroupNonUniformSMax
+        | Op::GroupNonUniformUMax
+        | Op::GroupNonUniformFMax
+        | Op::GroupNonUniformBitwiseAnd
+        | Op::GroupNonUniformBitwiseOr
+        | Op::GroupNonUniformBitwiseXor
+        | Op::GroupNonUniformLogicalAnd
+        | Op::GroupNonUniformLogicalOr
+        | Op::GroupNonUniformLogicalXor => {
+            // Operands: [ResultType, ResultId, Execution(ID), Operation(literal), Value(ID), optional ClusterSize(ID)]
+            if ops.len() > 2 {
+                out.push(ops[2]);
+            }
+            if ops.len() > 4 {
+                out.extend_from_slice(&ops[4..]);
+            }
+        }
+        Op::LifetimeStart | Op::LifetimeStop => {
+            if !ops.is_empty() {
+                out.push(ops[0]);
+            }
+        }
+        Op::CooperativeMatrixLengthKHR => {}
+        Op::CooperativeMatrixLoadKHR => {
+            if ops.len() > 2 {
+                out.push(ops[2]);
+            }
+            if ops.len() > 3 {
+                out.push(ops[3]);
+            }
+            if ops.len() > 4 {
+                out.push(ops[4]);
+            }
+            if ops.len() > 5 {
+                let mask = ops[5];
+                if (mask & !0x3F) == 0 {
+                    let mut cursor = 6;
+                    if (mask & 0x02) != 0 {
+                        cursor += 1;
+                    }
+                    if (mask & 0x08) != 0 && cursor < ops.len() {
+                        out.push(ops[cursor]);
+                        cursor += 1;
+                    }
+                    if (mask & 0x10) != 0 && cursor < ops.len() {
+                        out.push(ops[cursor]);
+                    }
+                }
+            }
+        }
+        Op::CooperativeMatrixStoreKHR => {
+            if !ops.is_empty() {
+                out.push(ops[0]);
+            }
+            if ops.len() > 1 {
+                out.push(ops[1]);
+            }
+            if ops.len() > 2 {
+                out.push(ops[2]);
+            }
+            if ops.len() > 3 {
+                out.push(ops[3]);
+            }
+            if ops.len() > 4 {
+                let mask = ops[4];
+                if (mask & !0x3F) == 0 {
+                    let mut cursor = 5;
+                    if (mask & 0x02) != 0 {
+                        cursor += 1;
+                    }
+                    if (mask & 0x08) != 0 && cursor < ops.len() {
+                        out.push(ops[cursor]);
+                        cursor += 1;
+                    }
+                    if (mask & 0x10) != 0 && cursor < ops.len() {
+                        out.push(ops[cursor]);
+                    }
+                }
+            }
+        }
+        Op::CooperativeMatrixMulAddKHR => {
             if ops.len() > 4 {
                 out.push(ops[2]);
                 out.push(ops[3]);
@@ -793,6 +919,102 @@ pub(super) fn spirv_inst_id_operand_indices(inst: &SpirvInst, out: &mut Vec<usiz
         }
         Op::SDotAccSat | Op::UDotAccSat | Op::SUDotAccSat => {
             if ops.len() < 5 {
+                return false;
+            }
+            out.push(2);
+            out.push(3);
+            out.push(4);
+        }
+        Op::CooperativeMatrixLengthKHR => {
+            if ops.len() != 3 {
+                return false;
+            }
+        }
+        Op::CooperativeMatrixLoadKHR => {
+            if ops.len() < 4 {
+                return false;
+            }
+            out.push(2);
+            out.push(3);
+            if ops.len() >= 5 {
+                out.push(4);
+            }
+            if ops.len() >= 6 {
+                let mask = ops[5];
+                // Reject unknown MemoryOperands bits conservatively.
+                if (mask & !0x3F) != 0 {
+                    return false;
+                }
+                let mut cursor = 6;
+                if (mask & 0x02) != 0 {
+                    // Aligned literal
+                    cursor += 1;
+                }
+                if (mask & 0x08) != 0 {
+                    // MakePointerAvailable Scope ID
+                    if cursor >= ops.len() {
+                        return false;
+                    }
+                    out.push(cursor);
+                    cursor += 1;
+                }
+                if (mask & 0x10) != 0 {
+                    // MakePointerVisible Scope ID
+                    if cursor >= ops.len() {
+                        return false;
+                    }
+                    out.push(cursor);
+                    cursor += 1;
+                }
+                if cursor != ops.len() {
+                    return false;
+                }
+            }
+        }
+        Op::CooperativeMatrixStoreKHR => {
+            if ops.len() < 3 {
+                return false;
+            }
+            out.push(0);
+            out.push(1);
+            out.push(2);
+            if ops.len() >= 4 {
+                out.push(3);
+            }
+            if ops.len() >= 5 {
+                let mask = ops[4];
+                // Reject unknown MemoryOperands bits conservatively.
+                if (mask & !0x3F) != 0 {
+                    return false;
+                }
+                let mut cursor = 5;
+                if (mask & 0x02) != 0 {
+                    // Aligned literal
+                    cursor += 1;
+                }
+                if (mask & 0x08) != 0 {
+                    // MakePointerAvailable Scope ID
+                    if cursor >= ops.len() {
+                        return false;
+                    }
+                    out.push(cursor);
+                    cursor += 1;
+                }
+                if (mask & 0x10) != 0 {
+                    // MakePointerVisible Scope ID
+                    if cursor >= ops.len() {
+                        return false;
+                    }
+                    out.push(cursor);
+                    cursor += 1;
+                }
+                if cursor != ops.len() {
+                    return false;
+                }
+            }
+        }
+        Op::CooperativeMatrixMulAddKHR => {
+            if !(5..=6).contains(&ops.len()) {
                 return false;
             }
             out.push(2);
@@ -2052,7 +2274,8 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
 /// straight-line blocks back into their predecessor so entry-block wave texture batching and
 /// constant-exponent `pow` specialization kick in automatically.
 pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
-    const MAX_UNROLL_TRIP: usize = 8;
+    const MAX_UNROLL_TRIP: usize = 16;
+    const MAX_UNROLLED_LOOP_INSTS: usize = 400;
     const MAX_UNROLLED_FUNC_INSTS: usize = 2000;
     const MAX_UNROLL_STEPS: usize = 32;
 
@@ -2400,8 +2623,11 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                 continue;
             }
 
+            let unrolled_loop_insts = eff_body_insts.saturating_mul(iter_vals.len());
             let added = eff_body_insts.saturating_mul(iter_vals.len().saturating_sub(1));
-            if total_insts.saturating_add(added) > MAX_UNROLLED_FUNC_INSTS {
+            if unrolled_loop_insts > MAX_UNROLLED_LOOP_INSTS
+                || total_insts.saturating_add(added) > MAX_UNROLLED_FUNC_INSTS
+            {
                 continue;
             }
 
@@ -2708,6 +2934,8 @@ pub(super) fn callee_is_side_effect_free(
                     }
                 }
                 Op::CopyMemorySized
+                | Op::CooperativeMatrixStoreKHR
+                | Op::CooperativeMatrixMulAddKHR
                 | Op::DemoteToHelperInvocation
                 | Op::EmitVertex
                 | Op::EndPrimitive
@@ -2818,6 +3046,7 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
         match inst.op {
             Op::CopyMemory
             | Op::CopyMemorySized
+            | Op::CooperativeMatrixStoreKHR
             | Op::DemoteToHelperInvocation
             | Op::ImageWrite
             | Op::AtomicLoad
@@ -3450,6 +3679,7 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                     // to compile), so unlike `OpStore` it needs no pointer provenance.
                     Op::ImageWrite
                     | Op::CopyMemorySized
+                    | Op::CooperativeMatrixStoreKHR
                     | Op::AtomicLoad
                     | Op::AtomicStore
                     | Op::AtomicExchange
@@ -3969,7 +4199,556 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
             }
         }
     }
+    info.fast_color_source = detect_fast_color_source(spv, entry_func_id, &info);
     info
+}
+
+/// Fail-closed classifier for trivial single-block, single-output (`Location 0`, `Index 0`,
+/// `vec4<f32>`) fragment shaders whose color output is a pure literal constant, push-constant
+/// read, or passthrough vertex varying (optionally mixed with literal constants).
+fn detect_fast_color_source(
+    spv: &SpirvModule,
+    entry_func_id: u32,
+    info: &FsStaticInfo,
+) -> Option<FastColorSource> {
+    if !info.can_compile_fast_variant
+        || info.has_mem_writes
+        || info.uses_subgroup_ops
+        || info.uses_centroid_interp
+        || info.reads_helper_invocation
+        || info.uses_front_facing
+        || info.uses_prim_id
+        || info.uses_layer
+        || info.uses_viewport_index
+        || spv.uses_float_controls
+    {
+        return None;
+    }
+    let f = spv.functions.get(&entry_func_id)?;
+    if f.blocks.len() != 1 || !matches!(f.blocks[0].terminator, BlockTerminator::Return) {
+        return None;
+    }
+
+    #[derive(Copy, Clone, Debug)]
+    enum FastScalar {
+        Const(f32),
+        PushConstF32 { byte_offset: u32 },
+        Varying { slot: u8, flat: bool, nopersp: bool },
+    }
+
+    #[derive(Copy, Clone, Debug)]
+    enum FastPtr {
+        Input {
+            ty_id: u32,
+            base_slot: usize,
+            flat: bool,
+            nopersp: bool,
+        },
+        PushConstant {
+            ty_id: u32,
+            byte_offset: u32,
+        },
+        OutputLoc0Vec4,
+        LocalFuncVar {
+            var_id: u32,
+            ty_id: u32,
+        },
+    }
+
+    fn f32_elem_count(spv: &SpirvModule, ty_id: u32) -> Option<usize> {
+        match spv.types.get(&ty_id)? {
+            SpirvType::Float { width: 32 } => Some(1),
+            SpirvType::Vector { elem_ty, count }
+                if (2..=4).contains(count)
+                    && matches!(spv.types.get(elem_ty), Some(SpirvType::Float { width: 32 })) =>
+            {
+                Some(*count as usize)
+            }
+            _ => None,
+        }
+    }
+
+    fn const_u32(spv: &SpirvModule, id: u32) -> Option<u32> {
+        match spv.consts.get(&id)? {
+            SpirvConst::Scalar { ty_id, bits } => match spv.types.get(ty_id)? {
+                SpirvType::Int { width: 32 | 64, .. } => u32::try_from(*bits).ok(),
+                _ => None,
+            },
+            SpirvConst::Null { ty_id } => match spv.types.get(ty_id)? {
+                SpirvType::Int { width: 32 | 64, .. } => Some(0),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn eval_const_f32s(spv: &SpirvModule, id: u32) -> Option<Vec<FastScalar>> {
+        match spv.consts.get(&id)? {
+            SpirvConst::Scalar { ty_id, bits } => {
+                if matches!(spv.types.get(ty_id), Some(SpirvType::Float { width: 32 })) {
+                    Some(vec![FastScalar::Const(f32::from_bits(*bits as u32))])
+                } else {
+                    None
+                }
+            }
+            SpirvConst::Null { ty_id } => {
+                let n = f32_elem_count(spv, *ty_id)?;
+                Some(vec![FastScalar::Const(0.0); n])
+            }
+            SpirvConst::Composite {
+                ty_id,
+                constituents,
+            } => {
+                let n = f32_elem_count(spv, *ty_id)?;
+                if constituents.len() != n {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(n);
+                for &cid in constituents {
+                    let elem = eval_const_f32s(spv, cid)?;
+                    if elem.len() != 1 {
+                        return None;
+                    }
+                    out.push(elem[0]);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    let mut ptrs: HashMap<u32, FastPtr> = HashMap::new();
+    for gv in spv.global_vars.values() {
+        match gv.storage_class {
+            StorageClass::Input if gv.decorations.builtin.is_none() => {
+                let loc = gv.decorations.location.unwrap_or(0) as usize;
+                let comp = gv.decorations.component.unwrap_or(0) as usize;
+                let base_slot = loc.checked_mul(4)?.checked_add(comp)?;
+                ptrs.insert(
+                    gv.id,
+                    FastPtr::Input {
+                        ty_id: gv.pointee_ty,
+                        base_slot,
+                        flat: gv.decorations.flat,
+                        nopersp: gv.decorations.no_perspective,
+                    },
+                );
+            }
+            StorageClass::PushConstant => {
+                ptrs.insert(
+                    gv.id,
+                    FastPtr::PushConstant {
+                        ty_id: gv.pointee_ty,
+                        byte_offset: 0,
+                    },
+                );
+            }
+            StorageClass::Output
+                if gv.decorations.builtin.is_none()
+                    && gv.decorations.location == Some(0)
+                    && gv.decorations.index.unwrap_or(0) == 0
+                    && gv.decorations.component.unwrap_or(0) == 0
+                    && f32_elem_count(spv, gv.pointee_ty) == Some(4) =>
+            {
+                ptrs.insert(gv.id, FastPtr::OutputLoc0Vec4);
+            }
+            _ => {}
+        }
+    }
+
+    let mut vals: HashMap<u32, Vec<FastScalar>> = HashMap::new();
+    let mut struct_loads: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut local_vals: HashMap<u32, Vec<FastScalar>> = HashMap::new();
+    let mut output_stores = 0usize;
+    let mut stored_rgba: Option<[FastScalar; 4]> = None;
+
+    for lv in &f.local_vars {
+        if lv.storage_class == StorageClass::Function
+            && f32_elem_count(spv, lv.pointee_ty).is_some()
+        {
+            if let Some(init_id) = lv.initializer {
+                let init_v = eval_const_f32s(spv, init_id)?;
+                local_vals.insert(lv.id, init_v);
+            }
+            ptrs.insert(
+                lv.id,
+                FastPtr::LocalFuncVar {
+                    var_id: lv.id,
+                    ty_id: lv.pointee_ty,
+                },
+            );
+        }
+    }
+
+    let resolve_val = |id: u32, vals: &HashMap<u32, Vec<FastScalar>>| -> Option<Vec<FastScalar>> {
+        if let Some(v) = vals.get(&id) {
+            return Some(v.clone());
+        }
+        eval_const_f32s(spv, id)
+    };
+
+    for inst in &f.blocks[0].instructions {
+        match inst.op {
+            Op::Nop | Op::Line | Op::NoLine => {}
+            Op::Variable => {
+                let rid = inst.result_id?;
+                let rty = inst.result_type?;
+                let sc = inst.operands.get(2).copied()?;
+                if sc != StorageClass::Function as u32 {
+                    return None;
+                }
+                let SpirvType::Pointer { pointee_ty, .. } = spv.types.get(&rty)? else {
+                    return None;
+                };
+                f32_elem_count(spv, *pointee_ty)?;
+                if let Some(&init_id) = inst.operands.get(3) {
+                    let init_v = resolve_val(init_id, &vals)?;
+                    local_vals.insert(rid, init_v);
+                }
+                ptrs.insert(
+                    rid,
+                    FastPtr::LocalFuncVar {
+                        var_id: rid,
+                        ty_id: *pointee_ty,
+                    },
+                );
+            }
+            Op::AccessChain | Op::InBoundsAccessChain => {
+                let rid = inst.result_id?;
+                let base_id = *inst.operands.get(2)?;
+                let mut cur = *ptrs.get(&base_id)?;
+                for &idx_id in &inst.operands[3..] {
+                    let idx = const_u32(spv, idx_id)?;
+                    match cur {
+                        FastPtr::PushConstant { ty_id, byte_offset } => {
+                            match spv.types.get(&ty_id)? {
+                                SpirvType::Struct {
+                                    member_tys,
+                                    member_offsets,
+                                    ..
+                                } => {
+                                    let mty = *member_tys.get(idx as usize)?;
+                                    let moff = *member_offsets.get(idx as usize)?;
+                                    cur = FastPtr::PushConstant {
+                                        ty_id: mty,
+                                        byte_offset: byte_offset.checked_add(moff)?,
+                                    };
+                                }
+                                SpirvType::Array {
+                                    elem_ty, stride, ..
+                                } => {
+                                    if *stride == 0 {
+                                        return None;
+                                    }
+                                    cur = FastPtr::PushConstant {
+                                        ty_id: *elem_ty,
+                                        byte_offset: byte_offset
+                                            .checked_add(idx.checked_mul(*stride)?)?,
+                                    };
+                                }
+                                SpirvType::Vector { elem_ty, count } if idx < *count => {
+                                    if !matches!(
+                                        spv.types.get(elem_ty),
+                                        Some(SpirvType::Float { width: 32 })
+                                    ) {
+                                        return None;
+                                    }
+                                    cur = FastPtr::PushConstant {
+                                        ty_id: *elem_ty,
+                                        byte_offset: byte_offset
+                                            .checked_add(idx.checked_mul(4)?)?,
+                                    };
+                                }
+                                _ => return None,
+                            }
+                        }
+                        FastPtr::Input {
+                            ty_id,
+                            base_slot,
+                            flat,
+                            nopersp,
+                        } => match spv.types.get(&ty_id)? {
+                            SpirvType::Vector { elem_ty, count } if idx < *count => {
+                                cur = FastPtr::Input {
+                                    ty_id: *elem_ty,
+                                    base_slot: base_slot.checked_add(idx as usize)?,
+                                    flat,
+                                    nopersp,
+                                };
+                            }
+                            SpirvType::Array { elem_ty, .. } => {
+                                let elem_locs = stage_io_type_locations(spv, *elem_ty);
+                                let step = (idx as usize).checked_mul(elem_locs.checked_mul(4)?)?;
+                                cur = FastPtr::Input {
+                                    ty_id: *elem_ty,
+                                    base_slot: base_slot.checked_add(step)?,
+                                    flat,
+                                    nopersp,
+                                };
+                            }
+                            _ => return None,
+                        },
+                        _ => return None,
+                    }
+                }
+                ptrs.insert(rid, cur);
+            }
+            Op::Load => {
+                let rid = inst.result_id?;
+                let ptr_id = *inst.operands.get(2)?;
+                let mem_ops = inst.operands.get(3).copied().unwrap_or(0);
+                if (mem_ops & 0x1) != 0 {
+                    return None;
+                }
+                match *ptrs.get(&ptr_id)? {
+                    FastPtr::Input {
+                        ty_id,
+                        base_slot,
+                        flat,
+                        nopersp,
+                    } => {
+                        let n = f32_elem_count(spv, ty_id)?;
+                        if base_slot + n > 128 {
+                            return None;
+                        }
+                        let mut v = Vec::with_capacity(n);
+                        for c in 0..n {
+                            v.push(FastScalar::Varying {
+                                slot: (base_slot + c) as u8,
+                                flat,
+                                nopersp,
+                            });
+                        }
+                        vals.insert(rid, v);
+                    }
+                    FastPtr::PushConstant { ty_id, byte_offset } => {
+                        if let Some(n) = f32_elem_count(spv, ty_id) {
+                            if (byte_offset & 3) != 0
+                                || (byte_offset as usize) + n * 4
+                                    > crate::runtime::MAX_PUSH_CONSTANT_BYTES
+                            {
+                                return None;
+                            }
+                            let mut v = Vec::with_capacity(n);
+                            for c in 0..n {
+                                v.push(FastScalar::PushConstF32 {
+                                    byte_offset: byte_offset + (c as u32) * 4,
+                                });
+                            }
+                            vals.insert(rid, v);
+                        } else if matches!(spv.types.get(&ty_id), Some(SpirvType::Struct { .. })) {
+                            struct_loads.insert(rid, (ty_id, byte_offset));
+                        } else {
+                            return None;
+                        }
+                    }
+                    FastPtr::LocalFuncVar { var_id, .. } => {
+                        let v = local_vals.get(&var_id)?.clone();
+                        vals.insert(rid, v);
+                    }
+                    FastPtr::OutputLoc0Vec4 => return None,
+                }
+            }
+            Op::CompositeExtract => {
+                let rid = inst.result_id?;
+                let src_id = *inst.operands.get(2)?;
+                let indices = &inst.operands[3..];
+                if indices.is_empty() {
+                    return None;
+                }
+                if let Some(&(mut ty_id, mut byte_offset)) = struct_loads.get(&src_id) {
+                    for &idx in indices {
+                        match spv.types.get(&ty_id)? {
+                            SpirvType::Struct {
+                                member_tys,
+                                member_offsets,
+                                ..
+                            } => {
+                                ty_id = *member_tys.get(idx as usize)?;
+                                byte_offset =
+                                    byte_offset.checked_add(*member_offsets.get(idx as usize)?)?;
+                            }
+                            SpirvType::Vector { elem_ty, count } if idx < *count => {
+                                ty_id = *elem_ty;
+                                byte_offset = byte_offset.checked_add(idx.checked_mul(4)?)?;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    if let Some(n) = f32_elem_count(spv, ty_id) {
+                        if (byte_offset & 3) != 0
+                            || (byte_offset as usize) + n * 4
+                                > crate::runtime::MAX_PUSH_CONSTANT_BYTES
+                        {
+                            return None;
+                        }
+                        let mut v = Vec::with_capacity(n);
+                        for c in 0..n {
+                            v.push(FastScalar::PushConstF32 {
+                                byte_offset: byte_offset + (c as u32) * 4,
+                            });
+                        }
+                        vals.insert(rid, v);
+                    } else if matches!(spv.types.get(&ty_id), Some(SpirvType::Struct { .. })) {
+                        struct_loads.insert(rid, (ty_id, byte_offset));
+                    } else {
+                        return None;
+                    }
+                } else {
+                    if indices.len() != 1 {
+                        return None;
+                    }
+                    let src = resolve_val(src_id, &vals)?;
+                    let elem = *src.get(indices[0] as usize)?;
+                    vals.insert(rid, vec![elem]);
+                }
+            }
+            Op::CompositeConstruct => {
+                let rid = inst.result_id?;
+                let rty = inst.result_type?;
+                let expected = f32_elem_count(spv, rty)?;
+                let mut out = Vec::with_capacity(expected);
+                for &cid in &inst.operands[2..] {
+                    out.extend(resolve_val(cid, &vals)?);
+                }
+                if out.len() != expected {
+                    return None;
+                }
+                vals.insert(rid, out);
+            }
+            Op::VectorShuffle => {
+                let rid = inst.result_id?;
+                let rty = inst.result_type?;
+                let expected = f32_elem_count(spv, rty)?;
+                let v1 = resolve_val(*inst.operands.get(2)?, &vals)?;
+                let v2 = resolve_val(*inst.operands.get(3)?, &vals)?;
+                let total = v1.len() + v2.len();
+                let idxs = &inst.operands[4..];
+                if idxs.len() != expected {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(expected);
+                for &idx in idxs {
+                    let i = idx as usize;
+                    if idx == u32::MAX || i >= total {
+                        return None;
+                    }
+                    if i < v1.len() {
+                        out.push(v1[i]);
+                    } else {
+                        out.push(v2[i - v1.len()]);
+                    }
+                }
+                vals.insert(rid, out);
+            }
+            Op::CopyObject => {
+                let rid = inst.result_id?;
+                let src = *inst.operands.get(2)?;
+                if let Some(&sl) = struct_loads.get(&src) {
+                    struct_loads.insert(rid, sl);
+                } else {
+                    let v = resolve_val(src, &vals)?;
+                    vals.insert(rid, v);
+                }
+            }
+            Op::Store => {
+                let ptr_id = *inst.operands.first()?;
+                let val_id = *inst.operands.get(1)?;
+                let mem_ops = inst.operands.get(2).copied().unwrap_or(0);
+                if (mem_ops & 0x1) != 0 {
+                    return None;
+                }
+                match *ptrs.get(&ptr_id)? {
+                    FastPtr::LocalFuncVar { var_id, ty_id } => {
+                        let v = resolve_val(val_id, &vals)?;
+                        if Some(v.len()) != f32_elem_count(spv, ty_id) {
+                            return None;
+                        }
+                        local_vals.insert(var_id, v);
+                    }
+                    FastPtr::OutputLoc0Vec4 => {
+                        if output_stores != 0 {
+                            return None;
+                        }
+                        let v = resolve_val(val_id, &vals)?;
+                        if v.len() != 4 {
+                            return None;
+                        }
+                        stored_rgba = Some([v[0], v[1], v[2], v[3]]);
+                        output_stores = 1;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if output_stores != 1 {
+        return None;
+    }
+    let rgba = stored_rgba?;
+    let mut has_pc = false;
+    let mut has_var = false;
+    for ch in &rgba {
+        match ch {
+            FastScalar::Const(_) => {}
+            FastScalar::PushConstF32 { .. } => has_pc = true,
+            FastScalar::Varying { .. } => has_var = true,
+        }
+    }
+    if has_pc && has_var {
+        return None;
+    }
+    if !has_pc && !has_var {
+        let mut lit = [0.0f32; 4];
+        for c in 0..4 {
+            if let FastScalar::Const(v) = rgba[c] {
+                lit[c] = v;
+            }
+        }
+        return Some(FastColorSource::Literal(lit));
+    }
+    if has_pc {
+        let mut offsets = [None; 4];
+        let mut fallback = [0.0f32; 4];
+        for c in 0..4 {
+            match rgba[c] {
+                FastScalar::PushConstF32 { byte_offset } => offsets[c] = Some(byte_offset),
+                FastScalar::Const(v) => fallback[c] = v,
+                FastScalar::Varying { .. } => return None,
+            }
+        }
+        return Some(FastColorSource::PushConstant { offsets, fallback });
+    }
+    let mut slots = [None; 4];
+    let mut fallback = [0.0f32; 4];
+    let mut flat_mask = 0u8;
+    let mut nopersp_mask = 0u8;
+    for c in 0..4 {
+        match rgba[c] {
+            FastScalar::Varying {
+                slot,
+                flat,
+                nopersp,
+            } => {
+                slots[c] = Some(slot);
+                if flat {
+                    flat_mask |= 1u8 << c;
+                } else if nopersp {
+                    nopersp_mask |= 1u8 << c;
+                }
+            }
+            FastScalar::Const(v) => fallback[c] = v,
+            FastScalar::PushConstF32 { .. } => return None,
+        }
+    }
+    Some(FastColorSource::Varying {
+        slots,
+        fallback,
+        flat_mask,
+        nopersp_mask,
+    })
 }
 
 /// Per-function SSA lowering plan computed in O(N) before Cranelift IR emission.
@@ -4999,11 +5778,19 @@ fn spirv_pure_simd4_components(
     }
 }
 
-fn spirv_type_contains_any_ptr_or_opaque(spv: &SpirvModule, ty_id: u32, depth: usize) -> bool {
-    if depth >= 32 {
+fn spirv_type_contains_any_ptr_or_opaque(
+    spv: &SpirvModule,
+    ty_id: u32,
+    memo: &mut HashMap<u32, bool>,
+    visiting: &mut HashSet<u32>,
+) -> bool {
+    if let Some(&cached) = memo.get(&ty_id) {
+        return cached;
+    }
+    if visiting.len() >= 64 || !visiting.insert(ty_id) {
         return true;
     }
-    match spv.types.get(&ty_id) {
+    let res = match spv.types.get(&ty_id) {
         Some(
             SpirvType::Bool | SpirvType::Int { .. } | SpirvType::Float { .. } | SpirvType::Void,
         ) => false,
@@ -5012,13 +5799,16 @@ fn spirv_type_contains_any_ptr_or_opaque(spv: &SpirvModule, ty_id: u32, depth: u
             col_ty: elem_ty, ..
         })
         | Some(SpirvType::Array { elem_ty, .. }) => {
-            spirv_type_contains_any_ptr_or_opaque(spv, *elem_ty, depth + 1)
+            spirv_type_contains_any_ptr_or_opaque(spv, *elem_ty, memo, visiting)
         }
         Some(SpirvType::Struct { member_tys, .. }) => member_tys
             .iter()
-            .any(|&m| spirv_type_contains_any_ptr_or_opaque(spv, m, depth + 1)),
+            .any(|&m| spirv_type_contains_any_ptr_or_opaque(spv, m, memo, visiting)),
         _ => true,
-    }
+    };
+    visiting.remove(&ty_id);
+    memo.insert(ty_id, res);
+    res
 }
 
 /// Strict allowlist of pure SPIR-V opcodes safe inside standalone outlined helpers (no stage I/O,
@@ -5174,11 +5964,18 @@ fn func_own_body_is_pure(spv: &SpirvModule, func: &SpirvFunction) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
+    let mut ptr_opaque_memo: HashMap<u32, bool> = HashMap::new();
+    let mut ptr_opaque_visiting: HashSet<u32> = HashSet::new();
     for lv in &func.local_vars {
         if lv.storage_class != StorageClass::Function {
             return false;
         }
-        if spirv_type_contains_any_ptr_or_opaque(spv, lv.pointee_ty, 0) {
+        if spirv_type_contains_any_ptr_or_opaque(
+            spv,
+            lv.pointee_ty,
+            &mut ptr_opaque_memo,
+            &mut ptr_opaque_visiting,
+        ) {
             return false;
         }
         if let Some(init_id) = lv.initializer {
@@ -5243,6 +6040,84 @@ fn func_own_body_is_pure(spv: &SpirvModule, func: &SpirvFunction) -> bool {
         }
     }
     true
+}
+
+/// Transitively verifies that `func_id` and every function reachable through `OpFunctionCall`
+/// satisfies [`func_own_body_is_pure`] without recursion/cycles.
+fn func_is_transitively_pure(spv: &SpirvModule, func_id: u32) -> bool {
+    fn dfs(
+        spv: &SpirvModule,
+        fid: u32,
+        visiting: &mut HashSet<u32>,
+        verified: &mut HashSet<u32>,
+    ) -> bool {
+        if verified.contains(&fid) {
+            return true;
+        }
+        if !visiting.insert(fid) {
+            return false;
+        }
+        let Some(f) = spv.functions.get(&fid) else {
+            return false;
+        };
+        if !func_own_body_is_pure(spv, f) {
+            return false;
+        }
+        for blk in &f.blocks {
+            for inst in &blk.instructions {
+                if inst.op == Op::FunctionCall {
+                    let Some(&cid) = inst.operands.get(2) else {
+                        return false;
+                    };
+                    if !dfs(spv, cid, visiting, verified) {
+                        return false;
+                    }
+                }
+            }
+        }
+        visiting.remove(&fid);
+        verified.insert(fid);
+        true
+    }
+    let mut visiting = HashSet::new();
+    let mut verified = HashSet::new();
+    dfs(spv, func_id, &mut visiting, &mut verified)
+}
+
+/// Returns `true` if `func_id` (or any transitively called callee) can execute `OpKill`,
+/// `OpTerminateInvocation`, or `OpDemoteToHelperInvocation`.
+pub(super) fn func_can_kill_or_demote(spv: &SpirvModule, func_id: u32) -> bool {
+    let mut stack = vec![func_id];
+    let mut seen = HashSet::new();
+    while let Some(fid) = stack.pop() {
+        if !seen.insert(fid) {
+            continue;
+        }
+        let Some(f) = spv.functions.get(&fid) else {
+            return true;
+        };
+        for blk in &f.blocks {
+            if matches!(blk.terminator, BlockTerminator::Kill) {
+                return true;
+            }
+            for inst in &blk.instructions {
+                match inst.op {
+                    Op::Kill | Op::TerminateInvocation | Op::DemoteToHelperInvocation => {
+                        return true;
+                    }
+                    Op::FunctionCall => {
+                        if let Some(&cid) = inst.operands.get(2) {
+                            stack.push(cid);
+                        } else {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Analyze parameter ABI + pointer-param write flags for a pure candidate function.
@@ -5920,4 +6795,2419 @@ fn callee_param_is_dyn_indexed(
         }
     }
     false
+}
+
+/// Two-tier static uniformity lattice for SIMD4 wave lowering.
+///
+/// Invariant: any SSA value classified `<= Strip` is statically guaranteed to hold identical
+/// bit patterns across all 4 lanes of a SIMD4 strip (and across all strips of the wave when
+/// `Wave`), even under partial `exec_mask` — because lane-masked stores, `OpPhi`s under
+/// divergent CF, and lane-masked memory loads are strictly tainted `Divergent`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Uniformity {
+    /// Identical across all lanes of the entire wave (all strips).
+    Wave = 0,
+    /// Identical across all 4 lanes of a SIMD4 strip (may vary across strips).
+    Strip = 1,
+    /// May vary per lane.
+    Divergent = 2,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct FuncUniformity {
+    pub(super) vals: HashMap<u32, Uniformity>,
+    /// Global/AccessChain `StorageBuffer` pointer IDs whose backing variable is `NonWritable`
+    /// (or read-only because `!shader_has_mem_writes && !has_barrier_coroutine`).
+    pub(super) ro_ssbo_ptrs: HashSet<u32>,
+    /// Global/AccessChain read-only `PushConstant` / `Uniform` / `NonWritable` SSBO pointer IDs
+    /// whose dynamic offsets are `Wave`-uniform (eligible for block-free scalar+splat LICM loads).
+    pub(super) wave_unif_ro_ptrs: HashSet<u32>,
+    /// Block-level control-flow uniformity.
+    pub(super) block_cf: HashMap<u32, Uniformity>,
+    /// Resource-binding uniformity for `UniformConstant` pointer/image/sampler/sampled-image IDs.
+    pub(super) resource_unif: HashMap<u32, Uniformity>,
+    /// Pointer argument uniformity for `Local` (`Function`/`Private`) pointers:
+    /// `local_var_unif[root_var].max(ptr.unif)`. Any pointer absent from this map defaults to
+    /// `Uniformity::Divergent`.
+    pub(super) ptr_arg_unif: HashMap<u32, Uniformity>,
+}
+
+impl FuncUniformity {
+    #[inline]
+    pub(super) fn get(&self, id: u32) -> Uniformity {
+        self.vals.get(&id).copied().unwrap_or(Uniformity::Divergent)
+    }
+
+    #[inline]
+    pub(super) fn is_strip_or_wave(&self, id: u32) -> bool {
+        self.get(id) <= Uniformity::Strip
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum UnifPtr {
+    PushConst {
+        static_off: bool,
+        unif: Uniformity,
+    },
+    Uniform {
+        static_off: bool,
+        unif: Uniformity,
+    },
+    StorageBuffer {
+        static_off: bool,
+        non_writable: bool,
+        unif: Uniformity,
+    },
+    StageInput {
+        unif: Uniformity,
+    },
+    StageInputBlock {
+        struct_ty: u32,
+    },
+    LocalInvId,
+    Local {
+        root_var: u32,
+        unif: Uniformity,
+    },
+    UniformConstant {
+        unif: Uniformity,
+    },
+    Other,
+}
+
+fn builtin_uniformity(stage: CompileStage, bi: BuiltIn) -> Uniformity {
+    match stage {
+        CompileStage::Compute => match bi {
+            BuiltIn::WorkgroupId
+            | BuiltIn::NumWorkgroups
+            | BuiltIn::WorkgroupSize
+            | BuiltIn::SubgroupSize
+            | BuiltIn::SubgroupMaxSize
+            | BuiltIn::NumSubgroups
+            | BuiltIn::NumEnqueuedSubgroups
+            | BuiltIn::DeviceIndex => Uniformity::Wave,
+            BuiltIn::SubgroupId => Uniformity::Strip,
+            _ => Uniformity::Divergent,
+        },
+        CompileStage::Vertex => match bi {
+            BuiltIn::InstanceIndex
+            | BuiltIn::BaseVertex
+            | BuiltIn::BaseInstance
+            | BuiltIn::DrawIndex
+            | BuiltIn::ViewIndex
+            | BuiltIn::DeviceIndex => Uniformity::Wave,
+            _ => Uniformity::Divergent,
+        },
+        CompileStage::Fragment => match bi {
+            BuiltIn::FrontFacing
+            | BuiltIn::PrimitiveId
+            | BuiltIn::Layer
+            | BuiltIn::ViewportIndex
+            | BuiltIn::ViewIndex
+            | BuiltIn::DeviceIndex
+            | BuiltIn::SampleId
+            | BuiltIn::SamplePosition => Uniformity::Wave,
+            _ => Uniformity::Divergent,
+        },
+        CompileStage::Geometry => match bi {
+            BuiltIn::PrimitiveId
+            | BuiltIn::InvocationId
+            | BuiltIn::ViewIndex
+            | BuiltIn::DeviceIndex => Uniformity::Wave,
+            _ => Uniformity::Divergent,
+        },
+    }
+}
+
+/// Analyze two-tier static uniformity (`Wave` / `Strip` / `Divergent`) for `func`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn analyze_func_uniformity(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    stage: CompileStage,
+    local_size: [u32; 3],
+    subgroup_size: u32,
+    shader_has_mem_writes: bool,
+    has_barrier_coroutine: bool,
+    outlined_plan: &OutlinedHelperPlan,
+    initial_cf_unif: Uniformity,
+    param_unifs: &[Uniformity],
+    seed_private_divergent: bool,
+) -> FuncUniformity {
+    let mut cache: HashMap<(u32, Uniformity, Vec<Uniformity>), Uniformity> = HashMap::new();
+    let mut ptr_opaque_memo: HashMap<u32, bool> = HashMap::new();
+    analyze_func_uniformity_inner(
+        spv,
+        func,
+        stage,
+        local_size,
+        subgroup_size,
+        shader_has_mem_writes,
+        has_barrier_coroutine,
+        outlined_plan,
+        initial_cf_unif,
+        param_unifs,
+        seed_private_divergent,
+        0,
+        &mut cache,
+        &mut ptr_opaque_memo,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_func_uniformity_inner(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    stage: CompileStage,
+    local_size: [u32; 3],
+    subgroup_size: u32,
+    shader_has_mem_writes: bool,
+    has_barrier_coroutine: bool,
+    outlined_plan: &OutlinedHelperPlan,
+    initial_cf_unif: Uniformity,
+    param_unifs: &[Uniformity],
+    seed_private_divergent: bool,
+    depth: usize,
+    call_cache: &mut HashMap<(u32, Uniformity, Vec<Uniformity>), Uniformity>,
+    ptr_opaque_memo: &mut HashMap<u32, bool>,
+) -> FuncUniformity {
+    let mut out = FuncUniformity::default();
+    if func.blocks.is_empty() {
+        return out;
+    }
+    let mut ptr_opaque_visiting: HashSet<u32> = HashSet::new();
+
+    let blocks_by_label: HashMap<u32, &SpirvBlock> =
+        func.blocks.iter().map(|b| (b.label_id, b)).collect();
+    let mut vals: HashMap<u32, Uniformity> = HashMap::new();
+    for &cid in spv.consts.keys() {
+        let u = if spv.decorations.get(&cid).is_some_and(|d| d.non_uniform) {
+            Uniformity::Divergent
+        } else {
+            Uniformity::Wave
+        };
+        vals.insert(cid, u);
+    }
+
+    // Seed global variable pointers & Private locals.
+    let mut ptrs: HashMap<u32, UnifPtr> = HashMap::new();
+    let mut local_var_unif: HashMap<u32, Uniformity> = HashMap::new();
+    for gv in spv.global_vars.values() {
+        let is_nu = spv.decorations.get(&gv.id).is_some_and(|d| d.non_uniform);
+        let base_u = if is_nu {
+            Uniformity::Divergent
+        } else {
+            Uniformity::Wave
+        };
+        match gv.storage_class {
+            StorageClass::PushConstant => {
+                ptrs.insert(
+                    gv.id,
+                    UnifPtr::PushConst {
+                        static_off: true,
+                        unif: base_u,
+                    },
+                );
+            }
+            StorageClass::Uniform => {
+                let is_ssbo = spv
+                    .decorations
+                    .get(&gv.pointee_ty)
+                    .is_some_and(|d| d.buffer_block);
+                if is_ssbo {
+                    let nw = !shader_has_mem_writes
+                        && !has_barrier_coroutine
+                        && !spv.is_var_coherent_or_volatile(gv.id);
+                    if nw {
+                        out.ro_ssbo_ptrs.insert(gv.id);
+                    }
+                    ptrs.insert(
+                        gv.id,
+                        UnifPtr::StorageBuffer {
+                            static_off: true,
+                            non_writable: nw,
+                            unif: base_u,
+                        },
+                    );
+                } else {
+                    ptrs.insert(
+                        gv.id,
+                        UnifPtr::Uniform {
+                            static_off: true,
+                            unif: base_u,
+                        },
+                    );
+                }
+            }
+            StorageClass::StorageBuffer => {
+                let nw = !shader_has_mem_writes
+                    && !has_barrier_coroutine
+                    && !spv.is_var_coherent_or_volatile(gv.id);
+                if nw {
+                    out.ro_ssbo_ptrs.insert(gv.id);
+                }
+                ptrs.insert(
+                    gv.id,
+                    UnifPtr::StorageBuffer {
+                        static_off: true,
+                        non_writable: nw,
+                        unif: base_u,
+                    },
+                );
+            }
+            StorageClass::UniformConstant => {
+                ptrs.insert(gv.id, UnifPtr::UniformConstant { unif: base_u });
+                out.resource_unif.insert(gv.id, base_u);
+            }
+            StorageClass::Private => {
+                ptrs.insert(
+                    gv.id,
+                    UnifPtr::Local {
+                        root_var: gv.id,
+                        unif: Uniformity::Wave,
+                    },
+                );
+                // Non-entry callees may observe divergent caller writes to Private globals,
+                // so seed Private globals conservatively as Divergent whenever analyzing a callee.
+                let init_u = if seed_private_divergent
+                    || spirv_type_contains_any_ptr_or_opaque(
+                        spv,
+                        gv.pointee_ty,
+                        ptr_opaque_memo,
+                        &mut ptr_opaque_visiting,
+                    ) {
+                    Uniformity::Divergent
+                } else {
+                    gv.initializer
+                        .and_then(|id| vals.get(&id).copied())
+                        .unwrap_or(Uniformity::Wave)
+                        .max(initial_cf_unif)
+                };
+                local_var_unif.insert(gv.id, init_u);
+            }
+            StorageClass::Input => {
+                if let Some(bi) = gv.decorations.builtin {
+                    if stage == CompileStage::Compute && bi == BuiltIn::LocalInvocationId {
+                        ptrs.insert(gv.id, UnifPtr::LocalInvId);
+                    } else {
+                        ptrs.insert(
+                            gv.id,
+                            UnifPtr::StageInput {
+                                unif: builtin_uniformity(stage, bi).max(base_u),
+                            },
+                        );
+                    }
+                } else if stage == CompileStage::Fragment {
+                    if gv.decorations.flat {
+                        ptrs.insert(gv.id, UnifPtr::StageInput { unif: base_u });
+                    } else if matches!(
+                        spv.types.get(&gv.pointee_ty),
+                        Some(SpirvType::Struct { .. })
+                    ) {
+                        ptrs.insert(
+                            gv.id,
+                            UnifPtr::StageInputBlock {
+                                struct_ty: gv.pointee_ty,
+                            },
+                        );
+                    } else {
+                        ptrs.insert(
+                            gv.id,
+                            UnifPtr::StageInput {
+                                unif: Uniformity::Divergent,
+                            },
+                        );
+                    }
+                } else {
+                    ptrs.insert(
+                        gv.id,
+                        UnifPtr::StageInput {
+                            unif: Uniformity::Divergent,
+                        },
+                    );
+                }
+            }
+            _ => {
+                ptrs.insert(gv.id, UnifPtr::Other);
+            }
+        }
+    }
+
+    // Seed parameters & function-local variables.
+    for (idx, &(pty, pid)) in func.params.iter().enumerate() {
+        let pu = param_unifs
+            .get(idx)
+            .copied()
+            .unwrap_or(Uniformity::Divergent);
+        if let Some(SpirvType::Pointer {
+            storage_class: StorageClass::Function,
+            pointee_ty,
+        }) = spv.types.get(&pty)
+        {
+            if !spirv_type_contains_any_ptr_or_opaque(
+                spv,
+                *pointee_ty,
+                ptr_opaque_memo,
+                &mut ptr_opaque_visiting,
+            ) {
+                ptrs.insert(
+                    pid,
+                    UnifPtr::Local {
+                        root_var: pid,
+                        unif: Uniformity::Wave,
+                    },
+                );
+                local_var_unif.insert(pid, pu);
+            } else {
+                ptrs.insert(pid, UnifPtr::Other);
+            }
+        } else if matches!(spv.types.get(&pty), Some(SpirvType::Pointer { .. })) {
+            ptrs.insert(pid, UnifPtr::Other);
+        } else {
+            vals.insert(pid, pu);
+        }
+    }
+    for lv in &func.local_vars {
+        ptrs.insert(
+            lv.id,
+            UnifPtr::Local {
+                root_var: lv.id,
+                unif: Uniformity::Wave,
+            },
+        );
+        let init_u = if spirv_type_contains_any_ptr_or_opaque(
+            spv,
+            lv.pointee_ty,
+            ptr_opaque_memo,
+            &mut ptr_opaque_visiting,
+        ) {
+            Uniformity::Divergent
+        } else {
+            lv.initializer
+                .and_then(|id| vals.get(&id).copied())
+                .unwrap_or(Uniformity::Wave)
+                .max(initial_cf_unif)
+        };
+        local_var_unif.insert(lv.id, init_u);
+    }
+
+    // Precompute structured CFG regions (selections, loops, and post-exit reachability).
+    let bfs_stopping_at = |starts: &[u32], stop: u32| -> Vec<u32> {
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<u32> = starts.iter().copied().filter(|&s| s != stop).collect();
+        let mut res = Vec::new();
+        let mut tgts = Vec::new();
+        while let Some(lbl) = stack.pop() {
+            if lbl == stop || !seen.insert(lbl) {
+                continue;
+            }
+            res.push(lbl);
+            if let Some(&b) = blocks_by_label.get(&lbl) {
+                spirv_terminator_targets(&b.terminator, &mut tgts);
+                for &t in &tgts {
+                    if t != stop && !seen.contains(&t) {
+                        stack.push(t);
+                    }
+                }
+            }
+        }
+        res
+    };
+
+    let bfs_stopping_at_set = |starts: &[u32], stops: &HashSet<u32>| -> Vec<u32> {
+        let mut seen: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<u32> = starts
+            .iter()
+            .copied()
+            .filter(|s| !stops.contains(s))
+            .collect();
+        let mut res = Vec::new();
+        let mut tgts = Vec::new();
+        while let Some(lbl) = stack.pop() {
+            if stops.contains(&lbl) || !seen.insert(lbl) {
+                continue;
+            }
+            res.push(lbl);
+            if let Some(&b) = blocks_by_label.get(&lbl) {
+                spirv_terminator_targets(&b.terminator, &mut tgts);
+                for &t in &tgts {
+                    if !stops.contains(&t) && !seen.contains(&t) {
+                        stack.push(t);
+                    }
+                }
+            }
+        }
+        res
+    };
+
+    let block_has_direct_exit = |b: &SpirvBlock| -> bool {
+        matches!(
+            b.terminator,
+            BlockTerminator::Kill | BlockTerminator::Return | BlockTerminator::ReturnValue(_)
+        ) || b.instructions.iter().any(|i| {
+            matches!(
+                i.op,
+                Op::Kill | Op::TerminateInvocation | Op::DemoteToHelperInvocation
+            ) || (i.op == Op::FunctionCall
+                && i.operands
+                    .get(2)
+                    .is_none_or(|&cid| func_can_kill_or_demote(spv, cid)))
+        })
+    };
+
+    struct SelRegion {
+        hdr: u32,
+        merge: u32,
+        cond_or_sel_id: Option<u32>,
+        blocks: Vec<u32>,
+        exit_blocks: Vec<u32>,
+        post_blocks: Vec<u32>,
+    }
+    struct LoopRegion {
+        hdr: u32,
+        merge: u32,
+        cont: u32,
+        blocks: Vec<u32>,
+        exit_blocks: Vec<u32>,
+        post_blocks: Vec<u32>,
+    }
+
+    let mut sel_regions = Vec::new();
+    let mut loop_regions = Vec::new();
+    let mut tgts = Vec::new();
+    for blk in &func.blocks {
+        match blk.merge {
+            Some(MergeInfo::Selection { merge_block }) => {
+                let cond_or_sel_id = match blk.terminator {
+                    BlockTerminator::BranchConditional { cond_id, .. } => Some(cond_id),
+                    BlockTerminator::Switch { selector_id, .. } => Some(selector_id),
+                    _ => None,
+                };
+                spirv_terminator_targets(&blk.terminator, &mut tgts);
+                let blocks = bfs_stopping_at(&tgts, merge_block);
+                let exit_blocks: Vec<u32> = blocks
+                    .iter()
+                    .copied()
+                    .filter(|lbl| {
+                        blocks_by_label
+                            .get(lbl)
+                            .is_some_and(|b| block_has_direct_exit(b))
+                    })
+                    .collect();
+                let post_blocks = if exit_blocks.is_empty() {
+                    Vec::new()
+                } else {
+                    bfs_stopping_at(&[merge_block], u32::MAX)
+                };
+                sel_regions.push(SelRegion {
+                    hdr: blk.label_id,
+                    merge: merge_block,
+                    cond_or_sel_id,
+                    blocks,
+                    exit_blocks,
+                    post_blocks,
+                });
+            }
+            Some(MergeInfo::Loop {
+                merge_block,
+                continue_block,
+            }) => {
+                let blocks = bfs_stopping_at(&[blk.label_id], merge_block);
+                let exit_blocks: Vec<u32> = blocks
+                    .iter()
+                    .copied()
+                    .filter(|lbl| {
+                        blocks_by_label
+                            .get(lbl)
+                            .is_some_and(|b| block_has_direct_exit(b))
+                    })
+                    .collect();
+                let post_blocks = if exit_blocks.is_empty() {
+                    Vec::new()
+                } else {
+                    bfs_stopping_at(&[merge_block], u32::MAX)
+                };
+                loop_regions.push(LoopRegion {
+                    hdr: blk.label_id,
+                    merge: merge_block,
+                    cont: continue_block,
+                    blocks,
+                    exit_blocks,
+                    post_blocks,
+                });
+            }
+            None => {}
+        }
+    }
+
+    // Refine Selection regions for mid-arm early exits to enclosing Selection/Loop boundaries
+    // (e.g. `if (divergent) break;` inside a uniform `switch` case or enclosing loop): trim
+    // `sr.blocks` at outer stops and record blocks targeting outer stops in `sr.exit_blocks` so
+    // the remainder of the case/body after `sr.merge` inherits the divergent control-flow mask.
+    let sel_meta: Vec<(u32, u32, HashSet<u32>)> = sel_regions
+        .iter()
+        .map(|s| (s.hdr, s.merge, s.blocks.iter().copied().collect()))
+        .collect();
+    let loop_meta: Vec<(u32, u32, u32, HashSet<u32>)> = loop_regions
+        .iter()
+        .map(|l| (l.hdr, l.merge, l.cont, l.blocks.iter().copied().collect()))
+        .collect();
+    for sr in &mut sel_regions {
+        let mut outer_stops: HashSet<u32> = HashSet::new();
+        for (ohdr, omerge, oblocks) in &sel_meta {
+            if *ohdr != sr.hdr && *omerge != sr.merge && oblocks.contains(&sr.hdr) {
+                outer_stops.insert(*omerge);
+            }
+        }
+        for (lhdr, lmerge, lcont, lblocks) in &loop_meta {
+            if *lhdr != sr.hdr && lblocks.contains(&sr.hdr) {
+                if *lmerge != sr.merge {
+                    outer_stops.insert(*lmerge);
+                }
+                if *lcont != sr.merge {
+                    outer_stops.insert(*lcont);
+                }
+            }
+        }
+        if !outer_stops.is_empty() {
+            if let Some(&hdr_b) = blocks_by_label.get(&sr.hdr) {
+                let mut all_stops = outer_stops.clone();
+                all_stops.insert(sr.merge);
+                spirv_terminator_targets(&hdr_b.terminator, &mut tgts);
+                let hdr_jumps_out = tgts.iter().any(|t| outer_stops.contains(t));
+                sr.blocks = bfs_stopping_at_set(&tgts, &all_stops);
+                let mut has_direct_exit = false;
+                let mut has_outer_jump = hdr_jumps_out;
+                let mut exits = Vec::new();
+                if hdr_jumps_out {
+                    exits.push(sr.hdr);
+                }
+                for &lbl in &sr.blocks {
+                    if let Some(&b) = blocks_by_label.get(&lbl) {
+                        let direct = block_has_direct_exit(b);
+                        spirv_terminator_targets(&b.terminator, &mut tgts);
+                        let jumps_out = tgts.iter().any(|t| outer_stops.contains(t));
+                        if direct {
+                            has_direct_exit = true;
+                        }
+                        if jumps_out {
+                            has_outer_jump = true;
+                        }
+                        if direct || jumps_out {
+                            exits.push(lbl);
+                        }
+                    }
+                }
+                sr.exit_blocks = exits;
+                if has_direct_exit {
+                    sr.post_blocks = bfs_stopping_at(&[sr.merge], u32::MAX);
+                } else if has_outer_jump {
+                    sr.post_blocks = bfs_stopping_at_set(&[sr.merge], &outer_stops);
+                } else {
+                    sr.post_blocks.clear();
+                }
+            }
+        }
+    }
+
+    let mut block_cf: HashMap<u32, Uniformity> = func
+        .blocks
+        .iter()
+        .map(|b| (b.label_id, initial_cf_unif))
+        .collect();
+    let mut merge_phi_taint: HashMap<u32, Uniformity> = HashMap::new();
+    let mut local_inv_id_loads: HashSet<u32> = HashSet::new();
+    let mut pure_sig_cache: HashMap<u32, Option<Vec<bool>>> = HashMap::new();
+
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            if let Some(rid) = inst.result_id {
+                let is_ptr = inst.result_type.is_some_and(|rt| {
+                    matches!(spv.types.get(&rt), Some(SpirvType::Pointer { .. }))
+                });
+                if !is_ptr && !ptrs.contains_key(&rid) {
+                    vals.entry(rid).or_insert(Uniformity::Wave);
+                }
+            }
+        }
+    }
+
+    let get_u = |vals: &HashMap<u32, Uniformity>, id: u32| -> Uniformity {
+        vals.get(&id).copied().unwrap_or(Uniformity::Divergent)
+    };
+    let mut id_slots = Vec::new();
+    let mut converged = false;
+
+    for _iter in 0..32 {
+        let mut changed = false;
+
+        // 1. Propagate control-flow uniformity across selections and loops.
+        for sr in &sel_regions {
+            let hdr_u = block_cf
+                .get(&sr.hdr)
+                .copied()
+                .unwrap_or(Uniformity::Divergent);
+            let cond_u = sr
+                .cond_or_sel_id
+                .map(|id| get_u(&vals, id))
+                .unwrap_or(Uniformity::Divergent);
+            let reg_u = hdr_u.max(cond_u);
+            let mt = merge_phi_taint.entry(sr.merge).or_insert(Uniformity::Wave);
+            if reg_u > *mt {
+                *mt = reg_u;
+                changed = true;
+            }
+            for &b in &sr.blocks {
+                let entry = block_cf.entry(b).or_insert(Uniformity::Wave);
+                if reg_u > *entry {
+                    *entry = reg_u;
+                    changed = true;
+                }
+            }
+            if !sr.exit_blocks.is_empty() {
+                // Any exit inside `sr` (including `sr.hdr` branching directly to an enclosing
+                // merge/continue target) is guarded by at least `reg_u`.
+                let mut exit_u = reg_u;
+                for &eb in &sr.exit_blocks {
+                    exit_u =
+                        exit_u.max(block_cf.get(&eb).copied().unwrap_or(Uniformity::Divergent));
+                }
+                if exit_u > Uniformity::Wave {
+                    for &pb in &sr.post_blocks {
+                        let entry = block_cf.entry(pb).or_insert(Uniformity::Wave);
+                        if exit_u > *entry {
+                            *entry = exit_u;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        for lr in &loop_regions {
+            let mut loop_u = block_cf
+                .get(&lr.hdr)
+                .copied()
+                .unwrap_or(Uniformity::Divergent);
+            for &lb in &lr.blocks {
+                let Some(&b) = blocks_by_label.get(&lb) else {
+                    continue;
+                };
+                let b_cf = block_cf.get(&lb).copied().unwrap_or(Uniformity::Divergent);
+                spirv_terminator_targets(&b.terminator, &mut tgts);
+                let hits_boundary = tgts.iter().any(|&t| t == lr.merge || t == lr.cont);
+                if hits_boundary {
+                    loop_u = loop_u.max(b_cf);
+                    match b.terminator {
+                        BlockTerminator::BranchConditional { cond_id, .. } => {
+                            loop_u = loop_u.max(get_u(&vals, cond_id));
+                        }
+                        BlockTerminator::Switch { selector_id, .. } => {
+                            loop_u = loop_u.max(get_u(&vals, selector_id));
+                        }
+                        _ => {}
+                    }
+                }
+                if block_has_direct_exit(b) {
+                    loop_u = loop_u.max(b_cf);
+                }
+            }
+            let mt = merge_phi_taint.entry(lr.merge).or_insert(Uniformity::Wave);
+            if loop_u > *mt {
+                *mt = loop_u;
+                changed = true;
+            }
+            for &lb in &lr.blocks {
+                let entry = block_cf.entry(lb).or_insert(Uniformity::Wave);
+                if loop_u > *entry {
+                    *entry = loop_u;
+                    changed = true;
+                }
+            }
+            if !lr.exit_blocks.is_empty() {
+                let mut exit_u = Uniformity::Wave;
+                for &eb in &lr.exit_blocks {
+                    exit_u =
+                        exit_u.max(block_cf.get(&eb).copied().unwrap_or(Uniformity::Divergent));
+                }
+                if exit_u > Uniformity::Wave {
+                    for &pb in &lr.post_blocks {
+                        let entry = block_cf.entry(pb).or_insert(Uniformity::Wave);
+                        if exit_u > *entry {
+                            *entry = exit_u;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Propagate instruction, pointer, and local-variable uniformity.
+        for blk in &func.blocks {
+            let b_cf = block_cf
+                .get(&blk.label_id)
+                .copied()
+                .unwrap_or(Uniformity::Divergent);
+            let m_taint = merge_phi_taint
+                .get(&blk.label_id)
+                .copied()
+                .unwrap_or(Uniformity::Wave);
+            for inst in &blk.instructions {
+                match inst.op {
+                    Op::Phi => {
+                        let Some(rid) = inst.result_id else {
+                            continue;
+                        };
+                        let mut u = b_cf.max(m_taint);
+                        if inst.result_type.is_some_and(|rt| {
+                            matches!(spv.types.get(&rt), Some(SpirvType::Pointer { .. }))
+                        }) {
+                            ptrs.insert(rid, UnifPtr::Other);
+                            u = Uniformity::Divergent;
+                        } else {
+                            let mut i = 2;
+                            while i + 1 < inst.operands.len() {
+                                let vid = inst.operands[i];
+                                let pred = inst.operands[i + 1];
+                                let p_cf = block_cf
+                                    .get(&pred)
+                                    .copied()
+                                    .unwrap_or(Uniformity::Divergent);
+                                u = u.max(p_cf).max(get_u(&vals, vid));
+                                i += 2;
+                            }
+                        }
+                        if spv.decorations.get(&rid).is_some_and(|d| d.non_uniform) {
+                            u = Uniformity::Divergent;
+                        }
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    Op::AccessChain | Op::InBoundsAccessChain => {
+                        let (Some(rid), Some(&base_id)) = (inst.result_id, inst.operands.get(2))
+                        else {
+                            continue;
+                        };
+                        let is_nu = spv.decorations.get(&rid).is_some_and(|d| d.non_uniform);
+                        let mut idx_u = if is_nu {
+                            Uniformity::Divergent
+                        } else {
+                            Uniformity::Wave
+                        };
+                        let mut all_const = true;
+                        for &idx_id in &inst.operands[3..] {
+                            if spv.const_as_u32(idx_id).is_none() {
+                                all_const = false;
+                            }
+                            idx_u = idx_u.max(get_u(&vals, idx_id));
+                        }
+                        let new_ptr = match ptrs.get(&base_id).copied() {
+                            Some(UnifPtr::PushConst { static_off, unif }) => UnifPtr::PushConst {
+                                static_off: static_off && all_const,
+                                unif: unif.max(idx_u),
+                            },
+                            Some(UnifPtr::Uniform { static_off, unif }) => UnifPtr::Uniform {
+                                static_off: static_off && all_const,
+                                unif: unif.max(idx_u),
+                            },
+                            Some(UnifPtr::StorageBuffer {
+                                static_off,
+                                non_writable,
+                                unif,
+                            }) => {
+                                if non_writable {
+                                    out.ro_ssbo_ptrs.insert(rid);
+                                }
+                                UnifPtr::StorageBuffer {
+                                    static_off: static_off && all_const,
+                                    non_writable,
+                                    unif: unif.max(idx_u),
+                                }
+                            }
+                            Some(UnifPtr::StageInput { unif }) => UnifPtr::StageInput {
+                                unif: unif.max(idx_u),
+                            },
+                            Some(UnifPtr::StageInputBlock { struct_ty }) => {
+                                if let Some(&m_id) = inst.operands.get(3) {
+                                    if let Some(m_idx) = spv.const_as_u32(m_id) {
+                                        let mu = if let Some(&bi) =
+                                            spv.member_builtins.get(&(struct_ty, m_idx))
+                                        {
+                                            builtin_uniformity(stage, bi)
+                                        } else if spv.member_flat.contains(&(struct_ty, m_idx)) {
+                                            Uniformity::Wave
+                                        } else {
+                                            Uniformity::Divergent
+                                        };
+                                        UnifPtr::StageInput {
+                                            unif: mu.max(idx_u),
+                                        }
+                                    } else {
+                                        UnifPtr::StageInput {
+                                            unif: Uniformity::Divergent,
+                                        }
+                                    }
+                                } else {
+                                    UnifPtr::StageInput {
+                                        unif: Uniformity::Divergent,
+                                    }
+                                }
+                            }
+                            Some(UnifPtr::LocalInvId) => {
+                                if inst.operands.len() == 4 {
+                                    if let Some(comp) = spv.const_as_u32(inst.operands[3]) {
+                                        if (comp as usize) < 3 && local_size[comp as usize] == 1 {
+                                            UnifPtr::StageInput {
+                                                unif: if is_nu {
+                                                    Uniformity::Divergent
+                                                } else {
+                                                    Uniformity::Wave
+                                                },
+                                            }
+                                        } else {
+                                            UnifPtr::StageInput {
+                                                unif: Uniformity::Divergent,
+                                            }
+                                        }
+                                    } else {
+                                        UnifPtr::StageInput {
+                                            unif: Uniformity::Divergent,
+                                        }
+                                    }
+                                } else {
+                                    UnifPtr::StageInput {
+                                        unif: Uniformity::Divergent,
+                                    }
+                                }
+                            }
+                            Some(UnifPtr::Local { root_var, unif }) => UnifPtr::Local {
+                                root_var,
+                                unif: unif.max(idx_u),
+                            },
+                            Some(UnifPtr::UniformConstant { unif }) => {
+                                let nu = unif.max(idx_u);
+                                out.resource_unif.insert(rid, nu);
+                                UnifPtr::UniformConstant { unif: nu }
+                            }
+                            _ => UnifPtr::Other,
+                        };
+                        if ptrs.insert(rid, new_ptr) != Some(new_ptr) {
+                            changed = true;
+                        }
+                    }
+                    Op::CopyObject => {
+                        let (Some(rid), Some(&src_id)) = (inst.result_id, inst.operands.get(2))
+                        else {
+                            continue;
+                        };
+                        let is_nu = spv.decorations.get(&rid).is_some_and(|d| d.non_uniform);
+                        if let Some(mut p) = ptrs.get(&src_id).copied() {
+                            if is_nu {
+                                match &mut p {
+                                    UnifPtr::PushConst { unif, .. }
+                                    | UnifPtr::Uniform { unif, .. }
+                                    | UnifPtr::StorageBuffer { unif, .. }
+                                    | UnifPtr::StageInput { unif }
+                                    | UnifPtr::Local { unif, .. }
+                                    | UnifPtr::UniformConstant { unif } => {
+                                        *unif = Uniformity::Divergent;
+                                    }
+                                    UnifPtr::StageInputBlock { .. }
+                                    | UnifPtr::LocalInvId
+                                    | UnifPtr::Other => {
+                                        p = UnifPtr::Other;
+                                    }
+                                }
+                            }
+                            if out.ro_ssbo_ptrs.contains(&src_id) {
+                                out.ro_ssbo_ptrs.insert(rid);
+                            }
+                            if let Some(&ru) = out.resource_unif.get(&src_id) {
+                                let nu = if is_nu { Uniformity::Divergent } else { ru };
+                                out.resource_unif.insert(rid, nu);
+                            }
+                            if ptrs.insert(rid, p) != Some(p) {
+                                changed = true;
+                            }
+                        } else if inst.result_type.is_some_and(|rt| {
+                            matches!(spv.types.get(&rt), Some(SpirvType::Pointer { .. }))
+                        }) {
+                            if ptrs.insert(rid, UnifPtr::Other) != Some(UnifPtr::Other) {
+                                changed = true;
+                            }
+                        } else {
+                            let mut u = get_u(&vals, src_id);
+                            if is_nu {
+                                u = Uniformity::Divergent;
+                            }
+                            let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                            if u > *e {
+                                *e = u;
+                                changed = true;
+                            }
+                        }
+                    }
+                    Op::Store => {
+                        let (Some(&ptr_id), Some(&val_id)) =
+                            (inst.operands.first(), inst.operands.get(1))
+                        else {
+                            continue;
+                        };
+                        if let Some(UnifPtr::Local { root_var, unif }) = ptrs.get(&ptr_id).copied()
+                        {
+                            let store_u = b_cf.max(unif).max(get_u(&vals, val_id));
+                            let entry = local_var_unif
+                                .entry(root_var)
+                                .or_insert(Uniformity::Divergent);
+                            if store_u > *entry {
+                                *entry = store_u;
+                                changed = true;
+                            }
+                        }
+                    }
+                    Op::Load => {
+                        let (Some(rid), Some(rty), Some(&ptr_id)) =
+                            (inst.result_id, inst.result_type, inst.operands.get(2))
+                        else {
+                            continue;
+                        };
+                        let is_volatile = inst.operands.get(3).is_some_and(|&m| (m & 0x1) != 0);
+                        let is_nu = spv.decorations.get(&rid).is_some_and(|d| d.non_uniform);
+                        let is_simple_val_ty = matches!(
+                            spv.types.get(&rty),
+                            Some(
+                                SpirvType::Bool
+                                    | SpirvType::Int { .. }
+                                    | SpirvType::Float { .. }
+                                    | SpirvType::Vector { .. }
+                                    | SpirvType::Matrix { .. }
+                            )
+                        );
+                        let mut u = if is_volatile || is_nu {
+                            Uniformity::Divergent
+                        } else {
+                            match ptrs.get(&ptr_id).copied() {
+                                Some(UnifPtr::PushConst { static_off, unif }) => {
+                                    if (static_off || unif == Uniformity::Wave) && is_simple_val_ty
+                                    {
+                                        unif
+                                    } else {
+                                        Uniformity::Divergent
+                                    }
+                                }
+                                Some(UnifPtr::Uniform { static_off, unif }) => {
+                                    if (static_off || unif == Uniformity::Wave) && is_simple_val_ty
+                                    {
+                                        unif
+                                    } else {
+                                        Uniformity::Divergent
+                                    }
+                                }
+                                Some(UnifPtr::StorageBuffer {
+                                    static_off,
+                                    non_writable,
+                                    unif,
+                                }) => {
+                                    if (static_off || (non_writable && unif == Uniformity::Wave))
+                                        && is_simple_val_ty
+                                    {
+                                        if non_writable {
+                                            unif
+                                        } else {
+                                            unif.max(Uniformity::Strip).max(b_cf)
+                                        }
+                                    } else {
+                                        Uniformity::Divergent
+                                    }
+                                }
+                                Some(UnifPtr::StageInput { unif }) => unif,
+                                Some(UnifPtr::LocalInvId) => {
+                                    local_inv_id_loads.insert(rid);
+                                    Uniformity::Divergent
+                                }
+                                Some(UnifPtr::Local { root_var, unif }) => {
+                                    let lv_u = local_var_unif
+                                        .get(&root_var)
+                                        .copied()
+                                        .unwrap_or(Uniformity::Divergent);
+                                    lv_u.max(unif)
+                                }
+                                Some(UnifPtr::UniformConstant { unif }) => {
+                                    out.resource_unif.insert(rid, unif);
+                                    unif
+                                }
+                                _ => Uniformity::Divergent,
+                            }
+                        };
+                        if matches!(spv.types.get(&rty), Some(SpirvType::Pointer { .. })) {
+                            ptrs.insert(rid, UnifPtr::Other);
+                            u = Uniformity::Divergent;
+                        }
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    Op::SampledImage => {
+                        let (Some(rid), Some(&img_id), Some(&samp_id)) =
+                            (inst.result_id, inst.operands.get(2), inst.operands.get(3))
+                        else {
+                            continue;
+                        };
+                        let iu = out
+                            .resource_unif
+                            .get(&img_id)
+                            .copied()
+                            .unwrap_or(Uniformity::Divergent);
+                        let su = out
+                            .resource_unif
+                            .get(&samp_id)
+                            .copied()
+                            .unwrap_or(Uniformity::Divergent);
+                        let mut u = iu.max(su);
+                        if spv.decorations.get(&rid).is_some_and(|d| d.non_uniform) {
+                            u = Uniformity::Divergent;
+                        }
+                        out.resource_unif.insert(rid, u);
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    Op::Image => {
+                        let (Some(rid), Some(&si_id)) = (inst.result_id, inst.operands.get(2))
+                        else {
+                            continue;
+                        };
+                        let mut u = out
+                            .resource_unif
+                            .get(&si_id)
+                            .copied()
+                            .unwrap_or(Uniformity::Divergent);
+                        if spv.decorations.get(&rid).is_some_and(|d| d.non_uniform) {
+                            u = Uniformity::Divergent;
+                        }
+                        out.resource_unif.insert(rid, u);
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    Op::CompositeExtract => {
+                        let (Some(rid), Some(&src_id)) = (inst.result_id, inst.operands.get(2))
+                        else {
+                            continue;
+                        };
+                        let mut u = if local_inv_id_loads.contains(&src_id)
+                            && inst.operands.len() == 4
+                            && (inst.operands[3] as usize) < 3
+                            && local_size[inst.operands[3] as usize] == 1
+                        {
+                            Uniformity::Wave
+                        } else {
+                            get_u(&vals, src_id)
+                        };
+                        if spv.decorations.get(&rid).is_some_and(|d| d.non_uniform) {
+                            u = Uniformity::Divergent;
+                        }
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    Op::FunctionCall => {
+                        let (Some(rid), Some(&cid)) = (inst.result_id, inst.operands.get(2)) else {
+                            continue;
+                        };
+                        let arg_ids = &inst.operands[3..];
+                        // Check if callee is pure and which pointer params it writes.
+                        let param_written_opt: Option<Vec<bool>> = if let Some(spec) =
+                            outlined_plan.specs.get(&cid)
+                        {
+                            let is_dead_ci = outlined_plan.dead_copy_in_calls.contains(&rid);
+                            Some(
+                                spec.params
+                                    .iter()
+                                    .map(|(_, _, kind)| match kind {
+                                        OutlinedParamKind::Value { .. } => false,
+                                        OutlinedParamKind::FunctionPtrCopyIn {
+                                            written_by_callee,
+                                            ..
+                                        } => *written_by_callee && !is_dead_ci,
+                                    })
+                                    .collect(),
+                            )
+                        } else {
+                            pure_sig_cache
+                                .entry(cid)
+                                .or_insert_with(|| {
+                                    let callee = spv.functions.get(&cid)?;
+                                    if !func_is_transitively_pure(spv, cid) {
+                                        return None;
+                                    }
+                                    let empty = HashMap::new();
+                                    let (pk, _) = analyze_outlined_signature(spv, callee, &empty)?;
+                                    Some(
+                                        pk.iter()
+                                            .map(|(_, _, kind)| match kind {
+                                                OutlinedParamKind::Value { .. } => false,
+                                                OutlinedParamKind::FunctionPtrCopyIn {
+                                                    written_by_callee,
+                                                    ..
+                                                } => *written_by_callee,
+                                            })
+                                            .collect(),
+                                    )
+                                })
+                                .clone()
+                        };
+
+                        if param_written_opt.is_none() {
+                            for gv in spv.global_vars.values() {
+                                if gv.storage_class == StorageClass::Private {
+                                    let entry = local_var_unif
+                                        .entry(gv.id)
+                                        .or_insert(Uniformity::Divergent);
+                                    if *entry != Uniformity::Divergent {
+                                        *entry = Uniformity::Divergent;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut arg_unifs = Vec::with_capacity(arg_ids.len());
+                        let mut unknown_ptr_arg = false;
+                        for (ap, &aid) in arg_ids.iter().enumerate() {
+                            let param_writes = param_written_opt
+                                .as_ref()
+                                .and_then(|v| v.get(ap).copied())
+                                .unwrap_or(true);
+                            if let Some(UnifPtr::Local { root_var, unif }) = ptrs.get(&aid).copied()
+                            {
+                                if param_writes {
+                                    let entry = local_var_unif
+                                        .entry(root_var)
+                                        .or_insert(Uniformity::Divergent);
+                                    if *entry != Uniformity::Divergent {
+                                        *entry = Uniformity::Divergent;
+                                        changed = true;
+                                    }
+                                    unknown_ptr_arg = true;
+                                    arg_unifs.push(Uniformity::Divergent);
+                                } else {
+                                    let lv_u = local_var_unif
+                                        .get(&root_var)
+                                        .copied()
+                                        .unwrap_or(Uniformity::Divergent);
+                                    arg_unifs.push(lv_u.max(unif));
+                                }
+                            } else if ptrs.contains_key(&aid) {
+                                unknown_ptr_arg = true;
+                                arg_unifs.push(Uniformity::Divergent);
+                            } else {
+                                arg_unifs.push(get_u(&vals, aid));
+                            }
+                        }
+                        let mut ret_u = Uniformity::Divergent;
+                        if depth < 4
+                            && !unknown_ptr_arg
+                            && param_written_opt.is_some()
+                            && b_cf <= Uniformity::Strip
+                            && arg_unifs.iter().all(|&u| u <= Uniformity::Strip)
+                        {
+                            if let Some(callee) = spv.functions.get(&cid) {
+                                let key = (cid, b_cf, arg_unifs.clone());
+                                ret_u = if let Some(&cached) = call_cache.get(&key) {
+                                    cached
+                                } else {
+                                    call_cache.insert(key.clone(), Uniformity::Divergent);
+                                    let sub = analyze_func_uniformity_inner(
+                                        spv,
+                                        callee,
+                                        stage,
+                                        local_size,
+                                        subgroup_size,
+                                        shader_has_mem_writes,
+                                        has_barrier_coroutine,
+                                        outlined_plan,
+                                        b_cf,
+                                        &arg_unifs,
+                                        true,
+                                        depth + 1,
+                                        call_cache,
+                                        ptr_opaque_memo,
+                                    );
+                                    let mut ru = b_cf;
+                                    let mut saw_ret = false;
+                                    for cblk in &callee.blocks {
+                                        if let BlockTerminator::ReturnValue(rv) = cblk.terminator {
+                                            saw_ret = true;
+                                            let cb_cf = sub
+                                                .block_cf
+                                                .get(&cblk.label_id)
+                                                .copied()
+                                                .unwrap_or(Uniformity::Divergent);
+                                            ru = ru.max(cb_cf).max(sub.get(rv));
+                                        }
+                                    }
+                                    let final_ru = if saw_ret { ru } else { Uniformity::Divergent };
+                                    call_cache.insert(key, final_ru);
+                                    final_ru
+                                };
+                            }
+                        }
+                        if spv.decorations.get(&rid).is_some_and(|d| d.non_uniform) {
+                            ret_u = Uniformity::Divergent;
+                        }
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if ret_u > *e {
+                            *e = ret_u;
+                            changed = true;
+                        }
+                    }
+                    Op::ExtInst => {
+                        if let Some(ptr_id) = ext_inst_out_ptr(spv, inst) {
+                            if let Some(UnifPtr::Local { root_var, unif }) =
+                                ptrs.get(&ptr_id).copied()
+                            {
+                                let arg_u = inst
+                                    .operands
+                                    .get(4)
+                                    .map(|&id| get_u(&vals, id))
+                                    .unwrap_or(Uniformity::Divergent);
+                                let su = b_cf.max(unif).max(arg_u);
+                                let entry = local_var_unif
+                                    .entry(root_var)
+                                    .or_insert(Uniformity::Divergent);
+                                if su > *entry {
+                                    *entry = su;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        let Some(rid) = inst.result_id else {
+                            continue;
+                        };
+                        let mut u = if inst.operands.len() >= 4
+                            && Some(inst.operands[2]) == spv.glsl_std_450_id
+                        {
+                            match GlslStd450Op::from_u32(inst.operands[3]) {
+                                Some(
+                                    GlslStd450Op::InterpolateAtCentroid
+                                    | GlslStd450Op::InterpolateAtSample
+                                    | GlslStd450Op::InterpolateAtOffset,
+                                )
+                                | None => Uniformity::Divergent,
+                                Some(GlslStd450Op::Modf | GlslStd450Op::Frexp) => inst
+                                    .operands
+                                    .get(4)
+                                    .map(|&id| get_u(&vals, id))
+                                    .unwrap_or(Uniformity::Divergent),
+                                Some(_) => {
+                                    let mut acc = Uniformity::Wave;
+                                    for &op in &inst.operands[4..] {
+                                        acc = acc.max(get_u(&vals, op));
+                                    }
+                                    acc
+                                }
+                            }
+                        } else {
+                            Uniformity::Divergent
+                        };
+                        if spv.decorations.get(&rid).is_some_and(|d| d.non_uniform) {
+                            u = Uniformity::Divergent;
+                        }
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    Op::ImageQuerySize
+                    | Op::ImageQuerySizeLod
+                    | Op::ImageQueryLevels
+                    | Op::ImageQuerySamples => {
+                        let Some(rid) = inst.result_id else {
+                            continue;
+                        };
+                        let img_u = inst
+                            .operands
+                            .get(2)
+                            .and_then(|id| out.resource_unif.get(id).copied())
+                            .unwrap_or(Uniformity::Divergent);
+                        let lod_u = if inst.op == Op::ImageQuerySizeLod {
+                            inst.operands
+                                .get(3)
+                                .map(|&id| get_u(&vals, id))
+                                .unwrap_or(Uniformity::Divergent)
+                        } else {
+                            Uniformity::Wave
+                        };
+                        let mut u = img_u.max(lod_u);
+                        if spv.decorations.get(&rid).is_some_and(|d| d.non_uniform) {
+                            u = Uniformity::Divergent;
+                        }
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    Op::ArrayLength => {
+                        let Some(rid) = inst.result_id else {
+                            continue;
+                        };
+                        let mut u = match inst.operands.get(2).and_then(|id| ptrs.get(id).copied())
+                        {
+                            Some(UnifPtr::StorageBuffer { unif, .. }) => unif,
+                            _ => Uniformity::Divergent,
+                        };
+                        if spv.decorations.get(&rid).is_some_and(|d| d.non_uniform) {
+                            u = Uniformity::Divergent;
+                        }
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    Op::GroupNonUniformAll
+                    | Op::GroupNonUniformAny
+                    | Op::GroupNonUniformAllEqual
+                    | Op::GroupNonUniformBallot
+                    | Op::GroupNonUniformBroadcastFirst => {
+                        let Some(rid) = inst.result_id else {
+                            continue;
+                        };
+                        let u = if spv.decorations.get(&rid).is_some_and(|d| d.non_uniform) {
+                            Uniformity::Divergent
+                        } else {
+                            Uniformity::Strip.max(b_cf)
+                        };
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    Op::GroupNonUniformBroadcast => {
+                        let Some(rid) = inst.result_id else {
+                            continue;
+                        };
+                        let idx_u = inst
+                            .operands
+                            .get(4)
+                            .map(|&id| get_u(&vals, id))
+                            .unwrap_or(Uniformity::Divergent);
+                        let u = if subgroup_size == 4
+                            && idx_u <= Uniformity::Strip
+                            && !spv.decorations.get(&rid).is_some_and(|d| d.non_uniform)
+                        {
+                            Uniformity::Strip.max(b_cf)
+                        } else {
+                            Uniformity::Divergent
+                        };
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    Op::GroupNonUniformIAdd
+                    | Op::GroupNonUniformFAdd
+                    | Op::GroupNonUniformIMul
+                    | Op::GroupNonUniformFMul
+                    | Op::GroupNonUniformSMin
+                    | Op::GroupNonUniformUMin
+                    | Op::GroupNonUniformFMin
+                    | Op::GroupNonUniformSMax
+                    | Op::GroupNonUniformUMax
+                    | Op::GroupNonUniformFMax
+                    | Op::GroupNonUniformBitwiseAnd
+                    | Op::GroupNonUniformBitwiseOr
+                    | Op::GroupNonUniformBitwiseXor
+                    | Op::GroupNonUniformLogicalAnd
+                    | Op::GroupNonUniformLogicalOr
+                    | Op::GroupNonUniformLogicalXor => {
+                        let Some(rid) = inst.result_id else {
+                            continue;
+                        };
+                        let is_reduce = inst.operands.get(3).copied() == Some(0);
+                        let u = if is_reduce
+                            && !spv.decorations.get(&rid).is_some_and(|d| d.non_uniform)
+                        {
+                            Uniformity::Strip.max(b_cf)
+                        } else {
+                            Uniformity::Divergent
+                        };
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    Op::Nop | Op::Undef => {
+                        if let Some(rid) = inst.result_id {
+                            if spv.decorations.get(&rid).is_some_and(|d| d.non_uniform) {
+                                let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                                if *e != Uniformity::Divergent {
+                                    *e = Uniformity::Divergent;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    Op::FNegate
+                    | Op::FAdd
+                    | Op::FSub
+                    | Op::FMul
+                    | Op::FDiv
+                    | Op::FRem
+                    | Op::FMod
+                    | Op::SNegate
+                    | Op::IAdd
+                    | Op::ISub
+                    | Op::IMul
+                    | Op::UDiv
+                    | Op::SDiv
+                    | Op::UMod
+                    | Op::SRem
+                    | Op::SMod
+                    | Op::IAddCarry
+                    | Op::ISubBorrow
+                    | Op::UMulExtended
+                    | Op::SMulExtended
+                    | Op::ShiftRightLogical
+                    | Op::ShiftRightArithmetic
+                    | Op::ShiftLeftLogical
+                    | Op::BitwiseOr
+                    | Op::BitwiseXor
+                    | Op::BitwiseAnd
+                    | Op::Not
+                    | Op::BitFieldInsert
+                    | Op::BitFieldSExtract
+                    | Op::BitFieldUExtract
+                    | Op::BitReverse
+                    | Op::BitCount
+                    | Op::LogicalEqual
+                    | Op::LogicalNotEqual
+                    | Op::LogicalOr
+                    | Op::LogicalAnd
+                    | Op::LogicalNot
+                    | Op::Select
+                    | Op::Any
+                    | Op::All
+                    | Op::IsNan
+                    | Op::IsInf
+                    | Op::IsFinite
+                    | Op::IsNormal
+                    | Op::SignBitSet
+                    | Op::LessOrGreater
+                    | Op::Ordered
+                    | Op::Unordered
+                    | Op::IEqual
+                    | Op::INotEqual
+                    | Op::UGreaterThan
+                    | Op::SGreaterThan
+                    | Op::UGreaterThanEqual
+                    | Op::SGreaterThanEqual
+                    | Op::ULessThan
+                    | Op::SLessThan
+                    | Op::ULessThanEqual
+                    | Op::SLessThanEqual
+                    | Op::FOrdEqual
+                    | Op::FUnordEqual
+                    | Op::FOrdNotEqual
+                    | Op::FUnordNotEqual
+                    | Op::FOrdLessThan
+                    | Op::FUnordLessThan
+                    | Op::FOrdGreaterThan
+                    | Op::FUnordGreaterThan
+                    | Op::FOrdLessThanEqual
+                    | Op::FUnordLessThanEqual
+                    | Op::FOrdGreaterThanEqual
+                    | Op::FUnordGreaterThanEqual
+                    | Op::ConvertFToU
+                    | Op::ConvertFToS
+                    | Op::ConvertSToF
+                    | Op::ConvertUToF
+                    | Op::UConvert
+                    | Op::SConvert
+                    | Op::FConvert
+                    | Op::QuantizeToF16
+                    | Op::CompositeConstruct
+                    | Op::CompositeInsert
+                    | Op::VectorShuffle
+                    | Op::VectorExtractDynamic
+                    | Op::VectorInsertDynamic
+                    | Op::Transpose
+                    | Op::VectorTimesScalar
+                    | Op::MatrixTimesScalar
+                    | Op::VectorTimesMatrix
+                    | Op::MatrixTimesVector
+                    | Op::MatrixTimesMatrix
+                    | Op::OuterProduct
+                    | Op::Dot
+                    | Op::SDot
+                    | Op::UDot
+                    | Op::SUDot
+                    | Op::SDotAccSat
+                    | Op::UDotAccSat
+                    | Op::SUDotAccSat
+                    | Op::Bitcast => {
+                        let Some(rid) = inst.result_id else {
+                            continue;
+                        };
+                        let is_ptr_res = inst.result_type.is_some_and(|rt| {
+                            matches!(spv.types.get(&rt), Some(SpirvType::Pointer { .. }))
+                        });
+                        let mut u = if is_ptr_res
+                            || spv.decorations.get(&rid).is_some_and(|d| d.non_uniform)
+                        {
+                            if is_ptr_res {
+                                ptrs.insert(rid, UnifPtr::Other);
+                            }
+                            Uniformity::Divergent
+                        } else if spirv_inst_id_operand_indices(inst, &mut id_slots) {
+                            let mut acc = Uniformity::Wave;
+                            for &slot in &id_slots {
+                                acc = acc.max(get_u(&vals, inst.operands[slot]));
+                            }
+                            acc
+                        } else {
+                            Uniformity::Divergent
+                        };
+                        if is_ptr_res && spirv_inst_id_operand_indices(inst, &mut id_slots) {
+                            for &slot in &id_slots {
+                                if let Some(UnifPtr::Local { root_var, .. }) =
+                                    ptrs.get(&inst.operands[slot]).copied()
+                                {
+                                    let entry = local_var_unif
+                                        .entry(root_var)
+                                        .or_insert(Uniformity::Divergent);
+                                    if *entry != Uniformity::Divergent {
+                                        *entry = Uniformity::Divergent;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if matches!(inst.op, Op::Select)
+                            && inst
+                                .operands
+                                .get(2)
+                                .is_some_and(|&c| get_u(&vals, c) == Uniformity::Divergent)
+                        {
+                            u = Uniformity::Divergent;
+                        }
+                        let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                        if u > *e {
+                            *e = u;
+                            changed = true;
+                        }
+                    }
+                    _ => {
+                        if spirv_inst_id_operand_indices(inst, &mut id_slots) {
+                            for &slot in &id_slots {
+                                if let Some(UnifPtr::Local { root_var, .. }) =
+                                    ptrs.get(&inst.operands[slot]).copied()
+                                {
+                                    let entry = local_var_unif
+                                        .entry(root_var)
+                                        .or_insert(Uniformity::Divergent);
+                                    if *entry != Uniformity::Divergent {
+                                        *entry = Uniformity::Divergent;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(rid) = inst.result_id {
+                            if inst.result_type.is_some_and(|rt| {
+                                matches!(spv.types.get(&rt), Some(SpirvType::Pointer { .. }))
+                            }) {
+                                ptrs.insert(rid, UnifPtr::Other);
+                            }
+                            let e = vals.entry(rid).or_insert(Uniformity::Wave);
+                            if *e != Uniformity::Divergent {
+                                *e = Uniformity::Divergent;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+
+    if !converged {
+        for v in vals.values_mut() {
+            *v = Uniformity::Divergent;
+        }
+        for b in block_cf.values_mut() {
+            *b = Uniformity::Divergent;
+        }
+        for r in out.resource_unif.values_mut() {
+            *r = Uniformity::Divergent;
+        }
+    } else {
+        for (&pid, &p) in &ptrs {
+            let is_wave_ro = match p {
+                UnifPtr::PushConst { unif, .. } | UnifPtr::Uniform { unif, .. } => {
+                    unif == Uniformity::Wave
+                }
+                UnifPtr::StorageBuffer {
+                    non_writable: true,
+                    unif,
+                    ..
+                } => unif == Uniformity::Wave,
+                _ => false,
+            };
+            if is_wave_ro {
+                out.wave_unif_ro_ptrs.insert(pid);
+            }
+            if let UnifPtr::Local { root_var, unif } = p {
+                let lv_u = local_var_unif
+                    .get(&root_var)
+                    .copied()
+                    .unwrap_or(Uniformity::Divergent);
+                out.ptr_arg_unif.insert(pid, lv_u.max(unif));
+            }
+        }
+    }
+
+    out.vals = vals;
+    out.block_cf = block_cf;
+    out
+}
+
+/// Entry describing one `Wave`-uniform SSA result hoisted into the wave prologue's
+/// `wave_unif_slot` stack buffer (4 bytes per scalar component, reloaded via `splat(load)`).
+#[derive(Clone, Debug)]
+pub(super) struct WaveUnifSlotEntry {
+    pub(super) rid: u32,
+    pub(super) ty_id: u32,
+    pub(super) comp_tys: Vec<types::Type>,
+    pub(super) byte_offset: i32,
+}
+
+#[derive(Default, Clone, Debug)]
+pub(super) struct WaveUnifHoistPlan {
+    /// Sorted entry-block instruction indices to evaluate ONCE in the wave prologue.
+    pub(super) slice_insts: Vec<usize>,
+    /// Function-local variable IDs referenced by `slice_insts` (initialized before prologue eval).
+    pub(super) slice_local_vars: Vec<u32>,
+    /// Hoisted outputs stored into `wave_unif_slot`.
+    pub(super) outputs: Vec<WaveUnifSlotEntry>,
+    /// Entry-block instruction indices to skip inside the per-strip loop (already hoisted!).
+    pub(super) skip_entry_insts: HashSet<usize>,
+    /// Total byte size of `wave_unif_slot` (16-byte aligned, `0` when empty).
+    pub(super) slot_bytes: u32,
+}
+
+/// Plan explicit wave-prologue hoisting for heavy `Wave`-uniform work in `func.blocks[0]`
+/// (pure `OpFunctionCall`s like `terrainLo`/`tunnelCenter`/`slRot` and heavy GLSL.std.450
+/// transcendentals like `sin`/`cos`/`atan`/`pow`/`normalize`/`inverse`) that Cranelift LICM
+/// cannot hoist out of the 16-strip wave loop on its own.
+pub(super) fn plan_wave_uniform_hoist(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    func_unif: &FuncUniformity,
+    outlined_plan: &OutlinedHelperPlan,
+) -> WaveUnifHoistPlan {
+    const MAX_HOIST_SLOT_BYTES: u32 = 1024;
+    let mut plan = WaveUnifHoistPlan::default();
+    let Some(entry) = func.blocks.first() else {
+        return plan;
+    };
+    let func_var_set: HashSet<u32> = func.local_vars.iter().map(|v| v.id).collect();
+    let mut id_to_inst: HashMap<u32, usize> = HashMap::new();
+    let mut id_to_type: HashMap<u32, u32> = HashMap::new();
+    let mut local_ptr_root: HashMap<u32, u32> = func_var_set.iter().map(|&v| (v, v)).collect();
+    let mut local_stores: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut inst_local_store_deps: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut unresolved_func_ptr_insts: HashSet<usize> = HashSet::new();
+    let mut candidates: Vec<(usize, u32, u32, Vec<types::Type>)> = Vec::new();
+    let mut stop_idx = entry.instructions.len();
+    let mut id_slots = Vec::new();
+    let is_func_ptr_id = |id: u32, id_to_type: &HashMap<u32, u32>| -> bool {
+        id_to_type.get(&id).is_some_and(|ty_id| {
+            matches!(
+                spv.types.get(ty_id),
+                Some(SpirvType::Pointer {
+                    storage_class: StorageClass::Function,
+                    ..
+                })
+            )
+        })
+    };
+
+    for (idx, inst) in entry.instructions.iter().enumerate() {
+        if let Some(rid) = inst.result_id {
+            id_to_inst.insert(rid, idx);
+            if let Some(rty) = inst.result_type {
+                id_to_type.insert(rid, rty);
+            }
+        }
+        match inst.op {
+            Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject => {
+                if let (Some(rid), Some(&base_id)) = (inst.result_id, inst.operands.get(2)) {
+                    if let Some(&root) = local_ptr_root.get(&base_id) {
+                        local_ptr_root.insert(rid, root);
+                    }
+                }
+            }
+            Op::CopyMemory
+            | Op::CopyMemorySized
+            | Op::CooperativeMatrixStoreKHR
+            | Op::Kill
+            | Op::TerminateInvocation
+            | Op::DemoteToHelperInvocation
+            | Op::ImageWrite
+            | Op::AtomicLoad
+            | Op::AtomicStore
+            | Op::AtomicExchange
+            | Op::AtomicCompareExchange
+            | Op::AtomicCompareExchangeWeak
+            | Op::AtomicIIncrement
+            | Op::AtomicIDecrement
+            | Op::AtomicIAdd
+            | Op::AtomicFAddEXT
+            | Op::AtomicISub
+            | Op::AtomicSMin
+            | Op::AtomicUMin
+            | Op::AtomicSMax
+            | Op::AtomicUMax
+            | Op::AtomicAnd
+            | Op::AtomicOr
+            | Op::AtomicXor
+            | Op::ControlBarrier
+            | Op::MemoryBarrier
+            | Op::ReadClockKHR => {
+                stop_idx = idx;
+                break;
+            }
+            Op::Store => {
+                let Some(&ptr_id) = inst.operands.first() else {
+                    stop_idx = idx;
+                    break;
+                };
+                if func_var_set.contains(&ptr_id) {
+                    // Whole-variable overwrite supersedes earlier stores to `ptr_id`.
+                    local_stores.insert(ptr_id, vec![idx]);
+                } else if let Some(&root) = local_ptr_root.get(&ptr_id) {
+                    // Partial store through an `OpAccessChain`/`OpCopyObject` derived pointer:
+                    // preserve earlier stores to other fields/elements of `root`.
+                    local_stores.entry(root).or_default().push(idx);
+                } else {
+                    // Stop scanning past stores to globals/SSBOs/outputs/Private or unresolved
+                    // derived `Function` pointers.
+                    let is_out = spv
+                        .global_vars
+                        .get(&ptr_id)
+                        .is_some_and(|gv| gv.storage_class == StorageClass::Output);
+                    if !is_out {
+                        stop_idx = idx;
+                        break;
+                    }
+                }
+            }
+            Op::Load => {
+                if let Some(&ptr_id) = inst.operands.get(2) {
+                    if let Some(&root) = local_ptr_root.get(&ptr_id) {
+                        if let Some(stores) = local_stores.get(&root) {
+                            inst_local_store_deps
+                                .entry(idx)
+                                .or_default()
+                                .extend(stores.iter().copied());
+                        }
+                    } else if is_func_ptr_id(ptr_id, &id_to_type) {
+                        unresolved_func_ptr_insts.insert(idx);
+                    }
+                }
+            }
+            Op::FunctionCall => {
+                let Some(&cid) = inst.operands.get(2) else {
+                    stop_idx = idx;
+                    break;
+                };
+                let mut vis = HashSet::new();
+                if !callee_is_side_effect_free(spv, cid, &mut vis) {
+                    stop_idx = idx;
+                    break;
+                }
+                let mut unresolved_arg = false;
+                for &aid in inst.operands.iter().skip(3) {
+                    if let Some(&root) = local_ptr_root.get(&aid) {
+                        if let Some(stores) = local_stores.get(&root) {
+                            inst_local_store_deps
+                                .entry(idx)
+                                .or_default()
+                                .extend(stores.iter().copied());
+                        }
+                        // A side-effect-free callee may still write Function pointer parameters.
+                        local_stores.entry(root).or_default().push(idx);
+                    } else if is_func_ptr_id(aid, &id_to_type) {
+                        unresolved_arg = true;
+                        break;
+                    }
+                }
+                if unresolved_arg {
+                    stop_idx = idx;
+                    break;
+                }
+                if let Some((rt, rid)) = inst.result_pair() {
+                    if func_unif.get(rid) == Uniformity::Wave {
+                        let is_pure_callee = outlined_plan.specs.contains_key(&cid)
+                            || func_is_transitively_pure(spv, cid);
+                        if is_pure_callee {
+                            let mut comps = Vec::new();
+                            if spirv_pure_simd4_components(spv, rt, 0, 16, &mut comps)
+                                && !comps.is_empty()
+                            {
+                                candidates.push((idx, rid, rt, comps));
+                            }
+                        }
+                    }
+                }
+            }
+            Op::ExtInst => {
+                if ext_inst_out_ptr(spv, inst).is_some() {
+                    stop_idx = idx;
+                    break;
+                }
+                if let Some((rt, rid)) = inst.result_pair() {
+                    if func_unif.get(rid) == Uniformity::Wave
+                        && inst.operands.len() >= 4
+                        && Some(inst.operands[2]) == spv.glsl_std_450_id
+                    {
+                        let is_heavy = matches!(
+                            GlslStd450Op::from_u32(inst.operands[3]),
+                            Some(
+                                GlslStd450Op::Sin
+                                    | GlslStd450Op::Cos
+                                    | GlslStd450Op::Tan
+                                    | GlslStd450Op::Asin
+                                    | GlslStd450Op::Acos
+                                    | GlslStd450Op::Atan
+                                    | GlslStd450Op::Atan2
+                                    | GlslStd450Op::Sinh
+                                    | GlslStd450Op::Cosh
+                                    | GlslStd450Op::Tanh
+                                    | GlslStd450Op::Asinh
+                                    | GlslStd450Op::Acosh
+                                    | GlslStd450Op::Atanh
+                                    | GlslStd450Op::Exp
+                                    | GlslStd450Op::Exp2
+                                    | GlslStd450Op::Log
+                                    | GlslStd450Op::Log2
+                                    | GlslStd450Op::Pow
+                                    | GlslStd450Op::Sqrt
+                                    | GlslStd450Op::InverseSqrt
+                                    | GlslStd450Op::Normalize
+                                    | GlslStd450Op::MatrixInverse
+                                    | GlslStd450Op::Determinant
+                            )
+                        );
+                        if is_heavy {
+                            let mut comps = Vec::new();
+                            if spirv_pure_simd4_components(spv, rt, 0, 16, &mut comps)
+                                && !comps.is_empty()
+                            {
+                                candidates.push((idx, rid, rt, comps));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if candidates.is_empty() {
+        return plan;
+    }
+
+    // Verify each candidate's transitive backward slice inside `entry[..stop_idx]` is 100% pure
+    // and wave-prologue-safe (no strip-dependent builtins, no images, no Private/Workgroup/Output).
+    let mut accepted_slice: HashSet<usize> = HashSet::new();
+    let mut accepted_locals: HashSet<u32> = HashSet::new();
+    let mut next_off: u32 = 0;
+
+    for (cand_idx, rid, ty_id, comp_tys) in candidates {
+        let bytes = (comp_tys.len() as u32).saturating_mul(4);
+        if next_off.saturating_add(bytes) > MAX_HOIST_SLOT_BYTES {
+            continue;
+        }
+        let mut local_slice: HashSet<usize> = HashSet::new();
+        let mut local_vars_used: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<usize> = vec![cand_idx];
+        let mut slice_ok = true;
+
+        while let Some(i_idx) = stack.pop() {
+            if i_idx >= stop_idx || !local_slice.insert(i_idx) {
+                continue;
+            }
+            if unresolved_func_ptr_insts.contains(&i_idx) {
+                slice_ok = false;
+                break;
+            }
+            let inst = &entry.instructions[i_idx];
+            if inst.op == Op::Phi
+                || matches!(
+                    inst.op,
+                    Op::DPdx
+                        | Op::DPdy
+                        | Op::Fwidth
+                        | Op::DPdxFine
+                        | Op::DPdyFine
+                        | Op::FwidthFine
+                        | Op::DPdxCoarse
+                        | Op::DPdyCoarse
+                        | Op::FwidthCoarse
+                        | Op::ImageSampleImplicitLod
+                        | Op::ImageSampleExplicitLod
+                        | Op::ImageSampleDrefImplicitLod
+                        | Op::ImageSampleDrefExplicitLod
+                        | Op::ImageSampleProjImplicitLod
+                        | Op::ImageSampleProjExplicitLod
+                        | Op::ImageSampleProjDrefImplicitLod
+                        | Op::ImageSampleProjDrefExplicitLod
+                        | Op::ImageFetch
+                        | Op::ImageRead
+                        | Op::ImageGather
+                        | Op::ImageDrefGather
+                        | Op::ImageQueryLod
+                        | Op::CooperativeMatrixLoadKHR
+                        | Op::CooperativeMatrixStoreKHR
+                        | Op::CooperativeMatrixMulAddKHR
+                )
+            {
+                slice_ok = false;
+                break;
+            }
+            if !spirv_inst_id_operand_indices(inst, &mut id_slots) {
+                slice_ok = false;
+                break;
+            }
+            // Also check OpStore dst operand (which is an ID in slot 0).
+            for &slot in &id_slots {
+                let op_id = inst.operands[slot];
+                if spv.consts.contains_key(&op_id) {
+                    continue;
+                }
+                if func_var_set.contains(&op_id) {
+                    local_vars_used.insert(op_id);
+                    continue;
+                }
+                if let Some(gv) = spv.global_vars.get(&op_id) {
+                    let gv_ok = match gv.storage_class {
+                        StorageClass::PushConstant => true,
+                        StorageClass::Uniform => {
+                            !spv.decorations
+                                .get(&gv.pointee_ty)
+                                .is_some_and(|d| d.buffer_block)
+                                || func_unif.ro_ssbo_ptrs.contains(&op_id)
+                        }
+                        StorageClass::StorageBuffer => func_unif.ro_ssbo_ptrs.contains(&op_id),
+                        StorageClass::Input => {
+                            // Only wave-uniform builtins or flat FS inputs are valid in the wave prologue!
+                            gv.decorations.flat
+                                || gv.decorations.builtin.is_some_and(|bi| {
+                                    matches!(
+                                        bi,
+                                        BuiltIn::WorkgroupId
+                                            | BuiltIn::NumWorkgroups
+                                            | BuiltIn::WorkgroupSize
+                                            | BuiltIn::SubgroupSize
+                                            | BuiltIn::SubgroupMaxSize
+                                            | BuiltIn::NumSubgroups
+                                            | BuiltIn::NumEnqueuedSubgroups
+                                            | BuiltIn::InstanceIndex
+                                            | BuiltIn::BaseVertex
+                                            | BuiltIn::BaseInstance
+                                            | BuiltIn::DrawIndex
+                                            | BuiltIn::FrontFacing
+                                            | BuiltIn::PrimitiveId
+                                            | BuiltIn::Layer
+                                            | BuiltIn::ViewportIndex
+                                            | BuiltIn::ViewIndex
+                                            | BuiltIn::DeviceIndex
+                                            | BuiltIn::SampleId
+                                            | BuiltIn::SamplePosition
+                                    )
+                                })
+                        }
+                        _ => false,
+                    };
+                    if !gv_ok {
+                        slice_ok = false;
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(&def_idx) = id_to_inst.get(&op_id) {
+                    if def_idx >= i_idx {
+                        slice_ok = false;
+                        break;
+                    }
+                    stack.push(def_idx);
+                } else {
+                    // Defined in another block or unknown ID -> abort this candidate.
+                    slice_ok = false;
+                    break;
+                }
+            }
+            if !slice_ok {
+                break;
+            }
+            if let Some(s_deps) = inst_local_store_deps.get(&i_idx) {
+                for &s_idx in s_deps {
+                    if s_idx >= i_idx {
+                        slice_ok = false;
+                        break;
+                    }
+                    stack.push(s_idx);
+                }
+            }
+            if !slice_ok {
+                break;
+            }
+        }
+
+        if slice_ok {
+            accepted_slice.extend(local_slice);
+            accepted_locals.extend(local_vars_used);
+            plan.outputs.push(WaveUnifSlotEntry {
+                rid,
+                ty_id,
+                comp_tys,
+                byte_offset: next_off as i32,
+            });
+            plan.skip_entry_insts.insert(cand_idx);
+            next_off = next_off.saturating_add(bytes);
+        }
+    }
+
+    if plan.outputs.is_empty() {
+        return plan;
+    }
+    let mut slice_insts: Vec<usize> = accepted_slice.into_iter().collect();
+    slice_insts.sort_unstable();
+    let mut slice_local_vars: Vec<u32> = accepted_locals.into_iter().collect();
+    slice_local_vars.sort_unstable();
+    plan.slice_insts = slice_insts;
+    plan.slice_local_vars = slice_local_vars;
+    plan.slot_bytes = (next_off.saturating_add(15)) & !15;
+    plan
+}
+
+/// Static `(img, samp, flags)` key for a per-wave stack-cached `ResolvedQuadSampler` slot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct StaticSamplerKey {
+    pub(super) img_set: u32,
+    pub(super) img_binding: u32,
+    pub(super) img_arr_elem: u32,
+    pub(super) samp_set: u32,
+    pub(super) samp_binding: u32,
+    pub(super) samp_arr_elem: u32,
+    pub(super) samp_is_combined: bool,
+    pub(super) flags: u32,
+}
+
+#[derive(Default, Clone, Debug)]
+pub(super) struct WaveResolvedSamplerPlan {
+    /// Unique static `(img, samp, flags)` keys resolved ONCE in the wave prologue (<= 16).
+    pub(super) keys: Vec<StaticSamplerKey>,
+    /// Map from `OpImageSample*` result ID -> index into `keys`.
+    pub(super) inst_to_key: HashMap<u32, usize>,
+}
+
+/// Identify non-wave-batched `OpImageSample*` instructions (inside loops, branches, or DB
+/// pipelines) with compile-time static `(img, samp, flags)` so their descriptor lookup,
+/// format/filter/swizzle checks, and hardened DB sanitization are hoisted once per wave into
+/// stack-cached 64-byte `ResolvedQuadSampler` slots!
+pub(super) fn plan_wave_resolved_samplers(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    wave_tex_ready_ids: &HashSet<u32>,
+    db_layout: Option<&DbPipelineLayoutDesc>,
+) -> WaveResolvedSamplerPlan {
+    const MAX_RESOLVED_SAMPLERS: usize = 16;
+    let mut plan = WaveResolvedSamplerPlan::default();
+    if func.blocks.is_empty() {
+        return plan;
+    }
+
+    let is_db_set = |set: u32| -> bool {
+        db_layout.is_some_and(|dl| {
+            dl.sets
+                .get(set as usize)
+                .and_then(|o| o.as_ref())
+                .is_some_and(|ds| !ds.is_push_descriptor)
+        })
+    };
+
+    // Map static UniformConstant pointers `(set, binding, arr_elem, pointee_ty)` across all blocks.
+    let mut uc_ptrs: HashMap<u32, (u32, u32, u32, u32)> = HashMap::new();
+    for gv in spv.global_vars.values() {
+        if gv.storage_class == StorageClass::UniformConstant {
+            let set = gv.decorations.descriptor_set.unwrap_or(0);
+            let binding = gv.decorations.binding.unwrap_or(0);
+            if (set as usize) < MAX_DESCRIPTOR_SETS {
+                uc_ptrs.insert(gv.id, (set, binding, 0, gv.pointee_ty));
+            }
+        }
+    }
+    let mut static_res: HashMap<u32, (u32, u32, u32, u32, u32, u32, bool, u32)> = HashMap::new();
+    // Propagate through AccessChain / CopyObject / Load / SampledImage / Image (2 passes covers all DAG orders).
+    for _ in 0..3 {
+        for blk in &func.blocks {
+            for inst in &blk.instructions {
+                match inst.op {
+                    Op::AccessChain | Op::InBoundsAccessChain => {
+                        let (Some(rid), Some(&base)) = (inst.result_id, inst.operands.get(2))
+                        else {
+                            continue;
+                        };
+                        if let Some(&(set, mut binding, mut arr_elem, mut pty)) = uc_ptrs.get(&base)
+                        {
+                            if inst.operands.len() >= 4 {
+                                let mut ok = true;
+                                for &idx_id in &inst.operands[3..] {
+                                    let Some(idx) = spv.const_as_u32(idx_id) else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    let Some(
+                                        SpirvType::Array { elem_ty, .. }
+                                        | SpirvType::RuntimeArray { elem_ty, .. },
+                                    ) = spv.types.get(&pty)
+                                    else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    let elem_ty = *elem_ty;
+                                    // Match `ptr.rs::desc_array_elem_count` for multi-dimensional
+                                    // UniformConstant arrays (`sampler2D tex[2][3]`).
+                                    let mut stride = 1u32;
+                                    let mut cur_t = elem_ty;
+                                    for _ in 0..16 {
+                                        match spv.types.get(&cur_t) {
+                                            Some(SpirvType::Array {
+                                                elem_ty: inner,
+                                                len_const_id,
+                                                ..
+                                            }) => {
+                                                let len =
+                                                    spv.const_as_u32(*len_const_id).unwrap_or(1);
+                                                let Some(next) = stride.checked_mul(len) else {
+                                                    ok = false;
+                                                    break;
+                                                };
+                                                stride = next;
+                                                cur_t = *inner;
+                                            }
+                                            _ => break,
+                                        }
+                                    }
+                                    if !ok {
+                                        break;
+                                    }
+                                    let Some(scaled) = idx.checked_mul(stride) else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    if is_db_set(set) {
+                                        let Some(next_ae) = arr_elem.checked_add(scaled) else {
+                                            ok = false;
+                                            break;
+                                        };
+                                        arr_elem = next_ae;
+                                    } else {
+                                        let Some(next_b) = binding.checked_add(scaled) else {
+                                            ok = false;
+                                            break;
+                                        };
+                                        binding = next_b;
+                                        arr_elem = 0;
+                                    }
+                                    pty = elem_ty;
+                                }
+                                if ok {
+                                    uc_ptrs.insert(rid, (set, binding, arr_elem, pty));
+                                }
+                            }
+                        }
+                    }
+                    Op::CopyObject => {
+                        let (Some(rid), Some(&src)) = (inst.result_id, inst.operands.get(2)) else {
+                            continue;
+                        };
+                        if let Some(&v) = uc_ptrs.get(&src) {
+                            uc_ptrs.insert(rid, v);
+                        }
+                        if let Some(&v) = static_res.get(&src) {
+                            static_res.insert(rid, v);
+                        }
+                    }
+                    Op::Load => {
+                        let (Some(rid), Some(&ptr_id)) = (inst.result_id, inst.operands.get(2))
+                        else {
+                            continue;
+                        };
+                        if let Some(&(set, binding, arr_elem, pty)) = uc_ptrs.get(&ptr_id) {
+                            let (img_ty, samp_is_combined) = match spv.types.get(&pty) {
+                                Some(SpirvType::SampledImage { image_ty }) => (*image_ty, true),
+                                _ => (pty, false),
+                            };
+                            static_res.insert(
+                                rid,
+                                (
+                                    set,
+                                    binding,
+                                    arr_elem,
+                                    set,
+                                    binding,
+                                    arr_elem,
+                                    samp_is_combined,
+                                    img_ty,
+                                ),
+                            );
+                        }
+                    }
+                    Op::SampledImage => {
+                        let (Some(rid), Some(&img_id), Some(&samp_id)) =
+                            (inst.result_id, inst.operands.get(2), inst.operands.get(3))
+                        else {
+                            continue;
+                        };
+                        if let (
+                            Some(&(is, ib, ia, _, _, _, _, img_ty)),
+                            Some(&(_, _, _, ss, sb, sa, sc, _)),
+                        ) = (static_res.get(&img_id), static_res.get(&samp_id))
+                        {
+                            static_res.insert(rid, (is, ib, ia, ss, sb, sa, sc, img_ty));
+                        }
+                    }
+                    Op::Image => {
+                        let (Some(rid), Some(&si_id)) = (inst.result_id, inst.operands.get(2))
+                        else {
+                            continue;
+                        };
+                        if let Some(&v) = static_res.get(&si_id) {
+                            static_res.insert(rid, v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut key_to_idx: HashMap<StaticSamplerKey, usize> = HashMap::new();
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            let Some((is_explicit, is_dref, _is_proj)) = is_image_sample_op(inst.op) else {
+                continue;
+            };
+            let Some(rid) = inst.result_id else {
+                continue;
+            };
+            if wave_tex_ready_ids.contains(&rid) {
+                continue;
+            }
+            let Some(&si_id) = inst.operands.get(2) else {
+                continue;
+            };
+            let Some(&(is, ib, ia, ss, sb, sa, sc, img_ty)) = static_res.get(&si_id) else {
+                continue;
+            };
+            let (dim, is_arrayed) = match spv.types.get(&img_ty) {
+                Some(SpirvType::Image { dim, arrayed, .. }) => (*dim, *arrayed != 0),
+                _ => continue,
+            };
+            let ops = &inst.operands;
+            let mask_idx = if is_dref { 5 } else { 4 };
+            let mask = ops.get(mask_idx).copied().unwrap_or(0);
+            let has_bias = (mask & 0x0001) != 0;
+            let has_grad = (mask & 0x0004) != 0;
+            let has_const_off = (mask & 0x0008) != 0;
+            let has_dyn_off = (mask & 0x0010) != 0;
+            let has_min_lod = (mask & 0x0080) != 0;
+            // ConstOffset packs `(ox, oy)` into upper bits of `flags_u32`; leave to standard path.
+            if has_const_off {
+                continue;
+            }
+
+            let mut flags_u32 = 0u32;
+            if is_explicit {
+                flags_u32 |= SAMPLE_FLAG_EXPLICIT_LOD;
+            }
+            if is_dref {
+                flags_u32 |= SAMPLE_FLAG_DREF;
+            }
+            if has_bias {
+                flags_u32 |= SAMPLE_FLAG_BIAS;
+            }
+            if is_arrayed {
+                flags_u32 |= SAMPLE_FLAG_ARRAYED;
+            }
+            if dim == 0 {
+                flags_u32 |= SAMPLE_FLAG_DIM_1D;
+            }
+            if dim == 2 {
+                flags_u32 |= SAMPLE_FLAG_DIM_3D;
+            }
+            if dim == 3 {
+                flags_u32 |= SAMPLE_FLAG_DIM_CUBE;
+            }
+            if has_grad {
+                flags_u32 |= SAMPLE_FLAG_HAS_GRAD;
+            }
+            if has_min_lod {
+                flags_u32 |= SAMPLE_FLAG_HAS_MIN_LOD;
+            }
+            if has_dyn_off {
+                flags_u32 |= SAMPLE_FLAG_DYN_OFFSET;
+            }
+
+            let key = StaticSamplerKey {
+                img_set: is,
+                img_binding: ib,
+                img_arr_elem: ia,
+                samp_set: ss,
+                samp_binding: sb,
+                samp_arr_elem: sa,
+                samp_is_combined: sc,
+                flags: flags_u32,
+            };
+            let slot_idx = if let Some(&existing) = key_to_idx.get(&key) {
+                existing
+            } else {
+                if plan.keys.len() >= MAX_RESOLVED_SAMPLERS {
+                    continue;
+                }
+                let idx = plan.keys.len();
+                plan.keys.push(key);
+                key_to_idx.insert(key, idx);
+                idx
+            };
+            plan.inst_to_key.insert(rid, slot_idx);
+        }
+    }
+    plan
 }

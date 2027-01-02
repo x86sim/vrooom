@@ -2215,4 +2215,141 @@ mod tests {
             "next_y_back={next_y_back}"
         );
     }
+
+    #[test]
+    fn eval_rows_8x8_and_clip_all_simd_levels_match_scalar() {
+        fn run_with_simd<S: fearless_simd::Simd>(simd: S, label: &str) {
+            let mut seed = 0x1234_5678u32;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed
+            };
+            for case in 0..512usize {
+                let mut r_i = |range: i32| (next() as i32) % range;
+                let e0 = r_i(1 << 22);
+                let dx0 = r_i(1 << 18);
+                let dy0 = r_i(1 << 18);
+                let e1 = r_i(1 << 22);
+                let dx1 = r_i(1 << 18);
+                let dy1 = r_i(1 << 18);
+                let e2 = r_i(1 << 22);
+                let dx2 = r_i(1 << 18);
+                let dy2 = r_i(1 << 18);
+                let mut exp = [0u8; 8];
+                for y in 0..8i32 {
+                    let mut row = 0u8;
+                    for x in 0..8i32 {
+                        let v0 = e0
+                            .wrapping_add(x.wrapping_mul(dx0))
+                            .wrapping_add(y.wrapping_mul(dy0));
+                        let v1 = e1
+                            .wrapping_add(x.wrapping_mul(dx1))
+                            .wrapping_add(y.wrapping_mul(dy1));
+                        let v2 = e2
+                            .wrapping_add(x.wrapping_mul(dx2))
+                            .wrapping_add(y.wrapping_mul(dy2));
+                        if (v0 | v1 | v2) >= 0 {
+                            row |= 1u8 << x;
+                        }
+                    }
+                    exp[y as usize] = row;
+                }
+                let got = crate::edges::eval_rows_8x8_simd(
+                    simd, e0, dx0, dy0, e1, dx1, dy1, e2, dx2, dy2,
+                );
+                assert_eq!(got, exp, "1x mismatch case={case} level={label}");
+
+                let s0 = [r_i(1 << 14), r_i(1 << 14), r_i(1 << 14), r_i(1 << 14)];
+                let s1 = [r_i(1 << 14), r_i(1 << 14), r_i(1 << 14), r_i(1 << 14)];
+                let s2 = [r_i(1 << 14), r_i(1 << 14), r_i(1 << 14), r_i(1 << 14)];
+                let mut exp_m = [[0u8; 8]; 4];
+                for s in 0..4usize {
+                    for y in 0..8i32 {
+                        let mut row = 0u8;
+                        for x in 0..8i32 {
+                            let v0 = e0
+                                .wrapping_add(s0[s])
+                                .wrapping_add(x.wrapping_mul(dx0))
+                                .wrapping_add(y.wrapping_mul(dy0));
+                            let v1 = e1
+                                .wrapping_add(s1[s])
+                                .wrapping_add(x.wrapping_mul(dx1))
+                                .wrapping_add(y.wrapping_mul(dy1));
+                            let v2 = e2
+                                .wrapping_add(s2[s])
+                                .wrapping_add(x.wrapping_mul(dx2))
+                                .wrapping_add(y.wrapping_mul(dy2));
+                            if (v0 | v1 | v2) >= 0 {
+                                row |= 1u8 << x;
+                            }
+                        }
+                        exp_m[s][y as usize] = row;
+                    }
+                }
+                let got_m = crate::edges::eval_rows_8x8_msaa4_simd(
+                    simd, e0, dx0, dy0, s0, e1, dx1, dy1, s1, e2, dx2, dy2, s2,
+                );
+                assert_eq!(got_m, exp_m, "msaa4 mismatch case={case} level={label}");
+            }
+        }
+
+        let mut levels = Vec::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            if let Some(l) = fearless_simd::Level::new().as_sse2() {
+                levels.push(fearless_simd::Level::Sse2(l));
+            }
+            if let Some(l) = fearless_simd::Level::new().as_sse4_2() {
+                levels.push(fearless_simd::Level::Sse4_2(l));
+            }
+            if let Some(l) = fearless_simd::Level::new().as_avx2() {
+                levels.push(fearless_simd::Level::Avx2(l));
+            }
+            if let Some(l) = fearless_simd::Level::new().as_avx512() {
+                levels.push(fearless_simd::Level::Avx512(l));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if let Some(l) = fearless_simd::Level::new().as_neon() {
+                levels.push(fearless_simd::Level::Neon(l));
+            }
+        }
+        for level in levels {
+            let label = format!("{level:?}");
+            fearless_simd::dispatch!(level, simd => run_with_simd(simd, &label));
+        }
+
+        // Exhaustive branchless `apply_clip_rows` parity check across all edge/empty/full rects.
+        let src_rows = [0xAAu8, 0x55, 0xFF, 0x0F, 0xF0, 0x3C, 0xC3, 0x81];
+        for min_x in -2..=10 {
+            for max_x in min_x..=10 {
+                for min_y in -2..=10 {
+                    for max_y in min_y..=10 {
+                        let rect = PixelRect {
+                            min_x,
+                            min_y,
+                            max_x,
+                            max_y,
+                        };
+                        let mut got = src_rows;
+                        crate::edges::apply_clip_rows(&mut got, rect, 0, 0);
+                        let mut exp = [0u8; 8];
+                        for y in 0..8i32 {
+                            for x in 0..8i32 {
+                                if rect.contains_pixel(x, y)
+                                    && ((src_rows[y as usize] >> x) & 1) != 0
+                                {
+                                    exp[y as usize] |= 1u8 << x;
+                                }
+                            }
+                        }
+                        assert_eq!(got, exp, "clip rect={rect:?}");
+                    }
+                }
+            }
+        }
+    }
 }

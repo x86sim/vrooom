@@ -112,6 +112,7 @@ jobs:
             glslang-tools \
             libvulkan-dev \
             libwayland-dev \
+            libxcb-present-dev \
             libxcb-shm0-dev \
             libxcb1-dev \
             vulkan-tools \

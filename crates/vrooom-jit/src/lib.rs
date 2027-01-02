@@ -20,6 +20,7 @@ pub mod code_cache;
 pub mod compiler;
 #[cfg(target_arch = "x86_64")]
 mod f16c;
+pub mod coopmat;
 pub mod jit_arena;
 pub mod rt;
 pub mod runtime;
@@ -41,12 +42,12 @@ pub use compiler::{
     compile_vertex_shader, compile_vertex_shader_in_arena, compile_vertex_shader_in_arena_with_db,
     compile_vertex_shader_with_spec, compile_vertex_shader_with_spec_and_remap, CompileError,
     CompiledComputeShader, CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader,
-    XfbLayout, XfbOutputEntry, XfbSource, MAX_CU_OVERFLOW_SPILL,
+    FastColorSource, XfbLayout, XfbOutputEntry, XfbSource, MAX_CU_OVERFLOW_SPILL,
 };
 pub use jit_arena::{
     cached_native_isa, hash_shader_content, hash_shader_content_with_subgroup_size,
-    hash_shader_content_with_subgroup_size_and_db, sha256_tagged, JitArenaPool, JitArenaStats,
-    JitCodeLease, Sha256,
+    hash_shader_content_with_subgroup_size_and_db, host_page_size, sha256_tagged, JitArenaPool,
+    JitArenaStats, JitCodeLease, Sha256,
 };
 pub use runtime::{
     empty_buf_dir_ptr, empty_img_dir_ptr, empty_samp_dir_ptr, register_as_range,

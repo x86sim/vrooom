@@ -1212,6 +1212,291 @@ impl GraphicsArena {
                 && !state.stencil_test_enable
                 && hiz_res != HiZResult::TrivialReject
                 && state.depth_compare_op != sys::VK_COMPARE_OP_NEVER);
+
+        // Track #1 direct tile-ROP bypass for trivial single-output solid-fill, push-constant,
+        // and passthrough-varying (Gouraud) fragment shaders on cached 1× 32-bit targets.
+        // Skips Cranelift FS invocation and 1 KiB SOA color scratch completely!
+        if kill == crate::stats::KillStage::None
+            && !skip_fs_no_color_output
+            && skip_ds_after_fs
+            && state.wave_width == 64
+            && quad_base == 0
+            && color_count == 1
+            && (cached_color_mask & 1) != 0
+            && (fs_color_mask & 1) != 0
+            && !state.logic_op_enable
+            && !state.sample_locations_custom
+            && !state.alpha_to_coverage_enable
+            && (!state.depth_bounds.enable || early_ds_done || early_depth_bounds_done)
+        {
+            let blend0 = &state.color_blends[0];
+            let att0 = &state.color_targets[0];
+            let plan0 = state.color_cache_plans[0];
+            if (blend0.write_mask & 0xF) != 0
+                && plan0.bpp == 4
+                && is_cached_color_32_format(att0.format)
+            {
+                if let Some(fcs) = pipe.fs.as_ref().and_then(|fs| fs.fast_color_source) {
+                    enum ResolvedFast {
+                        Solid([f32; 4]),
+                        Gouraud(GouraudPlane),
+                        Fallback,
+                    }
+                    let resolved = match fcs {
+                        FastColorSource::Literal(mut rgba) => {
+                            if state.alpha_to_one_enable {
+                                rgba[3] = 1.0;
+                            }
+                            ResolvedFast::Solid(rgba)
+                        }
+                        FastColorSource::PushConstant { offsets, fallback } => {
+                            let mut rgba = fallback;
+                            let mut ok = true;
+                            for c in 0..4 {
+                                if let Some(off) = offsets[c] {
+                                    let Some(end) = (off as usize).checked_add(4) else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    if end <= state.push_constants_size as usize
+                                        && end <= state.push_constants.len()
+                                    {
+                                        let bytes: [u8; 4] = [
+                                            state.push_constants[off as usize],
+                                            state.push_constants[off as usize + 1],
+                                            state.push_constants[off as usize + 2],
+                                            state.push_constants[off as usize + 3],
+                                        ];
+                                        rgba[c] = f32::from_le_bytes(bytes);
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                if state.alpha_to_one_enable {
+                                    rgba[3] = 1.0;
+                                }
+                                ResolvedFast::Solid(rgba)
+                            } else {
+                                ResolvedFast::Fallback
+                            }
+                        }
+                        FastColorSource::Varying {
+                            slots,
+                            fallback,
+                            flat_mask,
+                            nopersp_mask,
+                        } => {
+                            let active_v =
+                                (tri.active_varying_count as usize).min(MAX_VARYING_SCALARS);
+                            let mut ch = [[0.0f32; 3]; 4];
+                            let mut all_const = true;
+                            let mut ok = true;
+                            for c in 0..4 {
+                                if let Some(slot) = slots[c] {
+                                    let s = slot as usize;
+                                    if s >= active_v {
+                                        ok = false;
+                                        break;
+                                    }
+                                    let v = tri.varyings[s];
+                                    if (flat_mask & (1u8 << c)) != 0 || (v[1] == 0.0 && v[2] == 0.0)
+                                    {
+                                        ch[c] = [v[0], 0.0, 0.0];
+                                    } else {
+                                        ch[c] = v;
+                                        all_const = false;
+                                    }
+                                } else {
+                                    ch[c] = [fallback[c], 0.0, 0.0];
+                                }
+                            }
+                            if !ok {
+                                ResolvedFast::Fallback
+                            } else if all_const {
+                                let mut rgba = [ch[0][0], ch[1][0], ch[2][0], ch[3][0]];
+                                if state.alpha_to_one_enable {
+                                    rgba[3] = 1.0;
+                                }
+                                ResolvedFast::Solid(rgba)
+                            } else if matches!(
+                                att0.format,
+                                sys::VK_FORMAT_R8G8B8A8_UNORM
+                                    | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32
+                                    | sys::VK_FORMAT_B8G8R8A8_UNORM
+                            ) {
+                                if state.alpha_to_one_enable {
+                                    ch[3] = [1.0, 0.0, 0.0];
+                                }
+                                let is_affine =
+                                    tri.q1 == tri.q0 && tri.q2 == tri.q0 && tri.q0.abs() >= 1e-20;
+                                ResolvedFast::Gouraud(GouraudPlane {
+                                    x0: tri.x0,
+                                    y0: tri.y0,
+                                    db1_dx: tri.db1_dx,
+                                    db1_dy: tri.db1_dy,
+                                    db2_dx: tri.db2_dx,
+                                    db2_dy: tri.db2_dy,
+                                    q0: tri.q0,
+                                    q1: tri.q1,
+                                    q2: tri.q2,
+                                    is_affine,
+                                    ch,
+                                    nopersp_mask,
+                                })
+                            } else {
+                                ResolvedFast::Fallback
+                            }
+                        }
+                    };
+                    match resolved {
+                        ResolvedFast::Solid(rgba) => {
+                            let t_rop = if stats_on {
+                                Some(std::time::Instant::now())
+                            } else {
+                                None
+                            };
+                            let interior =
+                                is_tile_interior(tile_px_x, tile_px_y, att0.width, att0.height);
+                            let handled =
+                                if is_noop_solid_color(att0.format, blend0, false, rgba, false) {
+                                    true
+                                } else {
+                                    let overwrite_all = interior
+                                        && pre_live_mask == u64::MAX
+                                        && is_opaque_full_blend(blend0, false);
+                                    let ok = unsafe {
+                                        let c_tile_ptr = cache.get_color_tile_ptr_mut(
+                                            plan0.slot as usize,
+                                            sub_idx,
+                                            tile_px_x,
+                                            tile_px_y,
+                                            interior,
+                                            overwrite_all,
+                                        );
+                                        rt_tile_solid_u32(
+                                            &mut *(c_tile_ptr as *mut TileU32),
+                                            att0.format,
+                                            blend0,
+                                            false,
+                                            tile_px_x,
+                                            tile_px_y,
+                                            att0.width,
+                                            att0.height,
+                                            interior,
+                                            pre_live_mask,
+                                            rgba,
+                                        )
+                                    };
+                                    if ok {
+                                        if state.track_subpass_dirty {
+                                            unsafe {
+                                                self.subpass_dirty.mark_dirty(st_idx, sub_idx);
+                                            }
+                                        }
+                                        cache.mark_color_slot_dirty(plan0.slot as usize, sub_idx);
+                                    }
+                                    ok
+                                };
+                            if handled {
+                                if !state.fs_invocations_counter.is_null() {
+                                    unsafe {
+                                        (*state.fs_invocations_counter).fetch_add(
+                                            pre_live_mask.count_ones() as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                                if !early_ds_done && !state.occlusion_query_counter.is_null() {
+                                    unsafe {
+                                        (*state.occlusion_query_counter).fetch_add(
+                                            pre_live_mask.count_ones() as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                                if let Some(t0) = t_rop {
+                                    crate::stats::STATS.worker_rop_ns.fetch_add(
+                                        t0.elapsed().as_nanos() as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                return early_depth_write_info;
+                            }
+                        }
+                        ResolvedFast::Gouraud(plane) => {
+                            let t_rop = if stats_on {
+                                Some(std::time::Instant::now())
+                            } else {
+                                None
+                            };
+                            let interior =
+                                is_tile_interior(tile_px_x, tile_px_y, att0.width, att0.height);
+                            let overwrite_all = interior
+                                && pre_live_mask == u64::MAX
+                                && is_opaque_full_blend(blend0, false);
+                            let handled = unsafe {
+                                let c_tile_ptr = cache.get_color_tile_ptr_mut(
+                                    plan0.slot as usize,
+                                    sub_idx,
+                                    tile_px_x,
+                                    tile_px_y,
+                                    interior,
+                                    overwrite_all,
+                                );
+                                rt_tile_gouraud_u32(
+                                    &mut *(c_tile_ptr as *mut TileU32),
+                                    att0.format,
+                                    blend0,
+                                    false,
+                                    tile_px_x,
+                                    tile_px_y,
+                                    att0.width,
+                                    att0.height,
+                                    interior,
+                                    pre_live_mask,
+                                    &plane,
+                                )
+                            };
+                            if handled {
+                                if state.track_subpass_dirty {
+                                    unsafe {
+                                        self.subpass_dirty.mark_dirty(st_idx, sub_idx);
+                                    }
+                                }
+                                cache.mark_color_slot_dirty(plan0.slot as usize, sub_idx);
+                                if !state.fs_invocations_counter.is_null() {
+                                    unsafe {
+                                        (*state.fs_invocations_counter).fetch_add(
+                                            pre_live_mask.count_ones() as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                                if !early_ds_done && !state.occlusion_query_counter.is_null() {
+                                    unsafe {
+                                        (*state.occlusion_query_counter).fetch_add(
+                                            pre_live_mask.count_ones() as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                }
+                                if let Some(t0) = t_rop {
+                                    crate::stats::STATS.worker_rop_ns.fetch_add(
+                                        t0.elapsed().as_nanos() as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                return early_depth_write_info;
+                            }
+                        }
+                        ResolvedFast::Fallback => {}
+                    }
+                }
+            }
+        }
         let fs_flags = if skip_ds_after_fs {
             FS_FLAG_SKIP_DEPTH
         } else {
@@ -2015,6 +2300,7 @@ impl GraphicsArena {
                 && !state.stencil_test_enable
                 && hiz_res != HiZResult::TrivialReject
                 && state.depth_compare_op != sys::VK_COMPARE_OP_NEVER);
+
         // When the FS does not write gl_FragDepth, MSAA depth is evaluated directly at each
         // sample position in `ds_wave_tile_msaa4`, so skip redundant FS `out_depth` stores!
         let fs_flags = if skip_ds_after_fs || !fs_writes_depth {

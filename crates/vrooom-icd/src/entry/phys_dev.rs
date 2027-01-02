@@ -28,6 +28,14 @@ use crate::*;
 // Physical Device Descriptor Helpers
 // ============================================================================
 
+/// Minimum required alignment for `VK_EXT_external_memory_host` imported pointers/sizes.
+/// Always a power of two `>= 4096` and aligned to the host OS page size.
+#[cfg(not(feature = "hardened"))]
+#[inline]
+pub(crate) fn min_imported_host_pointer_alignment() -> u64 {
+    (vrooom_jit::host_page_size().max(4096)) as u64
+}
+
 /// Zero-initializes a Vulkan `pNext` output struct `T` while preserving its
 /// `sType` and `pNext` chain header (`VkBaseOutStructure`).
 #[inline]
@@ -453,6 +461,15 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             feat_end!(
                 sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT,
                 descriptorBufferPushDescriptors
+            )
+        }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceCooperativeMatrixFeaturesKHR>(node);
+            f.cooperativeMatrix = sys::VK_TRUE;
+            f.cooperativeMatrixRobustBufferAccess = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceCooperativeMatrixFeaturesKHR,
+                cooperativeMatrixRobustBufferAccess
             )
         }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES => {
@@ -1484,10 +1501,14 @@ pub(crate) fn is_supported_vertex_format(format: sys::VkFormat) -> bool {
             | sys::VK_FORMAT_A8B8G8R8_SINT_PACK32
             | sys::VK_FORMAT_A2R10G10B10_UNORM_PACK32
             | sys::VK_FORMAT_A2R10G10B10_SNORM_PACK32
+            | sys::VK_FORMAT_A2R10G10B10_USCALED_PACK32
+            | sys::VK_FORMAT_A2R10G10B10_SSCALED_PACK32
             | sys::VK_FORMAT_A2R10G10B10_UINT_PACK32
             | sys::VK_FORMAT_A2R10G10B10_SINT_PACK32
             | sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32
             | sys::VK_FORMAT_A2B10G10R10_SNORM_PACK32
+            | sys::VK_FORMAT_A2B10G10R10_USCALED_PACK32
+            | sys::VK_FORMAT_A2B10G10R10_SSCALED_PACK32
             | sys::VK_FORMAT_A2B10G10R10_UINT_PACK32
             | sys::VK_FORMAT_A2B10G10R10_SINT_PACK32
             | sys::VK_FORMAT_R16_UNORM
@@ -2169,10 +2190,6 @@ impl VrooomDriver {
                 dr.independentResolveNone = sys::VK_TRUE;
                 dr.independentResolve = sys::VK_TRUE;
             }
-            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT => {
-                let p = zero_out_struct::<sys::VkPhysicalDeviceExternalMemoryHostPropertiesEXT>(node);
-                p.minImportedHostPointerAlignment = device::host_page_size() as sys::VkDeviceSize;
-            }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT => {
                 let sl = zero_out_struct::<sys::VkPhysicalDeviceSampleLocationsPropertiesEXT>(node);
                 sl.sampleLocationSampleCounts =
@@ -2277,6 +2294,19 @@ impl VrooomDriver {
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES => {
                 let m4 = zero_out_struct::<sys::VkPhysicalDeviceMaintenance4Properties>(node);
                 m4.maxBufferSize = host_max_allocation_size();
+            }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT => {
+                let _emh =
+                    zero_out_struct::<sys::VkPhysicalDeviceExternalMemoryHostPropertiesEXT>(node);
+                #[cfg(not(feature = "hardened"))]
+                {
+                    _emh.minImportedHostPointerAlignment = min_imported_host_pointer_alignment();
+                }
+            }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR => {
+                let cm =
+                    zero_out_struct::<sys::VkPhysicalDeviceCooperativeMatrixPropertiesKHR>(node);
+                cm.cooperativeMatrixSupportedStages = sys::VK_SHADER_STAGE_COMPUTE_BIT;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_PROPERTIES => {
                 let m5 = zero_out_struct::<sys::VkPhysicalDeviceMaintenance5Properties>(node);
@@ -3131,13 +3161,20 @@ impl VrooomDriver {
                 req_handle_type = ext.handleType;
             }
         });
+        #[cfg(not(feature = "hardened"))]
+        let host_types = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
+        #[cfg(feature = "hardened")]
+        let host_types: sys::VkExternalMemoryHandleTypeFlagBits = 0;
         #[cfg(target_os = "android")]
         let supported_types = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
             | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
-            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID
+            | host_types;
         #[cfg(not(target_os = "android"))]
         let supported_types = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
-            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+            | host_types;
         if req_handle_type != 0
             && (!req_handle_type.is_power_of_two() || (req_handle_type & supported_types) == 0)
         {
@@ -3149,46 +3186,55 @@ impl VrooomDriver {
             if (*node).sType == sys::VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES {
                 let out = &mut *(node as *mut sys::VkExternalImageFormatProperties);
                 if req_handle_type != 0 {
-                    let is_ahb = req_handle_type
-                        == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
-                    let is_dmabuf =
-                        req_handle_type == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-                    let udmabuf_ok = DeviceMemoryState::udmabuf_available();
-                    let can_export = !is_dmabuf || udmabuf_ok;
-                    let fd_exportable = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
-                        | if udmabuf_ok {
-                            sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
-                        } else {
-                            0
+                    let is_host = (req_handle_type & host_types) != 0;
+                    if is_host {
+                        out.externalMemoryProperties = sys::VkExternalMemoryProperties {
+                            externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+                            exportFromImportedHandleTypes: 0,
+                            compatibleHandleTypes: req_handle_type,
                         };
-                    let feats = sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
-                        | if can_export {
-                            sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
-                        } else {
-                            0
-                        }
-                        | if is_ahb {
-                            sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
-                        } else {
-                            0
+                    } else {
+                        let is_ahb = req_handle_type
+                            == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+                        let is_dmabuf =
+                            req_handle_type == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+                        let udmabuf_ok = DeviceMemoryState::udmabuf_available();
+                        let can_export = !is_dmabuf || udmabuf_ok;
+                        let fd_exportable = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                            | if udmabuf_ok {
+                                sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+                            } else {
+                                0
+                            };
+                        let feats = sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT
+                            | if can_export {
+                                sys::VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+                            } else {
+                                0
+                            }
+                            | if is_ahb {
+                                sys::VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT
+                            } else {
+                                0
+                            };
+                        out.externalMemoryProperties = sys::VkExternalMemoryProperties {
+                            externalMemoryFeatures: feats,
+                            exportFromImportedHandleTypes: if is_ahb {
+                                req_handle_type
+                            } else if can_export {
+                                fd_exportable
+                            } else {
+                                0
+                            },
+                            compatibleHandleTypes: if is_ahb {
+                                req_handle_type
+                            } else if can_export {
+                                fd_exportable
+                            } else {
+                                req_handle_type
+                            },
                         };
-                    out.externalMemoryProperties = sys::VkExternalMemoryProperties {
-                        externalMemoryFeatures: feats,
-                        exportFromImportedHandleTypes: if is_ahb {
-                            req_handle_type
-                        } else if can_export {
-                            fd_exportable
-                        } else {
-                            0
-                        },
-                        compatibleHandleTypes: if is_ahb {
-                            req_handle_type
-                        } else if can_export {
-                            fd_exportable
-                        } else {
-                            req_handle_type
-                        },
-                    };
+                    }
                 }
             } else if (*node).sType == sys::VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_USAGE_ANDROID
             {
@@ -3224,15 +3270,22 @@ impl VrooomDriver {
             return;
         }
         let ht = (*p_external_buffer_info).handleType;
+        #[cfg(not(feature = "hardened"))]
+        let host_types = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
+        #[cfg(feature = "hardened")]
+        let host_types: sys::VkExternalMemoryHandleTypeFlagBits = 0;
         #[cfg(target_os = "android")]
         let supported = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
             | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
-            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID
+            | host_types;
         #[cfg(not(target_os = "android"))]
         let supported = sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
-            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+            | sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT
+            | host_types;
         let out = &mut (*p_external_buffer_properties).externalMemoryProperties;
-        if ht == sys::VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT {
+        if ht.is_power_of_two() && (ht & host_types) != 0 {
             *out = sys::VkExternalMemoryProperties {
                 externalMemoryFeatures: sys::VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
                 exportFromImportedHandleTypes: 0,
@@ -3376,6 +3429,103 @@ impl VrooomDriver {
             *p_property_count = 0;
         }
     }
+
+    pub(crate) unsafe fn get_physical_device_cooperative_matrix_properties_khr(
+        _physical_device: sys::VkPhysicalDevice,
+        p_property_count: *mut u32,
+        p_properties: *mut sys::VkCooperativeMatrixPropertiesKHR,
+    ) -> sys::VkResult {
+        if p_property_count.is_null() {
+            return sys::VK_SUCCESS;
+        }
+        // Entry 0 MUST be F16×F16+F32->F32 (16×16×16, SUBGROUP) so ML runtimes (e.g. llama.cpp)
+        // latch 16×16×16 for GEMM and FlashAttention.
+        const SUPPORTED: &[(
+            sys::VkComponentTypeKHR,
+            sys::VkComponentTypeKHR,
+            sys::VkComponentTypeKHR,
+            sys::VkComponentTypeKHR,
+            sys::VkBool32,
+        )] = &[
+            (
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_FALSE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT16_KHR,
+                sys::VK_FALSE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_COMPONENT_TYPE_FLOAT32_KHR,
+                sys::VK_FALSE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_SINT8_KHR,
+                sys::VK_COMPONENT_TYPE_SINT8_KHR,
+                sys::VK_COMPONENT_TYPE_SINT32_KHR,
+                sys::VK_COMPONENT_TYPE_SINT32_KHR,
+                sys::VK_FALSE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_SINT8_KHR,
+                sys::VK_COMPONENT_TYPE_SINT8_KHR,
+                sys::VK_COMPONENT_TYPE_SINT32_KHR,
+                sys::VK_COMPONENT_TYPE_SINT32_KHR,
+                sys::VK_TRUE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_UINT8_KHR,
+                sys::VK_COMPONENT_TYPE_UINT8_KHR,
+                sys::VK_COMPONENT_TYPE_UINT32_KHR,
+                sys::VK_COMPONENT_TYPE_UINT32_KHR,
+                sys::VK_FALSE,
+            ),
+            (
+                sys::VK_COMPONENT_TYPE_UINT8_KHR,
+                sys::VK_COMPONENT_TYPE_UINT8_KHR,
+                sys::VK_COMPONENT_TYPE_UINT32_KHR,
+                sys::VK_COMPONENT_TYPE_UINT32_KHR,
+                sys::VK_TRUE,
+            ),
+        ];
+        let total = SUPPORTED.len() as u32;
+        if p_properties.is_null() {
+            *p_property_count = total;
+            return sys::VK_SUCCESS;
+        }
+        let cap = *p_property_count;
+        let write_n = cap.min(total);
+        for (i, &(a_ty, b_ty, c_ty, r_ty, sat)) in
+            SUPPORTED.iter().take(write_n as usize).enumerate()
+        {
+            let dst = &mut *p_properties.add(i);
+            dst.sType = sys::VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+            dst.MSize = 16;
+            dst.NSize = 16;
+            dst.KSize = 16;
+            dst.AType = a_ty;
+            dst.BType = b_ty;
+            dst.CType = c_ty;
+            dst.ResultType = r_ty;
+            dst.saturatingAccumulation = sat;
+            dst.scope = sys::VK_SCOPE_SUBGROUP_KHR;
+        }
+        *p_property_count = write_n;
+        if cap < total {
+            sys::VK_INCOMPLETE
+        } else {
+            sys::VK_SUCCESS
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3421,5 +3571,93 @@ mod tests {
             parse_physical_device_type("other"),
             sys::VK_PHYSICAL_DEVICE_TYPE_OTHER
         );
+    }
+
+    #[test]
+    fn cooperative_matrix_properties_order_and_stages() {
+        unsafe {
+            let ci = sys::VkInstanceCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                ..Default::default()
+            };
+            let mut inst = core::ptr::null_mut();
+            assert_eq!(
+                VrooomDriver::create_instance(&ci, core::ptr::null(), &mut inst),
+                sys::VK_SUCCESS
+            );
+            let mut pd_cnt = 1u32;
+            let mut pd = core::ptr::null_mut();
+            assert_eq!(
+                VrooomDriver::enumerate_physical_devices(inst, &mut pd_cnt, &mut pd),
+                sys::VK_SUCCESS
+            );
+            assert!(!pd.is_null());
+
+            let mut count = 0u32;
+            let res = VrooomDriver::get_physical_device_cooperative_matrix_properties_khr(
+                pd,
+                &mut count,
+                core::ptr::null_mut(),
+            );
+            assert_eq!(res, sys::VK_SUCCESS);
+            assert_eq!(count, 7);
+
+            // Partial query returns VK_INCOMPLETE.
+            let mut partial = [sys::VkCooperativeMatrixPropertiesKHR::default(); 2];
+            let mut cap = 2u32;
+            let res_inc = VrooomDriver::get_physical_device_cooperative_matrix_properties_khr(
+                pd,
+                &mut cap,
+                partial.as_mut_ptr(),
+            );
+            assert_eq!(res_inc, sys::VK_INCOMPLETE);
+            assert_eq!(cap, 2);
+
+            // Full query: entry 0 MUST be F16×F16+F32->F32 (16×16×16, SUBGROUP).
+            let mut props = [sys::VkCooperativeMatrixPropertiesKHR::default(); 7];
+            let mut full_cap = 7u32;
+            let res_ok = VrooomDriver::get_physical_device_cooperative_matrix_properties_khr(
+                pd,
+                &mut full_cap,
+                props.as_mut_ptr(),
+            );
+            assert_eq!(res_ok, sys::VK_SUCCESS);
+            assert_eq!(full_cap, 7);
+            assert_eq!(props[0].MSize, 16);
+            assert_eq!(props[0].NSize, 16);
+            assert_eq!(props[0].KSize, 16);
+            assert_eq!(props[0].AType, sys::VK_COMPONENT_TYPE_FLOAT16_KHR);
+            assert_eq!(props[0].BType, sys::VK_COMPONENT_TYPE_FLOAT16_KHR);
+            assert_eq!(props[0].CType, sys::VK_COMPONENT_TYPE_FLOAT32_KHR);
+            assert_eq!(props[0].ResultType, sys::VK_COMPONENT_TYPE_FLOAT32_KHR);
+            assert_eq!(props[0].saturatingAccumulation, sys::VK_FALSE);
+            assert_eq!(props[0].scope, sys::VK_SCOPE_SUBGROUP_KHR);
+            for p in &props {
+                assert_eq!(
+                    p.sType,
+                    sys::VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR
+                );
+                assert_eq!((p.MSize, p.NSize, p.KSize), (16, 16, 16));
+                assert_eq!(p.scope, sys::VK_SCOPE_SUBGROUP_KHR);
+            }
+
+            // Properties2 chain reports COMPUTE_BIT only.
+            let mut cm_props = sys::VkPhysicalDeviceCooperativeMatrixPropertiesKHR {
+                sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+                ..Default::default()
+            };
+            let mut props2 = sys::VkPhysicalDeviceProperties2 {
+                sType: sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+                pNext: (&mut cm_props as *mut sys::VkPhysicalDeviceCooperativeMatrixPropertiesKHR)
+                    .cast(),
+                ..Default::default()
+            };
+            VrooomDriver::get_physical_device_properties2(pd, &mut props2);
+            assert_eq!(
+                cm_props.cooperativeMatrixSupportedStages,
+                sys::VK_SHADER_STAGE_COMPUTE_BIT
+            );
+            VrooomDriver::destroy_instance(inst, core::ptr::null());
+        }
     }
 }

@@ -1560,6 +1560,10 @@ fn build_cranelift_sampler_kernel(
             ModuleError::Allocation { err } => CompileError::OutOfMemory(err.to_string()),
             other => CompileError::Cranelift(format!("sampler define_function failed: {other:?}")),
         })?;
+    let code_len = ctx
+        .compiled_code()
+        .map(|c| c.code_buffer().len())
+        .unwrap_or(0);
     jit_module.clear_context(&mut ctx);
     jit_module.finalize_definitions().map_err(|e| match e {
         ModuleError::Allocation { err } => CompileError::OutOfMemory(err.to_string()),
@@ -1567,6 +1571,22 @@ fn build_cranelift_sampler_kernel(
     })?;
 
     let code_ptr = jit_module.get_finalized_function(func_id);
+    if crate::jit_arena::perf_map_enabled() {
+        let sym = format!(
+            "vrooom_sampler_fmt{}_f{}{}_m{}_a{}{}_sw{}{}{}{}",
+            key.format,
+            key.mag_filter,
+            key.min_filter,
+            key.mipmap_mode,
+            key.address_u,
+            key.address_v,
+            key.swizzle[0],
+            key.swizzle[1],
+            key.swizzle[2],
+            key.swizzle[3],
+        );
+        crate::jit_arena::record_perf_map_symbol(code_ptr, code_len, &sym);
+    }
     let lease = lease_rx.take(arena);
     drop(jit_module);
     let entry_fn: SpecializedSampleFn = unsafe { core::mem::transmute(code_ptr) };

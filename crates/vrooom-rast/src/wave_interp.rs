@@ -15,7 +15,7 @@
 //! Native-width portable `fearless_simd` wave-level perspective barycentric & smooth varying
 //! evaluator for 64-lane (8×8 Z-order) fragment waves.
 
-use fearless_simd::{f32x4, prelude::*};
+use fearless_simd::{f32x4, f32x8, prelude::*};
 
 use crate::{define_simd_dispatch, TriangleSetup, MAX_VARYING_SCALARS, Z_ORDER_QUAD_OFFSETS};
 
@@ -98,6 +98,200 @@ unsafe fn eval_quad4_persp<S: Simd, const N: usize>(
     }
 }
 
+/// 8-wide (two adjacent 2×2 quads) perspective evaluator for AVX-512 half-active chunks.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_quad8_persp<S: Simd, const N: usize>(
+    simd: S,
+    t: &TriangleSetup,
+    dx_org: f32,
+    dy_org: f32,
+    off: usize,
+    ptrs: &[*mut f32; N],
+    p0: &[f32; N],
+    p10: &[f32; N],
+    p20: &[f32; N],
+) {
+    let lx = f32x8::from_slice(simd, &Z_LANE_DX[off..off + 8]);
+    let ly = f32x8::from_slice(simd, &Z_LANE_DY[off..off + 8]);
+    let dx = f32x8::splat(simd, dx_org) + lx;
+    let dy = f32x8::splat(simd, dy_org) + ly;
+    let b1 = dy.mul_add(
+        f32x8::splat(simd, t.db1_dy),
+        dx * f32x8::splat(simd, t.db1_dx),
+    );
+    let b2 = dy.mul_add(
+        f32x8::splat(simd, t.db2_dy),
+        dx * f32x8::splat(simd, t.db2_dx),
+    );
+    let q = b2.mul_add(
+        f32x8::splat(simd, t.q2 - t.q0),
+        b1.mul_add(f32x8::splat(simd, t.q1 - t.q0), f32x8::splat(simd, t.q0)),
+    );
+    let one8 = f32x8::splat(simd, 1.0);
+    let tiny = q.abs().simd_lt(f32x8::splat(simd, 1e-20));
+    let inv_q = one8 / tiny.select(one8, q);
+    let pi = (b1 * f32x8::splat(simd, t.q1)) * inv_q;
+    let pj = (b2 * f32x8::splat(simd, t.q2)) * inv_q;
+    for k in 0..N {
+        let v = pj.mul_add(
+            f32x8::splat(simd, p20[k]),
+            pi.mul_add(f32x8::splat(simd, p10[k]), f32x8::splat(simd, p0[k])),
+        );
+        v.store_slice(core::slice::from_raw_parts_mut(ptrs[k].add(off), 8));
+    }
+}
+
+/// Compact 4-wide (single 2×2 quad) affine evaluator.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_quad4_affine<S: Simd, const N: usize>(
+    simd: S,
+    t: &TriangleSetup,
+    dx_org: f32,
+    dy_org: f32,
+    off: usize,
+    ptrs: &[*mut f32; N],
+    p0: &[f32; N],
+    p10: &[f32; N],
+    p20: &[f32; N],
+) {
+    let lx = f32x4::from_slice(simd, &Z_LANE_DX[off..off + 4]);
+    let ly = f32x4::from_slice(simd, &Z_LANE_DY[off..off + 4]);
+    let dx = f32x4::splat(simd, dx_org) + lx;
+    let dy = f32x4::splat(simd, dy_org) + ly;
+    let b1 = dy.mul_add(
+        f32x4::splat(simd, t.db1_dy),
+        dx * f32x4::splat(simd, t.db1_dx),
+    );
+    let b2 = dy.mul_add(
+        f32x4::splat(simd, t.db2_dy),
+        dx * f32x4::splat(simd, t.db2_dx),
+    );
+    for k in 0..N {
+        let v = b2.mul_add(
+            f32x4::splat(simd, p20[k]),
+            b1.mul_add(f32x4::splat(simd, p10[k]), f32x4::splat(simd, p0[k])),
+        );
+        v.store_slice(core::slice::from_raw_parts_mut(ptrs[k].add(off), 4));
+    }
+}
+
+/// 8-wide (two adjacent 2×2 quads) affine evaluator for AVX-512 half-active chunks.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_quad8_affine<S: Simd, const N: usize>(
+    simd: S,
+    t: &TriangleSetup,
+    dx_org: f32,
+    dy_org: f32,
+    off: usize,
+    ptrs: &[*mut f32; N],
+    p0: &[f32; N],
+    p10: &[f32; N],
+    p20: &[f32; N],
+) {
+    let lx = f32x8::from_slice(simd, &Z_LANE_DX[off..off + 8]);
+    let ly = f32x8::from_slice(simd, &Z_LANE_DY[off..off + 8]);
+    let dx = f32x8::splat(simd, dx_org) + lx;
+    let dy = f32x8::splat(simd, dy_org) + ly;
+    let b1 = dy.mul_add(
+        f32x8::splat(simd, t.db1_dy),
+        dx * f32x8::splat(simd, t.db1_dx),
+    );
+    let b2 = dy.mul_add(
+        f32x8::splat(simd, t.db2_dy),
+        dx * f32x8::splat(simd, t.db2_dx),
+    );
+    for k in 0..N {
+        let v = b2.mul_add(
+            f32x8::splat(simd, p20[k]),
+            b1.mul_add(f32x8::splat(simd, p10[k]), f32x8::splat(simd, p0[k])),
+        );
+        v.store_slice(core::slice::from_raw_parts_mut(ptrs[k].add(off), 8));
+    }
+}
+
+/// Spill-free native-width affine evaluator (`q0 == q1 == q2 && |q0| >= 1e-20 && !write_bary`)
+/// for 2D UI, MotionMark, fullscreen quads, and Gouraud/texture fillrate workloads.
+#[inline(always)]
+unsafe fn eval_affine_fixed<S: Simd, const N: usize>(
+    simd: S,
+    t: &TriangleSetup,
+    dx_org: f32,
+    dy_org: f32,
+    qmask: u16,
+    dsts: *const WaveVaryingDst,
+) {
+    let mut ptrs = [core::ptr::null_mut::<f32>(); N];
+    let mut p0 = [0.0f32; N];
+    let mut p10 = [0.0f32; N];
+    let mut p20 = [0.0f32; N];
+    for k in 0..N {
+        let d = *dsts.add(k);
+        let s = (d.slot as usize).min(MAX_VARYING_SCALARS - 1);
+        ptrs[k] = d.dst;
+        let v = t.varyings[s];
+        p0[k] = v[0];
+        p10[k] = v[1];
+        p20[k] = v[2];
+    }
+
+    let w = S::f32s::LEN;
+    let qpv = w >> 2;
+    let full = ((1u32 << qpv) - 1) as u16;
+
+    let dx_org_v = S::f32s::splat(simd, dx_org);
+    let dy_org_v = S::f32s::splat(simd, dy_org);
+    let db1_dx_v = S::f32s::splat(simd, t.db1_dx);
+    let db1_dy_v = S::f32s::splat(simd, t.db1_dy);
+    let db2_dx_v = S::f32s::splat(simd, t.db2_dx);
+    let db2_dy_v = S::f32s::splat(simd, t.db2_dy);
+
+    let mut base = 0usize;
+    let mut rem = qmask;
+    while rem != 0 {
+        let bits = rem & full;
+        rem >>= qpv;
+        if bits == full {
+            let lx = S::f32s::from_slice(simd, &Z_LANE_DX[base..base + w]);
+            let ly = S::f32s::from_slice(simd, &Z_LANE_DY[base..base + w]);
+            let dx = dx_org_v + lx;
+            let dy = dy_org_v + ly;
+            let b1 = dy.mul_add(db1_dy_v, dx * db1_dx_v);
+            let b2 = dy.mul_add(db2_dy_v, dx * db2_dx_v);
+            for k in 0..N {
+                let v = b2.mul_add(
+                    S::f32s::splat(simd, p20[k]),
+                    b1.mul_add(S::f32s::splat(simd, p10[k]), S::f32s::splat(simd, p0[k])),
+                );
+                v.store_slice(core::slice::from_raw_parts_mut(ptrs[k].add(base), w));
+            }
+        } else if w == 16 && (bits == 0x3 || bits == 0xC) {
+            let off = base + if bits == 0xC { 8 } else { 0 };
+            eval_quad8_affine::<S, N>(simd, t, dx_org, dy_org, off, &ptrs, &p0, &p10, &p20);
+        } else if bits != 0 {
+            let mut qb = bits;
+            while qb != 0 {
+                let q_rel = qb.trailing_zeros() as usize;
+                qb &= qb - 1;
+                eval_quad4_affine::<S, N>(
+                    simd,
+                    t,
+                    dx_org,
+                    dy_org,
+                    base + q_rel * 4,
+                    &ptrs,
+                    &p0,
+                    &p10,
+                    &p20,
+                );
+            }
+        }
+        base += w;
+    }
+}
+
 /// Spill-free native-width perspective evaluator for the hot 3D case (`!affine && !write_bary`).
 #[inline(always)]
 unsafe fn eval_persp_fixed<S: Simd, const N: usize>(
@@ -164,6 +358,9 @@ unsafe fn eval_persp_fixed<S: Simd, const N: usize>(
                 );
                 v.store_slice(core::slice::from_raw_parts_mut(ptrs[k].add(base), w));
             }
+        } else if w == 16 && (bits == 0x3 || bits == 0xC) {
+            let off = base + if bits == 0xC { 8 } else { 0 };
+            eval_quad8_persp::<S, N>(simd, t, dx_org, dy_org, off, &ptrs, &p0, &p10, &p20);
         } else if bits != 0 {
             let mut qb = bits;
             while qb != 0 {
@@ -342,25 +539,63 @@ unsafe fn eval_wave_persp_varyings_simd<S: Simd>(
     let write_bary = !out_pi.is_null() && !out_pj.is_null();
     let n = num_slots as usize;
 
-    if !is_affine && !write_bary {
-        match n {
-            2 => {
-                eval_persp_fixed::<S, 2>(simd, t, dx_org, dy_org, qmask, dsts);
-                return;
+    if !write_bary {
+        if is_affine {
+            match n {
+                1 => {
+                    eval_affine_fixed::<S, 1>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                2 => {
+                    eval_affine_fixed::<S, 2>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                3 => {
+                    eval_affine_fixed::<S, 3>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                4 => {
+                    eval_affine_fixed::<S, 4>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                6 => {
+                    eval_affine_fixed::<S, 6>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                8 => {
+                    eval_affine_fixed::<S, 8>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                _ => {}
             }
-            4 => {
-                eval_persp_fixed::<S, 4>(simd, t, dx_org, dy_org, qmask, dsts);
-                return;
+        } else {
+            match n {
+                1 => {
+                    eval_persp_fixed::<S, 1>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                2 => {
+                    eval_persp_fixed::<S, 2>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                3 => {
+                    eval_persp_fixed::<S, 3>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                4 => {
+                    eval_persp_fixed::<S, 4>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                6 => {
+                    eval_persp_fixed::<S, 6>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                8 => {
+                    eval_persp_fixed::<S, 8>(simd, t, dx_org, dy_org, qmask, dsts);
+                    return;
+                }
+                _ => {}
             }
-            6 => {
-                eval_persp_fixed::<S, 6>(simd, t, dx_org, dy_org, qmask, dsts);
-                return;
-            }
-            8 => {
-                eval_persp_fixed::<S, 8>(simd, t, dx_org, dy_org, qmask, dsts);
-                return;
-            }
-            _ => {}
         }
     }
     eval_general_slots(
@@ -464,8 +699,11 @@ mod tests {
                 t.q1 = 0.42;
                 t.q2 = 1.17;
             }
-            for &qmask in &[0xFFFFu32, 0x0001, 0x8000, 0x5555, 0xAAAA, 0x1234, 0x0003] {
-                for &n in &[0usize, 1, 2, 4, 6, 8, 10] {
+            for &qmask in &[
+                0xFFFFu32, 0x0001, 0x8000, 0x5555, 0xAAAA, 0x1234, 0x0003, 0x000C, 0x0030, 0x00C0,
+                0x0007, 0x000F, 0x0F0F,
+            ] {
+                for &n in &[0usize, 1, 2, 3, 4, 6, 8, 10] {
                     for &write_bary in &[false, true] {
                         let mut out_pi = [-999.0f32; 64];
                         let mut out_pj = [-999.0f32; 64];

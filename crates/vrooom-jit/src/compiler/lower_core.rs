@@ -21,18 +21,31 @@ use super::*;
 // Unified Wide-Wave SIMD Lowerer (Compute / Vertex / Pull-Model Fragment)
 // ============================================================================
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum CoopMatBacking {
+    /// Lives on the Cranelift stack (non-barrier shaders).
+    Stack(StackSlot),
+    /// Lives persistently inside the per-strip coroutine spill buffer (barrier/wide-subgroup shaders).
+    Spill(u32),
+}
+
 #[derive(Clone)]
 pub(super) enum SimdVal {
     Scalar(Value),      // F32X4 or I32X4 (bools = I32X4 -1/0 per lane)
     Vector(Vec<Value>), // 2..4 components, each F32X4 or I32X4
+    /// Subgroup-distributed 16×16 cooperative matrix value (`VK_KHR_cooperative_matrix`).
+    CoopMat {
+        backing: CoopMatBacking,
+        ty_id: u32,
+    },
 }
 
 impl SimdVal {
     pub(super) fn as_scalar(&self) -> Result<Value, CompileError> {
         match self {
             Self::Scalar(v) => Ok(*v),
-            Self::Vector(_) => Err(CompileError::Unsupported(
-                "expected scalar SimdVal, found vector".into(),
+            Self::Vector(_) | Self::CoopMat { .. } => Err(CompileError::Unsupported(
+                "expected scalar SimdVal, found vector or cooperative matrix".into(),
             )),
         }
     }
@@ -41,6 +54,7 @@ impl SimdVal {
         match self {
             Self::Scalar(v) => vec![*v],
             Self::Vector(vs) => vs.clone(),
+            Self::CoopMat { .. } => Vec::new(),
         }
     }
 }
@@ -61,6 +75,10 @@ pub(super) enum SsaBinding {
     },
     VarScalar(Variable),
     VarVec(Vec<Variable>),
+    CoopMat {
+        backing: CoopMatBacking,
+        ty_id: u32,
+    },
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -271,6 +289,18 @@ pub(super) enum PtrVal {
         total_elems: usize,
         pointee_ty: u32,
     },
+    /// Pointer to a `Function`/`Private` `OpTypeCooperativeMatrixKHR` scalar, array, or element.
+    CoopMatLocal {
+        backing: CoopMatBacking,
+        coopmat_ty: u32,
+        mat_offset: usize,
+        dyn_mat_offset: Option<Variable>,
+        dyn_oob: Option<Variable>,
+        total_mats: usize,
+        elem_index: Option<usize>,
+        dyn_elem_index: Option<Variable>,
+        pointee_ty: u32,
+    },
 }
 
 impl PtrVal {
@@ -324,7 +354,8 @@ impl PtrVal {
             | PtrVal::Workgroup { pointee_ty, .. }
             | PtrVal::UniformConstant { pointee_ty, .. }
             | PtrVal::RawAddr { pointee_ty, .. }
-            | PtrVal::RayQuery { pointee_ty, .. } => {
+            | PtrVal::RayQuery { pointee_ty, .. }
+            | PtrVal::CoopMatLocal { pointee_ty, .. } => {
                 *pointee_ty = new_pointee;
             }
             PtrVal::StageBlock { struct_ty, .. } | PtrVal::GsInputBlock { struct_ty, .. } => {
@@ -427,6 +458,22 @@ impl PtrVal {
                     f(v);
                 }
             }
+            PtrVal::CoopMatLocal {
+                dyn_mat_offset,
+                dyn_oob,
+                dyn_elem_index,
+                ..
+            } => {
+                if let Some(v) = *dyn_mat_offset {
+                    f(v);
+                }
+                if let Some(v) = *dyn_oob {
+                    f(v);
+                }
+                if let Some(v) = *dyn_elem_index {
+                    f(v);
+                }
+            }
             PtrVal::FsOutput {
                 dyn_loc, dyn_comp, ..
             } => {
@@ -525,6 +572,7 @@ pub(super) struct LoopCtx {
     pub(super) continue_label: u32,
     pub(super) loop_active_var: Variable,
     pub(super) loop_cont_var: Variable,
+    pub(super) is_uniform_loop: bool,
 }
 
 pub(super) struct SwitchCtx {
@@ -540,6 +588,7 @@ pub(super) struct CallRetSlot {
     pub(super) ptr_bounds: Option<([Variable; 4], [Variable; 4])>,
     pub(super) ptr_is_readonly: bool,
     pub(super) ptr_is_image: bool,
+    pub(super) coopmat: Option<(CoopMatBacking, u32)>,
 }
 
 pub(super) struct WaveLowerer<'a> {
@@ -688,12 +737,15 @@ pub(super) struct WaveLowerer<'a> {
     #[cfg(feature = "hardened")]
     pub(super) loop_fuel_var: Variable,
     pub(super) cf_depth: u32,
+    pub(super) divergent_cf_depth: u32,
     pub(super) cf_boundary_labels: Vec<u32>,
     pub(super) region_depth: u32,
     pub(super) region_active: HashSet<u32>,
     pub(super) any_lane_killed_or_returned: bool,
     pub(super) callee_early_returned: bool,
     pub(super) early_exit_events: u32,
+    pub(super) loop_exit_events: u32,
+    pub(super) cur_arm_done_blk: Option<Block>,
     pub(super) main_early_exit_blk: Option<Block>,
     pub(super) fn_early_exit_stack: Vec<Option<Block>>,
     pub(super) sincos_cache: HashMap<(Block, Value), (Value, Value)>,
@@ -718,6 +770,12 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) wave_tex_saved_pi_slot: Option<StackSlot>,
     pub(super) wave_tex_saved_pj_slot: Option<StackSlot>,
     pub(super) wave_tex_skip_main_bary: bool,
+    pub(super) wave_unif_slot: Option<StackSlot>,
+    pub(super) wave_unif_ready: HashMap<u32, (Vec<types::Type>, i32)>,
+    pub(super) wave_unif_skip_entry: HashSet<usize>,
+    pub(super) wave_unif_entry_label: u32,
+    pub(super) in_wave_unif_prepass: bool,
+    pub(super) resolved_samplers: HashMap<u32, StackSlot>,
 
     // SSA / local / pointer / descriptor resource tables & inlined call stack
     pub(super) ssa_vars: HashMap<u32, SsaBinding>,
@@ -741,12 +799,18 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) ssa_types: HashMap<u32, u32>,
     pub(super) ssa_plan: Arc<FuncSsaPlan>,
     pub(super) func_ssa_plans: HashMap<u32, Arc<FuncSsaPlan>>,
+    pub(super) func_unif: Arc<FuncUniformity>,
+    pub(super) cur_spv_block: u32,
+    pub(super) shader_has_mem_writes: bool,
     pub(super) cur_func_has_barriers: bool,
     pub(super) live_cf_stack: Vec<u32>,
     pub(super) next_cf_arm_id: u32,
     pub(super) live_bar_epoch: u32,
     /// SSA IDs whose FP32 lane values are already exact IEEE-754 binary16 values.
     pub(super) exact_f16_ssa: HashSet<u32>,
+    /// Non-RTZ `OpFConvert(->f16)` IDs whose only uses are `OpStore` to 16-bit memory or
+    /// `PackHalf2x16` (when `!uses_float_controls`), avoiding double f32->f16 quantization.
+    pub(super) fconvert_store_only_ids: HashSet<u32>,
     pub(super) ptrs: HashMap<u32, PtrVal>,
     pub(super) resources: HashMap<u32, ResourceVal>,
     pub(super) local_vars: HashMap<u32, LocalStorage>,
@@ -763,8 +827,15 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) ray_query_vars: HashMap<u32, (RayQueryStorage, usize, u32)>,
     pub(super) ray_query_storage_bytes: u32,
     pub(super) rq_scratch_slot: Option<StackSlot>,
+    /// `Function`/`Private` cooperative-matrix variables: `var_id -> (backing, mat_count, leaf_cm_ty, pointee_ty)`.
+    pub(super) coopmat_vars: HashMap<u32, (CoopMatBacking, usize, u32, u32)>,
+    pub(super) has_coopmat_types: bool,
+    pub(super) coopmat_storage_bytes: u32,
+    /// Persistent per-strip coroutine spill bytes shared by `RayQuery` + `CoopMat` backings.
+    pub(super) spill_resident_bytes: u32,
     pub(super) strip_var_opt: Option<Variable>,
     pub(super) phi_vars: HashMap<u32, Vec<Variable>>,
+    pub(super) phi_coopmats: HashMap<u32, (CoopMatBacking, u32)>,
     pub(super) phi_ptr_bounds: HashMap<u32, ([Variable; 4], [Variable; 4])>,
     pub(super) call_ret_stack: Vec<CallRetSlot>,
     pub(super) call_depth: usize,
@@ -776,6 +847,7 @@ pub(super) struct WaveLowerer<'a> {
     /// Deferred zero-init variables for the outermost enclosing loop's `pre_init_blk` (so inner
     /// loops never wipe exited outer lanes on outer iteration 2+).
     pub(super) outer_loop_pre_init_vars: Option<Vec<(Variable, types::Type)>>,
+    pub(super) outer_loop_pre_init_coopmats: Option<Vec<(CoopMatBacking, u32)>>,
     /// Optional `VK_EXT_descriptor_buffer` pipeline layout for specialized descriptor-buffer
     /// lowering (`None` for traditional descriptor-set pipelines).
     pub(super) db_layout: Option<&'a DbPipelineLayoutDesc>,
@@ -827,7 +899,8 @@ pub(super) fn is_cross_strip_subgroup_inst(spv: &SpirvModule, inst: &SpirvInst) 
         | Op::GroupNonUniformShuffle
         | Op::GroupNonUniformShuffleXor
         | Op::GroupNonUniformShuffleUp
-        | Op::GroupNonUniformShuffleDown => true,
+        | Op::GroupNonUniformShuffleDown
+        | Op::CooperativeMatrixMulAddKHR => true,
         Op::GroupNonUniformRotateKHR => inst
             .operands
             .get(5)
@@ -1014,6 +1087,7 @@ impl<'a> WaveLowerer<'a> {
         outlined_func_refs: HashMap<u32, cranelift_codegen::ir::FuncRef>,
         is_outlined_helper: bool,
         has_hw_fma: bool,
+        shader_has_mem_writes: bool,
         db_layout: Option<&'a DbPipelineLayoutDesc>,
     ) -> Self {
         let blocks_by_label = func.blocks.iter().map(|b| (b.label_id, b)).collect();
@@ -1100,6 +1174,27 @@ impl<'a> WaveLowerer<'a> {
         #[cfg(feature = "hardened")]
         let db_buf_out_slot =
             fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+        let func_unif = Arc::new(analyze_func_uniformity(
+            spv,
+            func,
+            stage,
+            local_size,
+            subgroup_size,
+            shader_has_mem_writes,
+            has_barrier_coroutine,
+            &outlined_plan,
+            if is_outlined_helper {
+                // Pure outlined helpers have all parameters marked `Divergent` (`&[]`) and own
+                // fresh `Function` locals written unmasked at `divergent_cf_depth == 0`, so
+                // `Strip`-uniform control flow (e.g. `for (int i = 0; i < N; i++)` inside FBM /
+                // raymarch helpers) safely lowers to native scalar jumps/loops.
+                Uniformity::Strip
+            } else {
+                Uniformity::Wave
+            },
+            &[],
+            is_outlined_helper,
+        ));
         let dummy = Value::from_u32(0);
         Self {
             spv,
@@ -1230,12 +1325,15 @@ impl<'a> WaveLowerer<'a> {
             #[cfg(feature = "hardened")]
             loop_fuel_var,
             cf_depth: 0,
+            divergent_cf_depth: 0,
             cf_boundary_labels: Vec::new(),
             region_depth: 0,
             region_active: HashSet::new(),
             any_lane_killed_or_returned: false,
             callee_early_returned: false,
             early_exit_events: 0,
+            loop_exit_events: 0,
+            cur_arm_done_blk: None,
             main_early_exit_blk: None,
             fn_early_exit_stack: Vec::new(),
             sincos_cache: HashMap::new(),
@@ -1257,6 +1355,12 @@ impl<'a> WaveLowerer<'a> {
             wave_tex_saved_pi_slot: None,
             wave_tex_saved_pj_slot: None,
             wave_tex_skip_main_bary: false,
+            wave_unif_slot: None,
+            wave_unif_ready: HashMap::new(),
+            wave_unif_skip_entry: HashSet::new(),
+            wave_unif_entry_label: 0,
+            in_wave_unif_prepass: false,
+            resolved_samplers: HashMap::new(),
             ssa_vars: HashMap::new(),
             reads_only: false,
             inputs: None,
@@ -1269,11 +1373,19 @@ impl<'a> WaveLowerer<'a> {
             ssa_types: HashMap::new(),
             ssa_plan: Arc::new(FuncSsaPlan::default()),
             func_ssa_plans: HashMap::new(),
+            func_unif,
+            cur_spv_block: func.blocks.first().map_or(0, |b| b.label_id),
+            shader_has_mem_writes,
             cur_func_has_barriers: has_barrier_coroutine,
             live_cf_stack: Vec::new(),
             next_cf_arm_id: 0,
             live_bar_epoch: 0,
             exact_f16_ssa: HashSet::new(),
+            fconvert_store_only_ids: collect_fconvert_store_only_ids(
+                spv,
+                func,
+                rounding_mode_rtz_16,
+            ),
             ptrs: HashMap::new(),
             resources: HashMap::new(),
             local_vars: HashMap::new(),
@@ -1290,14 +1402,23 @@ impl<'a> WaveLowerer<'a> {
             ray_query_vars: HashMap::new(),
             ray_query_storage_bytes: 0,
             rq_scratch_slot: None,
+            coopmat_vars: HashMap::new(),
+            has_coopmat_types: spv
+                .types
+                .values()
+                .any(|t| matches!(t, SpirvType::CooperativeMatrixKHR { .. })),
+            coopmat_storage_bytes: 0,
+            spill_resident_bytes: 0,
             strip_var_opt: None,
             phi_vars: HashMap::new(),
+            phi_coopmats: HashMap::new(),
             phi_ptr_bounds: HashMap::new(),
             call_ret_stack: Vec::new(),
             call_depth: 0,
             emitted_blocks: 0,
             hdr_var_recording: Vec::new(),
             outer_loop_pre_init_vars: None,
+            outer_loop_pre_init_coopmats: None,
             db_layout,
         }
     }
@@ -1473,7 +1594,9 @@ impl<'a> WaveLowerer<'a> {
 
     #[inline(always)]
     pub(super) fn is_uncond_local_lane(&self) -> bool {
-        self.cf_depth == 0 && !self.any_lane_killed_or_returned && !self.callee_early_returned
+        self.divergent_cf_depth == 0
+            && !self.any_lane_killed_or_returned
+            && !self.callee_early_returned
     }
 
     #[inline(always)]
@@ -1602,27 +1725,67 @@ impl<'a> WaveLowerer<'a> {
         self.masked_select(x_nan, y, r)
     }
 
+    /// Exact IEEE-754 branchless scalar `f16` (low 16 bits of `I32`) -> `F32` conversion,
+    /// avoiding XMM `splat`/`extractlane` crossings on uniform `f16` UBO/SSBO loads.
+    pub(super) fn emit_f16_to_f32_scalar(&mut self, h_i32: Value) -> Value {
+        let sign_raw = self.fb.ins().band_imm_u(h_i32, 0x8000);
+        let sign = self.fb.ins().ishl_imm_u(sign_raw, 16);
+        let abs_h = self.fb.ins().band_imm_u(h_i32, 0x7FFF);
+        let shifted = self.fb.ins().ishl_imm_u(abs_h, 13);
+
+        let is_zero_sub = self
+            .fb
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, abs_h, 0x0400);
+        let is_inf_nan = self
+            .fb
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, abs_h, 0x7C00);
+
+        let sub_or = self.fb.ins().bor_imm_u(shifted, 0x3880_0000);
+        let sub_f_raw = self
+            .fb
+            .ins()
+            .bitcast(types::F32, MemFlagsData::new(), sub_or);
+        let magic_f = self.fb.ins().f32const(f32::from_bits(0x3880_0000));
+        let sub_f = self.fb.ins().fsub(sub_f_raw, magic_f);
+        let sub_bits = self
+            .fb
+            .ins()
+            .bitcast(types::I32, MemFlagsData::new(), sub_f);
+
+        let norm_bits = self.fb.ins().iadd_imm_u(shifted, 0x3800_0000);
+        let inf_nan_bits = self.fb.ins().iadd_imm_u(norm_bits, 0x3800_0000);
+        let non_sub = self.fb.ins().select(is_inf_nan, inf_nan_bits, norm_bits);
+        let mag_bits = self.fb.ins().select(is_zero_sub, sub_bits, non_sub);
+        let final_bits = self.fb.ins().bor(mag_bits, sign);
+        self.fb
+            .ins()
+            .bitcast(types::F32, MemFlagsData::new(), final_bits)
+    }
+
     /// Exact IEEE-754 branchless 4-lane SIMD `f16` (low 16 bits of `I32X4`) -> `F32X4` conversion.
     /// Zero FFI calls, zero register spills, bit-exact across all 65,536 `u16` values (including
     /// subnormals, `-0.0`, `±Inf`, and `NaN` payloads).
     pub(super) fn emit_f16x4_to_f32x4(&mut self, h_i32x4: Value) -> Value {
         let sign_m = self.splat_i32(0x8000u32 as i32);
         let abs_m = self.splat_i32(0x7FFFu32 as i32);
-        let exp_m = self.splat_i32(0x7C00u32 as i32);
-        let zero_i = self.splat_i32(0);
+        let sub_lim = self.splat_i32(0x0400);
+        let inf_lim = self.splat_i32(0x7C00);
         let magic_i = self.splat_i32(0x3880_0000u32 as i32); // 2^-14
         let magic_f = self.splat_f32(f32::from_bits(0x3880_0000));
         let bias_i = self.splat_i32(0x3800_0000u32 as i32); // (127 - 15) << 23
-        let inf_i = self.splat_i32(0x7F80_0000u32 as i32);
 
         let sign_raw = self.fb.ins().band(h_i32x4, sign_m);
         let sign = self.fb.ins().ishl_imm_u(sign_raw, 16);
         let abs_h = self.fb.ins().band(h_i32x4, abs_m);
         let shifted = self.fb.ins().ishl_imm_u(abs_h, 13);
-        let exp = self.fb.ins().band(abs_h, exp_m);
 
-        let is_zero_sub = self.fb.ins().icmp(IntCC::Equal, exp, zero_i);
-        let is_inf_nan = self.fb.ins().icmp(IntCC::Equal, exp, exp_m);
+        let is_zero_sub = self.fb.ins().icmp(IntCC::SignedLessThan, abs_h, sub_lim);
+        let is_inf_nan = self
+            .fb
+            .ins()
+            .icmp(IntCC::SignedGreaterThanOrEqual, abs_h, inf_lim);
 
         let sub_or = self.fb.ins().bor(shifted, magic_i);
         let sub_f_raw = self
@@ -1636,9 +1799,8 @@ impl<'a> WaveLowerer<'a> {
             .bitcast(types::I32X4, MemFlagsData::new(), sub_f);
 
         let norm_bits = self.fb.ins().iadd(shifted, bias_i);
-        let inf_nan_bits = self.fb.ins().bor(shifted, inf_i);
-
-        let non_sub = self.fb.ins().bitselect(is_inf_nan, inf_nan_bits, norm_bits);
+        let extra_bias = self.fb.ins().band(is_inf_nan, bias_i);
+        let non_sub = self.fb.ins().iadd(norm_bits, extra_bias);
         let mag_bits = self.fb.ins().bitselect(is_zero_sub, sub_bits, non_sub);
         let final_bits = self.fb.ins().bor(mag_bits, sign);
         self.fb
@@ -2114,8 +2276,25 @@ impl<'a> WaveLowerer<'a> {
         &mut self,
         count: usize,
     ) -> Result<RayQueryStorage, CompileError> {
-        let (aligned, bytes) = reserve_ray_query_storage(&mut self.ray_query_storage_bytes, count)?;
+        let (_rq_aligned, bytes) =
+            reserve_ray_query_storage(&mut self.ray_query_storage_bytes, count)?;
         if self.has_barrier_coroutine {
+            let aligned = self
+                .spill_resident_bytes
+                .checked_add(15)
+                .map(|v| v & !15)
+                .ok_or_else(|| {
+                    CompileError::OutOfMemory("coroutine spill resident size overflow".into())
+                })?;
+            let next_res = aligned.checked_add(bytes).ok_or_else(|| {
+                CompileError::OutOfMemory("coroutine spill resident size overflow".into())
+            })?;
+            if (next_res as usize) > crate::compiler::MAX_CU_OVERFLOW_SPILL {
+                return Err(CompileError::OutOfMemory(
+                    "coroutine spill resident storage exceeds CU cap".into(),
+                ));
+            }
+            self.spill_resident_bytes = next_res;
             Ok(RayQueryStorage::Spill(aligned))
         } else {
             let slot = self.fb.create_sized_stack_slot(StackSlotData::new(
@@ -2592,6 +2771,14 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().iconst(types::I8, 0)
         } else if vty == types::F32 {
             self.fb.ins().f32const(0.0)
+        } else if vty == types::I64X2 {
+            self.emit_cached_vconst_u32(types::I64X2, 0)
+        } else if vty == types::F64X2 {
+            self.emit_cached_vconst_u32(types::F64X2, 0)
+        } else if vty == types::I16X8 {
+            self.emit_cached_vconst_u32(types::I16X8, 0)
+        } else if vty == types::I8X16 {
+            self.emit_cached_vconst_u32(types::I8X16, 0)
         } else {
             self.emit_cached_vconst_u32(types::I32X4, 0)
         }
@@ -2827,6 +3014,70 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn define_ssa(&mut self, id: u32, ty_id: u32, val: SimdVal) {
+        if let SimdVal::CoopMat {
+            backing,
+            ty_id: cm_ty,
+        } = val
+        {
+            let escaping_loop = self.is_escaping_loop_def(id);
+            if let Some(&SsaBinding::CoopMat {
+                backing: prev_back,
+                ty_id: prev_ty,
+            }) = self.ssa_vars.get(&id)
+            {
+                if prev_ty == cm_ty && prev_back != backing {
+                    if let Some(info) = self.coopmat_info(cm_ty) {
+                        let dst_ptr = self.emit_coopmat_base_ptr(prev_back);
+                        let src_ptr = self.emit_coopmat_base_ptr(backing);
+                        let mask_opt = if escaping_loop {
+                            Some(self.fb.use_var(self.exec_mask_var))
+                        } else {
+                            None
+                        };
+                        self.emit_coopmat_masked_copy(dst_ptr, src_ptr, mask_opt, info.lane_bytes);
+                    }
+                }
+                self.ssa_types.insert(id, ty_id);
+                return;
+            }
+            if escaping_loop {
+                if let (Ok(dst_back), Some(info)) = (
+                    self.alloc_coopmat_storage(1, cm_ty),
+                    self.coopmat_info(cm_ty),
+                ) {
+                    // Zero the escaping loop-def backing ONCE in `pre_init_blk` before the loop
+                    // starts; zeroing inside the loop block would wipe lanes that exited on
+                    // earlier iterations.
+                    if let Some(cm_pre) = self.outer_loop_pre_init_coopmats.as_mut() {
+                        cm_pre.push((dst_back, cm_ty));
+                    } else {
+                        let _ = self.emit_coopmat_zero(dst_back, 1, cm_ty);
+                    }
+                    let dst_ptr = self.emit_coopmat_base_ptr(dst_back);
+                    let src_ptr = self.emit_coopmat_base_ptr(backing);
+                    let em = self.fb.use_var(self.exec_mask_var);
+                    self.emit_coopmat_masked_copy(dst_ptr, src_ptr, Some(em), info.lane_bytes);
+                    self.ssa_vars.insert(
+                        id,
+                        SsaBinding::CoopMat {
+                            backing: dst_back,
+                            ty_id: cm_ty,
+                        },
+                    );
+                    self.ssa_types.insert(id, ty_id);
+                    return;
+                }
+            }
+            self.ssa_vars.insert(
+                id,
+                SsaBinding::CoopMat {
+                    backing,
+                    ty_id: cm_ty,
+                },
+            );
+            self.ssa_types.insert(id, ty_id);
+            return;
+        }
         if self.ssa_plan.direct_ok_ids.contains(&id) && !self.ssa_vars.contains_key(&id) {
             if let Some(def_blk) = self.fb.current_block() {
                 let arm = self.live_cf_stack.last().copied().unwrap_or(0);
@@ -2844,6 +3095,7 @@ impl<'a> WaveLowerer<'a> {
                         epoch,
                         vals: vs,
                     },
+                    SimdVal::CoopMat { .. } => unreachable!(),
                 };
                 self.ssa_vars.insert(id, binding);
                 self.ssa_types.insert(id, ty_id);
@@ -3360,6 +3612,51 @@ impl<'a> WaveLowerer<'a> {
                     },
                 );
             }
+            PtrVal::CoopMatLocal {
+                backing,
+                coopmat_ty,
+                mat_offset,
+                dyn_mat_offset,
+                dyn_oob,
+                total_mats,
+                elem_index,
+                dyn_elem_index,
+                pointee_ty,
+            } => {
+                if let Some(PtrVal::CoopMatLocal {
+                    dyn_mat_offset: prev_dm,
+                    dyn_oob: prev_oob,
+                    dyn_elem_index: prev_de,
+                    ..
+                }) = self.ptrs.get(&res_id).cloned()
+                {
+                    if update_opt_var(self, prev_dm, dyn_mat_offset, blend)
+                        && update_opt_var(self, prev_oob, dyn_oob, blend)
+                        && update_opt_var(self, prev_de, dyn_elem_index, blend)
+                    {
+                        self.ssa_types.insert(res_id, res_ty);
+                        return;
+                    }
+                }
+                let dm = self.hdr_clone_opt_var_i32x4(dyn_mat_offset, blend);
+                let oob = self.hdr_clone_opt_var_i32x4(dyn_oob, blend);
+                let de = self.hdr_clone_opt_var_i32x4(dyn_elem_index, blend);
+                self.ssa_types.insert(res_id, res_ty);
+                self.ptrs.insert(
+                    res_id,
+                    PtrVal::CoopMatLocal {
+                        backing,
+                        coopmat_ty,
+                        mat_offset,
+                        dyn_mat_offset: dm,
+                        dyn_oob: oob,
+                        total_mats,
+                        elem_index,
+                        dyn_elem_index: de,
+                        pointee_ty,
+                    },
+                );
+            }
             PtrVal::Builtin {
                 builtin,
                 is_output,
@@ -3718,6 +4015,9 @@ impl<'a> WaveLowerer<'a> {
                 )));
             }
         }
+        if let Some(&(backing, ty_id)) = self.phi_coopmats.get(&id) {
+            return Ok(SimdVal::CoopMat { backing, ty_id });
+        }
         if let Some(vars) = self.phi_vars.get(&id).cloned() {
             if vars.len() == 1 {
                 return Ok(SimdVal::Scalar(self.use_noted(vars[0])));
@@ -3759,7 +4059,36 @@ impl<'a> WaveLowerer<'a> {
                     vars.into_iter().map(|v| self.use_noted(v)).collect(),
                 ));
             }
+            Some(SsaBinding::CoopMat { backing, ty_id }) => {
+                return Ok(SimdVal::CoopMat { backing, ty_id });
+            }
             None => {}
+        }
+        if self.call_depth == 0 && !self.in_wave_unif_prepass {
+            if let (Some(slot), Some((comp_tys, base_off))) =
+                (self.wave_unif_slot, self.wave_unif_ready.get(&id).cloned())
+            {
+                let slot_ptr = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
+                let mf = MemFlagsData::trusted();
+                let mut vals = Vec::with_capacity(comp_tys.len());
+                for (c, vty) in comp_tys.into_iter().enumerate() {
+                    let sty = if vty == types::F32X4 {
+                        types::F32
+                    } else {
+                        types::I32
+                    };
+                    let s = self
+                        .fb
+                        .ins()
+                        .load(sty, mf, slot_ptr, base_off + (c as i32) * 4);
+                    vals.push(self.fb.ins().splat(vty, s));
+                }
+                return Ok(if vals.len() == 1 {
+                    SimdVal::Scalar(vals[0])
+                } else {
+                    SimdVal::Vector(vals)
+                });
+            }
         }
         if let Some(c) = self.spv.consts.get(&id).cloned() {
             return self.eval_const(&c);
@@ -3833,6 +4162,7 @@ impl<'a> WaveLowerer<'a> {
         if self.local_var_tys.contains_key(&id)
             || self.local_vars.contains_key(&id)
             || self.ray_query_vars.contains_key(&id)
+            || self.coopmat_vars.contains_key(&id)
         {
             return Some(StorageClass::Function);
         }
@@ -4089,6 +4419,18 @@ impl<'a> WaveLowerer<'a> {
                 ty_id,
                 constituents,
             } => {
+                if self.is_coopmat_type(*ty_id) {
+                    if let Some(&cid) = constituents.first().filter(|&&c| c != 0) {
+                        let s = self.eval_val(cid)?.as_scalar()?;
+                        return self.emit_coopmat_splat(*ty_id, s);
+                    }
+                    let backing = self.alloc_coopmat_storage(1, *ty_id)?;
+                    self.emit_coopmat_zero(backing, 1, *ty_id)?;
+                    return Ok(SimdVal::CoopMat {
+                        backing,
+                        ty_id: *ty_id,
+                    });
+                }
                 let declared_len = match self.spv.types.get(ty_id) {
                     Some(SpirvType::Vector { count, .. }) => Some(*count as usize),
                     Some(SpirvType::Matrix { col_count, .. }) => Some(*col_count as usize),
@@ -4128,6 +4470,14 @@ impl<'a> WaveLowerer<'a> {
                 Ok(SimdVal::Vector(out))
             }
             SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id } => {
+                if self.is_coopmat_type(*ty_id) {
+                    let backing = self.alloc_coopmat_storage(1, *ty_id)?;
+                    self.emit_coopmat_zero(backing, 1, *ty_id)?;
+                    return Ok(SimdVal::CoopMat {
+                        backing,
+                        ty_id: *ty_id,
+                    });
+                }
                 let comp_tys = self.type_component_types(*ty_id);
                 if comp_tys.len() <= 1 {
                     let vty = comp_tys.first().copied().unwrap_or(types::I32X4);
@@ -4242,6 +4592,121 @@ impl<'a> WaveLowerer<'a> {
             ),
         }
     }
+}
+
+/// Collect non-RTZ `OpFConvert(->f16)` result IDs in `func` whose ONLY uses are direct
+/// `OpStore` writes to 16-bit memory (`StorageBuffer` / `Workgroup` / `PhysicalStorageBuffer`)
+/// or `GlslStd450Op::PackHalf2x16`. Disabled under `VK_KHR_shader_float_controls` so sNaN
+/// quieting semantics are never perturbed.
+fn collect_fconvert_store_only_ids(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    rounding_mode_rtz_16: bool,
+) -> HashSet<u32> {
+    if spv.uses_float_controls || rounding_mode_rtz_16 {
+        return HashSet::new();
+    }
+    let is_f16_ty = |ty_id: u32| -> bool {
+        match spv.types.get(&ty_id) {
+            Some(SpirvType::Float { width: 16 }) => true,
+            Some(SpirvType::Vector { elem_ty, .. }) => {
+                matches!(spv.types.get(elem_ty), Some(SpirvType::Float { width: 16 }))
+            }
+            _ => false,
+        }
+    };
+    let is_f16_mem_ptr_ty = |ty_id: u32| -> bool {
+        matches!(
+            spv.types.get(&ty_id),
+            Some(SpirvType::Pointer {
+                storage_class: StorageClass::StorageBuffer
+                    | StorageClass::Workgroup
+                    | StorageClass::PhysicalStorageBuffer,
+                pointee_ty,
+            }) if is_f16_ty(*pointee_ty)
+        )
+    };
+
+    let mut val_tys: HashMap<u32, u32> = HashMap::new();
+    for gv in spv.global_vars.values() {
+        val_tys.insert(gv.id, gv.ptr_ty);
+    }
+    for &(pty, pid) in &func.params {
+        val_tys.insert(pid, pty);
+    }
+
+    let mut candidates: HashSet<u32> = HashSet::new();
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            if let (Some(rid), Some(rty)) = (inst.result_id, inst.result_type) {
+                val_tys.insert(rid, rty);
+                if inst.op == Op::FConvert && is_f16_ty(rty) {
+                    let explicit_rtz =
+                        spv.decorations.get(&rid).and_then(|d| d.fp_rounding_mode) == Some(1);
+                    if !explicit_rtz {
+                        candidates.insert(rid);
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return candidates;
+    }
+
+    let mut used: HashSet<u32> = HashSet::new();
+    let mut disqualified: HashSet<u32> = HashSet::new();
+    for blk in &func.blocks {
+        match &blk.terminator {
+            BlockTerminator::BranchConditional { cond_id, .. } if candidates.contains(cond_id) => {
+                disqualified.insert(*cond_id);
+            }
+            BlockTerminator::Switch { selector_id, .. } if candidates.contains(selector_id) => {
+                disqualified.insert(*selector_id);
+            }
+            BlockTerminator::ReturnValue(v) if candidates.contains(v) => {
+                disqualified.insert(*v);
+            }
+            _ => {}
+        }
+        for inst in &blk.instructions {
+            let skip =
+                usize::from(inst.result_type.is_some()) + usize::from(inst.result_id.is_some());
+            if inst.op == Op::Store && inst.operands.len() >= 2 {
+                let ptr_id = inst.operands[0];
+                let val_id = inst.operands[1];
+                if candidates.contains(&ptr_id) {
+                    disqualified.insert(ptr_id);
+                }
+                if candidates.contains(&val_id) {
+                    if val_tys.get(&ptr_id).copied().is_some_and(is_f16_mem_ptr_ty) {
+                        used.insert(val_id);
+                    } else {
+                        disqualified.insert(val_id);
+                    }
+                }
+                continue;
+            }
+            if inst.op == Op::ExtInst
+                && inst.operands.len() >= 5
+                && spv.glsl_std_450_id == Some(inst.operands[2])
+                && GlslStd450Op::from_u32(inst.operands[3]) == Some(GlslStd450Op::PackHalf2x16)
+            {
+                let arg_id = inst.operands[4];
+                if candidates.contains(&arg_id) {
+                    used.insert(arg_id);
+                }
+                continue;
+            }
+            for &op_id in &inst.operands[skip..] {
+                if candidates.contains(&op_id) {
+                    disqualified.insert(op_id);
+                }
+            }
+        }
+    }
+    candidates.retain(|id| used.contains(id) && !disqualified.contains(id));
+    candidates
 }
 
 #[cfg(test)]

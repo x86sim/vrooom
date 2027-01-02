@@ -89,6 +89,17 @@ pub enum SpirvType {
     },
     AccelerationStructureKHR,
     RayQueryKHR,
+    CooperativeMatrixKHR {
+        elem_ty: u32,
+        scope_id: u32,
+        rows_id: u32,
+        cols_id: u32,
+        use_id: u32,
+        scope: u32,
+        rows: u32,
+        cols: u32,
+        mat_use: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +146,9 @@ pub struct Decorations {
     pub centroid: bool,
     pub sample: bool,
     pub non_uniform: bool,
+    pub non_writable: bool,
+    pub coherent: bool,
+    pub volatile: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +312,8 @@ pub struct SpirvModule {
     pub member_no_perspective: HashSet<(u32, u32)>,
     pub member_centroid: HashSet<(u32, u32)>,
     pub member_sample: HashSet<(u32, u32)>,
+    pub member_non_writable: HashSet<(u32, u32)>,
+    pub member_coherent_or_volatile: HashSet<(u32, u32)>,
     pub member_matrix_strides: HashMap<(u32, u32), u32>,
     pub member_row_major: HashMap<(u32, u32), bool>,
     pub member_xfb_buffers: HashMap<(u32, u32), u32>,
@@ -559,6 +575,15 @@ impl SpirvModule {
                 Decoration::NonUniform => {
                     entry.non_uniform = true;
                 }
+                Decoration::NonWritable => {
+                    entry.non_writable = true;
+                }
+                Decoration::Coherent => {
+                    entry.coherent = true;
+                }
+                Decoration::Volatile => {
+                    entry.volatile = true;
+                }
                 Decoration::Block => entry.block = true,
                 Decoration::BufferBlock => entry.buffer_block = true,
                 Decoration::Aliased => entry.aliased = true,
@@ -606,6 +631,13 @@ impl SpirvModule {
                 Decoration::Sample => {
                     self.member_sample.insert((struct_id, member_idx));
                 }
+                Decoration::NonWritable => {
+                    self.member_non_writable.insert((struct_id, member_idx));
+                }
+                Decoration::Coherent | Decoration::Volatile => {
+                    self.member_coherent_or_volatile
+                        .insert((struct_id, member_idx));
+                }
                 Decoration::MatrixStride if dec_args.len() >= 2 => {
                     self.member_matrix_strides
                         .insert((struct_id, member_idx), dec_args[1]);
@@ -631,6 +663,58 @@ impl SpirvModule {
                 _ => {}
             }
         }
+    }
+
+    /// Returns `true` when global `StorageBuffer` variable `var_id` is statically read-only
+    /// (decorated `NonWritable` on the variable itself, or on every member of its block struct).
+    pub fn is_var_non_writable(&self, var_id: u32) -> bool {
+        let Some(gv) = self.global_vars.get(&var_id) else {
+            return false;
+        };
+        if gv.decorations.non_writable
+            || self
+                .decorations
+                .get(&var_id)
+                .is_some_and(|d| d.non_writable)
+        {
+            return true;
+        }
+        if let Some(SpirvType::Struct { member_tys, .. }) = self.types.get(&gv.pointee_ty) {
+            if !member_tys.is_empty()
+                && (0..member_tys.len() as u32)
+                    .all(|m| self.member_non_writable.contains(&(gv.pointee_ty, m)))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when global variable `var_id` (or any member of its block struct) is
+    /// decorated `Coherent` or `Volatile` (requiring cross-invocation visibility; must never be
+    /// promoted to loop-invariant or read-only SSBO caching).
+    pub fn is_var_coherent_or_volatile(&self, var_id: u32) -> bool {
+        let Some(gv) = self.global_vars.get(&var_id) else {
+            return false;
+        };
+        if gv.decorations.coherent
+            || gv.decorations.volatile
+            || self
+                .decorations
+                .get(&var_id)
+                .is_some_and(|d| d.coherent || d.volatile)
+        {
+            return true;
+        }
+        if let Some(SpirvType::Struct { member_tys, .. }) = self.types.get(&gv.pointee_ty) {
+            if (0..member_tys.len() as u32).any(|m| {
+                self.member_coherent_or_volatile
+                    .contains(&(gv.pointee_ty, m))
+            }) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn from_words(words: &[u32]) -> Result<Self, SpirvDecodeError> {
@@ -661,6 +745,8 @@ impl SpirvModule {
             member_no_perspective: HashSet::new(),
             member_centroid: HashSet::new(),
             member_sample: HashSet::new(),
+            member_non_writable: HashSet::new(),
+            member_coherent_or_volatile: HashSet::new(),
             member_matrix_strides: HashMap::new(),
             member_row_major: HashMap::new(),
             member_xfb_buffers: HashMap::new(),
@@ -906,6 +992,22 @@ impl SpirvModule {
                         SpirvType::Matrix {
                             col_ty: ops[1],
                             col_count: ops[2],
+                        },
+                    );
+                }
+                Op::TypeCooperativeMatrixKHR if ops.len() >= 6 => {
+                    module.types.insert(
+                        ops[0],
+                        SpirvType::CooperativeMatrixKHR {
+                            elem_ty: ops[1],
+                            scope_id: ops[2],
+                            rows_id: ops[3],
+                            cols_id: ops[4],
+                            use_id: ops[5],
+                            scope: 0,
+                            rows: 0,
+                            cols: 0,
+                            mat_use: u32::MAX,
                         },
                     );
                 }
@@ -1335,6 +1437,46 @@ impl SpirvModule {
             }
         }
 
+        // Resolve `OpTypeCooperativeMatrixKHR` scope, rows, cols, and matrix use after
+        // specialization constant overrides and `OpSpecConstantOp` evaluation.
+        let resolved_coopmats: Vec<(u32, u32, u32, u32, u32)> = module
+            .types
+            .iter()
+            .filter_map(|(&tid, ty)| {
+                if let SpirvType::CooperativeMatrixKHR {
+                    scope_id,
+                    rows_id,
+                    cols_id,
+                    use_id,
+                    ..
+                } = *ty
+                {
+                    let scope = module.const_as_u32(scope_id).unwrap_or(0);
+                    let rows = module.const_as_u32(rows_id).unwrap_or(0);
+                    let cols = module.const_as_u32(cols_id).unwrap_or(0);
+                    let mat_use = module.const_as_u32(use_id).unwrap_or(u32::MAX);
+                    Some((tid, scope, rows, cols, mat_use))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (tid, scope, rows, cols, mat_use) in resolved_coopmats {
+            if let Some(SpirvType::CooperativeMatrixKHR {
+                scope: s,
+                rows: r,
+                cols: c,
+                mat_use: u,
+                ..
+            }) = module.types.get_mut(&tid)
+            {
+                *s = scope;
+                *r = rows;
+                *c = cols;
+                *u = mat_use;
+            }
+        }
+
         // Re-evaluate `has_control_barrier` AFTER specialization overrides and `OpSpecConstantOp`
         // so an `OpControlBarrier` whose execution scope specializes to Workgroup/Device/CrossDevice
         // (<= 2) is never missed during coroutine lowering.
@@ -1602,6 +1744,7 @@ impl SpirvModule {
             Some(SpirvType::Matrix { col_ty, .. }) => {
                 self.type_alignment_memo(*col_ty, depth + 1, size_memo, align_memo, &mut sub)
             }
+            Some(SpirvType::CooperativeMatrixKHR { .. }) => 16,
             Some(SpirvType::Array { elem_ty, .. }) => {
                 self.type_alignment_memo(*elem_ty, depth + 1, size_memo, align_memo, &mut sub)
             }
@@ -1684,6 +1827,14 @@ impl SpirvModule {
             Some(SpirvType::Matrix { col_ty, col_count }) => self
                 .type_byte_size_memo(*col_ty, depth + 1, size_memo, align_memo, &mut sub)
                 .saturating_mul(*col_count),
+            Some(SpirvType::CooperativeMatrixKHR {
+                elem_ty,
+                rows,
+                cols,
+                ..
+            }) => self
+                .type_byte_size_memo(*elem_ty, depth + 1, size_memo, align_memo, &mut sub)
+                .saturating_mul(rows.saturating_mul(*cols)),
             Some(SpirvType::Array {
                 elem_ty,
                 len_const_id,
@@ -1785,6 +1936,14 @@ impl SpirvModule {
             Some(SpirvType::Matrix { col_ty, col_count }) => self
                 .type_scalar_count_memo(*col_ty, depth + 1, memo, &mut sub)
                 .saturating_mul(*col_count as u64),
+            Some(SpirvType::CooperativeMatrixKHR {
+                elem_ty,
+                rows,
+                cols,
+                ..
+            }) => self
+                .type_scalar_count_memo(*elem_ty, depth + 1, memo, &mut sub)
+                .saturating_mul((*rows as u64).saturating_mul(*cols as u64)),
             Some(SpirvType::Array {
                 elem_ty,
                 len_const_id,
@@ -1921,6 +2080,7 @@ impl SpirvModule {
         match self.types.get(&ty_id) {
             Some(SpirvType::Vector { elem_ty, count }) => Some((*count as usize, *elem_ty)),
             Some(SpirvType::Matrix { col_ty, col_count }) => Some((*col_count as usize, *col_ty)),
+            Some(SpirvType::CooperativeMatrixKHR { elem_ty, .. }) => Some((1, *elem_ty)),
             Some(SpirvType::Array {
                 elem_ty,
                 len_const_id,
@@ -2860,32 +3020,38 @@ impl SpirvModule {
         // 2. Acyclic type graph & exact bounded subtree height (prevents DAG depth bypass
         //    and `size_memo`/`scalar_memo` zero-poisoning at depth >= 64).
         #[derive(Copy, Clone)]
+        enum DfsTypeState {
+            Visiting,
+            Done(u32, bool),
+        }
+        #[derive(Copy, Clone)]
         enum DfsState {
             Visiting,
             Done(u32),
         }
-        let mut ty_state: HashMap<u32, DfsState> = HashMap::with_capacity(self.types.len());
+        let mut ty_state: HashMap<u32, DfsTypeState> = HashMap::with_capacity(self.types.len());
         fn dfs_type(
             types: &HashMap<u32, SpirvType>,
             tid: u32,
             depth: u32,
-            state: &mut HashMap<u32, DfsState>,
-        ) -> Result<u32, SpirvValidationError> {
+            state: &mut HashMap<u32, DfsTypeState>,
+        ) -> Result<(u32, bool), SpirvValidationError> {
             if depth > MAX_TYPE_DEPTH {
                 return Err(SpirvValidationError::TypeNestingTooDeep(tid));
             }
             match state.get(&tid).copied() {
-                Some(DfsState::Done(h)) => {
+                Some(DfsTypeState::Done(h, has_cm)) => {
                     if depth.saturating_add(h) > MAX_TYPE_DEPTH {
                         return Err(SpirvValidationError::TypeNestingTooDeep(tid));
                     }
-                    return Ok(h);
+                    return Ok((h, has_cm));
                 }
-                Some(DfsState::Visiting) => return Err(SpirvValidationError::CyclicType(tid)),
+                Some(DfsTypeState::Visiting) => return Err(SpirvValidationError::CyclicType(tid)),
                 None => {}
             }
-            state.insert(tid, DfsState::Visiting);
+            state.insert(tid, DfsTypeState::Visiting);
             let mut max_h = 0u32;
+            let mut has_cm = false;
             let Some(ty) = types.get(&tid) else {
                 return Err(SpirvValidationError::UndefinedType(tid));
             };
@@ -2897,12 +3063,13 @@ impl SpirvModule {
                     ) {
                         return Err(SpirvValidationError::InvalidType(tid));
                     }
-                    let ch = dfs_type(types, *elem_ty, depth + 1, state)?;
+                    let (ch, _) = dfs_type(types, *elem_ty, depth + 1, state)?;
                     max_h = max_h.max(ch.saturating_add(1));
                 }
                 SpirvType::Array { elem_ty, .. } | SpirvType::RuntimeArray { elem_ty, .. } => {
-                    let ch = dfs_type(types, *elem_ty, depth + 1, state)?;
+                    let (ch, cm) = dfs_type(types, *elem_ty, depth + 1, state)?;
                     max_h = max_h.max(ch.saturating_add(1));
+                    has_cm |= cm;
                 }
                 SpirvType::Matrix { col_ty, .. } => {
                     let valid_col = matches!(
@@ -2913,12 +3080,37 @@ impl SpirvModule {
                     if !valid_col {
                         return Err(SpirvValidationError::InvalidType(tid));
                     }
-                    let ch = dfs_type(types, *col_ty, depth + 1, state)?;
+                    let (ch, _) = dfs_type(types, *col_ty, depth + 1, state)?;
                     max_h = max_h.max(ch.saturating_add(1));
+                }
+                SpirvType::CooperativeMatrixKHR {
+                    elem_ty,
+                    scope,
+                    rows,
+                    cols,
+                    mat_use,
+                    ..
+                } => {
+                    let valid_elem = matches!(
+                        types.get(elem_ty),
+                        Some(
+                            SpirvType::Float { width: 16 | 32 }
+                                | SpirvType::Int { width: 8 | 32, .. }
+                        )
+                    );
+                    if !valid_elem || *scope != 3 || *rows != 16 || *cols != 16 || *mat_use > 2 {
+                        return Err(SpirvValidationError::InvalidType(tid));
+                    }
+                    let (ch, _) = dfs_type(types, *elem_ty, depth + 1, state)?;
+                    max_h = max_h.max(ch.saturating_add(1));
+                    has_cm = true;
                 }
                 SpirvType::Struct { member_tys, .. } => {
                     for &mty in member_tys {
-                        let ch = dfs_type(types, mty, depth + 1, state)?;
+                        let (ch, cm) = dfs_type(types, mty, depth + 1, state)?;
+                        if cm {
+                            return Err(SpirvValidationError::InvalidType(tid));
+                        }
                         max_h = max_h.max(ch.saturating_add(1));
                     }
                 }
@@ -2926,19 +3118,42 @@ impl SpirvModule {
                     if !matches!(types.get(image_ty), Some(SpirvType::Image { .. })) {
                         return Err(SpirvValidationError::InvalidType(tid));
                     }
-                    let ch = dfs_type(types, *image_ty, depth + 1, state)?;
+                    let (ch, _) = dfs_type(types, *image_ty, depth + 1, state)?;
                     max_h = max_h.max(ch.saturating_add(1));
                 }
                 SpirvType::Image { sampled_ty, .. } => {
-                    let ch = dfs_type(types, *sampled_ty, depth + 1, state)?;
+                    let (ch, _) = dfs_type(types, *sampled_ty, depth + 1, state)?;
                     max_h = max_h.max(ch.saturating_add(1));
                 }
-                SpirvType::Pointer { pointee_ty, .. } => {
+                SpirvType::Pointer {
+                    storage_class,
+                    pointee_ty,
+                } => {
                     // Pointer types may legally form self-referential physical storage structs
                     // (e.g. linked lists via BDA), so verify existence without recursing.
                     // An untyped pointer has no pointee to verify.
                     if *pointee_ty != untyped::UNTYPED_POINTEE && !types.contains_key(pointee_ty) {
                         return Err(SpirvValidationError::UndefinedType(*pointee_ty));
+                    }
+                    if *pointee_ty != untyped::UNTYPED_POINTEE
+                        && !matches!(
+                            storage_class,
+                            StorageClass::Function | StorageClass::Private
+                        )
+                    {
+                        let mut cur = *pointee_ty;
+                        for _ in 0..=MAX_TYPE_DEPTH {
+                            match types.get(&cur) {
+                                Some(SpirvType::CooperativeMatrixKHR { .. }) => {
+                                    return Err(SpirvValidationError::InvalidType(tid));
+                                }
+                                Some(
+                                    SpirvType::Array { elem_ty, .. }
+                                    | SpirvType::RuntimeArray { elem_ty, .. },
+                                ) => cur = *elem_ty,
+                                _ => break,
+                            }
+                        }
                     }
                 }
                 SpirvType::Function { ret_ty, param_tys } => {
@@ -2956,9 +3171,10 @@ impl SpirvModule {
             if depth.saturating_add(max_h) > MAX_TYPE_DEPTH {
                 return Err(SpirvValidationError::TypeNestingTooDeep(tid));
             }
-            state.insert(tid, DfsState::Done(max_h));
-            Ok(max_h)
+            state.insert(tid, DfsTypeState::Done(max_h, has_cm));
+            Ok((max_h, has_cm))
         }
+        let mut first_coopmat_tid: Option<u32> = None;
         for (&tid, ty) in &self.types {
             // S6: Validate scalar bit widths up front so width==0 or unsupported widths
             // can never trigger division-by-zero or shift overflow in layout/JIT lowering.
@@ -2969,9 +3185,23 @@ impl SpirvModule {
                 SpirvType::Float { width } if !matches!(*width, 16 | 32) => {
                     return Err(SpirvValidationError::InvalidScalarWidth(tid, *width));
                 }
+                SpirvType::CooperativeMatrixKHR { .. } => {
+                    first_coopmat_tid.get_or_insert(tid);
+                }
                 _ => {}
             }
             dfs_type(&self.types, tid, 0, &mut ty_state)?;
+        }
+        // `VK_KHR_cooperative_matrix` is advertised for `VK_SHADER_STAGE_COMPUTE_BIT` only.
+        if let Some(cm_tid) = first_coopmat_tid {
+            if !self.entry_points.is_empty()
+                && self
+                    .entry_points
+                    .iter()
+                    .any(|ep| ep.model != ExecutionModel::GLCompute)
+            {
+                return Err(SpirvValidationError::InvalidType(cm_tid));
+            }
         }
 
         // 3. Acyclic constant composite graph & exact bounded subtree height.
@@ -3017,6 +3247,10 @@ impl SpirvModule {
 
         // 4. Bounded Workgroup, Private, Buffer, and ConstantNull/Undef byte/scalar budgets.
         const MAX_BUFFER_SCALARS: u64 = 262_144;
+        // StorageBuffer blocks are never materialized by value on the stack (element-wise
+        // OpAccessChain access is bounded per-instruction by MAX_LOCAL_SCALARS on OpLoad/OpStore),
+        // while still rejecting pathological diamond-struct blowups (e.g. 2^40 scalars).
+        const MAX_SSBO_SCALARS: u64 = 64 * 1024 * 1024;
         let mut size_memo = HashMap::with_capacity(self.types.len());
         let mut align_memo = HashMap::with_capacity(self.types.len());
         let mut scalar_memo = HashMap::with_capacity(self.types.len());
@@ -3136,6 +3370,7 @@ impl SpirvModule {
                             self.const_as_u32(*len_const_id).map(|n| n as usize)
                         }
                         Some(SpirvType::Struct { member_tys, .. }) => Some(member_tys.len()),
+                        Some(SpirvType::CooperativeMatrixKHR { .. }) => Some(1),
                         _ => None,
                     };
                     if expected_len != Some(constituents.len()) {
@@ -3326,7 +3561,12 @@ impl SpirvModule {
                     let mut sc_trunc = TypeTrunc::default();
                     let sc =
                         self.type_scalar_count_memo(block_ty, 0, &mut scalar_memo, &mut sc_trunc);
-                    if sc_trunc.any() || sc > MAX_BUFFER_SCALARS {
+                    let limit = if gv.storage_class == StorageClass::StorageBuffer {
+                        MAX_SSBO_SCALARS
+                    } else {
+                        MAX_BUFFER_SCALARS
+                    };
+                    if sc_trunc.any() || sc > limit {
                         return Err(SpirvValidationError::LocalMemoryTooLarge(sc));
                     }
                 }
@@ -3362,6 +3602,25 @@ impl SpirvModule {
                 SpirvType::Matrix { col_ty, col_count } => {
                     let (k, rows) = scalar_kind(types, *col_ty)?;
                     Some((k, rows.saturating_mul(*col_count)))
+                }
+                _ => None,
+            }
+        }
+        fn coopmat_kind(
+            types: &HashMap<u32, SpirvType>,
+            ty_id: u32,
+        ) -> Option<(ScalarKind, u32, u32, u32, u32)> {
+            match types.get(&ty_id)? {
+                SpirvType::CooperativeMatrixKHR {
+                    elem_ty,
+                    scope,
+                    rows,
+                    cols,
+                    mat_use,
+                    ..
+                } => {
+                    let (k, _) = scalar_kind(types, *elem_ty)?;
+                    Some((k, *scope, *rows, *cols, *mat_use))
                 }
                 _ => None,
             }
@@ -3778,6 +4037,12 @@ impl SpirvModule {
                             scalar_kind(&self.types, ty)
                         };
                         let rt_kind = scalar_kind(&self.types, rt);
+                        let rt_cm = coopmat_kind(&self.types, rt);
+                        let op_cm = |idx: usize| -> Option<(ScalarKind, u32, u32, u32, u32)> {
+                            let id = *ops.get(idx)?;
+                            let ty = *val_types.get(&id)?;
+                            coopmat_kind(&self.types, ty)
+                        };
                         match inst.op {
                             Op::FunctionCall => {
                                 let Some(&callee_id) = ops.get(2) else {
@@ -3798,8 +4063,21 @@ impl SpirvModule {
                                     }
                                 }
                             }
-                            Op::FNegate
-                            | Op::DPdx
+                            Op::FNegate => {
+                                if let Some((ScalarKind::Float(w), sc, r, c, u)) = rt_cm {
+                                    if op_cm(2) != Some((ScalarKind::Float(w), sc, r, c, u)) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Float(w), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if op_kind(2) != Some((ScalarKind::Float(w), lanes)) {
+                                        return mismatch();
+                                    }
+                                }
+                            }
+                            Op::DPdx
                             | Op::DPdxCoarse
                             | Op::DPdxFine
                             | Op::DPdy
@@ -3815,7 +4093,24 @@ impl SpirvModule {
                                     return mismatch();
                                 }
                             }
-                            Op::FAdd | Op::FSub | Op::FMul | Op::FDiv | Op::FRem | Op::FMod => {
+                            Op::FAdd | Op::FSub | Op::FMul | Op::FDiv => {
+                                if let Some((ScalarKind::Float(w), sc, r, c, u)) = rt_cm {
+                                    let exp = Some((ScalarKind::Float(w), sc, r, c, u));
+                                    if op_cm(2) != exp || op_cm(3) != exp {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Float(w), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if op_kind(2) != Some((ScalarKind::Float(w), lanes))
+                                        || op_kind(3) != Some((ScalarKind::Float(w), lanes))
+                                    {
+                                        return mismatch();
+                                    }
+                                }
+                            }
+                            Op::FRem | Op::FMod => {
                                 let Some((ScalarKind::Float(w), lanes)) = rt_kind else {
                                     return mismatch();
                                 };
@@ -3841,6 +4136,19 @@ impl SpirvModule {
                                 }
                             }
                             Op::VectorTimesScalar | Op::MatrixTimesScalar => {
+                                if inst.op == Op::MatrixTimesScalar {
+                                    if let Some((k, sc, r, c, u)) = rt_cm {
+                                        let kind_ok =
+                                            matches!(k, ScalarKind::Float(_) | ScalarKind::Int(_));
+                                        if !kind_ok
+                                            || op_cm(2) != Some((k, sc, r, c, u))
+                                            || op_kind(3) != Some((k, 1))
+                                        {
+                                            return mismatch();
+                                        }
+                                        continue;
+                                    }
+                                }
                                 let Some((ScalarKind::Float(w), lanes)) = rt_kind else {
                                     return mismatch();
                                 };
@@ -3907,42 +4215,113 @@ impl SpirvModule {
                                 }
                             }
                             Op::ConvertFToS | Op::ConvertFToU => {
-                                let Some((ScalarKind::Int(_), lanes)) = rt_kind else {
-                                    return mismatch();
-                                };
-                                if !matches!(op_kind(2), Some((ScalarKind::Float(_), la)) if la == lanes)
-                                {
-                                    return mismatch();
+                                if let Some((ScalarKind::Int(_), sc, r, c, u)) = rt_cm {
+                                    if !matches!(
+                                        op_cm(2),
+                                        Some((ScalarKind::Float(_), sc2, r2, c2, u2))
+                                            if (sc2, r2, c2, u2) == (sc, r, c, u)
+                                    ) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Int(_), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if !matches!(op_kind(2), Some((ScalarKind::Float(_), la)) if la == lanes)
+                                    {
+                                        return mismatch();
+                                    }
                                 }
                             }
                             Op::ConvertSToF | Op::ConvertUToF => {
-                                let Some((ScalarKind::Float(_), lanes)) = rt_kind else {
-                                    return mismatch();
-                                };
-                                if !matches!(op_kind(2), Some((ScalarKind::Int(_), la)) if la == lanes)
-                                {
-                                    return mismatch();
+                                if let Some((ScalarKind::Float(_), sc, r, c, u)) = rt_cm {
+                                    if !matches!(
+                                        op_cm(2),
+                                        Some((ScalarKind::Int(_), sc2, r2, c2, u2))
+                                            if (sc2, r2, c2, u2) == (sc, r, c, u)
+                                    ) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Float(_), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if !matches!(op_kind(2), Some((ScalarKind::Int(_), la)) if la == lanes)
+                                    {
+                                        return mismatch();
+                                    }
                                 }
                             }
                             Op::FConvert => {
-                                let Some((ScalarKind::Float(_), lanes)) = rt_kind else {
-                                    return mismatch();
-                                };
-                                if !matches!(op_kind(2), Some((ScalarKind::Float(_), la)) if la == lanes)
-                                {
-                                    return mismatch();
+                                if let Some((ScalarKind::Float(_), sc, r, c, u)) = rt_cm {
+                                    if !matches!(
+                                        op_cm(2),
+                                        Some((ScalarKind::Float(_), sc2, r2, c2, u2))
+                                            if (sc2, r2, c2, u2) == (sc, r, c, u)
+                                    ) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Float(_), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if !matches!(op_kind(2), Some((ScalarKind::Float(_), la)) if la == lanes)
+                                    {
+                                        return mismatch();
+                                    }
                                 }
                             }
                             Op::SConvert | Op::UConvert => {
-                                let Some((ScalarKind::Int(_), lanes)) = rt_kind else {
-                                    return mismatch();
-                                };
-                                if !matches!(op_kind(2), Some((ScalarKind::Int(_), la)) if la == lanes)
-                                {
-                                    return mismatch();
+                                if let Some((ScalarKind::Int(_), sc, r, c, u)) = rt_cm {
+                                    if !matches!(
+                                        op_cm(2),
+                                        Some((ScalarKind::Int(_), sc2, r2, c2, u2))
+                                            if (sc2, r2, c2, u2) == (sc, r, c, u)
+                                    ) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Int(_), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if !matches!(op_kind(2), Some((ScalarKind::Int(_), la)) if la == lanes)
+                                    {
+                                        return mismatch();
+                                    }
                                 }
                             }
-                            Op::SNegate | Op::Not | Op::BitReverse => {
+                            Op::Bitcast => {
+                                if rt_cm.is_some() || op_cm(2).is_some() {
+                                    let elem_bits = |k: ScalarKind| match k {
+                                        ScalarKind::Int(w) | ScalarKind::Float(w) => w,
+                                        ScalarKind::Bool => 0,
+                                    };
+                                    match (rt_cm, op_cm(2)) {
+                                        (
+                                            Some((dk, dsc, dr, dc, du)),
+                                            Some((sk, ssc, sr, sc_, su)),
+                                        ) if (dsc, dr, dc, du) == (ssc, sr, sc_, su)
+                                            && elem_bits(dk) != 0
+                                            && elem_bits(dk) == elem_bits(sk) => {}
+                                        _ => return mismatch(),
+                                    }
+                                }
+                            }
+                            Op::SNegate => {
+                                if let Some((ScalarKind::Int(w), sc, r, c, u)) = rt_cm {
+                                    if op_cm(2) != Some((ScalarKind::Int(w), sc, r, c, u)) {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Int(w), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if op_kind(2) != Some((ScalarKind::Int(w), lanes)) {
+                                        return mismatch();
+                                    }
+                                }
+                            }
+                            Op::Not | Op::BitReverse => {
                                 let Some((ScalarKind::Int(w), lanes)) = rt_kind else {
                                     return mismatch();
                                 };
@@ -3959,12 +4338,24 @@ impl SpirvModule {
                                     return mismatch();
                                 }
                             }
-                            Op::IAdd
-                            | Op::ISub
-                            | Op::IMul
-                            | Op::SDiv
-                            | Op::UDiv
-                            | Op::SRem
+                            Op::IAdd | Op::ISub | Op::IMul | Op::SDiv | Op::UDiv => {
+                                if let Some((ScalarKind::Int(w), sc, r, c, u)) = rt_cm {
+                                    let exp = Some((ScalarKind::Int(w), sc, r, c, u));
+                                    if op_cm(2) != exp || op_cm(3) != exp {
+                                        return mismatch();
+                                    }
+                                } else {
+                                    let Some((ScalarKind::Int(w), lanes)) = rt_kind else {
+                                        return mismatch();
+                                    };
+                                    if op_kind(2) != Some((ScalarKind::Int(w), lanes))
+                                        || op_kind(3) != Some((ScalarKind::Int(w), lanes))
+                                    {
+                                        return mismatch();
+                                    }
+                                }
+                            }
+                            Op::SRem
                             | Op::UMod
                             | Op::SMod
                             | Op::BitwiseOr
@@ -4162,6 +4553,13 @@ impl SpirvModule {
                                                 .iter()
                                                 .zip(member_tys.iter())
                                                 .any(|(id, mty)| val_types.get(id) != Some(mty))
+                                        {
+                                            return mismatch();
+                                        }
+                                    }
+                                    Some(SpirvType::CooperativeMatrixKHR { elem_ty, .. }) => {
+                                        if comps.len() != 1
+                                            || val_types.get(&comps[0]) != Some(elem_ty)
                                         {
                                             return mismatch();
                                         }
@@ -5163,6 +5561,77 @@ impl SpirvModule {
                                     }
                                 }
                             }
+                            Op::CooperativeMatrixLengthKHR => {
+                                let cm_ty_ok = ops.get(2).is_some_and(|tid| {
+                                    matches!(
+                                        self.types.get(tid),
+                                        Some(SpirvType::CooperativeMatrixKHR { .. })
+                                    )
+                                });
+                                if ops.len() != 3
+                                    || rt_kind != Some((ScalarKind::Int(32), 1))
+                                    || !cm_ty_ok
+                                {
+                                    return mismatch();
+                                }
+                            }
+                            Op::CooperativeMatrixLoadKHR => {
+                                let rt_ok = rt_cm.is_some();
+                                let ptr_ok = ops
+                                    .get(2)
+                                    .and_then(|id| val_types.get(id))
+                                    .and_then(|t| self.types.get(t))
+                                    .is_some_and(|t| {
+                                        matches!(
+                                            t,
+                                            SpirvType::Pointer { storage_class, .. }
+                                                if matches!(
+                                                    storage_class,
+                                                    StorageClass::StorageBuffer
+                                                        | StorageClass::Workgroup
+                                                        | StorageClass::PhysicalStorageBuffer
+                                                        | StorageClass::Uniform
+                                                )
+                                        )
+                                    });
+                                let layout_ok = ops
+                                    .get(3)
+                                    .and_then(|&id| self.const_as_u32(id))
+                                    .is_some_and(|v| v <= 1);
+                                let stride_ok = ops.get(4).is_none_or(|_| {
+                                    matches!(op_kind(4), Some((ScalarKind::Int(_), 1)))
+                                });
+                                if ops.len() < 4 || !rt_ok || !ptr_ok || !layout_ok || !stride_ok {
+                                    return mismatch();
+                                }
+                            }
+                            Op::CooperativeMatrixMulAddKHR => {
+                                let (Some((rk, rsc, rr, rc, ru)), Some((ak, asc, ar, ac, au)), Some((bk, bsc, br, bc, bu)), Some((ck, csc, cr, cc, cu))) =
+                                    (rt_cm, op_cm(2), op_cm(3), op_cm(4))
+                                else {
+                                    return mismatch();
+                                };
+                                let uses_ok = au == 0 && bu == 1 && cu == 2 && ru == 2;
+                                let shapes_ok = asc == rsc
+                                    && bsc == rsc
+                                    && csc == rsc
+                                    && ar == rr
+                                    && cr == rr
+                                    && bc == rc
+                                    && cc == rc
+                                    && ac == br;
+                                let cm_ops = ops.get(5).copied().unwrap_or(0);
+                                let is_float = |k: ScalarKind| matches!(k, ScalarKind::Float(_));
+                                let cm_ops_ok = (cm_ops & !0x1F) == 0
+                                    && !(is_float(rk) && (cm_ops & 0x10) != 0)
+                                    && !(is_float(ak) && (cm_ops & 0x01) != 0)
+                                    && !(is_float(bk) && (cm_ops & 0x02) != 0)
+                                    && !(is_float(ck) && (cm_ops & 0x04) != 0)
+                                    && !(is_float(rk) && (cm_ops & 0x08) != 0);
+                                if ops.len() < 5 || !uses_ok || !shapes_ok || !cm_ops_ok {
+                                    return mismatch();
+                                }
+                            }
                             _ => {}
                         }
                     } else {
@@ -5261,6 +5730,42 @@ impl SpirvModule {
                                     }
                                 }
                                 base_bad || sample_bad
+                            }
+                            Op::CooperativeMatrixStoreKHR => {
+                                let ptr_ok = ops
+                                    .first()
+                                    .and_then(|id| val_types.get(id))
+                                    .and_then(|t| self.types.get(t))
+                                    .is_some_and(|t| {
+                                        matches!(
+                                            t,
+                                            SpirvType::Pointer { storage_class, .. }
+                                                if matches!(
+                                                    storage_class,
+                                                    StorageClass::StorageBuffer
+                                                        | StorageClass::Workgroup
+                                                        | StorageClass::PhysicalStorageBuffer
+                                                        | StorageClass::Uniform
+                                                )
+                                        )
+                                    });
+                                let obj_ok = ops
+                                    .get(1)
+                                    .and_then(|id| val_types.get(id))
+                                    .is_some_and(|tid| {
+                                        matches!(
+                                            self.types.get(tid),
+                                            Some(SpirvType::CooperativeMatrixKHR { .. })
+                                        )
+                                    });
+                                let layout_ok = ops
+                                    .get(2)
+                                    .and_then(|&id| self.const_as_u32(id))
+                                    .is_some_and(|v| v <= 1);
+                                let stride_ok = ops.get(3).is_none_or(|_| {
+                                    matches!(void_op_kind(3), Some((ScalarKind::Int(_), 1)))
+                                });
+                                ops.len() < 3 || !ptr_ok || !obj_ok || !layout_ok || !stride_ok
                             }
                             _ => false,
                         };
@@ -6285,6 +6790,25 @@ mod tests {
         ));
         let m_desc = SpirvModule::from_words(&w_desc).expect("parse large SSBO descriptor array");
         assert_eq!(m_desc.validate_for_jit(), Ok(()));
+
+        // Large fixed-size SSBO array (e.g. Zink's 1M-uint StorageBuffer block) must pass
+        // validate_for_jit() when accessed element-wise, while an OpLoad of the entire struct
+        // by value is still rejected by per-instruction MAX_LOCAL_SCALARS.
+        let mut w_ssbo = base_header(20);
+        w_ssbo.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w_ssbo.extend(mk_inst(Op::Constant, &[1, 2, 1_048_576]));
+        w_ssbo.extend(mk_inst(Op::TypeArray, &[3, 1, 2]));
+        w_ssbo.extend(mk_inst(Op::TypeStruct, &[4, 3]));
+        w_ssbo.extend(mk_inst(
+            Op::TypePointer,
+            &[5, StorageClass::StorageBuffer as u32, 4],
+        ));
+        w_ssbo.extend(mk_inst(
+            Op::Variable,
+            &[5, 6, StorageClass::StorageBuffer as u32],
+        ));
+        let m_ssbo = SpirvModule::from_words(&w_ssbo).expect("parse 1M-uint SSBO block");
+        assert_eq!(m_ssbo.validate_for_jit(), Ok(()));
 
         // Instruction result/pointee validation: a depth-40 diamond struct loaded via
         // PhysicalStorageBuffer OpConvertUToPtr + OpLoad (or OpCopyMemory) must be rejected
@@ -7754,5 +8278,243 @@ mod tests {
                 bits: 0x7BFF
             })
         ));
+    }
+
+    #[test]
+    fn coopmat_validator_rejects_malformed_types_and_mem_ops() {
+        // Common base types for a valid 16x16 F32 Subgroup cooperative matrix.
+        let mk_base = |bound: u32| -> Vec<u32> {
+            let mut w = base_header(bound);
+            w.extend(mk_inst(Op::TypeVoid, &[1]));
+            w.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+            w.extend(mk_inst(Op::TypeInt, &[3, 32, 0])); // u32
+            w.extend(mk_inst(Op::TypeFloat, &[4, 32])); // f32
+            w.extend(mk_inst(Op::Constant, &[3, 5, 3])); // Subgroup scope = 3
+            w.extend(mk_inst(Op::Constant, &[3, 6, 16])); // rows/cols = 16
+            w.extend(mk_inst(Op::Constant, &[3, 7, 0])); // Use = MatrixA (0)
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[8, 4, 5, 6, 6, 7]));
+            w
+        };
+
+        // 1. Struct containing CooperativeMatrixKHR must be rejected.
+        {
+            let mut w = mk_base(15);
+            w.extend(mk_inst(Op::TypeStruct, &[9, 8]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::InvalidType(9))
+            );
+        }
+
+        // 2. Non-Function/Private Pointer to CooperativeMatrixKHR (StorageBuffer) must be rejected.
+        {
+            let mut w = mk_base(15);
+            w.extend(mk_inst(
+                Op::TypePointer,
+                &[9, StorageClass::StorageBuffer as u32, 8],
+            ));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::InvalidType(9))
+            );
+        }
+
+        // 3. OpCooperativeMatrixLoadKHR with float Stride must be rejected cleanly.
+        {
+            let mut w = mk_base(25);
+            w.extend(mk_inst(
+                Op::TypePointer,
+                &[9, StorageClass::StorageBuffer as u32, 4],
+            ));
+            w.extend(mk_inst(
+                Op::Variable,
+                &[9, 10, StorageClass::StorageBuffer as u32],
+            ));
+            w.extend(mk_inst(Op::Constant, &[4, 11, 16.0f32.to_bits()])); // float stride (invalid)
+            w.extend(mk_inst(Op::Function, &[1, 12, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[13]));
+            // Layout = 0 (%7), Stride = %11 (f32 -> invalid!)
+            w.extend(mk_inst(Op::CooperativeMatrixLoadKHR, &[8, 14, 10, 7, 11]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::CooperativeMatrixLoadKHR,
+                    id: 14,
+                })
+            );
+        }
+
+        // 4. OpCooperativeMatrixStoreKHR with Function pointer must be rejected cleanly.
+        {
+            let mut w = mk_base(25);
+            w.extend(mk_inst(
+                Op::TypePointer,
+                &[9, StorageClass::Function as u32, 4],
+            ));
+            w.extend(mk_inst(Op::ConstantNull, &[8, 10]));
+            w.extend(mk_inst(Op::Function, &[1, 12, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[13]));
+            w.extend(mk_inst(
+                Op::Variable,
+                &[9, 14, StorageClass::Function as u32],
+            ));
+            w.extend(mk_inst(Op::CooperativeMatrixStoreKHR, &[14, 10, 7, 6]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::CooperativeMatrixStoreKHR,
+                    id: 14,
+                })
+            );
+        }
+
+        // 5. P1 #11: Bitwise/UMod/GLSL.std.450 ops on CooperativeMatrixKHR must be rejected.
+        {
+            let mut w = mk_base(30);
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[9, 3, 5, 6, 6, 7])); // u32 coopmat
+            w.extend(mk_inst(Op::ConstantNull, &[9, 10]));
+            w.extend(mk_inst(Op::Function, &[1, 12, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[13]));
+            w.extend(mk_inst(Op::BitwiseAnd, &[9, 14, 10, 10]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::BitwiseAnd,
+                    id: 14,
+                })
+            );
+        }
+        {
+            let mut w = mk_base(30);
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[9, 3, 5, 6, 6, 7])); // u32 coopmat
+            w.extend(mk_inst(Op::ConstantNull, &[9, 10]));
+            w.extend(mk_inst(Op::Function, &[1, 12, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[13]));
+            w.extend(mk_inst(Op::UMod, &[9, 14, 10, 10]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::UMod,
+                    id: 14,
+                })
+            );
+        }
+
+        // 6. P2: MulAddKHR must reject wrong mat_use (MatrixA passed as B) and SaturatingAccumulation on floats.
+        {
+            let mut w = mk_base(35);
+            w.extend(mk_inst(Op::Constant, &[3, 15, 1])); // MatrixB
+            w.extend(mk_inst(Op::Constant, &[3, 16, 2])); // MatrixAccumulator
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[17, 4, 5, 6, 6, 15]));
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[18, 4, 5, 6, 6, 16]));
+            w.extend(mk_inst(Op::ConstantNull, &[8, 20])); // A
+            w.extend(mk_inst(Op::ConstantNull, &[18, 22])); // C
+            w.extend(mk_inst(Op::Function, &[1, 25, 0, 2]));
+            w.extend(inst_label(26));
+            // Passing %20 (MatrixA) for B operand -> invalid mat_use!
+            w.extend(mk_inst(
+                Op::CooperativeMatrixMulAddKHR,
+                &[18, 27, 20, 20, 22],
+            ));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::CooperativeMatrixMulAddKHR,
+                    id: 27,
+                })
+            );
+        }
+        {
+            let mut w = mk_base(35);
+            w.extend(mk_inst(Op::Constant, &[3, 15, 1])); // MatrixB
+            w.extend(mk_inst(Op::Constant, &[3, 16, 2])); // MatrixAccumulator
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[17, 4, 5, 6, 6, 15]));
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[18, 4, 5, 6, 6, 16]));
+            w.extend(mk_inst(Op::ConstantNull, &[8, 20])); // A
+            w.extend(mk_inst(Op::ConstantNull, &[17, 21])); // B
+            w.extend(mk_inst(Op::ConstantNull, &[18, 22])); // C
+            w.extend(mk_inst(Op::Function, &[1, 25, 0, 2]));
+            w.extend(inst_label(26));
+            // SaturatingAccumulationKHR (0x10) on float MulAdd -> invalid!
+            w.extend(mk_inst(
+                Op::CooperativeMatrixMulAddKHR,
+                &[18, 27, 20, 21, 22, 0x10],
+            ));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::CooperativeMatrixMulAddKHR,
+                    id: 27,
+                })
+            );
+        }
+
+        // 7. P2: OpBitcast between CooperativeMatrixKHR of differing element widths must be rejected.
+        {
+            let mut w = mk_base(30);
+            w.extend(mk_inst(Op::TypeFloat, &[9, 16])); // valid f16
+            w.extend(mk_inst(Op::TypeCooperativeMatrixKHR, &[10, 9, 5, 6, 6, 7])); // valid f16 coopmat
+            w.extend(mk_inst(Op::ConstantNull, &[8, 11])); // valid f32 coopmat
+            w.extend(mk_inst(Op::Function, &[1, 12, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[13]));
+            w.extend(mk_inst(Op::Bitcast, &[10, 14, 11]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::TypeMismatch {
+                    op: Op::Bitcast,
+                    id: 14,
+                })
+            );
+        }
+
+        // 8. P2: Non-GLCompute entry point in a module using CooperativeMatrixKHR must be rejected.
+        {
+            let mut w = mk_base(25);
+            w.extend(mk_inst(
+                Op::EntryPoint,
+                &[
+                    ExecutionModel::Fragment as u32,
+                    12,
+                    u32::from_le_bytes(*b"main"),
+                    0,
+                ],
+            ));
+            w.extend(mk_inst(Op::Function, &[1, 12, 0, 2]));
+            w.extend(mk_inst(Op::Label, &[13]));
+            w.extend(mk_inst(Op::Return, &[]));
+            w.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m = SpirvModule::from_words(&w).unwrap();
+            assert_eq!(
+                m.validate_for_jit(),
+                Err(SpirvValidationError::InvalidType(8))
+            );
+        }
+
+        fn inst_label(id: u32) -> Vec<u32> {
+            vec![(2 << 16) | (Op::Label as u32), id]
+        }
     }
 }

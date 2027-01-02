@@ -67,11 +67,11 @@ use vrooom_cmd::{
 use vrooom_jit::{
     astc, bc, etc2, f16_to_f32_bits, has_write_texel, resolve_fmt_codec_id, ycbcr,
     CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader, DescriptorBufferBinding,
-    DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, FragmentWaveContext,
-    SharedCachePool, VertexWaveContext, DESC_PAGE_MASK, DESC_PAGE_SHIFT, DESC_PAGE_SIZE,
-    EMPTY_BUF_PAGE, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, FS_FLAG_SKIP_DEPTH, IMG_CHROMA_UNCACHED_RO,
-    IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
-    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_MIP_LEVELS,
+    DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, FastColorSource,
+    FragmentWaveContext, SharedCachePool, VertexWaveContext, DESC_PAGE_MASK, DESC_PAGE_SHIFT,
+    DESC_PAGE_SIZE, EMPTY_BUF_PAGE, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, FS_FLAG_SKIP_DEPTH,
+    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC,
+    IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_MIP_LEVELS,
     MAX_PUSH_CONSTANT_BYTES, VIEW_TYPE_BUFFER, Z_QUAD_F32_LUT,
 };
 use vrooom_rast::{
@@ -107,11 +107,11 @@ use crate::rop::{
     fetch_tile_1x, fetch_tile_msaa4, fetch_tile_msaa4_d32s8, fetch_tile_msaa4_u8,
     flush_supertile_row_32, flush_supertile_row_64, flush_tile_1x, flush_tile_msaa4,
     flush_tile_msaa4_d32s8, flush_tile_msaa4_u8, is_cached_color_32_format,
-    is_noop_alpha_over_wave, is_opaque_full_blend, read_color_pixel_fast,
+    is_noop_alpha_over_wave, is_noop_solid_color, is_opaque_full_blend, read_color_pixel_fast,
     resolve_color_attachment_msaa4, resolve_image_region_msaa4, resolve_tile_msaa4_to_dst,
-    resolve_tile_msaa4_to_u32, write_color_pixel_fast, write_rt_attachment_msaa4_generic,
-    write_rt_tile_msaa4_u32, write_rt_tile_msaa4_u8, RtTileFn, RtWaveFn, TileMsaa4, TileMsaa4S8,
-    TileU32,
+    resolve_tile_msaa4_to_u32, rt_tile_gouraud_u32, rt_tile_solid_u32, write_color_pixel_fast,
+    write_rt_attachment_msaa4_generic, write_rt_tile_msaa4_u32, write_rt_tile_msaa4_u8,
+    GouraudPlane, RtTileFn, RtWaveFn, TileMsaa4, TileMsaa4S8, TileU32,
 };
 
 pub const MAX_RENDER_PASSES: usize = 2048;

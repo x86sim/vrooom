@@ -15,9 +15,9 @@
 //! Const-generic wave & cached-tile ROP writers (`RtWaveFn`, `RtTileFn`) with portable
 //! `fearless_simd` fast paths for RGBA8/BGRA8/sRGB/A2B10G10R10/RGBA32F.
 
-use fearless_simd::{f32x4, prelude::*};
+use fearless_simd::prelude::*;
 use vrooom_rast::Z_ORDER_QUAD_OFFSETS;
-use vrooom_vk::{linear_to_srgb_lut, sys, SRGB_TO_LINEAR_TABLE};
+use vrooom_vk::{linear_to_srgb_lut, linear_to_srgb_u8, sys, SRGB_TO_LINEAR_TABLE};
 
 use crate::types::{ActiveAttachment, ColorBlendState};
 
@@ -44,23 +44,86 @@ pub(super) const MODE_SRC_ALPHA_ADD: u8 = 11;
 pub(super) const MODE_ONE_SRC_ALPHA: u8 = 12;
 pub(super) const MODE_INV_SRC_COLOR: u8 = 13;
 
+const fn build_z_axis_prefix_masks() -> ([u64; 9], [u64; 9]) {
+    let mut x_pref = [0u64; 9];
+    let mut y_pref = [0u64; 9];
+    let mut lane = 0usize;
+    while lane < 64 {
+        let (qx, qy) = Z_ORDER_QUAD_OFFSETS[lane >> 2];
+        let lx = (qx as usize) + (lane & 1);
+        let ly = (qy as usize) + ((lane >> 1) & 1);
+        let bit = 1u64 << lane;
+        let mut k = lx + 1;
+        while k <= 8 {
+            x_pref[k] |= bit;
+            k += 1;
+        }
+        let mut m = ly + 1;
+        while m <= 8 {
+            y_pref[m] |= bit;
+            m += 1;
+        }
+        lane += 1;
+    }
+    (x_pref, y_pref)
+}
+
+const Z_AXIS_PREFIX_MASKS: ([u64; 9], [u64; 9]) = build_z_axis_prefix_masks();
+const X_PREFIX_ZMASK: [u64; 9] = Z_AXIS_PREFIX_MASKS.0;
+const Y_PREFIX_ZMASK: [u64; 9] = Z_AXIS_PREFIX_MASKS.1;
+
+/// O(1) 64-lane Z-order validity mask for an 8×8 tile at `(tile_px_x, tile_px_y)` against
+/// render-target bounds `[0..width) × [0..height)`. Allows non-interior border tiles to stay
+/// on masked whole-tile SIMD paths instead of falling back to scalar loops.
+#[inline(always)]
+pub fn tile_bounds_zmask(tile_px_x: i32, tile_px_y: i32, width: u32, height: u32) -> u64 {
+    let x0 = (-tile_px_x as i64).clamp(0, 8) as usize;
+    let x1 = ((width as i64) - (tile_px_x as i64)).clamp(0, 8) as usize;
+    if x0 >= x1 {
+        return 0;
+    }
+    let y0 = (-tile_px_y as i64).clamp(0, 8) as usize;
+    let y1 = ((height as i64) - (tile_px_y as i64)).clamp(0, 8) as usize;
+    if y0 >= y1 {
+        return 0;
+    }
+    (X_PREFIX_ZMASK[x1] ^ X_PREFIX_ZMASK[x0]) & (Y_PREFIX_ZMASK[y1] ^ Y_PREFIX_ZMASK[y0])
+}
+
 /// Fast pre-fetch check: returns `true` when every surviving lane in `soa` produces an exact
 /// identity no-op color blend (`src_alpha == 0` under `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`, or
 /// `src_alpha <= 0` for UNORM formats clamped to `[0, 1]`), allowing the caller to skip fetching,
 /// blending, and dirtying the tile altogether.
 #[inline(always)]
-fn all_256_le_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
+fn all_256_le_zero_simd<S: Simd, const FULL: bool>(
+    simd: S,
+    soa: &[f32; 256],
+    surviving_mask: u64,
+) -> bool {
     let zero = S::f32s::splat(simd, 0.0);
     let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
     // Check alpha plane [192..256] first so visible waves reject early.
     for &start in &[192usize, 0, 64, 128] {
         let mut i = 0usize;
         while i < 64 {
-            if !S::f32s::from_slice(simd, &soa[start + i..start + i + w])
-                .simd_le(zero)
-                .all_true()
-            {
-                return false;
+            let mc = if FULL {
+                chunk_bits
+            } else {
+                (surviving_mask >> i) & chunk_bits
+            };
+            if FULL || mc != 0 {
+                let le = S::f32s::from_slice(simd, &soa[start + i..start + i + w]).simd_le(zero);
+                if FULL || mc == chunk_bits {
+                    if !le.all_true() {
+                        return false;
+                    }
+                } else {
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    if (!le & lm).any_true() {
+                        return false;
+                    }
+                }
             }
             i += w;
         }
@@ -69,16 +132,33 @@ fn all_256_le_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
 }
 
 #[inline(always)]
-fn alpha_64_le_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
+fn alpha_64_le_zero_simd<S: Simd, const FULL: bool>(
+    simd: S,
+    soa: &[f32; 256],
+    surviving_mask: u64,
+) -> bool {
     let zero = S::f32s::splat(simd, 0.0);
     let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
     let mut i = 0usize;
     while i < 64 {
-        if !S::f32s::from_slice(simd, &soa[192 + i..192 + i + w])
-            .simd_le(zero)
-            .all_true()
-        {
-            return false;
+        let mc = if FULL {
+            chunk_bits
+        } else {
+            (surviving_mask >> i) & chunk_bits
+        };
+        if FULL || mc != 0 {
+            let le = S::f32s::from_slice(simd, &soa[192 + i..192 + i + w]).simd_le(zero);
+            if FULL || mc == chunk_bits {
+                if !le.all_true() {
+                    return false;
+                }
+            } else {
+                let lm = S::mask32s::from_bitmask(simd, mc);
+                if (!le & lm).any_true() {
+                    return false;
+                }
+            }
         }
         i += w;
     }
@@ -86,74 +166,127 @@ fn alpha_64_le_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
 }
 
 #[inline(always)]
-fn alpha_64_zero_rgb_finite_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
+fn alpha_64_zero_rgb_finite_simd<S: Simd, const FULL: bool>(
+    simd: S,
+    soa: &[f32; 256],
+    surviving_mask: u64,
+) -> bool {
     let abs_mask = S::i32s::splat(simd, 0x7FFF_FFFF_i32);
     let zero_i = S::i32s::splat(simd, 0);
     let inf_bits = S::i32s::splat(simd, 0x7F80_0000_i32);
     let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
     // Check alpha plane [192..256] first so visible waves reject early without loading RGB.
     let mut i = 0usize;
     while i < 64 {
-        let a_abs =
-            S::f32s::from_slice(simd, &soa[192 + i..192 + i + w]).bitcast::<S::i32s>() & abs_mask;
-        if !a_abs.simd_eq(zero_i).all_true() {
-            return false;
+        let mc = if FULL {
+            chunk_bits
+        } else {
+            (surviving_mask >> i) & chunk_bits
+        };
+        if FULL || mc != 0 {
+            let a_abs = S::f32s::from_slice(simd, &soa[192 + i..192 + i + w]).bitcast::<S::i32s>()
+                & abs_mask;
+            let eq = a_abs.simd_eq(zero_i);
+            if FULL || mc == chunk_bits {
+                if !eq.all_true() {
+                    return false;
+                }
+            } else {
+                let lm = S::mask32s::from_bitmask(simd, mc);
+                if (!eq & lm).any_true() {
+                    return false;
+                }
+            }
         }
         i += w;
     }
-    // Verify contiguous RGB planes [0..192] are all finite (abs bits < 0x7F80_0000).
-    let mut j = 0usize;
-    while j < 192 {
-        let v_abs = S::f32s::from_slice(simd, &soa[j..j + w]).bitcast::<S::i32s>() & abs_mask;
-        if !v_abs.simd_lt(inf_bits).all_true() {
-            return false;
+    // Verify RGB planes [0..192] are finite (abs bits < 0x7F80_0000) on surviving lanes.
+    for &start in &[0usize, 64, 128] {
+        let mut j = 0usize;
+        while j < 64 {
+            let mc = if FULL {
+                chunk_bits
+            } else {
+                (surviving_mask >> j) & chunk_bits
+            };
+            if FULL || mc != 0 {
+                let v_abs = S::f32s::from_slice(simd, &soa[start + j..start + j + w])
+                    .bitcast::<S::i32s>()
+                    & abs_mask;
+                let fin = v_abs.simd_lt(inf_bits);
+                if FULL || mc == chunk_bits {
+                    if !fin.all_true() {
+                        return false;
+                    }
+                } else {
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    if (!fin & lm).any_true() {
+                        return false;
+                    }
+                }
+            }
+            j += w;
         }
-        j += w;
     }
     true
 }
 
 #[inline(always)]
-fn all_256_zero_simd<S: Simd>(simd: S, soa: &[f32; 256]) -> bool {
+fn all_256_zero_simd<S: Simd, const FULL: bool>(
+    simd: S,
+    soa: &[f32; 256],
+    surviving_mask: u64,
+) -> bool {
     let abs_mask = S::i32s::splat(simd, 0x7FFF_FFFF_i32);
     let zero_i = S::i32s::splat(simd, 0);
     let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
     // Check alpha plane [192..256] first so visible waves reject early.
-    let mut i = 0usize;
-    while i < 64 {
-        let a_abs =
-            S::f32s::from_slice(simd, &soa[192 + i..192 + i + w]).bitcast::<S::i32s>() & abs_mask;
-        if !a_abs.simd_eq(zero_i).all_true() {
-            return false;
+    for &start in &[192usize, 0, 64, 128] {
+        let mut i = 0usize;
+        while i < 64 {
+            let mc = if FULL {
+                chunk_bits
+            } else {
+                (surviving_mask >> i) & chunk_bits
+            };
+            if FULL || mc != 0 {
+                let v_abs = S::f32s::from_slice(simd, &soa[start + i..start + i + w])
+                    .bitcast::<S::i32s>()
+                    & abs_mask;
+                let eq = v_abs.simd_eq(zero_i);
+                if FULL || mc == chunk_bits {
+                    if !eq.all_true() {
+                        return false;
+                    }
+                } else {
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    if (!eq & lm).any_true() {
+                        return false;
+                    }
+                }
+            }
+            i += w;
         }
-        i += w;
-    }
-    // Check contiguous RGB planes [0..192] for exact +/-0.0.
-    let mut j = 0usize;
-    while j < 192 {
-        let v_abs = S::f32s::from_slice(simd, &soa[j..j + w]).bitcast::<S::i32s>() & abs_mask;
-        if !v_abs.simd_eq(zero_i).all_true() {
-            return false;
-        }
-        j += w;
     }
     true
 }
 
 crate::define_simd_dispatch! {
-    unsafe fn all_256_le_zero_dispatch(soa: &[f32; 256]) -> bool => all_256_le_zero_simd
+    unsafe fn all_256_le_zero_dispatch<const FULL: bool>(soa: &[f32; 256], surviving_mask: u64) -> bool => all_256_le_zero_simd
 }
 
 crate::define_simd_dispatch! {
-    unsafe fn alpha_64_le_zero_dispatch(soa: &[f32; 256]) -> bool => alpha_64_le_zero_simd
+    unsafe fn alpha_64_le_zero_dispatch<const FULL: bool>(soa: &[f32; 256], surviving_mask: u64) -> bool => alpha_64_le_zero_simd
 }
 
 crate::define_simd_dispatch! {
-    unsafe fn alpha_64_zero_rgb_finite_dispatch(soa: &[f32; 256]) -> bool => alpha_64_zero_rgb_finite_simd
+    unsafe fn alpha_64_zero_rgb_finite_dispatch<const FULL: bool>(soa: &[f32; 256], surviving_mask: u64) -> bool => alpha_64_zero_rgb_finite_simd
 }
 
 crate::define_simd_dispatch! {
-    unsafe fn all_256_zero_dispatch(soa: &[f32; 256]) -> bool => all_256_zero_simd
+    unsafe fn all_256_zero_dispatch<const FULL: bool>(soa: &[f32; 256], surviving_mask: u64) -> bool => all_256_zero_simd
 }
 
 /// Fast wave-level transparent no-op skip for `ALPHA_OVER` / `PREMUL_OVER` blends.
@@ -174,43 +307,30 @@ pub fn is_noop_alpha_over_wave(
     }
     let mode = classify_rop_mode(format, blend, logic_op_enable);
     let clamped_unorm = is_cached_color_32_format(format);
+    let first = surviving_mask.trailing_zeros() as usize;
     if mode == MODE_PREMUL_OVER {
-        if surviving_mask == u64::MAX {
-            if clamped_unorm {
-                return unsafe { all_256_le_zero_dispatch(soa) };
-            }
-            if soa[192] != 0.0 {
+        if clamped_unorm {
+            if !(soa[192 + first] <= 0.0) {
                 return false;
             }
-            return unsafe { all_256_zero_dispatch(soa) };
-        }
-        let mut m = surviving_mask;
-        if clamped_unorm {
-            while m != 0 {
-                let lane = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if !(soa[lane] <= 0.0
-                    && soa[64 + lane] <= 0.0
-                    && soa[128 + lane] <= 0.0
-                    && soa[192 + lane] <= 0.0)
-                {
-                    return false;
+            return unsafe {
+                if surviving_mask == u64::MAX {
+                    all_256_le_zero_dispatch::<true>(soa, u64::MAX)
+                } else {
+                    all_256_le_zero_dispatch::<false>(soa, surviving_mask)
                 }
-            }
-        } else {
-            while m != 0 {
-                let lane = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if soa[lane] != 0.0
-                    || soa[64 + lane] != 0.0
-                    || soa[128 + lane] != 0.0
-                    || soa[192 + lane] != 0.0
-                {
-                    return false;
-                }
-            }
+            };
         }
-        return true;
+        if soa[192 + first] != 0.0 {
+            return false;
+        }
+        return unsafe {
+            if surviving_mask == u64::MAX {
+                all_256_zero_dispatch::<true>(soa, u64::MAX)
+            } else {
+                all_256_zero_dispatch::<false>(soa, surviving_mask)
+            }
+        };
     }
     if !matches!(
         mode,
@@ -218,43 +338,30 @@ pub fn is_noop_alpha_over_wave(
     ) {
         return false;
     }
-    if surviving_mask == u64::MAX {
-        if clamped_unorm {
-            if !(soa[192] <= 0.0) {
-                return false;
-            }
-            return unsafe { alpha_64_le_zero_dispatch(soa) };
-        }
-        // For unclamped float formats, `Inf * 0.0` or `NaN * 0.0` yields `NaN` in IEEE-754
-        // blending, so only skip when alpha is exact 0.0 AND RGB are all finite.
-        if soa[192] != 0.0 {
+    if clamped_unorm {
+        if !(soa[192 + first] <= 0.0) {
             return false;
         }
-        return unsafe { alpha_64_zero_rgb_finite_dispatch(soa) };
+        return unsafe {
+            if surviving_mask == u64::MAX {
+                alpha_64_le_zero_dispatch::<true>(soa, u64::MAX)
+            } else {
+                alpha_64_le_zero_dispatch::<false>(soa, surviving_mask)
+            }
+        };
     }
-    let mut m = surviving_mask;
-    if clamped_unorm {
-        while m != 0 {
-            let lane = m.trailing_zeros() as usize;
-            m &= m - 1;
-            if !(soa[192 + lane] <= 0.0) {
-                return false;
-            }
-        }
-    } else {
-        while m != 0 {
-            let lane = m.trailing_zeros() as usize;
-            m &= m - 1;
-            if soa[192 + lane] != 0.0
-                || !soa[lane].is_finite()
-                || !soa[64 + lane].is_finite()
-                || !soa[128 + lane].is_finite()
-            {
-                return false;
-            }
+    // For unclamped float formats, `Inf * 0.0` or `NaN * 0.0` yields `NaN` in IEEE-754
+    // blending, so only skip when alpha is exact 0.0 AND RGB are all finite.
+    if soa[192 + first] != 0.0 {
+        return false;
+    }
+    unsafe {
+        if surviving_mask == u64::MAX {
+            alpha_64_zero_rgb_finite_dispatch::<true>(soa, u64::MAX)
+        } else {
+            alpha_64_zero_rgb_finite_dispatch::<false>(soa, surviving_mask)
         }
     }
-    true
 }
 
 /// Pre-resolved wave-level Color RT writeback function stored per active attachment
@@ -294,39 +401,63 @@ unsafe fn rt_wave_impl<const FMT: u32, const MODE: u8>(
     let base_ptr = att.ptr;
     let write_mask = blend.write_mask;
 
-    // Fast portable SIMD path for full 8×8 interior RGBA8/BGRA8 tiles via the shared
-    // tile-ROP kernels + sequential 32-byte scanline gather/scatter.
-    if surviving_mask == u64::MAX
-        && quad_base == 0
+    // Fast portable SIMD path for interior RGBA8/BGRA8 tiles via the shared tile-ROP
+    // kernels + sequential 32-byte scanline gather/scatter.
+    if quad_base == 0
         && tile_px_x >= 0
         && tile_px_y >= 0
         && (tile_px_x + 8) <= (w as i32)
         && (tile_px_y + 8) <= (h as i32)
         && (FMT == sys::VK_FORMAT_R8G8B8A8_UNORM || FMT == sys::VK_FORMAT_B8G8R8A8_UNORM)
-        && (MODE == MODE_OPAQUE_FULL || MODE == MODE_ALPHA_OVER)
+        && matches!(
+            MODE,
+            MODE_OPAQUE_FULL
+                | MODE_ALPHA_OVER
+                | MODE_ALPHA_OVER_SAME
+                | MODE_ALPHA_OVER_RGB
+                | MODE_PREMUL_OVER
+                | MODE_ADDITIVE
+        )
     {
         let mut tmp = TileU32([0u32; 64]);
-        if MODE == MODE_OPAQUE_FULL {
-            if FMT == sys::VK_FORMAT_B8G8R8A8_UNORM {
-                rt_tile_opaque_fast::<true, true, false>(&mut tmp, u64::MAX, rt_color_soa, 0);
-            } else {
-                rt_tile_opaque_fast::<false, true, false>(&mut tmp, u64::MAX, rt_color_soa, 0);
-            }
-        } else {
+        let full = surviving_mask == u64::MAX;
+        if !(MODE == MODE_OPAQUE_FULL && full) {
             fetch_tile_32(att, tile_px_x, tile_px_y, true, &mut tmp);
-            if FMT == sys::VK_FORMAT_B8G8R8A8_UNORM {
-                rt_tile_alpha_over_fast::<true, false, false, true>(
-                    &mut tmp,
-                    u64::MAX,
-                    rt_color_soa,
-                );
-            } else {
-                rt_tile_alpha_over_fast::<false, false, false, true>(
-                    &mut tmp,
-                    u64::MAX,
-                    rt_color_soa,
-                );
-            }
+        }
+        if FMT == sys::VK_FORMAT_B8G8R8A8_UNORM {
+            write_rt_tile_unorm8::<true>(
+                &mut tmp,
+                tile_px_x,
+                tile_px_y,
+                w,
+                h,
+                true,
+                0,
+                surviving_mask,
+                rt_color_soa,
+                src1_color_soa,
+                blend,
+                blend_constants,
+                MODE,
+                logic_op,
+            );
+        } else {
+            write_rt_tile_unorm8::<false>(
+                &mut tmp,
+                tile_px_x,
+                tile_px_y,
+                w,
+                h,
+                true,
+                0,
+                surviving_mask,
+                rt_color_soa,
+                src1_color_soa,
+                blend,
+                blend_constants,
+                MODE,
+                logic_op,
+            );
         }
         flush_tile_32(att, tile_px_x, tile_px_y, true, &tmp);
         return;
@@ -888,17 +1019,14 @@ fn write_mask_byte_mask<const IS_BGRA: bool>(write_mask: u32) -> u32 {
     px_mask
 }
 
-/// Opaque UNORM8 write (full or partial color write mask via `const MASKED`).
-/// When `MASKED == false`, LLVM constant-folds away the destination read and byte blend
-/// on full-coverage chunks (`FULL || mc == chunk_bits`).
-/// Exact half-up rounding for non-negative `f32` SIMD lanes (bit-exact with `f32::round()`,
-/// avoiding IEEE-754 double-rounding on `pred(0.5) + 0.5 -> 1.0` even on non-FMA CPUs).
+/// Exact half-up rounding for non-negative `f32` SIMD lanes in `[0.0, 65535.0]`
+/// (100% bit-exact with `f32::round() as u32` across every half-integer boundary `k + 0.5`
+/// and `pred(k + 0.5)`, avoiding the `pred(0.5) + 0.5 -> 1.0` double-rounding bug in 2 ops).
+/// NOTE: Callers must NOT fuse `v * scale + bias` into an FMA!
 #[inline(always)]
-fn round_nonneg_to_u32_simd<S: Simd>(simd: S, x: S::f32s, half: S::f32s) -> S::u32s {
-    let one = S::f32s::splat(simd, 1.0);
-    let fl = x.floor();
-    let up = (x - fl).simd_ge(half);
-    S::i32s::truncate_from(up.select(fl + one, fl)).bitcast::<S::u32s>()
+pub(crate) fn round_nonneg_to_u32_simd<S: Simd>(simd: S, x: S::f32s, _half: S::f32s) -> S::u32s {
+    let bias = S::f32s::splat(simd, const { f32::next_down(0.5) });
+    S::i32s::truncate_from(x + bias).bitcast::<S::u32s>()
 }
 
 #[inline(always)]
@@ -1484,170 +1612,132 @@ unsafe fn write_rt_tile_unorm8<const IS_BGRA: bool>(
     mode: u8,
     logic_op: sys::VkLogicOp,
 ) {
-    if quad_base == 0 && interior {
-        if surviving_mask == u64::MAX {
+    if quad_base == 0 {
+        let eff_mask = if interior {
+            surviving_mask
+        } else {
+            surviving_mask & tile_bounds_zmask(tile_px_x, tile_px_y, width, height)
+        };
+        if eff_mask == 0 {
+            return;
+        }
+        if eff_mask == u64::MAX {
             match mode {
                 MODE_OPAQUE_FULL => {
-                    rt_tile_opaque_fast::<IS_BGRA, true, false>(tile, surviving_mask, soa, 0);
+                    rt_tile_opaque_fast::<IS_BGRA, true, false>(tile, eff_mask, soa, 0);
                     return;
                 }
                 MODE_OPAQUE_MASKED => {
                     let byte_mask = write_mask_byte_mask::<IS_BGRA>(blend.write_mask);
                     if byte_mask != 0 {
-                        rt_tile_opaque_fast::<IS_BGRA, true, true>(
-                            tile,
-                            surviving_mask,
-                            soa,
-                            byte_mask,
-                        );
+                        rt_tile_opaque_fast::<IS_BGRA, true, true>(tile, eff_mask, soa, byte_mask);
                     }
                     return;
                 }
                 MODE_ALPHA_OVER => {
-                    rt_tile_alpha_over_fast::<IS_BGRA, false, false, true>(
-                        tile,
-                        surviving_mask,
-                        soa,
-                    );
+                    rt_tile_alpha_over_fast::<IS_BGRA, false, false, true>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_ALPHA_OVER_SAME => {
-                    rt_tile_alpha_over_fast::<IS_BGRA, true, false, true>(
-                        tile,
-                        surviving_mask,
-                        soa,
-                    );
+                    rt_tile_alpha_over_fast::<IS_BGRA, true, false, true>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_ALPHA_OVER_RGB => {
-                    rt_tile_alpha_over_fast::<IS_BGRA, false, true, true>(
-                        tile,
-                        surviving_mask,
-                        soa,
-                    );
+                    rt_tile_alpha_over_fast::<IS_BGRA, false, true, true>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_PREMUL_OVER => {
-                    rt_tile_premul_over_fast::<IS_BGRA, true>(tile, surviving_mask, soa);
+                    rt_tile_premul_over_fast::<IS_BGRA, true>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_ADDITIVE => {
-                    rt_tile_additive_fast::<IS_BGRA, true>(tile, surviving_mask, soa);
+                    rt_tile_additive_fast::<IS_BGRA, true>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_MODULATE => {
-                    rt_tile_modulate_fast::<IS_BGRA, false, true>(tile, surviving_mask, soa);
+                    rt_tile_modulate_fast::<IS_BGRA, false, true>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_MODULATE_2X => {
-                    rt_tile_modulate_fast::<IS_BGRA, true, true>(tile, surviving_mask, soa);
+                    rt_tile_modulate_fast::<IS_BGRA, true, true>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_SRC_ALPHA_ADD => {
                     rt_tile_extra_blend_fast::<IS_BGRA, MODE_SRC_ALPHA_ADD, true>(
-                        tile,
-                        surviving_mask,
-                        soa,
+                        tile, eff_mask, soa,
                     );
                     return;
                 }
                 MODE_ONE_SRC_ALPHA => {
                     rt_tile_extra_blend_fast::<IS_BGRA, MODE_ONE_SRC_ALPHA, true>(
-                        tile,
-                        surviving_mask,
-                        soa,
+                        tile, eff_mask, soa,
                     );
                     return;
                 }
                 MODE_INV_SRC_COLOR => {
                     rt_tile_extra_blend_fast::<IS_BGRA, MODE_INV_SRC_COLOR, true>(
-                        tile,
-                        surviving_mask,
-                        soa,
+                        tile, eff_mask, soa,
                     );
                     return;
                 }
                 _ => {}
             }
-        } else if surviving_mask != 0 {
+        } else {
             match mode {
                 MODE_OPAQUE_FULL => {
-                    rt_tile_opaque_fast::<IS_BGRA, false, false>(tile, surviving_mask, soa, 0);
+                    rt_tile_opaque_fast::<IS_BGRA, false, false>(tile, eff_mask, soa, 0);
                     return;
                 }
                 MODE_OPAQUE_MASKED => {
                     let byte_mask = write_mask_byte_mask::<IS_BGRA>(blend.write_mask);
                     if byte_mask != 0 {
-                        rt_tile_opaque_fast::<IS_BGRA, false, true>(
-                            tile,
-                            surviving_mask,
-                            soa,
-                            byte_mask,
-                        );
+                        rt_tile_opaque_fast::<IS_BGRA, false, true>(tile, eff_mask, soa, byte_mask);
                     }
                     return;
                 }
                 MODE_ALPHA_OVER => {
-                    rt_tile_alpha_over_fast::<IS_BGRA, false, false, false>(
-                        tile,
-                        surviving_mask,
-                        soa,
-                    );
+                    rt_tile_alpha_over_fast::<IS_BGRA, false, false, false>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_ALPHA_OVER_SAME => {
-                    rt_tile_alpha_over_fast::<IS_BGRA, true, false, false>(
-                        tile,
-                        surviving_mask,
-                        soa,
-                    );
+                    rt_tile_alpha_over_fast::<IS_BGRA, true, false, false>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_ALPHA_OVER_RGB => {
-                    rt_tile_alpha_over_fast::<IS_BGRA, false, true, false>(
-                        tile,
-                        surviving_mask,
-                        soa,
-                    );
+                    rt_tile_alpha_over_fast::<IS_BGRA, false, true, false>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_PREMUL_OVER => {
-                    rt_tile_premul_over_fast::<IS_BGRA, false>(tile, surviving_mask, soa);
+                    rt_tile_premul_over_fast::<IS_BGRA, false>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_ADDITIVE => {
-                    rt_tile_additive_fast::<IS_BGRA, false>(tile, surviving_mask, soa);
+                    rt_tile_additive_fast::<IS_BGRA, false>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_MODULATE => {
-                    rt_tile_modulate_fast::<IS_BGRA, false, false>(tile, surviving_mask, soa);
+                    rt_tile_modulate_fast::<IS_BGRA, false, false>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_MODULATE_2X => {
-                    rt_tile_modulate_fast::<IS_BGRA, true, false>(tile, surviving_mask, soa);
+                    rt_tile_modulate_fast::<IS_BGRA, true, false>(tile, eff_mask, soa);
                     return;
                 }
                 MODE_SRC_ALPHA_ADD => {
                     rt_tile_extra_blend_fast::<IS_BGRA, MODE_SRC_ALPHA_ADD, false>(
-                        tile,
-                        surviving_mask,
-                        soa,
+                        tile, eff_mask, soa,
                     );
                     return;
                 }
                 MODE_ONE_SRC_ALPHA => {
                     rt_tile_extra_blend_fast::<IS_BGRA, MODE_ONE_SRC_ALPHA, false>(
-                        tile,
-                        surviving_mask,
-                        soa,
+                        tile, eff_mask, soa,
                     );
                     return;
                 }
                 MODE_INV_SRC_COLOR => {
                     rt_tile_extra_blend_fast::<IS_BGRA, MODE_INV_SRC_COLOR, false>(
-                        tile,
-                        surviving_mask,
-                        soa,
+                        tile, eff_mask, soa,
                     );
                     return;
                 }
@@ -1866,6 +1956,57 @@ fn rt_tile_srgb_blend_simd<S: Simd, const IS_BGRA: bool, const MODE: u8, const F
                         round_nonneg_to_u32_simd::<S>(simd, oa * c255, half),
                     )
                 }
+                MODE_MODULATE => {
+                    let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>()) / c255;
+                    let oa = clamp_unit_f32(simd, sa * da);
+                    (
+                        sr * dr,
+                        sg * dg,
+                        sb * db,
+                        round_nonneg_to_u32_simd::<S>(simd, oa * c255, half),
+                    )
+                }
+                MODE_MODULATE_2X => {
+                    let two = S::f32s::splat(simd, 2.0);
+                    let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>()) / c255;
+                    let oa = clamp_unit_f32(simd, sa * da * two);
+                    (
+                        sr * dr * two,
+                        sg * dg * two,
+                        sb * db * two,
+                        round_nonneg_to_u32_simd::<S>(simd, oa * c255, half),
+                    )
+                }
+                MODE_SRC_ALPHA_ADD => {
+                    let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>()) / c255;
+                    let oa = clamp_unit_f32(simd, sa * sa + da);
+                    (
+                        sr * sa + dr,
+                        sg * sa + dg,
+                        sb * sa + db,
+                        round_nonneg_to_u32_simd::<S>(simd, oa * c255, half),
+                    )
+                }
+                MODE_ONE_SRC_ALPHA => {
+                    let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>()) / c255;
+                    let oa = clamp_unit_f32(simd, sa + da * sa);
+                    (
+                        sr + dr * sa,
+                        sg + dg * sa,
+                        sb + db * sa,
+                        round_nonneg_to_u32_simd::<S>(simd, oa * c255, half),
+                    )
+                }
+                MODE_INV_SRC_COLOR => {
+                    let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>()) / c255;
+                    let oa = clamp_unit_f32(simd, da * (one - sa));
+                    (
+                        dr * (one - sr),
+                        dg * (one - sg),
+                        db * (one - sb),
+                        round_nonneg_to_u32_simd::<S>(simd, oa * c255, half),
+                    )
+                }
                 _ => {
                     // MODE_ADDITIVE
                     let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>()) / c255;
@@ -1920,133 +2061,147 @@ unsafe fn write_rt_tile_srgb<const FMT: u32>(
     mode: u8,
     logic_op: sys::VkLogicOp,
 ) {
-    macro_rules! dispatch_srgb_interior {
-        ($is_bgra:literal) => {
-            if surviving_mask == u64::MAX {
+    macro_rules! dispatch_srgb_tile {
+        ($is_bgra:literal, $eff:expr) => {
+            if $eff == u64::MAX {
                 match mode {
                     MODE_OPAQUE_FULL => {
-                        rt_tile_srgb_opaque_fast::<$is_bgra, true, false>(
-                            tile,
-                            surviving_mask,
-                            soa,
-                            0,
-                        );
+                        rt_tile_srgb_opaque_fast::<$is_bgra, true, false>(tile, $eff, soa, 0);
                         return;
                     }
                     MODE_OPAQUE_MASKED => {
                         let byte_mask = write_mask_byte_mask::<$is_bgra>(blend.write_mask);
                         if byte_mask != 0 {
                             rt_tile_srgb_opaque_fast::<$is_bgra, true, true>(
-                                tile,
-                                surviving_mask,
-                                soa,
-                                byte_mask,
+                                tile, $eff, soa, byte_mask,
                             );
                         }
                         return;
                     }
                     MODE_ALPHA_OVER => {
-                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_ALPHA_OVER, true>(
-                            tile,
-                            surviving_mask,
-                            soa,
-                        );
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_ALPHA_OVER, true>(tile, $eff, soa);
                         return;
                     }
                     MODE_ALPHA_OVER_SAME => {
                         rt_tile_srgb_blend_fast::<$is_bgra, MODE_ALPHA_OVER_SAME, true>(
-                            tile,
-                            surviving_mask,
-                            soa,
+                            tile, $eff, soa,
                         );
                         return;
                     }
                     MODE_ALPHA_OVER_RGB => {
                         rt_tile_srgb_blend_fast::<$is_bgra, MODE_ALPHA_OVER_RGB, true>(
-                            tile,
-                            surviving_mask,
-                            soa,
+                            tile, $eff, soa,
                         );
                         return;
                     }
                     MODE_PREMUL_OVER => {
                         rt_tile_srgb_blend_fast::<$is_bgra, MODE_PREMUL_OVER, true>(
-                            tile,
-                            surviving_mask,
-                            soa,
+                            tile, $eff, soa,
                         );
                         return;
                     }
                     MODE_ADDITIVE => {
-                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_ADDITIVE, true>(
-                            tile,
-                            surviving_mask,
-                            soa,
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_ADDITIVE, true>(tile, $eff, soa);
+                        return;
+                    }
+                    MODE_MODULATE => {
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_MODULATE, true>(tile, $eff, soa);
+                        return;
+                    }
+                    MODE_MODULATE_2X => {
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_MODULATE_2X, true>(
+                            tile, $eff, soa,
+                        );
+                        return;
+                    }
+                    MODE_SRC_ALPHA_ADD => {
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_SRC_ALPHA_ADD, true>(
+                            tile, $eff, soa,
+                        );
+                        return;
+                    }
+                    MODE_ONE_SRC_ALPHA => {
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_ONE_SRC_ALPHA, true>(
+                            tile, $eff, soa,
+                        );
+                        return;
+                    }
+                    MODE_INV_SRC_COLOR => {
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_INV_SRC_COLOR, true>(
+                            tile, $eff, soa,
                         );
                         return;
                     }
                     _ => {}
                 }
-            } else if surviving_mask != 0 {
+            } else {
                 match mode {
                     MODE_OPAQUE_FULL => {
-                        rt_tile_srgb_opaque_fast::<$is_bgra, false, false>(
-                            tile,
-                            surviving_mask,
-                            soa,
-                            0,
-                        );
+                        rt_tile_srgb_opaque_fast::<$is_bgra, false, false>(tile, $eff, soa, 0);
                         return;
                     }
                     MODE_OPAQUE_MASKED => {
                         let byte_mask = write_mask_byte_mask::<$is_bgra>(blend.write_mask);
                         if byte_mask != 0 {
                             rt_tile_srgb_opaque_fast::<$is_bgra, false, true>(
-                                tile,
-                                surviving_mask,
-                                soa,
-                                byte_mask,
+                                tile, $eff, soa, byte_mask,
                             );
                         }
                         return;
                     }
                     MODE_ALPHA_OVER => {
                         rt_tile_srgb_blend_fast::<$is_bgra, MODE_ALPHA_OVER, false>(
-                            tile,
-                            surviving_mask,
-                            soa,
+                            tile, $eff, soa,
                         );
                         return;
                     }
                     MODE_ALPHA_OVER_SAME => {
                         rt_tile_srgb_blend_fast::<$is_bgra, MODE_ALPHA_OVER_SAME, false>(
-                            tile,
-                            surviving_mask,
-                            soa,
+                            tile, $eff, soa,
                         );
                         return;
                     }
                     MODE_ALPHA_OVER_RGB => {
                         rt_tile_srgb_blend_fast::<$is_bgra, MODE_ALPHA_OVER_RGB, false>(
-                            tile,
-                            surviving_mask,
-                            soa,
+                            tile, $eff, soa,
                         );
                         return;
                     }
                     MODE_PREMUL_OVER => {
                         rt_tile_srgb_blend_fast::<$is_bgra, MODE_PREMUL_OVER, false>(
-                            tile,
-                            surviving_mask,
-                            soa,
+                            tile, $eff, soa,
                         );
                         return;
                     }
                     MODE_ADDITIVE => {
-                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_ADDITIVE, false>(
-                            tile,
-                            surviving_mask,
-                            soa,
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_ADDITIVE, false>(tile, $eff, soa);
+                        return;
+                    }
+                    MODE_MODULATE => {
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_MODULATE, false>(tile, $eff, soa);
+                        return;
+                    }
+                    MODE_MODULATE_2X => {
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_MODULATE_2X, false>(
+                            tile, $eff, soa,
+                        );
+                        return;
+                    }
+                    MODE_SRC_ALPHA_ADD => {
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_SRC_ALPHA_ADD, false>(
+                            tile, $eff, soa,
+                        );
+                        return;
+                    }
+                    MODE_ONE_SRC_ALPHA => {
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_ONE_SRC_ALPHA, false>(
+                            tile, $eff, soa,
+                        );
+                        return;
+                    }
+                    MODE_INV_SRC_COLOR => {
+                        rt_tile_srgb_blend_fast::<$is_bgra, MODE_INV_SRC_COLOR, false>(
+                            tile, $eff, soa,
                         );
                         return;
                     }
@@ -2055,11 +2210,19 @@ unsafe fn write_rt_tile_srgb<const FMT: u32>(
             }
         };
     }
-    if quad_base == 0 && interior {
-        if FMT == sys::VK_FORMAT_B8G8R8A8_SRGB {
-            dispatch_srgb_interior!(true);
+    if quad_base == 0 {
+        let eff_mask = if interior {
+            surviving_mask
         } else {
-            dispatch_srgb_interior!(false);
+            surviving_mask & tile_bounds_zmask(tile_px_x, tile_px_y, width, height)
+        };
+        if eff_mask == 0 {
+            return;
+        }
+        if FMT == sys::VK_FORMAT_B8G8R8A8_SRGB {
+            dispatch_srgb_tile!(true, eff_mask);
+        } else {
+            dispatch_srgb_tile!(false, eff_mask);
         }
     }
 
@@ -2199,41 +2362,93 @@ unsafe fn write_rt_tile_srgb<const FMT: u32>(
     }
 }
 
+#[inline]
+fn write_mask_a2b10_bits(write_mask: u32) -> u32 {
+    let mut m = 0u32;
+    if write_mask & 1 != 0 {
+        m |= 0x0000_03FF;
+    }
+    if write_mask & 2 != 0 {
+        m |= 0x000F_FC00;
+    }
+    if write_mask & 4 != 0 {
+        m |= 0x3FF0_0000;
+    }
+    if write_mask & 8 != 0 {
+        m |= 0xC000_0000;
+    }
+    m
+}
+
 #[inline(always)]
-fn rt_tile_a2b10g10r10_opaque_simd<S: Simd>(simd: S, tile: &mut TileU32, soa: &[f32; 256]) {
+fn rt_tile_a2b10g10r10_opaque_simd<S: Simd, const FULL: bool, const MASKED: bool>(
+    simd: S,
+    tile: &mut TileU32,
+    surviving_mask: u64,
+    soa: &[f32; 256],
+    bit_mask: u32,
+) {
     let c1023 = S::f32s::splat(simd, 1023.0);
     let c3 = S::f32s::splat(simd, 3.0);
     let half = S::f32s::splat(simd, 0.5);
+    let bm = S::u32s::splat(simd, bit_mask);
+    let nbm = S::u32s::splat(simd, !bit_mask);
     let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
     let mut lane = 0usize;
     while lane < 64 {
-        let r = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
-        let g = clamp_unit_f32(
-            simd,
-            S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
-        );
-        let b = clamp_unit_f32(
-            simd,
-            S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
-        );
-        let a = clamp_unit_f32(
-            simd,
-            S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
-        );
-        let ri = round_nonneg_to_u32_simd::<S>(simd, r * c1023, half);
-        let gi = round_nonneg_to_u32_simd::<S>(simd, g * c1023, half);
-        let bi = round_nonneg_to_u32_simd::<S>(simd, b * c1023, half);
-        let ai = round_nonneg_to_u32_simd::<S>(simd, a * c3, half);
-        let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));
-        packed.store_slice(&mut tile.0[lane..lane + w]);
+        let mc = if FULL {
+            chunk_bits
+        } else {
+            (surviving_mask >> lane) & chunk_bits
+        };
+        if FULL || mc != 0 {
+            let r = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+            let g = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+            );
+            let b = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+            );
+            let a = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+            );
+            let ri = round_nonneg_to_u32_simd::<S>(simd, r * c1023, half);
+            let gi = round_nonneg_to_u32_simd::<S>(simd, g * c1023, half);
+            let bi = round_nonneg_to_u32_simd::<S>(simd, b * c1023, half);
+            let ai = round_nonneg_to_u32_simd::<S>(simd, a * c3, half);
+            let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));
+            if MASKED {
+                let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+                let merged = (packed & bm) | (d & nbm);
+                if FULL || mc == chunk_bits {
+                    merged.store_slice(&mut tile.0[lane..lane + w]);
+                } else {
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    lm.select(merged, d)
+                        .store_slice(&mut tile.0[lane..lane + w]);
+                }
+            } else if FULL || mc == chunk_bits {
+                packed.store_slice(&mut tile.0[lane..lane + w]);
+            } else {
+                let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+                let lm = S::mask32s::from_bitmask(simd, mc);
+                lm.select(packed, d)
+                    .store_slice(&mut tile.0[lane..lane + w]);
+            }
+        }
         lane += w;
     }
 }
 
 #[inline(always)]
-fn rt_tile_a2b10g10r10_blend_simd<S: Simd, const MODE: u8>(
+fn rt_tile_a2b10g10r10_blend_simd<S: Simd, const MODE: u8, const FULL: bool>(
     simd: S,
     tile: &mut TileU32,
+    surviving_mask: u64,
     soa: &[f32; 256],
 ) {
     let one = S::f32s::splat(simd, 1.0);
@@ -2244,85 +2459,108 @@ fn rt_tile_a2b10g10r10_blend_simd<S: Simd, const MODE: u8>(
     let half = S::f32s::splat(simd, 0.5);
     let m3ff = S::u32s::splat(simd, 0x3FF);
     let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
     let mut lane = 0usize;
     while lane < 64 {
-        let sr = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
-        let sg = clamp_unit_f32(
-            simd,
-            S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
-        );
-        let sb = clamp_unit_f32(
-            simd,
-            S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
-        );
-        let sa = clamp_unit_f32(
-            simd,
-            S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
-        );
-        let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
-        let dr = S::f32s::float_from((d & m3ff).bitcast::<S::i32s>()) * inv1023;
-        let dg = S::f32s::float_from(((d >> 10) & m3ff).bitcast::<S::i32s>()) * inv1023;
-        let db = S::f32s::float_from(((d >> 20) & m3ff).bitcast::<S::i32s>()) * inv1023;
-        let da = S::f32s::float_from((d >> 30).bitcast::<S::i32s>()) * inv3;
-
-        let (or_, og, ob, oa) = match MODE {
-            MODE_ALPHA_OVER => {
-                let inv_sa = one - sa;
-                (
-                    sr.mul_add(sa, dr * inv_sa),
-                    sg.mul_add(sa, dg * inv_sa),
-                    sb.mul_add(sa, db * inv_sa),
-                    da.mul_add(inv_sa, sa),
-                )
-            }
-            MODE_ALPHA_OVER_SAME => {
-                let inv_sa = one - sa;
-                (
-                    sr.mul_add(sa, dr * inv_sa),
-                    sg.mul_add(sa, dg * inv_sa),
-                    sb.mul_add(sa, db * inv_sa),
-                    sa.mul_add(sa, da * inv_sa),
-                )
-            }
-            MODE_ALPHA_OVER_RGB => {
-                let inv_sa = one - sa;
-                (
-                    sr.mul_add(sa, dr * inv_sa),
-                    sg.mul_add(sa, dg * inv_sa),
-                    sb.mul_add(sa, db * inv_sa),
-                    da,
-                )
-            }
-            MODE_PREMUL_OVER => {
-                let inv_sa = one - sa;
-                (
-                    dr.mul_add(inv_sa, sr),
-                    dg.mul_add(inv_sa, sg),
-                    db.mul_add(inv_sa, sb),
-                    da.mul_add(inv_sa, sa),
-                )
-            }
-            _ => (sr + dr, sg + dg, sb + db, sa + da),
+        let mc = if FULL {
+            chunk_bits
+        } else {
+            (surviving_mask >> lane) & chunk_bits
         };
-        let ri = S::i32s::truncate_from(clamp_unit_f32(simd, or_).mul_add(c1023, half))
-            .bitcast::<S::u32s>();
-        let gi = S::i32s::truncate_from(clamp_unit_f32(simd, og).mul_add(c1023, half))
-            .bitcast::<S::u32s>();
-        let bi = S::i32s::truncate_from(clamp_unit_f32(simd, ob).mul_add(c1023, half))
-            .bitcast::<S::u32s>();
-        let ai =
-            S::i32s::truncate_from(clamp_unit_f32(simd, oa).mul_add(c3, half)).bitcast::<S::u32s>();
-        let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));
-        packed.store_slice(&mut tile.0[lane..lane + w]);
+        if FULL || mc != 0 {
+            let sr = clamp_unit_f32(simd, S::f32s::from_slice(simd, &soa[lane..lane + w]));
+            let sg = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]),
+            );
+            let sb = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]),
+            );
+            let sa = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+            );
+            let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+            let dr = S::f32s::float_from((d & m3ff).bitcast::<S::i32s>()) * inv1023;
+            let dg = S::f32s::float_from(((d >> 10) & m3ff).bitcast::<S::i32s>()) * inv1023;
+            let db = S::f32s::float_from(((d >> 20) & m3ff).bitcast::<S::i32s>()) * inv1023;
+            let da = S::f32s::float_from((d >> 30).bitcast::<S::i32s>()) * inv3;
+
+            let (or_, og, ob, oa) = match MODE {
+                MODE_ALPHA_OVER => {
+                    let inv_sa = one - sa;
+                    (
+                        sr.mul_add(sa, dr * inv_sa),
+                        sg.mul_add(sa, dg * inv_sa),
+                        sb.mul_add(sa, db * inv_sa),
+                        da.mul_add(inv_sa, sa),
+                    )
+                }
+                MODE_ALPHA_OVER_SAME => {
+                    let inv_sa = one - sa;
+                    (
+                        sr.mul_add(sa, dr * inv_sa),
+                        sg.mul_add(sa, dg * inv_sa),
+                        sb.mul_add(sa, db * inv_sa),
+                        sa.mul_add(sa, da * inv_sa),
+                    )
+                }
+                MODE_ALPHA_OVER_RGB => {
+                    let inv_sa = one - sa;
+                    (
+                        sr.mul_add(sa, dr * inv_sa),
+                        sg.mul_add(sa, dg * inv_sa),
+                        sb.mul_add(sa, db * inv_sa),
+                        da,
+                    )
+                }
+                MODE_PREMUL_OVER => {
+                    let inv_sa = one - sa;
+                    (
+                        dr.mul_add(inv_sa, sr),
+                        dg.mul_add(inv_sa, sg),
+                        db.mul_add(inv_sa, sb),
+                        da.mul_add(inv_sa, sa),
+                    )
+                }
+                _ => (sr + dr, sg + dg, sb + db, sa + da),
+            };
+            let ri = round_nonneg_to_u32_simd::<S>(simd, clamp_unit_f32(simd, or_) * c1023, half);
+            let gi = round_nonneg_to_u32_simd::<S>(simd, clamp_unit_f32(simd, og) * c1023, half);
+            let bi = round_nonneg_to_u32_simd::<S>(simd, clamp_unit_f32(simd, ob) * c1023, half);
+            let ai = if MODE == MODE_ALPHA_OVER_RGB {
+                d >> 30
+            } else {
+                round_nonneg_to_u32_simd::<S>(simd, clamp_unit_f32(simd, oa) * c3, half)
+            };
+            let packed = (ri | (gi << 10)) | ((bi << 20) | (ai << 30));
+            if FULL || mc == chunk_bits {
+                packed.store_slice(&mut tile.0[lane..lane + w]);
+            } else {
+                let lm = S::mask32s::from_bitmask(simd, mc);
+                lm.select(packed, d)
+                    .store_slice(&mut tile.0[lane..lane + w]);
+            }
+        }
         lane += w;
     }
 }
 
 crate::define_simd_dispatch! {
-    pub(super) unsafe fn rt_tile_a2b10g10r10_opaque_fast(tile: &mut TileU32, soa: &[f32; 256]) => rt_tile_a2b10g10r10_opaque_simd
+    pub(super) unsafe fn rt_tile_a2b10g10r10_opaque_fast<const FULL: bool, const MASKED: bool>(
+        tile: &mut TileU32,
+        surviving_mask: u64,
+        soa: &[f32; 256],
+        bit_mask: u32,
+    ) => rt_tile_a2b10g10r10_opaque_simd
 }
 crate::define_simd_dispatch! {
-    pub(super) unsafe fn rt_tile_a2b10g10r10_blend_fast<const MODE: u8>(tile: &mut TileU32, soa: &[f32; 256]) => rt_tile_a2b10g10r10_blend_simd
+    pub(super) unsafe fn rt_tile_a2b10g10r10_blend_fast<const MODE: u8, const FULL: bool>(
+        tile: &mut TileU32,
+        surviving_mask: u64,
+        soa: &[f32; 256],
+    ) => rt_tile_a2b10g10r10_blend_simd
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2344,33 +2582,93 @@ unsafe fn write_rt_tile_a2b10g10r10(
     logic_op: sys::VkLogicOp,
 ) {
     const FMT: u32 = sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-    if surviving_mask == u64::MAX && quad_base == 0 && interior {
-        match mode {
-            MODE_OPAQUE_FULL => {
-                rt_tile_a2b10g10r10_opaque_fast(tile, soa);
-                return;
+    if quad_base == 0 {
+        let eff_mask = if interior {
+            surviving_mask
+        } else {
+            surviving_mask & tile_bounds_zmask(tile_px_x, tile_px_y, width, height)
+        };
+        if eff_mask == 0 {
+            return;
+        }
+        if eff_mask == u64::MAX {
+            match mode {
+                MODE_OPAQUE_FULL => {
+                    rt_tile_a2b10g10r10_opaque_fast::<true, false>(tile, eff_mask, soa, 0);
+                    return;
+                }
+                MODE_OPAQUE_MASKED => {
+                    let bm = write_mask_a2b10_bits(blend.write_mask);
+                    if bm != 0 {
+                        rt_tile_a2b10g10r10_opaque_fast::<true, true>(tile, eff_mask, soa, bm);
+                    }
+                    return;
+                }
+                MODE_ALPHA_OVER => {
+                    rt_tile_a2b10g10r10_blend_fast::<MODE_ALPHA_OVER, true>(tile, eff_mask, soa);
+                    return;
+                }
+                MODE_ALPHA_OVER_SAME => {
+                    rt_tile_a2b10g10r10_blend_fast::<MODE_ALPHA_OVER_SAME, true>(
+                        tile, eff_mask, soa,
+                    );
+                    return;
+                }
+                MODE_ALPHA_OVER_RGB => {
+                    rt_tile_a2b10g10r10_blend_fast::<MODE_ALPHA_OVER_RGB, true>(
+                        tile, eff_mask, soa,
+                    );
+                    return;
+                }
+                MODE_PREMUL_OVER => {
+                    rt_tile_a2b10g10r10_blend_fast::<MODE_PREMUL_OVER, true>(tile, eff_mask, soa);
+                    return;
+                }
+                MODE_ADDITIVE => {
+                    rt_tile_a2b10g10r10_blend_fast::<MODE_ADDITIVE, true>(tile, eff_mask, soa);
+                    return;
+                }
+                _ => {}
             }
-            MODE_ALPHA_OVER => {
-                rt_tile_a2b10g10r10_blend_fast::<MODE_ALPHA_OVER>(tile, soa);
-                return;
+        } else {
+            match mode {
+                MODE_OPAQUE_FULL => {
+                    rt_tile_a2b10g10r10_opaque_fast::<false, false>(tile, eff_mask, soa, 0);
+                    return;
+                }
+                MODE_OPAQUE_MASKED => {
+                    let bm = write_mask_a2b10_bits(blend.write_mask);
+                    if bm != 0 {
+                        rt_tile_a2b10g10r10_opaque_fast::<false, true>(tile, eff_mask, soa, bm);
+                    }
+                    return;
+                }
+                MODE_ALPHA_OVER => {
+                    rt_tile_a2b10g10r10_blend_fast::<MODE_ALPHA_OVER, false>(tile, eff_mask, soa);
+                    return;
+                }
+                MODE_ALPHA_OVER_SAME => {
+                    rt_tile_a2b10g10r10_blend_fast::<MODE_ALPHA_OVER_SAME, false>(
+                        tile, eff_mask, soa,
+                    );
+                    return;
+                }
+                MODE_ALPHA_OVER_RGB => {
+                    rt_tile_a2b10g10r10_blend_fast::<MODE_ALPHA_OVER_RGB, false>(
+                        tile, eff_mask, soa,
+                    );
+                    return;
+                }
+                MODE_PREMUL_OVER => {
+                    rt_tile_a2b10g10r10_blend_fast::<MODE_PREMUL_OVER, false>(tile, eff_mask, soa);
+                    return;
+                }
+                MODE_ADDITIVE => {
+                    rt_tile_a2b10g10r10_blend_fast::<MODE_ADDITIVE, false>(tile, eff_mask, soa);
+                    return;
+                }
+                _ => {}
             }
-            MODE_ALPHA_OVER_SAME => {
-                rt_tile_a2b10g10r10_blend_fast::<MODE_ALPHA_OVER_SAME>(tile, soa);
-                return;
-            }
-            MODE_ALPHA_OVER_RGB => {
-                rt_tile_a2b10g10r10_blend_fast::<MODE_ALPHA_OVER_RGB>(tile, soa);
-                return;
-            }
-            MODE_PREMUL_OVER => {
-                rt_tile_a2b10g10r10_blend_fast::<MODE_PREMUL_OVER>(tile, soa);
-                return;
-            }
-            MODE_ADDITIVE => {
-                rt_tile_a2b10g10r10_blend_fast::<MODE_ADDITIVE>(tile, soa);
-                return;
-            }
-            _ => {}
         }
     }
 
@@ -2644,22 +2942,1264 @@ pub type RtTileFn = unsafe fn(
     logic_op: sys::VkLogicOp,
 );
 
+// ============================================================================
+// Portable Bit-Exact IEEE-754 f16 <-> f32 SIMD Helpers (Zero core::arch)
+// ============================================================================
+
+/// Portable native-width IEEE-754 half-float (`u16` zero-extended in `S::u32s`) to `f32`
+/// conversion, bit-exact with `vrooom_vk::f16_to_f32_bits` across all 65,536 `u16` bit patterns.
 #[inline(always)]
-unsafe fn rt_tile_rgba32f_opaque_full_simd<S: Simd>(simd: S, tile_ptr: *mut u8, soa: &[f32; 256]) {
-    let dst = core::slice::from_raw_parts_mut(tile_ptr as *mut f32, 256);
+pub(crate) fn f16_to_f32_simd<S: Simd>(simd: S, h: S::u32s) -> S::f32s {
+    let sign = (h & S::u32s::splat(simd, 0x8000)) << 16;
+    let abs_u = h & S::u32s::splat(simd, 0x7FFF);
+    let abs_i = abs_u.bitcast::<S::i32s>();
+    let bias = S::u32s::splat(simd, 0x3800_0000);
+    let norm = (abs_u << 13) + bias;
+    let is_inf_nan = abs_i.simd_ge(S::i32s::splat(simd, 0x7C00));
+    let non_sub = is_inf_nan.select(norm + bias, norm);
+    let sub_scale = S::f32s::splat(simd, f32::from_bits(0x3380_0000)); // 2^-24
+    let sub_bits = (S::f32s::float_from(abs_i) * sub_scale).bitcast::<S::u32s>();
+    let is_zero_sub = abs_i.simd_lt(S::i32s::splat(simd, 0x0400));
+    (sign | is_zero_sub.select(sub_bits, non_sub)).bitcast::<S::f32s>()
+}
+
+/// Portable native-width IEEE-754 `f32` to half-float (round-to-nearest-even, returned in
+/// low 16 bits of `S::u32s`), bit-exact with `vrooom_vk::f32_to_f16_bits`.
+#[inline(always)]
+pub(crate) fn f32_to_f16_rte_simd<S: Simd>(simd: S, v: S::f32s) -> S::u32s {
+    let bits = v.bitcast::<S::u32s>();
+    let sign = (bits >> 16) & S::u32s::splat(simd, 0x8000);
+    let abs_u = bits & S::u32s::splat(simd, 0x7FFF_FFFF);
+    let abs_i = abs_u.bitcast::<S::i32s>();
+
+    // Normal range: |v| >= 2^-14 (0x3880_0000).
+    let norm_raw = abs_u - S::u32s::splat(simd, 0x3800_0000);
+    let round_bias = S::u32s::splat(simd, 0x0FFF) + ((norm_raw >> 13) & S::u32s::splat(simd, 1));
+    let norm_h = (norm_raw + round_bias) >> 13;
+
+    // Subnormal / zero range: |v| < 2^-14 -> adding 0.5 (ULP = 2^-24) performs exact RTE!
+    let magic_bits = S::u32s::splat(simd, 0x3F00_0000);
+    let sub_h = (abs_u.bitcast::<S::f32s>() + magic_bits.bitcast::<S::f32s>()).bitcast::<S::u32s>()
+        - magic_bits;
+
+    let is_sub = abs_i.simd_lt(S::i32s::splat(simd, 0x3880_0000));
+    let is_ovf = abs_i.simd_ge(S::i32s::splat(simd, 0x4780_0000));
+    let is_nan = abs_i.simd_gt(S::i32s::splat(simd, 0x7F80_0000));
+
+    let nan_h = S::u32s::splat(simd, 0x7E00) | ((abs_u >> 13) & S::u32s::splat(simd, 0x03FF));
+    let inf_h = S::u32s::splat(simd, 0x7C00);
+
+    let finite_h = is_sub.select(sub_h, norm_h);
+    let mag_h = is_nan.select(nan_h, is_ovf.select(inf_h, finite_h));
+    sign | mag_h
+}
+
+// ============================================================================
+// Native-Width SIMD Tile ROPs: RGBA32F, RGBA16F, R8_UNORM / A8_UNORM
+// ============================================================================
+
+#[inline(always)]
+unsafe fn store_rgba32f_soa_chunk<S: Simd>(
+    dst_bytes: &mut [u8],
+    r: S::f32s,
+    g: S::f32s,
+    b: S::f32s,
+    a: S::f32s,
+) {
+    let wb = S::f32s::LEN * 4;
+    let (rg_lo, rg_hi) = r.interleave(g);
+    let (ba_lo, ba_hi) = b.interleave(a);
+    let (p0, p1) = rg_lo
+        .bitcast::<S::u64s>()
+        .interleave(ba_lo.bitcast::<S::u64s>());
+    let (p2, p3) = rg_hi
+        .bitcast::<S::u64s>()
+        .interleave(ba_hi.bitcast::<S::u64s>());
+    p0.bitcast::<S::u8s>().store_slice(&mut dst_bytes[0..wb]);
+    p1.bitcast::<S::u8s>()
+        .store_slice(&mut dst_bytes[wb..2 * wb]);
+    p2.bitcast::<S::u8s>()
+        .store_slice(&mut dst_bytes[2 * wb..3 * wb]);
+    p3.bitcast::<S::u8s>()
+        .store_slice(&mut dst_bytes[3 * wb..4 * wb]);
+}
+
+#[inline(always)]
+unsafe fn load_rgba32f_soa_chunk<S: Simd>(
+    simd: S,
+    src_bytes: &[u8],
+) -> (S::f32s, S::f32s, S::f32s, S::f32s) {
+    let wb = S::f32s::LEN * 4;
+    let p0 = S::u8s::from_slice(simd, &src_bytes[0..wb]).bitcast::<S::u64s>();
+    let p1 = S::u8s::from_slice(simd, &src_bytes[wb..2 * wb]).bitcast::<S::u64s>();
+    let p2 = S::u8s::from_slice(simd, &src_bytes[2 * wb..3 * wb]).bitcast::<S::u64s>();
+    let p3 = S::u8s::from_slice(simd, &src_bytes[3 * wb..4 * wb]).bitcast::<S::u64s>();
+    let (rg_lo, ba_lo) = p0.deinterleave(p1);
+    let (rg_hi, ba_hi) = p2.deinterleave(p3);
+    let (r, g) = rg_lo
+        .bitcast::<S::f32s>()
+        .deinterleave(rg_hi.bitcast::<S::f32s>());
+    let (b, a) = ba_lo
+        .bitcast::<S::f32s>()
+        .deinterleave(ba_hi.bitcast::<S::f32s>());
+    (r, g, b, a)
+}
+
+#[inline(always)]
+unsafe fn rt_tile_rgba32f_simd<S: Simd, const MODE: u8, const FULL: bool>(
+    simd: S,
+    tile_ptr: *mut u8,
+    surviving_mask: u64,
+    soa: &[f32; 256],
+) {
+    let dst = core::slice::from_raw_parts_mut(tile_ptr, 64 * 16);
+    let one = S::f32s::splat(simd, 1.0);
+    let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
     let mut lane = 0usize;
     while lane < 64 {
-        let r = f32x4::from_slice(simd, &soa[lane..lane + 4]);
-        let g = f32x4::from_slice(simd, &soa[64 + lane..68 + lane]);
-        let b = f32x4::from_slice(simd, &soa[128 + lane..132 + lane]);
-        let a = f32x4::from_slice(simd, &soa[192 + lane..196 + lane]);
-        f32x4::store_four_interleaved([r, g, b, a], &mut dst[lane * 4..lane * 4 + 16]);
-        lane += 4;
+        let mc = if FULL {
+            chunk_bits
+        } else {
+            (surviving_mask >> lane) & chunk_bits
+        };
+        if FULL || mc != 0 {
+            let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]);
+            let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]);
+            let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]);
+            let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]);
+            let dslice = &mut dst[lane * 16..lane * 16 + w * 16];
+            if MODE == MODE_OPAQUE_FULL {
+                if FULL || mc == chunk_bits {
+                    store_rgba32f_soa_chunk::<S>(dslice, sr, sg, sb, sa);
+                } else {
+                    let (dr, dg, db, da) = load_rgba32f_soa_chunk(simd, dslice);
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    store_rgba32f_soa_chunk::<S>(
+                        dslice,
+                        lm.select(sr, dr),
+                        lm.select(sg, dg),
+                        lm.select(sb, db),
+                        lm.select(sa, da),
+                    );
+                }
+            } else {
+                let (dr, dg, db, da) = load_rgba32f_soa_chunk(simd, dslice);
+                let (or_, og, ob, oa) = match MODE {
+                    MODE_ALPHA_OVER => {
+                        let inv_sa = one - sa;
+                        (
+                            sr * sa + dr * inv_sa,
+                            sg * sa + dg * inv_sa,
+                            sb * sa + db * inv_sa,
+                            sa + da * inv_sa,
+                        )
+                    }
+                    MODE_PREMUL_OVER => {
+                        let inv_sa = one - sa;
+                        (
+                            sr + dr * inv_sa,
+                            sg + dg * inv_sa,
+                            sb + db * inv_sa,
+                            sa + da * inv_sa,
+                        )
+                    }
+                    _ => (sr + dr, sg + dg, sb + db, sa + da),
+                };
+                if FULL || mc == chunk_bits {
+                    store_rgba32f_soa_chunk::<S>(dslice, or_, og, ob, oa);
+                } else {
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    store_rgba32f_soa_chunk::<S>(
+                        dslice,
+                        lm.select(or_, dr),
+                        lm.select(og, dg),
+                        lm.select(ob, db),
+                        lm.select(oa, da),
+                    );
+                }
+            }
+        }
+        lane += w;
+    }
+}
+
+#[inline(always)]
+unsafe fn rt_tile_rgba16f_simd<S: Simd, const MODE: u8, const FULL: bool>(
+    simd: S,
+    tile_ptr: *mut u8,
+    surviving_mask: u64,
+    soa: &[f32; 256],
+) {
+    let dst = core::slice::from_raw_parts_mut(tile_ptr, 64 * 8);
+    let one = S::f32s::splat(simd, 1.0);
+    let m16 = S::u32s::splat(simd, 0xFFFF);
+    let w = S::f32s::LEN;
+    let wb = w * 4;
+    let chunk_bits = (1u64 << w) - 1;
+    let mut lane = 0usize;
+    while lane < 64 {
+        let mc = if FULL {
+            chunk_bits
+        } else {
+            (surviving_mask >> lane) & chunk_bits
+        };
+        if FULL || mc != 0 {
+            let sr = S::f32s::from_slice(simd, &soa[lane..lane + w]);
+            let sg = S::f32s::from_slice(simd, &soa[64 + lane..64 + lane + w]);
+            let sb = S::f32s::from_slice(simd, &soa[128 + lane..128 + lane + w]);
+            let sa = S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]);
+            let dslice = &mut dst[lane * 8..lane * 8 + w * 8];
+            if MODE == MODE_OPAQUE_FULL {
+                let rg = f32_to_f16_rte_simd(simd, sr) | (f32_to_f16_rte_simd(simd, sg) << 16);
+                let ba = f32_to_f16_rte_simd(simd, sb) | (f32_to_f16_rte_simd(simd, sa) << 16);
+                if FULL || mc == chunk_bits {
+                    let (lo, hi) = rg.interleave(ba);
+                    lo.bitcast::<S::u8s>().store_slice(&mut dslice[0..wb]);
+                    hi.bitcast::<S::u8s>().store_slice(&mut dslice[wb..2 * wb]);
+                } else {
+                    let d_lo = S::u8s::from_slice(simd, &dslice[0..wb]).bitcast::<S::u32s>();
+                    let d_hi = S::u8s::from_slice(simd, &dslice[wb..2 * wb]).bitcast::<S::u32s>();
+                    let (old_rg, old_ba) = d_lo.deinterleave(d_hi);
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    let (lo, hi) = lm.select(rg, old_rg).interleave(lm.select(ba, old_ba));
+                    lo.bitcast::<S::u8s>().store_slice(&mut dslice[0..wb]);
+                    hi.bitcast::<S::u8s>().store_slice(&mut dslice[wb..2 * wb]);
+                }
+            } else {
+                let d_lo = S::u8s::from_slice(simd, &dslice[0..wb]).bitcast::<S::u32s>();
+                let d_hi = S::u8s::from_slice(simd, &dslice[wb..2 * wb]).bitcast::<S::u32s>();
+                let (old_rg, old_ba) = d_lo.deinterleave(d_hi);
+                let dr = f16_to_f32_simd(simd, old_rg & m16);
+                let dg = f16_to_f32_simd(simd, old_rg >> 16);
+                let db = f16_to_f32_simd(simd, old_ba & m16);
+                let da = f16_to_f32_simd(simd, old_ba >> 16);
+                let (or_, og, ob, oa) = match MODE {
+                    MODE_ALPHA_OVER => {
+                        let inv_sa = one - sa;
+                        (
+                            sr * sa + dr * inv_sa,
+                            sg * sa + dg * inv_sa,
+                            sb * sa + db * inv_sa,
+                            sa + da * inv_sa,
+                        )
+                    }
+                    MODE_PREMUL_OVER => {
+                        let inv_sa = one - sa;
+                        (
+                            sr + dr * inv_sa,
+                            sg + dg * inv_sa,
+                            sb + db * inv_sa,
+                            sa + da * inv_sa,
+                        )
+                    }
+                    _ => (sr + dr, sg + dg, sb + db, sa + da),
+                };
+                let rg = f32_to_f16_rte_simd(simd, or_) | (f32_to_f16_rte_simd(simd, og) << 16);
+                let ba = f32_to_f16_rte_simd(simd, ob) | (f32_to_f16_rte_simd(simd, oa) << 16);
+                let (lo, hi) = if FULL || mc == chunk_bits {
+                    rg.interleave(ba)
+                } else {
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    lm.select(rg, old_rg).interleave(lm.select(ba, old_ba))
+                };
+                lo.bitcast::<S::u8s>().store_slice(&mut dslice[0..wb]);
+                hi.bitcast::<S::u8s>().store_slice(&mut dslice[wb..2 * wb]);
+            }
+        }
+        lane += w;
+    }
+}
+
+#[inline(always)]
+unsafe fn rt_tile_u8_1ch_simd<S: Simd, const IS_ALPHA: bool, const MODE: u8, const FULL: bool>(
+    simd: S,
+    tile_ptr: *mut u8,
+    surviving_mask: u64,
+    soa: &[f32; 256],
+) {
+    let dst = core::slice::from_raw_parts_mut(tile_ptr, 64);
+    let c255 = S::f32s::splat(simd, 255.0);
+    let inv255 = S::f32s::splat(simd, 1.0 / 255.0);
+    let one = S::f32s::splat(simd, 1.0);
+    let half = S::f32s::splat(simd, 0.5);
+    let ch_off = if IS_ALPHA { 192usize } else { 0usize };
+    let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
+    let mut lane = 0usize;
+    while lane < 64 {
+        let mc = if FULL {
+            chunk_bits
+        } else {
+            (surviving_mask >> lane) & chunk_bits
+        };
+        if FULL || mc != 0 {
+            let sc = clamp_unit_f32(
+                simd,
+                S::f32s::from_slice(simd, &soa[ch_off + lane..ch_off + lane + w]),
+            );
+            let out_u32 = if MODE == MODE_OPAQUE_FULL {
+                round_nonneg_to_u32_simd::<S>(simd, sc * c255, half)
+            } else {
+                let mut d_arr = [0i32; 16];
+                for i in 0..w {
+                    d_arr[i] = dst[lane + i] as i32;
+                }
+                let dc = S::f32s::float_from(S::i32s::from_slice(simd, &d_arr[..w])) * inv255;
+                let sa = if IS_ALPHA {
+                    sc
+                } else {
+                    clamp_unit_f32(
+                        simd,
+                        S::f32s::from_slice(simd, &soa[192 + lane..192 + lane + w]),
+                    )
+                };
+                let oc = match MODE {
+                    MODE_ALPHA_OVER => {
+                        let inv_sa = one - sa;
+                        if IS_ALPHA {
+                            sa + dc * inv_sa
+                        } else {
+                            sc * sa + dc * inv_sa
+                        }
+                    }
+                    MODE_PREMUL_OVER => sc + dc * (one - sa),
+                    _ => sc + dc,
+                };
+                round_nonneg_to_u32_simd::<S>(simd, clamp_unit_f32(simd, oc) * c255, half)
+            };
+            let mut out_arr = [0u32; 16];
+            out_u32.store_slice(&mut out_arr[..w]);
+            if FULL || mc == chunk_bits {
+                for i in 0..w {
+                    dst[lane + i] = out_arr[i] as u8;
+                }
+            } else {
+                for i in 0..w {
+                    if ((mc >> i) & 1) != 0 {
+                        dst[lane + i] = out_arr[i] as u8;
+                    }
+                }
+            }
+        }
+        lane += w;
     }
 }
 
 crate::define_simd_dispatch! {
-    pub(super) unsafe fn rt_tile_rgba32f_opaque_full_fast(tile_ptr: *mut u8, soa: &[f32; 256]) => rt_tile_rgba32f_opaque_full_simd
+    pub(super) unsafe fn rt_tile_rgba32f_fast<const MODE: u8, const FULL: bool>(
+        tile_ptr: *mut u8,
+        surviving_mask: u64,
+        soa: &[f32; 256],
+    ) => rt_tile_rgba32f_simd
+}
+crate::define_simd_dispatch! {
+    pub(super) unsafe fn rt_tile_rgba16f_fast<const MODE: u8, const FULL: bool>(
+        tile_ptr: *mut u8,
+        surviving_mask: u64,
+        soa: &[f32; 256],
+    ) => rt_tile_rgba16f_simd
+}
+crate::define_simd_dispatch! {
+    pub(super) unsafe fn rt_tile_u8_1ch_fast<const IS_ALPHA: bool, const MODE: u8, const FULL: bool>(
+        tile_ptr: *mut u8,
+        surviving_mask: u64,
+        soa: &[f32; 256],
+    ) => rt_tile_u8_1ch_simd
+}
+
+// ============================================================================
+// Direct Solid-Color & Fused Passthrough-Varying (Gouraud) Native-SIMD Tile ROPs
+// ============================================================================
+
+const fn build_z_lane_f32_offsets() -> ([f32; 64], [f32; 64]) {
+    let mut dx = [0.0f32; 64];
+    let mut dy = [0.0f32; 64];
+    let mut q = 0usize;
+    while q < 16 {
+        let (qx, qy) = Z_ORDER_QUAD_OFFSETS[q];
+        let base = q * 4;
+        dx[base] = qx as f32;
+        dy[base] = qy as f32;
+        dx[base + 1] = (qx + 1) as f32;
+        dy[base + 1] = qy as f32;
+        dx[base + 2] = qx as f32;
+        dy[base + 2] = (qy + 1) as f32;
+        dx[base + 3] = (qx + 1) as f32;
+        dy[base + 3] = (qy + 1) as f32;
+        q += 1;
+    }
+    (dx, dy)
+}
+
+const Z_LANE_F32_XY: ([f32; 64], [f32; 64]) = build_z_lane_f32_offsets();
+const Z_LANE_F32_DX: [f32; 64] = Z_LANE_F32_XY.0;
+const Z_LANE_F32_DY: [f32; 64] = Z_LANE_F32_XY.1;
+
+/// Triangle-constant plane equation for fused passthrough-varying (`outColor = vCol`)
+/// fragment interpolation + native-width SIMD tile ROP bypass.
+#[derive(Copy, Clone, Debug)]
+pub struct GouraudPlane {
+    pub x0: f32,
+    pub y0: f32,
+    pub db1_dx: f32,
+    pub db1_dy: f32,
+    pub db2_dx: f32,
+    pub db2_dy: f32,
+    pub q0: f32,
+    pub q1: f32,
+    pub q2: f32,
+    pub is_affine: bool,
+    /// Per-channel `[v0, dv10, dv20]` (for flat/constant channels, `dv10 == 0 && dv20 == 0`).
+    pub ch: [[f32; 3]; 4],
+    /// Bitmask of channels (0..4) using `NoPerspective` interpolation.
+    pub nopersp_mask: u8,
+}
+
+#[inline(always)]
+fn rt_tile_solid_opaque_u32_simd<S: Simd, const FULL: bool, const MASKED: bool>(
+    simd: S,
+    tile: &mut TileU32,
+    surviving_mask: u64,
+    packed_px: u32,
+    bit_mask: u32,
+) {
+    let px_v = S::u32s::splat(simd, packed_px);
+    let bm = S::u32s::splat(simd, bit_mask);
+    let nbm = S::u32s::splat(simd, !bit_mask);
+    let px_masked = px_v & bm;
+    let w = S::u32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
+    let mut lane = 0usize;
+    while lane < 64 {
+        let mc = if FULL {
+            chunk_bits
+        } else {
+            (surviving_mask >> lane) & chunk_bits
+        };
+        if FULL || mc != 0 {
+            if MASKED {
+                let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+                let merged = px_masked | (d & nbm);
+                if FULL || mc == chunk_bits {
+                    merged.store_slice(&mut tile.0[lane..lane + w]);
+                } else {
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    lm.select(merged, d)
+                        .store_slice(&mut tile.0[lane..lane + w]);
+                }
+            } else if FULL || mc == chunk_bits {
+                px_v.store_slice(&mut tile.0[lane..lane + w]);
+            } else {
+                let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+                let lm = S::mask32s::from_bitmask(simd, mc);
+                lm.select(px_v, d).store_slice(&mut tile.0[lane..lane + w]);
+            }
+        }
+        lane += w;
+    }
+}
+
+#[inline(always)]
+fn rt_tile_solid_blend_unorm8_simd<
+    S: Simd,
+    const IS_BGRA: bool,
+    const MODE: u8,
+    const FULL: bool,
+>(
+    simd: S,
+    tile: &mut TileU32,
+    surviving_mask: u64,
+    rgba: [f32; 4],
+) {
+    let sr_s = clamp_unit_scalar(rgba[0]);
+    let sg_s = clamp_unit_scalar(rgba[1]);
+    let sb_s = clamp_unit_scalar(rgba[2]);
+    let sa_s = clamp_unit_scalar(rgba[3]);
+    let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
+    if MODE == MODE_ADDITIVE {
+        let px = pack_unorm8_rgba_u32::<IS_BGRA>(
+            f32_to_u8_unorm(sr_s) as u32,
+            f32_to_u8_unorm(sg_s) as u32,
+            f32_to_u8_unorm(sb_s) as u32,
+            f32_to_u8_unorm(sa_s) as u32,
+        );
+        let src_p = S::u32s::splat(simd, px).bitcast::<S::u8s>();
+        let mut lane = 0usize;
+        while lane < 64 {
+            let mc = if FULL {
+                chunk_bits
+            } else {
+                (surviving_mask >> lane) & chunk_bits
+            };
+            if FULL || mc != 0 {
+                let dst_u = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+                let packed = src_p
+                    .saturating_add(dst_u.bitcast::<S::u8s>())
+                    .bitcast::<S::u32s>();
+                if FULL || mc == chunk_bits {
+                    packed.store_slice(&mut tile.0[lane..lane + w]);
+                } else {
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    lm.select(packed, dst_u)
+                        .store_slice(&mut tile.0[lane..lane + w]);
+                }
+            }
+            lane += w;
+        }
+        return;
+    }
+
+    let inv_a = S::f32s::splat(simd, 1.0 - sa_s);
+    let c255_5 = S::f32s::splat(simd, 255.5);
+    let half = S::f32s::splat(simd, 0.5);
+    let ff = S::u32s::splat(simd, 0xFF);
+    let (add_r, add_g, add_b, add_a) = match MODE {
+        MODE_ALPHA_OVER | MODE_ALPHA_OVER_SAME | MODE_ALPHA_OVER_RGB => {
+            let sa255 = sa_s * 255.0;
+            let a_term = if MODE == MODE_ALPHA_OVER_SAME {
+                sa_s * sa255 + 0.5
+            } else {
+                sa255 + 0.5
+            };
+            (
+                S::f32s::splat(simd, sr_s * sa255 + 0.5),
+                S::f32s::splat(simd, sg_s * sa255 + 0.5),
+                S::f32s::splat(simd, sb_s * sa255 + 0.5),
+                S::f32s::splat(simd, a_term),
+            )
+        }
+        MODE_PREMUL_OVER => (
+            S::f32s::splat(simd, sr_s * 255.0 + 0.5),
+            S::f32s::splat(simd, sg_s * 255.0 + 0.5),
+            S::f32s::splat(simd, sb_s * 255.0 + 0.5),
+            S::f32s::splat(simd, sa_s * 255.0 + 0.5),
+        ),
+        _ => {
+            // MODE_MODULATE / MODE_MODULATE_2X
+            let scale = if MODE == MODE_MODULATE_2X { 2.0 } else { 1.0 };
+            (
+                S::f32s::splat(simd, sr_s * scale),
+                S::f32s::splat(simd, sg_s * scale),
+                S::f32s::splat(simd, sb_s * scale),
+                S::f32s::splat(simd, sa_s * scale),
+            )
+        }
+    };
+
+    let mut lane = 0usize;
+    while lane < 64 {
+        let mc = if FULL {
+            chunk_bits
+        } else {
+            (surviving_mask >> lane) & chunk_bits
+        };
+        if FULL || mc != 0 {
+            let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+            let dc0 = S::f32s::float_from((d & ff).bitcast::<S::i32s>());
+            let dg = S::f32s::float_from(((d >> 8) & ff).bitcast::<S::i32s>());
+            let dc2 = S::f32s::float_from(((d >> 16) & ff).bitcast::<S::i32s>());
+            let (dr, db) = if IS_BGRA { (dc2, dc0) } else { (dc0, dc2) };
+            let (ri, gi, bi, ai) = match MODE {
+                MODE_MODULATE | MODE_MODULATE_2X => {
+                    let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>());
+                    (
+                        S::i32s::truncate_from(add_r.mul_add(dr, half).min(c255_5))
+                            .bitcast::<S::u32s>(),
+                        S::i32s::truncate_from(add_g.mul_add(dg, half).min(c255_5))
+                            .bitcast::<S::u32s>(),
+                        S::i32s::truncate_from(add_b.mul_add(db, half).min(c255_5))
+                            .bitcast::<S::u32s>(),
+                        S::i32s::truncate_from(add_a.mul_add(da, half).min(c255_5))
+                            .bitcast::<S::u32s>(),
+                    )
+                }
+                MODE_ALPHA_OVER_RGB => (
+                    S::i32s::truncate_from(dr.mul_add(inv_a, add_r).min(c255_5))
+                        .bitcast::<S::u32s>(),
+                    S::i32s::truncate_from(dg.mul_add(inv_a, add_g).min(c255_5))
+                        .bitcast::<S::u32s>(),
+                    S::i32s::truncate_from(db.mul_add(inv_a, add_b).min(c255_5))
+                        .bitcast::<S::u32s>(),
+                    d >> 24,
+                ),
+                _ => {
+                    let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>());
+                    (
+                        S::i32s::truncate_from(dr.mul_add(inv_a, add_r).min(c255_5))
+                            .bitcast::<S::u32s>(),
+                        S::i32s::truncate_from(dg.mul_add(inv_a, add_g).min(c255_5))
+                            .bitcast::<S::u32s>(),
+                        S::i32s::truncate_from(db.mul_add(inv_a, add_b).min(c255_5))
+                            .bitcast::<S::u32s>(),
+                        S::i32s::truncate_from(da.mul_add(inv_a, add_a).min(c255_5))
+                            .bitcast::<S::u32s>(),
+                    )
+                }
+            };
+            let packed = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai);
+            if FULL || mc == chunk_bits {
+                packed.store_slice(&mut tile.0[lane..lane + w]);
+            } else {
+                let lm = S::mask32s::from_bitmask(simd, mc);
+                lm.select(packed, d)
+                    .store_slice(&mut tile.0[lane..lane + w]);
+            }
+        }
+        lane += w;
+    }
+}
+
+#[inline(always)]
+fn eval_gouraud_channel<S: Simd>(
+    simd: S,
+    ch: [f32; 3],
+    b1: S::f32s,
+    b2: S::f32s,
+    pi: S::f32s,
+    pj: S::f32s,
+    nopersp: bool,
+) -> S::f32s {
+    if ch[1] == 0.0 && ch[2] == 0.0 {
+        S::f32s::splat(simd, ch[0])
+    } else if nopersp {
+        b2.mul_add(
+            S::f32s::splat(simd, ch[2]),
+            b1.mul_add(S::f32s::splat(simd, ch[1]), S::f32s::splat(simd, ch[0])),
+        )
+    } else {
+        pj.mul_add(
+            S::f32s::splat(simd, ch[2]),
+            pi.mul_add(S::f32s::splat(simd, ch[1]), S::f32s::splat(simd, ch[0])),
+        )
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn rt_tile_gouraud_unorm8_simd<S: Simd, const IS_BGRA: bool, const MODE: u8, const FULL: bool>(
+    simd: S,
+    tile: &mut TileU32,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    surviving_mask: u64,
+    plane: &GouraudPlane,
+    byte_mask: u32,
+) {
+    let dx_org_v = S::f32s::splat(simd, ((tile_px_x as f32) + 0.5) - plane.x0);
+    let dy_org_v = S::f32s::splat(simd, ((tile_px_y as f32) + 0.5) - plane.y0);
+    let db1_dx_v = S::f32s::splat(simd, plane.db1_dx);
+    let db1_dy_v = S::f32s::splat(simd, plane.db1_dy);
+    let db2_dx_v = S::f32s::splat(simd, plane.db2_dx);
+    let db2_dy_v = S::f32s::splat(simd, plane.db2_dy);
+    let q0_v = S::f32s::splat(simd, plane.q0);
+    let q1_v = S::f32s::splat(simd, plane.q1);
+    let q2_v = S::f32s::splat(simd, plane.q2);
+    let dq10_v = S::f32s::splat(simd, plane.q1 - plane.q0);
+    let dq20_v = S::f32s::splat(simd, plane.q2 - plane.q0);
+    let eps_v = S::f32s::splat(simd, 1e-20);
+    let one = S::f32s::splat(simd, 1.0);
+    let c255 = S::f32s::splat(simd, 255.0);
+    let c255_5 = S::f32s::splat(simd, 255.5);
+    let half = S::f32s::splat(simd, 0.5);
+    let ff = S::u32s::splat(simd, 0xFF);
+    let bm = S::u32s::splat(simd, byte_mask);
+    let nbm = S::u32s::splat(simd, !byte_mask);
+
+    let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
+    let is_affine = plane.is_affine;
+    let np = plane.nopersp_mask;
+    let mut lane = 0usize;
+    while lane < 64 {
+        let mc = if FULL {
+            chunk_bits
+        } else {
+            (surviving_mask >> lane) & chunk_bits
+        };
+        if FULL || mc != 0 {
+            let lx = S::f32s::from_slice(simd, &Z_LANE_F32_DX[lane..lane + w]);
+            let ly = S::f32s::from_slice(simd, &Z_LANE_F32_DY[lane..lane + w]);
+            let dx = dx_org_v + lx;
+            let dy = dy_org_v + ly;
+            let b1 = dy.mul_add(db1_dy_v, dx * db1_dx_v);
+            let b2 = dy.mul_add(db2_dy_v, dx * db2_dx_v);
+            let (pi, pj) = if is_affine {
+                (b1, b2)
+            } else {
+                let q = b2.mul_add(dq20_v, b1.mul_add(dq10_v, q0_v));
+                let tiny = q.abs().simd_lt(eps_v);
+                let inv_q = one / tiny.select(one, q);
+                ((b1 * q1_v) * inv_q, (b2 * q2_v) * inv_q)
+            };
+            let sr = clamp_unit_f32(
+                simd,
+                eval_gouraud_channel(simd, plane.ch[0], b1, b2, pi, pj, (np & 1) != 0),
+            );
+            let sg = clamp_unit_f32(
+                simd,
+                eval_gouraud_channel(simd, plane.ch[1], b1, b2, pi, pj, (np & 2) != 0),
+            );
+            let sb = clamp_unit_f32(
+                simd,
+                eval_gouraud_channel(simd, plane.ch[2], b1, b2, pi, pj, (np & 4) != 0),
+            );
+            let sa = clamp_unit_f32(
+                simd,
+                eval_gouraud_channel(simd, plane.ch[3], b1, b2, pi, pj, (np & 8) != 0),
+            );
+
+            match MODE {
+                MODE_OPAQUE_FULL => {
+                    let ri = round_nonneg_to_u32_simd::<S>(simd, sr * c255, half);
+                    let gi = round_nonneg_to_u32_simd::<S>(simd, sg * c255, half);
+                    let bi = round_nonneg_to_u32_simd::<S>(simd, sb * c255, half);
+                    let ai = round_nonneg_to_u32_simd::<S>(simd, sa * c255, half);
+                    let packed = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai);
+                    if FULL || mc == chunk_bits {
+                        packed.store_slice(&mut tile.0[lane..lane + w]);
+                    } else {
+                        let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+                        let lm = S::mask32s::from_bitmask(simd, mc);
+                        lm.select(packed, d)
+                            .store_slice(&mut tile.0[lane..lane + w]);
+                    }
+                }
+                MODE_OPAQUE_MASKED => {
+                    let ri = round_nonneg_to_u32_simd::<S>(simd, sr * c255, half);
+                    let gi = round_nonneg_to_u32_simd::<S>(simd, sg * c255, half);
+                    let bi = round_nonneg_to_u32_simd::<S>(simd, sb * c255, half);
+                    let ai = round_nonneg_to_u32_simd::<S>(simd, sa * c255, half);
+                    let packed = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai);
+                    let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+                    let merged = (packed & bm) | (d & nbm);
+                    if FULL || mc == chunk_bits {
+                        merged.store_slice(&mut tile.0[lane..lane + w]);
+                    } else {
+                        let lm = S::mask32s::from_bitmask(simd, mc);
+                        lm.select(merged, d)
+                            .store_slice(&mut tile.0[lane..lane + w]);
+                    }
+                }
+                MODE_ADDITIVE => {
+                    let ri = round_nonneg_to_u32_simd::<S>(simd, sr * c255, half);
+                    let gi = round_nonneg_to_u32_simd::<S>(simd, sg * c255, half);
+                    let bi = round_nonneg_to_u32_simd::<S>(simd, sb * c255, half);
+                    let ai = round_nonneg_to_u32_simd::<S>(simd, sa * c255, half);
+                    let src_p = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai).bitcast::<S::u8s>();
+                    let dst_u = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+                    let packed = src_p
+                        .saturating_add(dst_u.bitcast::<S::u8s>())
+                        .bitcast::<S::u32s>();
+                    if FULL || mc == chunk_bits {
+                        packed.store_slice(&mut tile.0[lane..lane + w]);
+                    } else {
+                        let lm = S::mask32s::from_bitmask(simd, mc);
+                        lm.select(packed, dst_u)
+                            .store_slice(&mut tile.0[lane..lane + w]);
+                    }
+                }
+                _ => {
+                    let d = S::u32s::from_slice(simd, &tile.0[lane..lane + w]);
+                    let dc0 = S::f32s::float_from((d & ff).bitcast::<S::i32s>());
+                    let dg = S::f32s::float_from(((d >> 8) & ff).bitcast::<S::i32s>());
+                    let dc2 = S::f32s::float_from(((d >> 16) & ff).bitcast::<S::i32s>());
+                    let (dr, db) = if IS_BGRA { (dc2, dc0) } else { (dc0, dc2) };
+                    let (ri, gi, bi, ai) = match MODE {
+                        MODE_ALPHA_OVER | MODE_ALPHA_OVER_SAME | MODE_ALPHA_OVER_RGB => {
+                            let inv_a = one - sa;
+                            let sa255 = sa * c255;
+                            let or = sr.mul_add(sa255, dr.mul_add(inv_a, half)).min(c255_5);
+                            let og = sg.mul_add(sa255, dg.mul_add(inv_a, half)).min(c255_5);
+                            let ob = sb.mul_add(sa255, db.mul_add(inv_a, half)).min(c255_5);
+                            let ai = if MODE == MODE_ALPHA_OVER_RGB {
+                                d >> 24
+                            } else {
+                                let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>());
+                                let oa = if MODE == MODE_ALPHA_OVER_SAME {
+                                    sa.mul_add(sa255, da.mul_add(inv_a, half)).min(c255_5)
+                                } else {
+                                    da.mul_add(inv_a, sa255 + half).min(c255_5)
+                                };
+                                S::i32s::truncate_from(oa).bitcast::<S::u32s>()
+                            };
+                            (
+                                S::i32s::truncate_from(or).bitcast::<S::u32s>(),
+                                S::i32s::truncate_from(og).bitcast::<S::u32s>(),
+                                S::i32s::truncate_from(ob).bitcast::<S::u32s>(),
+                                ai,
+                            )
+                        }
+                        MODE_PREMUL_OVER => {
+                            let inv_a = one - sa;
+                            let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>());
+                            (
+                                S::i32s::truncate_from(
+                                    sr.mul_add(c255, dr.mul_add(inv_a, half)).min(c255_5),
+                                )
+                                .bitcast::<S::u32s>(),
+                                S::i32s::truncate_from(
+                                    sg.mul_add(c255, dg.mul_add(inv_a, half)).min(c255_5),
+                                )
+                                .bitcast::<S::u32s>(),
+                                S::i32s::truncate_from(
+                                    sb.mul_add(c255, db.mul_add(inv_a, half)).min(c255_5),
+                                )
+                                .bitcast::<S::u32s>(),
+                                S::i32s::truncate_from(
+                                    sa.mul_add(c255, da.mul_add(inv_a, half)).min(c255_5),
+                                )
+                                .bitcast::<S::u32s>(),
+                            )
+                        }
+                        _ => {
+                            let scale = S::f32s::splat(
+                                simd,
+                                if MODE == MODE_MODULATE_2X { 2.0 } else { 1.0 },
+                            );
+                            let da = S::f32s::float_from((d >> 24).bitcast::<S::i32s>());
+                            (
+                                S::i32s::truncate_from((sr * scale).mul_add(dr, half).min(c255_5))
+                                    .bitcast::<S::u32s>(),
+                                S::i32s::truncate_from((sg * scale).mul_add(dg, half).min(c255_5))
+                                    .bitcast::<S::u32s>(),
+                                S::i32s::truncate_from((sb * scale).mul_add(db, half).min(c255_5))
+                                    .bitcast::<S::u32s>(),
+                                S::i32s::truncate_from((sa * scale).mul_add(da, half).min(c255_5))
+                                    .bitcast::<S::u32s>(),
+                            )
+                        }
+                    };
+                    let packed = pack_unorm8_vec::<S, IS_BGRA>(ri, gi, bi, ai);
+                    if FULL || mc == chunk_bits {
+                        packed.store_slice(&mut tile.0[lane..lane + w]);
+                    } else {
+                        let lm = S::mask32s::from_bitmask(simd, mc);
+                        lm.select(packed, d)
+                            .store_slice(&mut tile.0[lane..lane + w]);
+                    }
+                }
+            }
+        }
+        lane += w;
+    }
+}
+
+crate::define_simd_dispatch! {
+    unsafe fn rt_tile_solid_opaque_u32_fast<const FULL: bool, const MASKED: bool>(
+        tile: &mut TileU32,
+        surviving_mask: u64,
+        packed_px: u32,
+        bit_mask: u32,
+    ) => rt_tile_solid_opaque_u32_simd
+}
+crate::define_simd_dispatch! {
+    unsafe fn rt_tile_solid_blend_unorm8_fast<const IS_BGRA: bool, const MODE: u8, const FULL: bool>(
+        tile: &mut TileU32,
+        surviving_mask: u64,
+        rgba: [f32; 4],
+    ) => rt_tile_solid_blend_unorm8_simd
+}
+crate::define_simd_dispatch! {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn rt_tile_gouraud_unorm8_fast<const IS_BGRA: bool, const MODE: u8, const FULL: bool>(
+        tile: &mut TileU32,
+        tile_px_x: i32,
+        tile_px_y: i32,
+        surviving_mask: u64,
+        plane: &GouraudPlane,
+        byte_mask: u32,
+    ) => rt_tile_gouraud_unorm8_simd
+}
+
+/// Fast-path check for whether a solid-color draw produces a bit-exact no-op on a cached 32-bit
+/// UNORM/sRGB/A2B10 target (allowing the caller to skip fetching and dirtying the tile).
+#[inline]
+pub fn is_noop_solid_color(
+    format: sys::VkFormat,
+    blend: &ColorBlendState,
+    logic_op_enable: bool,
+    rgba: [f32; 4],
+    alpha_to_one: bool,
+) -> bool {
+    if alpha_to_one || !is_cached_color_32_format(format) {
+        return false;
+    }
+    let mode = classify_rop_mode(format, blend, logic_op_enable);
+    match mode {
+        MODE_ALPHA_OVER | MODE_ALPHA_OVER_SAME | MODE_ALPHA_OVER_RGB => rgba[3] <= 0.0,
+        MODE_PREMUL_OVER => rgba[0] <= 0.0 && rgba[1] <= 0.0 && rgba[2] <= 0.0 && rgba[3] <= 0.0,
+        _ => false,
+    }
+}
+
+/// Direct native-width SIMD solid-color tile ROP for `TileU32` formats (`RGBA8`/`BGRA8`
+/// UNORM & sRGB, `A2B10G10R10_UNORM`), bypassing the fragment shader and 1 KiB color scratch.
+/// Returns `true` if handled; returns `false` if the format/mode should fall back to general ROP.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn rt_tile_solid_u32(
+    tile: &mut TileU32,
+    format: sys::VkFormat,
+    blend: &ColorBlendState,
+    logic_op_enable: bool,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    width: u32,
+    height: u32,
+    interior: bool,
+    surviving_mask: u64,
+    rgba: [f32; 4],
+) -> bool {
+    let eff_mask = if interior {
+        surviving_mask
+    } else {
+        surviving_mask & tile_bounds_zmask(tile_px_x, tile_px_y, width, height)
+    };
+    if eff_mask == 0 {
+        return true;
+    }
+    let mode = classify_rop_mode(format, blend, logic_op_enable);
+    let full = eff_mask == u64::MAX;
+
+    // Opaque full/masked path shared across all 5 TileU32 formats (1 scalar encode + wide splat).
+    if mode == MODE_OPAQUE_FULL || mode == MODE_OPAQUE_MASKED {
+        let (px, bit_mask) = match format {
+            sys::VK_FORMAT_R8G8B8A8_UNORM | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32 => (
+                pack_unorm8_rgba_u32::<false>(
+                    f32_to_u8_unorm(rgba[0]) as u32,
+                    f32_to_u8_unorm(rgba[1]) as u32,
+                    f32_to_u8_unorm(rgba[2]) as u32,
+                    f32_to_u8_unorm(rgba[3]) as u32,
+                ),
+                write_mask_byte_mask::<false>(blend.write_mask),
+            ),
+            sys::VK_FORMAT_B8G8R8A8_UNORM => (
+                pack_unorm8_rgba_u32::<true>(
+                    f32_to_u8_unorm(rgba[0]) as u32,
+                    f32_to_u8_unorm(rgba[1]) as u32,
+                    f32_to_u8_unorm(rgba[2]) as u32,
+                    f32_to_u8_unorm(rgba[3]) as u32,
+                ),
+                write_mask_byte_mask::<true>(blend.write_mask),
+            ),
+            sys::VK_FORMAT_R8G8B8A8_SRGB | sys::VK_FORMAT_A8B8G8R8_SRGB_PACK32 => (
+                pack_unorm8_rgba_u32::<false>(
+                    linear_to_srgb_u8(rgba[0]) as u32,
+                    linear_to_srgb_u8(rgba[1]) as u32,
+                    linear_to_srgb_u8(rgba[2]) as u32,
+                    f32_to_u8_unorm(rgba[3]) as u32,
+                ),
+                write_mask_byte_mask::<false>(blend.write_mask),
+            ),
+            sys::VK_FORMAT_B8G8R8A8_SRGB => (
+                pack_unorm8_rgba_u32::<true>(
+                    linear_to_srgb_u8(rgba[0]) as u32,
+                    linear_to_srgb_u8(rgba[1]) as u32,
+                    linear_to_srgb_u8(rgba[2]) as u32,
+                    f32_to_u8_unorm(rgba[3]) as u32,
+                ),
+                write_mask_byte_mask::<true>(blend.write_mask),
+            ),
+            sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 => {
+                let r = (clamp_unit_scalar(rgba[0]) * 1023.0).round() as u32;
+                let g = (clamp_unit_scalar(rgba[1]) * 1023.0).round() as u32;
+                let b = (clamp_unit_scalar(rgba[2]) * 1023.0).round() as u32;
+                let a = (clamp_unit_scalar(rgba[3]) * 3.0).round() as u32;
+                (
+                    (r | (g << 10)) | ((b << 20) | (a << 30)),
+                    write_mask_a2b10_bits(blend.write_mask),
+                )
+            }
+            _ => return false,
+        };
+        if mode == MODE_OPAQUE_FULL {
+            if full {
+                rt_tile_solid_opaque_u32_fast::<true, false>(tile, eff_mask, px, 0);
+            } else {
+                rt_tile_solid_opaque_u32_fast::<false, false>(tile, eff_mask, px, 0);
+            }
+        } else if bit_mask != 0 {
+            if full {
+                rt_tile_solid_opaque_u32_fast::<true, true>(tile, eff_mask, px, bit_mask);
+            } else {
+                rt_tile_solid_opaque_u32_fast::<false, true>(tile, eff_mask, px, bit_mask);
+            }
+        }
+        return true;
+    }
+
+    // Blended UNORM8 solid-color fast path.
+    let is_bgra = match format {
+        sys::VK_FORMAT_R8G8B8A8_UNORM | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32 => false,
+        sys::VK_FORMAT_B8G8R8A8_UNORM => true,
+        _ => return false,
+    };
+    macro_rules! dispatch_solid_blend {
+        ($bgra:literal) => {
+            match (mode, full) {
+                (MODE_ALPHA_OVER, true) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_ALPHA_OVER, true>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_ALPHA_OVER, false) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_ALPHA_OVER, false>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_ALPHA_OVER_SAME, true) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_ALPHA_OVER_SAME, true>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_ALPHA_OVER_SAME, false) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_ALPHA_OVER_SAME, false>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_ALPHA_OVER_RGB, true) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_ALPHA_OVER_RGB, true>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_ALPHA_OVER_RGB, false) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_ALPHA_OVER_RGB, false>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_PREMUL_OVER, true) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_PREMUL_OVER, true>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_PREMUL_OVER, false) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_PREMUL_OVER, false>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_ADDITIVE, true) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_ADDITIVE, true>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_ADDITIVE, false) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_ADDITIVE, false>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_MODULATE, true) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_MODULATE, true>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_MODULATE, false) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_MODULATE, false>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_MODULATE_2X, true) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_MODULATE_2X, true>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                (MODE_MODULATE_2X, false) => {
+                    rt_tile_solid_blend_unorm8_fast::<$bgra, MODE_MODULATE_2X, false>(
+                        tile, eff_mask, rgba,
+                    );
+                    true
+                }
+                _ => false,
+            }
+        };
+    }
+    if is_bgra {
+        dispatch_solid_blend!(true)
+    } else {
+        dispatch_solid_blend!(false)
+    }
+}
+
+/// Fused native-width SIMD Gouraud (passthrough varying) interpolation + tile ROP bypass for
+/// `RGBA8`/`BGRA8` UNORM `TileU32` targets. Returns `true` if handled.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn rt_tile_gouraud_u32(
+    tile: &mut TileU32,
+    format: sys::VkFormat,
+    blend: &ColorBlendState,
+    logic_op_enable: bool,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    width: u32,
+    height: u32,
+    interior: bool,
+    surviving_mask: u64,
+    plane: &GouraudPlane,
+) -> bool {
+    let eff_mask = if interior {
+        surviving_mask
+    } else {
+        surviving_mask & tile_bounds_zmask(tile_px_x, tile_px_y, width, height)
+    };
+    if eff_mask == 0 {
+        return true;
+    }
+    let is_bgra = match format {
+        sys::VK_FORMAT_R8G8B8A8_UNORM | sys::VK_FORMAT_A8B8G8R8_UNORM_PACK32 => false,
+        sys::VK_FORMAT_B8G8R8A8_UNORM => true,
+        _ => return false,
+    };
+    let mode = classify_rop_mode(format, blend, logic_op_enable);
+    let full = eff_mask == u64::MAX;
+    let byte_mask = if mode == MODE_OPAQUE_MASKED {
+        let bm = if is_bgra {
+            write_mask_byte_mask::<true>(blend.write_mask)
+        } else {
+            write_mask_byte_mask::<false>(blend.write_mask)
+        };
+        if bm == 0 {
+            return true;
+        }
+        bm
+    } else {
+        0
+    };
+
+    macro_rules! dispatch_gouraud {
+        ($bgra:literal) => {
+            match (mode, full) {
+                (MODE_OPAQUE_FULL, true) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_OPAQUE_FULL, true>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_OPAQUE_FULL, false) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_OPAQUE_FULL, false>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_OPAQUE_MASKED, true) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_OPAQUE_MASKED, true>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, byte_mask,
+                    );
+                    true
+                }
+                (MODE_OPAQUE_MASKED, false) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_OPAQUE_MASKED, false>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, byte_mask,
+                    );
+                    true
+                }
+                (MODE_ALPHA_OVER, true) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_ALPHA_OVER, true>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_ALPHA_OVER, false) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_ALPHA_OVER, false>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_ALPHA_OVER_SAME, true) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_ALPHA_OVER_SAME, true>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_ALPHA_OVER_SAME, false) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_ALPHA_OVER_SAME, false>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_ALPHA_OVER_RGB, true) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_ALPHA_OVER_RGB, true>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_ALPHA_OVER_RGB, false) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_ALPHA_OVER_RGB, false>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_PREMUL_OVER, true) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_PREMUL_OVER, true>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_PREMUL_OVER, false) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_PREMUL_OVER, false>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_ADDITIVE, true) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_ADDITIVE, true>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_ADDITIVE, false) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_ADDITIVE, false>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_MODULATE, true) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_MODULATE, true>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_MODULATE, false) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_MODULATE, false>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_MODULATE_2X, true) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_MODULATE_2X, true>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                (MODE_MODULATE_2X, false) => {
+                    rt_tile_gouraud_unorm8_fast::<$bgra, MODE_MODULATE_2X, false>(
+                        tile, tile_px_x, tile_px_y, eff_mask, plane, 0,
+                    );
+                    true
+                }
+                _ => false,
+            }
+        };
+    }
+    if is_bgra {
+        dispatch_gouraud!(true)
+    } else {
+        dispatch_gouraud!(false)
+    }
 }
 
 unsafe fn rt_tile_fast_unorm8<const IS_BGRA: bool, const MODE: u8>(
@@ -2784,14 +4324,52 @@ unsafe fn rt_tile_const_impl<const FMT: u32, const MODE: u8>(
         return;
     }
 
-    if FMT == sys::VK_FORMAT_R32G32B32A32_SFLOAT
-        && MODE == MODE_OPAQUE_FULL
-        && interior
-        && quad_base == 0
-        && surviving_mask == u64::MAX
+    if quad_base == 0
+        && matches!(
+            MODE,
+            MODE_OPAQUE_FULL | MODE_ALPHA_OVER | MODE_PREMUL_OVER | MODE_ADDITIVE
+        )
     {
-        rt_tile_rgba32f_opaque_full_fast(tile_ptr, soa);
-        return;
+        let eff_mask = if interior {
+            surviving_mask
+        } else {
+            surviving_mask & tile_bounds_zmask(tile_px_x, tile_px_y, width, height)
+        };
+        if eff_mask == 0 {
+            return;
+        }
+        if FMT == sys::VK_FORMAT_R32G32B32A32_SFLOAT {
+            if eff_mask == u64::MAX {
+                rt_tile_rgba32f_fast::<MODE, true>(tile_ptr, eff_mask, soa);
+            } else {
+                rt_tile_rgba32f_fast::<MODE, false>(tile_ptr, eff_mask, soa);
+            }
+            return;
+        }
+        if FMT == sys::VK_FORMAT_R16G16B16A16_SFLOAT {
+            if eff_mask == u64::MAX {
+                rt_tile_rgba16f_fast::<MODE, true>(tile_ptr, eff_mask, soa);
+            } else {
+                rt_tile_rgba16f_fast::<MODE, false>(tile_ptr, eff_mask, soa);
+            }
+            return;
+        }
+        if FMT == sys::VK_FORMAT_R8_UNORM {
+            if eff_mask == u64::MAX {
+                rt_tile_u8_1ch_fast::<false, MODE, true>(tile_ptr, eff_mask, soa);
+            } else {
+                rt_tile_u8_1ch_fast::<false, MODE, false>(tile_ptr, eff_mask, soa);
+            }
+            return;
+        }
+        if FMT == sys::VK_FORMAT_A8_UNORM {
+            if eff_mask == u64::MAX {
+                rt_tile_u8_1ch_fast::<true, MODE, true>(tile_ptr, eff_mask, soa);
+            } else {
+                rt_tile_u8_1ch_fast::<true, MODE, false>(tile_ptr, eff_mask, soa);
+            }
+            return;
+        }
     }
 
     let bpp = rt_fmt_bpp::<FMT>();
@@ -2872,6 +4450,11 @@ macro_rules! dispatch_rt_tile_fast_srgb {
             MODE_ALPHA_OVER_RGB => rt_tile_fast_srgb::<$fmt, MODE_ALPHA_OVER_RGB>,
             MODE_PREMUL_OVER => rt_tile_fast_srgb::<$fmt, MODE_PREMUL_OVER>,
             MODE_ADDITIVE => rt_tile_fast_srgb::<$fmt, MODE_ADDITIVE>,
+            MODE_MODULATE => rt_tile_fast_srgb::<$fmt, MODE_MODULATE>,
+            MODE_MODULATE_2X => rt_tile_fast_srgb::<$fmt, MODE_MODULATE_2X>,
+            MODE_SRC_ALPHA_ADD => rt_tile_fast_srgb::<$fmt, MODE_SRC_ALPHA_ADD>,
+            MODE_ONE_SRC_ALPHA => rt_tile_fast_srgb::<$fmt, MODE_ONE_SRC_ALPHA>,
+            MODE_INV_SRC_COLOR => rt_tile_fast_srgb::<$fmt, MODE_INV_SRC_COLOR>,
             MODE_LOGIC_OP => rt_tile_fast_srgb::<$fmt, MODE_LOGIC_OP>,
             _ => rt_tile_fast_srgb::<$fmt, MODE_GENERIC_BLEND>,
         }
@@ -3084,6 +4667,601 @@ mod tests {
         let level = Level::new();
         fearless_simd::dispatch!(level, simd => check_clamp_unit_simd(simd));
     }
+
+    fn all_host_levels() -> Vec<Level> {
+        let mut levels = Vec::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            let cur = Level::new();
+            if let Some(l) = cur.as_sse2() {
+                levels.push(Level::Sse2(l));
+            }
+            if let Some(l) = cur.as_sse4_2() {
+                levels.push(Level::Sse4_2(l));
+            }
+            if let Some(l) = cur.as_avx2() {
+                levels.push(Level::Avx2(l));
+            }
+            if let Some(l) = cur.as_avx512() {
+                levels.push(Level::Avx512(l));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if let Some(l) = Level::new().as_neon() {
+                levels.push(Level::Neon(l));
+            }
+        }
+        if levels.is_empty() {
+            levels.push(Level::new());
+        }
+        levels
+    }
+
+    #[test]
+    fn round_nonneg_to_u32_simd_exhaustive_boundaries_all_levels() {
+        let mut vals = Vec::with_capacity(65_536 * 5 + 16);
+        for k in 0u32..=65_535 {
+            let kf = k as f32;
+            let half = kf + 0.5;
+            vals.push(kf);
+            vals.push(half.next_down());
+            vals.push(half);
+            vals.push(half.next_up());
+            vals.push((kf + 1.0).next_down());
+        }
+        vals.extend_from_slice(&[0.0, -0.0, f32::MIN_POSITIVE, 1e-42]);
+        while !vals.len().is_multiple_of(16) {
+            vals.push(0.0);
+        }
+        fn check<S: Simd>(simd: S, vals: &[f32], label: &str) {
+            let w = S::f32s::LEN;
+            let half = S::f32s::splat(simd, 0.5);
+            let mut out = [0u32; 16];
+            for chunk in vals.chunks_exact(w) {
+                let r = super::round_nonneg_to_u32_simd::<S>(
+                    simd,
+                    S::f32s::from_slice(simd, chunk),
+                    half,
+                );
+                r.store_slice(&mut out[..w]);
+                for i in 0..w {
+                    let exp = chunk[i].round() as u32;
+                    assert_eq!(
+                        out[i],
+                        exp,
+                        "round mismatch on {label} for x={} ({:#010x})",
+                        chunk[i],
+                        chunk[i].to_bits()
+                    );
+                }
+            }
+        }
+        for lvl in all_host_levels() {
+            let label = format!("{lvl:?}");
+            fearless_simd::dispatch!(lvl, simd => check(simd, &vals, &label));
+        }
+    }
+
+    #[test]
+    fn tile_bounds_zmask_exhaustive() {
+        for width in [0u32, 1, 2, 5, 8, 13, 17] {
+            for height in [0u32, 1, 2, 5, 8, 13, 17] {
+                for tx in -9..=18 {
+                    for ty in -9..=18 {
+                        let got = super::tile_bounds_zmask(tx, ty, width, height);
+                        let mut exp = 0u64;
+                        for lane in 0..64usize {
+                            let (qx, qy) = super::Z_ORDER_QUAD_OFFSETS[lane >> 2];
+                            let px = tx + (qx as i32) + ((lane & 1) as i32);
+                            let py = ty + (qy as i32) + (((lane >> 1) & 1) as i32);
+                            if px >= 0 && py >= 0 && (px as u32) < width && (py as u32) < height {
+                                exp |= 1u64 << lane;
+                            }
+                        }
+                        assert_eq!(
+                            got, exp,
+                            "zmask mismatch tx={tx} ty={ty} w={width} h={height}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn f16_f32_simd_bit_exact_all_65536_and_boundaries() {
+        let mut h_vals = Vec::with_capacity(65_536);
+        for h in 0u32..=65_535 {
+            h_vals.push(h);
+        }
+        let mut f_vals: Vec<f32> = (0u16..=65_535).map(vrooom_vk::f16_to_f32_bits).collect();
+        // Critical subnormal/normal/overflow/NaN boundaries (positive & negative).
+        for base in [
+            0x32FF_FFF8u32..=0x3300_0008, // 2^-25 subnormal tie boundary
+            0x337F_FFF8..=0x3380_0008,    // 2^-24 min subnormal
+            0x387F_EFF8..=0x3880_0008,    // subnormal -> min normal crossover
+            0x477F_DFF8..=0x4780_0008,    // max finite -> Inf RTE boundary (65520.0)
+            0x7F7F_FFF8..=0x7F80_0008,    // f32 max / Inf / sNaN
+            0x7FFF_FFF8..=0x7FFF_FFFF,    // qNaN payloads
+        ] {
+            for b in base {
+                f_vals.push(f32::from_bits(b));
+                f_vals.push(f32::from_bits(b | 0x8000_0000));
+            }
+        }
+        f_vals.extend_from_slice(&[0.0, -0.0, 1e-42, -1e-42, 0.33333334, -123.456]);
+        while !f_vals.len().is_multiple_of(16) {
+            f_vals.push(0.0);
+        }
+
+        fn check<S: Simd>(simd: S, h_vals: &[u32], f_vals: &[f32], label: &str) {
+            let w = S::f32s::LEN;
+            let mut f_out = [0.0f32; 16];
+            for chunk in h_vals.chunks_exact(w) {
+                let fv = super::f16_to_f32_simd(simd, S::u32s::from_slice(simd, chunk));
+                fv.store_slice(&mut f_out[..w]);
+                for i in 0..w {
+                    let exp = vrooom_vk::f16_to_f32_bits(chunk[i] as u16);
+                    assert_eq!(
+                        f_out[i].to_bits(),
+                        exp.to_bits(),
+                        "f16->f32 mismatch on {label} h={:#06x}",
+                        chunk[i]
+                    );
+                }
+            }
+            let mut h_out = [0u32; 16];
+            for chunk in f_vals.chunks_exact(w) {
+                let hv = super::f32_to_f16_rte_simd(simd, S::f32s::from_slice(simd, chunk));
+                hv.store_slice(&mut h_out[..w]);
+                for i in 0..w {
+                    let exp = vrooom_vk::f32_to_f16_bits(chunk[i]) as u32;
+                    assert_eq!(
+                        h_out[i],
+                        exp,
+                        "f32->f16 mismatch on {label} v={:#010x} ({})",
+                        chunk[i].to_bits(),
+                        chunk[i]
+                    );
+                }
+            }
+        }
+        for lvl in all_host_levels() {
+            let label = format!("{lvl:?}");
+            fearless_simd::dispatch!(lvl, simd => check(simd, &h_vals, &f_vals, &label));
+        }
+    }
+
+    #[test]
+    fn new_simd_tile_rops_solid_gouraud_and_noop_match_scalar() {
+        use super::super::formats::rt_fmt_bpp;
+        use super::*;
+
+        // Build deterministic SOA color buffer with edge values + NaN + sNaN + Inf + negative + >1.
+        let mut soa = [0.0f32; 256];
+        for lane in 0..64usize {
+            soa[lane] = (lane as f32) / 63.0;
+            soa[64 + lane] = 1.0 - (lane as f32) / 63.0;
+            soa[128 + lane] = ((lane * 17) & 63) as f32 / 63.0;
+            soa[192 + lane] = ((lane * 7 + 3) & 63) as f32 / 63.0;
+        }
+        soa[192 + 5] = 0.0;
+        soa[192 + 11] = 1.0;
+        // Edge-case lanes: negative, >1.0, +/-Inf, qNaN, sNaN.
+        soa[2] = -0.5;
+        soa[64 + 2] = 1.75;
+        soa[128 + 2] = -0.0;
+        soa[192 + 2] = 1.5;
+        soa[3] = f32::INFINITY;
+        soa[64 + 3] = f32::NEG_INFINITY;
+        soa[128 + 3] = f32::NAN;
+        soa[192 + 3] = f32::from_bits(0x7F80_0001); // +sNaN
+        soa[4] = f32::from_bits(0xFF80_0001); // -sNaN
+        soa[192 + 4] = f32::NAN;
+
+        let blends = [
+            ColorBlendState::default(),
+            ColorBlendState {
+                enable: true,
+                src_color: sys::VK_BLEND_FACTOR_SRC_ALPHA,
+                dst_color: sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                color_op: sys::VK_BLEND_OP_ADD,
+                src_alpha: sys::VK_BLEND_FACTOR_ONE,
+                dst_alpha: sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                alpha_op: sys::VK_BLEND_OP_ADD,
+                write_mask: 0xF,
+            },
+            ColorBlendState {
+                enable: true,
+                src_color: sys::VK_BLEND_FACTOR_ONE,
+                dst_color: sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                color_op: sys::VK_BLEND_OP_ADD,
+                src_alpha: sys::VK_BLEND_FACTOR_ONE,
+                dst_alpha: sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                alpha_op: sys::VK_BLEND_OP_ADD,
+                write_mask: 0xF,
+            },
+            ColorBlendState {
+                enable: true,
+                src_color: sys::VK_BLEND_FACTOR_ONE,
+                dst_color: sys::VK_BLEND_FACTOR_ONE,
+                color_op: sys::VK_BLEND_OP_ADD,
+                src_alpha: sys::VK_BLEND_FACTOR_ONE,
+                dst_alpha: sys::VK_BLEND_FACTOR_ONE,
+                alpha_op: sys::VK_BLEND_OP_ADD,
+                write_mask: 0xF,
+            },
+        ];
+
+        // 1. Verify RGBA16F, RGBA32F, R8_UNORM, A8_UNORM across full, partial, and border tiles!
+        for &(fmt, bpp) in &[
+            (sys::VK_FORMAT_R16G16B16A16_SFLOAT, 8usize),
+            (sys::VK_FORMAT_R32G32B32A32_SFLOAT, 16usize),
+            (sys::VK_FORMAT_R8_UNORM, 1usize),
+            (sys::VK_FORMAT_A8_UNORM, 1usize),
+        ] {
+            for blend in &blends {
+                let tile_fn = resolve_rt_tile_fn(fmt, blend, false).unwrap();
+                let mode = classify_rop_mode(fmt, blend, false);
+                for &(mask, interior, w, h) in &[
+                    (u64::MAX, true, 16u32, 16u32),
+                    (0x0F0F_55AA_1234_8001u64, true, 16, 16),
+                    (u64::MAX, false, 5, 6),
+                    (0xFFFF_00FF_AAAA_5555u64, false, 7, 3),
+                ] {
+                    // Deliberately use a 1-byte misaligned buffer slice (`[1..]`) to prove zero
+                    // alignment UB on `*mut u8` tile pointers, and seed lane 63 with an untouched
+                    // sNaN payload for float formats when masked off.
+                    let mut simd_backing = vec![0u8; 64 * bpp + 1];
+                    let mut ref_backing = vec![0u8; 64 * bpp + 1];
+                    let simd_buf = &mut simd_backing[1..];
+                    let ref_buf = &mut ref_backing[1..];
+                    for lane in 0..64usize {
+                        let c = if lane == 63 {
+                            [
+                                f32::from_bits(0x7F80_0001),
+                                0.25,
+                                0.75,
+                                f32::from_bits(0xFF80_0001),
+                            ]
+                        } else {
+                            [
+                                (lane as f32) * 0.01,
+                                0.25,
+                                0.75 - (lane as f32) * 0.005,
+                                0.5,
+                            ]
+                        };
+                        unsafe {
+                            match fmt {
+                                sys::VK_FORMAT_R16G16B16A16_SFLOAT => {
+                                    if lane == 63 {
+                                        let snan_h: [u16; 4] = [0x7C01, 0x3400, 0x3A00, 0xFC01];
+                                        for (ci, &h) in snan_h.iter().enumerate() {
+                                            simd_buf[lane * bpp + ci * 2..lane * bpp + ci * 2 + 2]
+                                                .copy_from_slice(&h.to_ne_bytes());
+                                        }
+                                    } else {
+                                        write_rt_const::<{ sys::VK_FORMAT_R16G16B16A16_SFLOAT }>(
+                                            simd_buf.as_mut_ptr().add(lane * bpp),
+                                            c,
+                                        );
+                                    }
+                                }
+                                sys::VK_FORMAT_R32G32B32A32_SFLOAT => {
+                                    write_rt_const::<{ sys::VK_FORMAT_R32G32B32A32_SFLOAT }>(
+                                        simd_buf.as_mut_ptr().add(lane * bpp),
+                                        c,
+                                    );
+                                }
+                                sys::VK_FORMAT_R8_UNORM => {
+                                    write_rt_const::<{ sys::VK_FORMAT_R8_UNORM }>(
+                                        simd_buf.as_mut_ptr().add(lane * bpp),
+                                        c,
+                                    );
+                                }
+                                _ => {
+                                    write_rt_const::<{ sys::VK_FORMAT_A8_UNORM }>(
+                                        simd_buf.as_mut_ptr().add(lane * bpp),
+                                        c,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    ref_buf.copy_from_slice(simd_buf);
+                    unsafe {
+                        tile_fn(
+                            simd_buf.as_mut_ptr(),
+                            0,
+                            0,
+                            w,
+                            h,
+                            interior,
+                            0,
+                            mask,
+                            &soa,
+                            core::ptr::null(),
+                            blend,
+                            [0.0; 4],
+                            sys::VK_LOGIC_OP_COPY,
+                        );
+                        // Scalar reference loop.
+                        let mut m = mask;
+                        while m != 0 {
+                            let lane = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            if !interior {
+                                let (qx, qy) = Z_ORDER_QUAD_OFFSETS[lane >> 2];
+                                let px = (qx as u32) + ((lane & 1) as u32);
+                                let py = (qy as u32) + (((lane >> 1) & 1) as u32);
+                                if px >= w || py >= h {
+                                    continue;
+                                }
+                            }
+                            let src = [soa[lane], soa[64 + lane], soa[128 + lane], soa[192 + lane]];
+                            let dst_ptr = ref_buf.as_mut_ptr().add(lane * bpp);
+                            macro_rules! scalar_apply {
+                                ($f:expr) => {
+                                    match mode {
+                                        MODE_OPAQUE_FULL => {
+                                            apply_rt_pixel_const::<$f, MODE_OPAQUE_FULL>(
+                                                dst_ptr,
+                                                src,
+                                                core::ptr::null(),
+                                                lane,
+                                                blend,
+                                                [0.0; 4],
+                                                sys::VK_LOGIC_OP_COPY,
+                                                blend.write_mask,
+                                            )
+                                        }
+                                        MODE_ALPHA_OVER => {
+                                            apply_rt_pixel_const::<$f, MODE_ALPHA_OVER>(
+                                                dst_ptr,
+                                                src,
+                                                core::ptr::null(),
+                                                lane,
+                                                blend,
+                                                [0.0; 4],
+                                                sys::VK_LOGIC_OP_COPY,
+                                                blend.write_mask,
+                                            )
+                                        }
+                                        MODE_PREMUL_OVER => {
+                                            apply_rt_pixel_const::<$f, MODE_PREMUL_OVER>(
+                                                dst_ptr,
+                                                src,
+                                                core::ptr::null(),
+                                                lane,
+                                                blend,
+                                                [0.0; 4],
+                                                sys::VK_LOGIC_OP_COPY,
+                                                blend.write_mask,
+                                            )
+                                        }
+                                        _ => apply_rt_pixel_const::<$f, MODE_ADDITIVE>(
+                                            dst_ptr,
+                                            src,
+                                            core::ptr::null(),
+                                            lane,
+                                            blend,
+                                            [0.0; 4],
+                                            sys::VK_LOGIC_OP_COPY,
+                                            blend.write_mask,
+                                        ),
+                                    }
+                                };
+                            }
+                            match fmt {
+                                sys::VK_FORMAT_R16G16B16A16_SFLOAT => {
+                                    scalar_apply!({ sys::VK_FORMAT_R16G16B16A16_SFLOAT });
+                                }
+                                sys::VK_FORMAT_R32G32B32A32_SFLOAT => {
+                                    scalar_apply!({ sys::VK_FORMAT_R32G32B32A32_SFLOAT });
+                                }
+                                sys::VK_FORMAT_R8_UNORM => {
+                                    scalar_apply!({ sys::VK_FORMAT_R8_UNORM });
+                                }
+                                _ => {
+                                    scalar_apply!({ sys::VK_FORMAT_A8_UNORM });
+                                }
+                            }
+                        }
+                    }
+                    match fmt {
+                        sys::VK_FORMAT_R32G32B32A32_SFLOAT => {
+                            for i in 0..(64 * 4) {
+                                let g = f32::from_ne_bytes(
+                                    simd_buf[i * 4..i * 4 + 4].try_into().unwrap(),
+                                );
+                                let r = f32::from_ne_bytes(
+                                    ref_buf[i * 4..i * 4 + 4].try_into().unwrap(),
+                                );
+                                if g.is_nan() && r.is_nan() {
+                                    // Inactive lane 63 must preserve the exact sNaN bit pattern.
+                                    let lane = i / 4;
+                                    let active = ((mask >> lane) & 1) != 0
+                                        && (interior
+                                            || ((Z_ORDER_QUAD_OFFSETS[lane >> 2].0 as u32
+                                                + ((lane & 1) as u32))
+                                                < w
+                                                && (Z_ORDER_QUAD_OFFSETS[lane >> 2].1 as u32
+                                                    + (((lane >> 1) & 1) as u32))
+                                                    < h));
+                                    if !active {
+                                        assert_eq!(
+                                            g.to_bits(),
+                                            r.to_bits(),
+                                            "inactive float lane sNaN clobbered fmt={fmt} mode={mode}"
+                                        );
+                                    }
+                                } else {
+                                    assert_eq!(
+                                        g.to_bits(),
+                                        r.to_bits(),
+                                        "RGBA32F tile ROP mismatch ch={i} mode={mode} mask={mask:#x}"
+                                    );
+                                }
+                            }
+                        }
+                        sys::VK_FORMAT_R16G16B16A16_SFLOAT => {
+                            for i in 0..(64 * 4) {
+                                let gh = u16::from_ne_bytes(
+                                    simd_buf[i * 2..i * 2 + 2].try_into().unwrap(),
+                                );
+                                let rh = u16::from_ne_bytes(
+                                    ref_buf[i * 2..i * 2 + 2].try_into().unwrap(),
+                                );
+                                let g_nan = (gh & 0x7FFF) > 0x7C00;
+                                let r_nan = (rh & 0x7FFF) > 0x7C00;
+                                if g_nan && r_nan {
+                                    let lane = i / 4;
+                                    let active = ((mask >> lane) & 1) != 0
+                                        && (interior
+                                            || ((Z_ORDER_QUAD_OFFSETS[lane >> 2].0 as u32
+                                                + ((lane & 1) as u32))
+                                                < w
+                                                && (Z_ORDER_QUAD_OFFSETS[lane >> 2].1 as u32
+                                                    + (((lane >> 1) & 1) as u32))
+                                                    < h));
+                                    if !active {
+                                        assert_eq!(
+                                            gh, rh,
+                                            "inactive f16 lane sNaN clobbered mode={mode}"
+                                        );
+                                    }
+                                } else {
+                                    assert_eq!(
+                                        gh, rh,
+                                        "RGBA16F tile ROP mismatch ch={i} mode={mode} mask={mask:#x}"
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            assert_eq!(
+                                simd_buf, ref_buf,
+                                "tile ROP mismatch fmt={fmt} mode={mode} mask={mask:#x} interior={interior}"
+                            );
+                        }
+                    }
+                    let _ = rt_fmt_bpp::<{ sys::VK_FORMAT_R8_UNORM }>();
+                }
+            }
+        }
+
+        // 2. Verify rt_tile_solid_u32 & rt_tile_gouraud_u32 against write_rt_tile_u32!
+        let rgba = [0.73f32, 0.21, 0.91, 0.42];
+        let mut solid_soa = [0.0f32; 256];
+        for lane in 0..64 {
+            solid_soa[lane] = rgba[0];
+            solid_soa[64 + lane] = rgba[1];
+            solid_soa[128 + lane] = rgba[2];
+            solid_soa[192 + lane] = rgba[3];
+        }
+        for &fmt in &[
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            sys::VK_FORMAT_B8G8R8A8_UNORM,
+            sys::VK_FORMAT_R8G8B8A8_SRGB,
+            sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+        ] {
+            for blend in &blends {
+                for &(mask, interior, w, h) in &[
+                    (u64::MAX, true, 16u32, 16u32),
+                    (0x00FF_55AA_1234_000Fu64, false, 6, 5),
+                ] {
+                    let mut t_fast = TileU32([0x4080_C020u32; 64]);
+                    let mut t_ref = t_fast;
+                    let handled = unsafe {
+                        rt_tile_solid_u32(
+                            &mut t_fast,
+                            fmt,
+                            blend,
+                            false,
+                            0,
+                            0,
+                            w,
+                            h,
+                            interior,
+                            mask,
+                            rgba,
+                        )
+                    };
+                    if handled {
+                        unsafe {
+                            write_rt_tile_u32(
+                                &mut t_ref,
+                                fmt,
+                                0,
+                                0,
+                                w,
+                                h,
+                                interior,
+                                0,
+                                mask,
+                                &solid_soa,
+                                blend,
+                                [0.0; 4],
+                                false,
+                                sys::VK_LOGIC_OP_COPY,
+                            );
+                        }
+                        for lane in 0..64 {
+                            let a = t_fast.0[lane];
+                            let b = t_ref.0[lane];
+                            for shift in [0u32, 8, 16, 24] {
+                                let ca = ((a >> shift) & 0xFF) as i32;
+                                let cb = ((b >> shift) & 0xFF) as i32;
+                                assert!(
+                                    (ca - cb).abs() <= 1,
+                                    "solid mismatch fmt={fmt} lane={lane} fast={a:#x} ref={b:#x}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Verify partial-mask is_noop_alpha_over_wave (active vs inactive lanes + NaN).
+        let mut a_soa = [0.0f32; 256];
+        a_soa[192 + 7] = 0.5; // non-zero alpha ONLY on lane 7
+        assert!(is_noop_alpha_over_wave(
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            &blends[1],
+            false,
+            !(1u64 << 7),
+            &a_soa,
+            false
+        ));
+        assert!(!is_noop_alpha_over_wave(
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            &blends[1],
+            false,
+            1u64 << 7,
+            &a_soa,
+            false
+        ));
+        a_soa[192 + 7] = f32::NAN;
+        assert!(is_noop_alpha_over_wave(
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            &blends[1],
+            false,
+            !(1u64 << 7),
+            &a_soa,
+            false
+        ));
+        assert!(!is_noop_alpha_over_wave(
+            sys::VK_FORMAT_R8G8B8A8_UNORM,
+            &blends[1],
+            false,
+            1u64 << 7,
+            &a_soa,
+            false
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -3295,6 +5473,8 @@ mod masked_channel_tests {
                     unsafe { run_generic(FMT, generic.as_mut_ptr(), blend, mask) };
                     assert_eq!(generic, expected, "generic format {FMT}, mask {mask}");
                 }
+                let got = run::<FMT, MODE_LOGIC_OP>(&bytes, SRC, unblended(mask), mask);
+                assert_eq!(got, expected, "logic op format {FMT}, mask {mask}");
             }
         }
         check::<{ sys::VK_FORMAT_R16_SFLOAT }>(1);

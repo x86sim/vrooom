@@ -251,19 +251,21 @@ impl<'a> WaveLowerer<'a> {
         let n_f = self.fb.ins().floor(xc);
         let f = self.fb.ins().fsub(xc, n_f);
 
-        // Degree-5 minimax polynomial for 2^f on [0, 1] with exact p(0) = 1.0 so exp2(0.0) == 1.0
-        // and pow(1.0, y) == 1.0 bit-exact (max rel err 1.41e-7 / <= 2 ULP).
+        // Degree-5 minimax polynomial for 2^f on [0, 1] via 3-level Estrin tree (exact p(0)=1.0,
+        // <= 3 ULP, cuts serial FMA dependency chain from 5 -> 3).
         let c5 = self.splat_f32(1.867_188_0e-3);
         let c4 = self.splat_f32(9.016_907e-3);
         let c3 = self.splat_f32(5.580_000_2e-2);
         let c2 = self.splat_f32(2.401_644_3e-1);
         let c1 = self.splat_f32(6.931_513e-1);
         let c0 = self.splat_f32(1.0);
-        let p = self.fast_fma(f, c5, c4);
-        let p = self.fast_fma(f, p, c3);
-        let p = self.fast_fma(f, p, c2);
-        let p = self.fast_fma(f, p, c1);
-        let p = self.fast_fma(f, p, c0);
+        let f2 = self.fb.ins().fmul(f, f);
+        let f4 = self.fb.ins().fmul(f2, f2);
+        let p01 = self.fast_fma(f, c1, c0);
+        let p23 = self.fast_fma(f, c3, c2);
+        let p45 = self.fast_fma(f, c5, c4);
+        let lo = self.fast_fma(f2, p23, p01);
+        let p = self.fast_fma(f4, p45, lo);
 
         // `n_f` is an exact integer in [-126, 127], so adding (1.5 * 2^23 + 127) places the
         // biased IEEE-754 exponent directly in bits 0..8 (exact, 2 insns instead of ~13).
@@ -289,6 +291,65 @@ impl<'a> WaveLowerer<'a> {
         res = self.masked_select(over, inf, res);
         let is_nan = self.fb.ins().fcmp(FloatCC::Unordered, x, x);
         self.masked_select(is_nan, x, res)
+    }
+
+    /// Fast Estrin-tree `log2(x)` for positive finite normal `x >= f32::MIN_POSITIVE`
+    /// (`<= 2 ULP`, 0 divisions, 4-level FMA tree). Used directly by `emit_simd_pow`.
+    pub(super) fn emit_simd_log2_pos_normal(&mut self, x: Value) -> Value {
+        let bits = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
+        let sh23 = self.fb.ins().iconst(types::I32, 23);
+        let exp_raw = self.fb.ins().ushr(bits, sh23);
+        let bias = self.splat_i32(127);
+        let exp_i = self.fb.ins().isub(exp_raw, bias);
+        let exp_f = self.fb.ins().fcvt_from_sint(types::F32X4, exp_i);
+
+        let mant_mask = self.splat_i32(0x007F_FFFF);
+        let exp_one = self.splat_i32(0x3F80_0000);
+        let m_bits = self.fb.ins().band(bits, mant_mask);
+        let m_bits = self.fb.ins().bor(m_bits, exp_one);
+        let m0 = self
+            .fb
+            .ins()
+            .bitcast(types::F32X4, MemFlagsData::new(), m_bits);
+
+        let sqrt2 = self.splat_f32(core::f32::consts::SQRT_2);
+        let half = self.splat_f32(0.5);
+        let one = self.splat_f32(1.0);
+        let gt_sq2 = self.fb.ins().fcmp(FloatCC::GreaterThan, m0, sqrt2);
+        let m_half = self.fb.ins().fmul(m0, half);
+        let e_plus1 = self.fb.ins().fadd(exp_f, one);
+        let m = self.masked_select(gt_sq2, m_half, m0);
+        let e = self.masked_select(gt_sq2, e_plus1, exp_f);
+
+        self.emit_simd_log2_poly(m, e)
+    }
+
+    #[inline(always)]
+    fn emit_simd_log2_poly(&mut self, m: Value, e: Value) -> Value {
+        // Division-free degree-8 Chebyshev minimax polynomial for `log2(1 + u)` on
+        // `u = m - 1 in [sqrt(0.5)-1, sqrt(2)-1]` via Estrin's tree (<= 2 ULP, 0 vdivps).
+        let one = self.splat_f32(1.0);
+        let u = self.fb.ins().fsub(m, one);
+        let u2 = self.fb.ins().fmul(u, u);
+        let u4 = self.fb.ins().fmul(u2, u2);
+        let c8 = self.splat_f32(0.12310968339443207);
+        let c7 = self.splat_f32(-0.2058618813753128);
+        let c6 = self.splat_f32(0.21607822179794312);
+        let c5 = self.splat_f32(-0.2391698807477951);
+        let c4 = self.splat_f32(0.2879032492637634);
+        let c3 = self.splat_f32(-0.3606932759284973);
+        let c2 = self.splat_f32(0.4809107482433319);
+        let c1 = self.splat_f32(-0.721347451210022);
+        let c0 = self.splat_f32(1.4426950216293335);
+        let p12 = self.fast_fma(u, c2, c1);
+        let p34 = self.fast_fma(u, c4, c3);
+        let p56 = self.fast_fma(u, c6, c5);
+        let p78 = self.fast_fma(u, c8, c7);
+        let q0 = self.fast_fma(u2, p34, p12);
+        let q1 = self.fast_fma(u2, p78, p56);
+        let tail = self.fast_fma(u4, q1, q0);
+        let p = self.fast_fma(u, tail, c0);
+        self.fast_fma(u, p, e)
     }
 
     /// Inline 4-lane SIMD `log2(x)` in Cranelift IR (zero FFI calls, < 1e-7 accuracy for x > 0).
@@ -336,27 +397,7 @@ impl<'a> WaveLowerer<'a> {
         let m = self.masked_select(gt_sq2, m_half, m0);
         let e = self.masked_select(gt_sq2, e_plus1, exp_f);
 
-        // Division-free degree-8 Chebyshev minimax polynomial for `log2(1 + u)` on
-        // `u = m - 1 in [sqrt(0.5)-1, sqrt(2)-1]` (max error 5.9e-8 / 1.98 ULP, 0 vdivps).
-        let u = self.fb.ins().fsub(m, one);
-        let c8 = self.splat_f32(0.12310968339443207);
-        let c7 = self.splat_f32(-0.2058618813753128);
-        let c6 = self.splat_f32(0.21607822179794312);
-        let c5 = self.splat_f32(-0.2391698807477951);
-        let c4 = self.splat_f32(0.2879032492637634);
-        let c3 = self.splat_f32(-0.3606932759284973);
-        let c2 = self.splat_f32(0.4809107482433319);
-        let c1 = self.splat_f32(-0.721347451210022);
-        let c0 = self.splat_f32(1.4426950216293335);
-        let p = self.fast_fma(u, c8, c7);
-        let p = self.fast_fma(u, p, c6);
-        let p = self.fast_fma(u, p, c5);
-        let p = self.fast_fma(u, p, c4);
-        let p = self.fast_fma(u, p, c3);
-        let p = self.fast_fma(u, p, c2);
-        let p = self.fast_fma(u, p, c1);
-        let p = self.fast_fma(u, p, c0);
-        let mut res = self.fast_fma(u, p, e);
+        let mut res = self.emit_simd_log2_poly(m, e);
         let inf = self.splat_f32(f32::INFINITY);
         let neg_inf = self.splat_f32(f32::NEG_INFINITY);
         let qnan = self.splat_f32(f32::NAN);
@@ -370,8 +411,9 @@ impl<'a> WaveLowerer<'a> {
         self.masked_select(is_nan, x, res)
     }
 
-    /// Inline 4-lane SIMD `pow(x, y)` using binary exponentiation for small constant integer
-    /// exponents or inline `exp2(y * log2(x))` otherwise (zero FFI calls).
+    /// Inline 4-lane SIMD `pow(x, y)` using exact algebraic/binary-exponentiation fast paths
+    /// for common constant exponents (`0, 0.25, 0.5, 0.75, 1.5, 2.5, -0.5, -1, -2`, ints `<= 256`)
+    /// or fast `exp2(y * log2_pos_normal(x))` otherwise (zero FFI calls).
     pub(super) fn emit_simd_pow(&mut self, x: Value, y: Value, const_exp: Option<f32>) -> Value {
         if let Some(ce) = const_exp {
             if ce == 0.0 {
@@ -380,7 +422,39 @@ impl<'a> WaveLowerer<'a> {
             if ce == 0.5 {
                 return self.fb.ins().sqrt(x);
             }
-            if ce > 0.0 && ce <= 64.0 && ce.fract() == 0.0 {
+            if ce == 0.25 {
+                let s = self.fb.ins().sqrt(x);
+                return self.fb.ins().sqrt(s);
+            }
+            if ce == 0.75 {
+                let s = self.fb.ins().sqrt(x);
+                let s2 = self.fb.ins().sqrt(s);
+                return self.fb.ins().fmul(s, s2);
+            }
+            if ce == 1.5 {
+                let s = self.fb.ins().sqrt(x);
+                return self.fb.ins().fmul(x, s);
+            }
+            if ce == 2.5 {
+                let s = self.fb.ins().sqrt(x);
+                let x2 = self.fb.ins().fmul(x, x);
+                return self.fb.ins().fmul(x2, s);
+            }
+            if ce == -0.5 {
+                let one = self.splat_f32(1.0);
+                let s = self.fb.ins().sqrt(x);
+                return self.fb.ins().fdiv(one, s);
+            }
+            if ce == -1.0 {
+                let one = self.splat_f32(1.0);
+                return self.fb.ins().fdiv(one, x);
+            }
+            if ce == -2.0 {
+                let one = self.splat_f32(1.0);
+                let x2 = self.fb.ins().fmul(x, x);
+                return self.fb.ins().fdiv(one, x2);
+            }
+            if ce > 0.0 && ce <= 256.0 && ce.fract() == 0.0 {
                 let mut n = ce as u32;
                 let mut base = x;
                 let mut acc: Option<Value> = None;
@@ -402,18 +476,196 @@ impl<'a> WaveLowerer<'a> {
             }
         }
         let zero = self.splat_f32(0.0);
-        let one = self.splat_f32(1.0);
         // Clamp only below `f32::MIN_POSITIVE` (`2^-126`) so all positive normal floats
-        // pass through to `log2` unmodified while `x <= 0` avoids invalid exponents.
+        // pass through to `log2_pos_normal` unmodified while `x <= 0` avoids invalid exponents,
+        // preserving `+Inf` (`log2(+Inf) = +Inf`) and `NaN` (`log2(NaN) = NaN`).
         let tiny = self.splat_f32(f32::MIN_POSITIVE);
         let x_safe = self.fast_fmax_vec(x, tiny);
-        let lx = self.emit_simd_log2(x_safe);
+        let mut lx = self.emit_simd_log2_pos_normal(x_safe);
+        let inf = self.splat_f32(f32::INFINITY);
+        let is_inf = self.fb.ins().fcmp(FloatCC::Equal, x, inf);
+        let is_nan = self.fb.ins().fcmp(FloatCC::Unordered, x, x);
+        lx = self.masked_select(is_inf, inf, lx);
+        lx = self.masked_select(is_nan, x, lx);
         let prod = self.fb.ins().fmul(y, lx);
         let mut res = self.emit_simd_exp2(prod);
         let x_le0 = self.fb.ins().fcmp(FloatCC::LessThanOrEqual, x, zero);
         res = self.masked_select(x_le0, zero, res);
+        if const_exp.is_some_and(|e| e != 0.0) {
+            return res;
+        }
+        let one = self.splat_f32(1.0);
         let y_eq0 = self.fb.ins().fcmp(FloatCC::Equal, y, zero);
         self.masked_select(y_eq0, one, res)
+    }
+
+    /// Inline 4-lane SIMD `atan(z)` on `z in [0, 1]` via Estrin-tree minimax polynomial (`<= 1 ULP`).
+    #[inline(always)]
+    fn emit_simd_atan_unit(&mut self, z: Value) -> Value {
+        let z2 = self.fb.ins().fmul(z, z);
+        let z4 = self.fb.ins().fmul(z2, z2);
+        let z8 = self.fb.ins().fmul(z4, z4);
+        let c0 = self.splat_f32(-3.333_314_5e-1);
+        let c1 = self.splat_f32(1.999_355_1e-1);
+        let c2 = self.splat_f32(-1.420_889_9e-1);
+        let c3 = self.splat_f32(1.065_626_4e-1);
+        let c4 = self.splat_f32(-7.528_964e-2);
+        let c5 = self.splat_f32(4.290_961_4e-2);
+        let c6 = self.splat_f32(-1.616_573_7e-2);
+        let c7 = self.splat_f32(2.866_225_7e-3);
+        let p01 = self.fast_fma(z2, c1, c0);
+        let p23 = self.fast_fma(z2, c3, c2);
+        let p45 = self.fast_fma(z2, c5, c4);
+        let p67 = self.fast_fma(z2, c7, c6);
+        let q0 = self.fast_fma(z4, p23, p01);
+        let q1 = self.fast_fma(z4, p67, p45);
+        let p = self.fast_fma(z8, q1, q0);
+        let z3 = self.fb.ins().fmul(z, z2);
+        self.fast_fma(z3, p, z)
+    }
+
+    /// Inline 4-lane SIMD `atan(x)` (`<= 2 ULP` vs Vulkan's 4096 ULP spec, zero FFI calls).
+    pub(super) fn emit_simd_atan(&mut self, x: Value) -> Value {
+        let ax = self.fb.ins().fabs(x);
+        let one = self.splat_f32(1.0);
+        let gt1 = self.fb.ins().fcmp(FloatCC::GreaterThan, ax, one);
+        let safe_den = self.fast_fmax_vec(ax, one);
+        let inv_ax = self.fb.ins().fdiv(one, safe_den);
+        let z = self.masked_select(gt1, inv_ax, ax);
+        let poly = self.emit_simd_atan_unit(z);
+        let half_pi = self.splat_f32(core::f32::consts::FRAC_PI_2);
+        let fold = self.fb.ins().fsub(half_pi, poly);
+        let mag = self.masked_select(gt1, fold, poly);
+
+        let sign_mask = self.splat_i32(0x8000_0000u32 as i32);
+        let xi = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
+        let sign = self.fb.ins().band(xi, sign_mask);
+        let mi = self
+            .fb
+            .ins()
+            .bitcast(types::I32X4, MemFlagsData::new(), mag);
+        let res_i = self.fb.ins().bor(mi, sign);
+        let res = self
+            .fb
+            .ins()
+            .bitcast(types::F32X4, MemFlagsData::new(), res_i);
+        let is_nan = self.fb.ins().fcmp(FloatCC::Unordered, x, x);
+        self.masked_select(is_nan, x, res)
+    }
+
+    /// Inline 4-lane SIMD `atan2(y, x)` (`<= 2 ULP` vs Vulkan's 4096 ULP spec, zero FFI calls).
+    pub(super) fn emit_simd_atan2(&mut self, y: Value, x: Value) -> Value {
+        let ax = self.fb.ins().fabs(x);
+        let ay = self.fb.ins().fabs(y);
+        let mn = self.fast_fmin_vec(ax, ay);
+        let mx = self.fast_fmax_vec(ax, ay);
+        let zero = self.splat_f32(0.0);
+        let one = self.splat_f32(1.0);
+        let mx_gt0 = self.fb.ins().fcmp(FloatCC::GreaterThan, mx, zero);
+        let safe_mx = self.masked_select(mx_gt0, mx, one);
+        let raw_r = self.fb.ins().fdiv(mn, safe_mx);
+        let eq_mn_mx = self.fb.ins().fcmp(FloatCC::Equal, mn, mx);
+        let eq_pos = self.fb.ins().band(eq_mn_mx, mx_gt0);
+        let r = self.masked_select(eq_pos, one, raw_r);
+
+        let a0 = self.emit_simd_atan_unit(r);
+        let half_pi = self.splat_f32(core::f32::consts::FRAC_PI_2);
+        let pi = self.splat_f32(core::f32::consts::PI);
+        let ay_gt_ax = self.fb.ins().fcmp(FloatCC::GreaterThan, ay, ax);
+        let a_oct = self.fb.ins().fsub(half_pi, a0);
+        let a1 = self.masked_select(ay_gt_ax, a_oct, a0);
+
+        let x_neg = self.fb.ins().fcmp(FloatCC::LessThan, x, zero);
+        let a_quad = self.fb.ins().fsub(pi, a1);
+        let mag = self.masked_select(x_neg, a_quad, a1);
+
+        let sign_mask = self.splat_i32(0x8000_0000u32 as i32);
+        let yi = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), y);
+        let y_sign = self.fb.ins().band(yi, sign_mask);
+        let mi = self
+            .fb
+            .ins()
+            .bitcast(types::I32X4, MemFlagsData::new(), mag);
+        let res_i = self.fb.ins().bor(mi, y_sign);
+        let res = self
+            .fb
+            .ins()
+            .bitcast(types::F32X4, MemFlagsData::new(), res_i);
+        let x_nan = self.fb.ins().fcmp(FloatCC::Unordered, x, x);
+        let y_nan = self.fb.ins().fcmp(FloatCC::Unordered, y, y);
+        let any_nan = self.fb.ins().bor(x_nan, y_nan);
+        let qnan = self.splat_f32(f32::NAN);
+        self.masked_select(any_nan, qnan, res)
+    }
+
+    /// Inline 4-lane SIMD `asin(x)` / `acos(x)` via Cephes range-folded minimax polynomial
+    /// (`<= 2 ULP` across `[-1, 1]`, `NaN` outside `[-1, 1]`, zero FFI calls).
+    pub(super) fn emit_simd_asin_acos(&mut self, x: Value, is_acos: bool) -> Value {
+        let ax = self.fb.ins().fabs(x);
+        let zero = self.splat_f32(0.0);
+        let half = self.splat_f32(0.5);
+        let one = self.splat_f32(1.0);
+        let two = self.splat_f32(2.0);
+        let half_pi = self.splat_f32(core::f32::consts::FRAC_PI_2);
+
+        let gt_half = self.fb.ins().fcmp(FloatCC::GreaterThan, ax, half);
+        let one_m_ax = self.fb.ins().fsub(one, ax);
+        let half_rem = self.fb.ins().fmul(one_m_ax, half);
+        let safe_rem = self.fast_fmax_vec(half_rem, zero);
+        let u_hi = self.fb.ins().sqrt(safe_rem);
+        let z = self.masked_select(gt_half, u_hi, ax);
+        let z2 = self.fb.ins().fmul(z, z);
+        let z4 = self.fb.ins().fmul(z2, z2);
+
+        let c0 = self.splat_f32(1.666_675_2e-1);
+        let c1 = self.splat_f32(7.495_300_3e-2);
+        let c2 = self.splat_f32(4.547_002_6e-2);
+        let c3 = self.splat_f32(2.418_131_1e-2);
+        let c4 = self.splat_f32(4.216_32e-2);
+        let p01 = self.fast_fma(z2, c1, c0);
+        let p23 = self.fast_fma(z2, c3, c2);
+        let hi_tail = self.fast_fma(z4, c4, p23);
+        let poly_coeff = self.fast_fma(z4, hi_tail, p01);
+        let z3 = self.fb.ins().fmul(z, z2);
+        let poly = self.fast_fma(z3, poly_coeff, z);
+
+        let sign_mask = self.splat_i32(0x8000_0000u32 as i32);
+        let xi = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
+        let x_sign = self.fb.ins().band(xi, sign_mask);
+
+        let res = if !is_acos {
+            let two_poly = self.fb.ins().fmul(two, poly);
+            let hi_val = self.fb.ins().fsub(half_pi, two_poly);
+            let mag = self.masked_select(gt_half, hi_val, poly);
+            let mi = self
+                .fb
+                .ins()
+                .bitcast(types::I32X4, MemFlagsData::new(), mag);
+            let ri = self.fb.ins().bor(mi, x_sign);
+            self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), ri)
+        } else {
+            // x > 0.5 -> 2*poly; |x| <= 0.5 -> pi/2 - copysign(poly, x); x < -0.5 -> pi - 2*poly
+            let pi = self.splat_f32(core::f32::consts::PI);
+            let two_poly = self.fb.ins().fmul(two, poly);
+            let x_neg = self.fb.ins().fcmp(FloatCC::LessThan, x, zero);
+            let hi_neg = self.fb.ins().fsub(pi, two_poly);
+            let hi_res = self.masked_select(x_neg, hi_neg, two_poly);
+            let pi_i = self
+                .fb
+                .ins()
+                .bitcast(types::I32X4, MemFlagsData::new(), poly);
+            let signed_poly_i = self.fb.ins().bor(pi_i, x_sign);
+            let signed_poly =
+                self.fb
+                    .ins()
+                    .bitcast(types::F32X4, MemFlagsData::new(), signed_poly_i);
+            let mid_res = self.fb.ins().fsub(half_pi, signed_poly);
+            self.masked_select(gt_half, hi_res, mid_res)
+        };
+
+        let in_dom = self.fb.ins().fcmp(FloatCC::LessThanOrEqual, ax, one);
+        let qnan = self.splat_f32(f32::NAN);
+        self.masked_select(in_dom, res, qnan)
     }
 
     pub(super) fn emit_lane_unary_f32(&mut self, helper_name: &'static str, x: Value) -> Value {
@@ -759,6 +1011,10 @@ impl<'a> WaveLowerer<'a> {
         match a {
             SimdVal::Scalar(v) => SimdVal::Scalar(f(self, *v)),
             SimdVal::Vector(vs) => SimdVal::Vector(vs.iter().map(|&v| f(self, v)).collect()),
+            SimdVal::CoopMat { .. } => {
+                debug_assert!(false, "SimdVal::CoopMat reached map_unary");
+                a.clone()
+            }
         }
     }
 
@@ -781,6 +1037,10 @@ impl<'a> WaveLowerer<'a> {
             }
             (SimdVal::Scalar(x), SimdVal::Vector(ys)) => {
                 SimdVal::Vector(ys.iter().map(|&y| f(self, *x, y)).collect())
+            }
+            (SimdVal::CoopMat { .. }, _) | (_, SimdVal::CoopMat { .. }) => {
+                debug_assert!(false, "SimdVal::CoopMat reached map_binary");
+                a.clone()
             }
         }
     }
@@ -1064,8 +1324,14 @@ impl<'a> WaveLowerer<'a> {
                     let raw = self.fb.ins().fdiv(num, den);
                     let z = self.splat_f32(0.0);
                     let one = self.splat_f32(1.0);
-                    let t0 = self.fb.ins().fmax(raw, z);
-                    let t = self.fb.ins().fmin(t0, one);
+                    let (t0, t) = if self.spv.uses_float_controls {
+                        let t0 = self.fb.ins().fmax(raw, z);
+                        (t0, self.fb.ins().fmin(t0, one))
+                    } else {
+                        let t0 = self.fast_fmax_vec(raw, z);
+                        (t0, self.fast_fmin_vec(t0, one))
+                    };
+                    let _ = t0;
                     let two = self.splat_f32(2.0);
                     let three = self.splat_f32(3.0);
                     let two_t = self.fb.ins().fmul(two, t);
@@ -1221,19 +1487,39 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::Tan => {
                 let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_tan_f32", v))
+                if self.spv.uses_float_controls {
+                    self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_tan_f32", v))
+                } else {
+                    self.map_unary(&a, |s, v| {
+                        let sv = s.emit_simd_sin_cos(v, false);
+                        let cv = s.emit_simd_sin_cos(v, true);
+                        s.fb.ins().fdiv(sv, cv)
+                    })
+                }
             }
             GlslStd450Op::Asin => {
                 let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_asin_f32", v))
+                if self.spv.uses_float_controls {
+                    self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_asin_f32", v))
+                } else {
+                    self.map_unary(&a, |s, v| s.emit_simd_asin_acos(v, false))
+                }
             }
             GlslStd450Op::Acos => {
                 let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_acos_f32", v))
+                if self.spv.uses_float_controls {
+                    self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_acos_f32", v))
+                } else {
+                    self.map_unary(&a, |s, v| s.emit_simd_asin_acos(v, true))
+                }
             }
             GlslStd450Op::Atan => {
                 let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_atan_f32", v))
+                if self.spv.uses_float_controls {
+                    self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_atan_f32", v))
+                } else {
+                    self.map_unary(&a, |s, v| s.emit_simd_atan(v))
+                }
             }
             GlslStd450Op::Sinh => {
                 let a = self.eval_val(args[0])?;
@@ -1317,9 +1603,13 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::Atan2 => {
                 let (a, b) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
-                self.map_binary(&a, &b, |s, y, x| {
-                    s.emit_lane_binary_f32("vrooom_atan2_f32", y, x)
-                })
+                if self.spv.uses_float_controls {
+                    self.map_binary(&a, &b, |s, y, x| {
+                        s.emit_lane_binary_f32("vrooom_atan2_f32", y, x)
+                    })
+                } else {
+                    self.map_binary(&a, &b, |s, y, x| s.emit_simd_atan2(y, x))
+                }
             }
             GlslStd450Op::Length => {
                 let a = self.eval_val(args[0])?.as_components();
@@ -1467,7 +1757,7 @@ impl<'a> WaveLowerer<'a> {
                 let prod = self.fb.ins().fmul(eta2, one_minus_d2);
                 let k = self.fb.ins().fsub(one, prod);
                 let tir = self.fb.ins().fcmp(FloatCC::LessThan, k, zero);
-                let safe_k = self.fb.ins().fmax(k, zero);
+                let safe_k = self.fast_fmax_vec(k, zero);
                 let sqrt_k = self.fb.ins().sqrt(safe_k);
                 let eta_dot = self.fb.ins().fmul(eta, dot);
                 let n_scale = self.fb.ins().fadd(eta_dot, sqrt_k);
@@ -1774,8 +2064,8 @@ impl<'a> WaveLowerer<'a> {
                 let scale = self.splat_f32(65535.0);
                 let mut packed = self.splat_i32(0);
                 for i in 0..2usize {
-                    let c0 = self.fb.ins().fmax(v[i], z);
-                    let c1 = self.fb.ins().fmin(c0, one);
+                    let c0 = self.fast_fmax_vec(v[i], z);
+                    let c1 = self.fast_fmin_vec(c0, one);
                     let sc = self.fb.ins().fmul(c1, scale);
                     let rd = self.fb.ins().nearest(sc);
                     let iv = self.fb.ins().fcvt_to_uint_sat(types::I32X4, rd);
@@ -1802,8 +2092,8 @@ impl<'a> WaveLowerer<'a> {
                 let scale = self.splat_f32(32767.0);
                 let mut packed = self.splat_i32(0);
                 for i in 0..2usize {
-                    let c0 = self.fb.ins().fmax(v[i], m1);
-                    let c1 = self.fb.ins().fmin(c0, p1);
+                    let c0 = self.fast_fmax_vec(v[i], m1);
+                    let c1 = self.fast_fmin_vec(c0, p1);
                     let sc = self.fb.ins().fmul(c1, scale);
                     let rd = self.fb.ins().nearest(sc);
                     let iv = self.fb.ins().fcvt_to_sint_sat(types::I32X4, rd);
@@ -1831,8 +2121,8 @@ impl<'a> WaveLowerer<'a> {
                 let m8 = self.splat_i32(0xFF);
                 let mut packed = self.splat_i32(0);
                 for i in 0..4usize {
-                    let c0 = self.fb.ins().fmax(v[i], z);
-                    let c1 = self.fb.ins().fmin(c0, one);
+                    let c0 = self.fast_fmax_vec(v[i], z);
+                    let c1 = self.fast_fmin_vec(c0, one);
                     let sc = self.fb.ins().fmul(c1, scale);
                     let rd = self.fb.ins().nearest(sc);
                     let iv = self.fb.ins().fcvt_to_uint_sat(types::I32X4, rd);
@@ -1859,8 +2149,8 @@ impl<'a> WaveLowerer<'a> {
                 let m8 = self.splat_i32(0xFF);
                 let mut packed = self.splat_i32(0);
                 for i in 0..4usize {
-                    let c0 = self.fb.ins().fmax(v[i], m1);
-                    let c1 = self.fb.ins().fmin(c0, p1);
+                    let c0 = self.fast_fmax_vec(v[i], m1);
+                    let c1 = self.fast_fmin_vec(c0, p1);
                     let sc = self.fb.ins().fmul(c1, scale);
                     let rd = self.fb.ins().nearest(sc);
                     let iv = self.fb.ins().fcvt_to_sint_sat(types::I32X4, rd);
@@ -1913,8 +2203,8 @@ impl<'a> WaveLowerer<'a> {
                 for iv in [lo_i, hi_i] {
                     let fv = self.fb.ins().fcvt_from_sint(types::F32X4, iv);
                     let sc = self.fb.ins().fmul(fv, inv);
-                    let c0 = self.fb.ins().fmax(sc, m1);
-                    out.push(self.fb.ins().fmin(c0, p1));
+                    let c0 = self.fast_fmax_vec(sc, m1);
+                    out.push(self.fast_fmin_vec(c0, p1));
                 }
                 SimdVal::Vector(out)
             }
@@ -1951,8 +2241,8 @@ impl<'a> WaveLowerer<'a> {
                     let bi = self.fb.ins().sshr_imm_u(sh, 24);
                     let bf = self.fb.ins().fcvt_from_sint(types::F32X4, bi);
                     let sc = self.fb.ins().fmul(bf, inv);
-                    let c0 = self.fb.ins().fmax(sc, m1);
-                    out.push(self.fb.ins().fmin(c0, p1));
+                    let c0 = self.fast_fmax_vec(sc, m1);
+                    out.push(self.fast_fmin_vec(c0, p1));
                 }
                 SimdVal::Vector(out)
             }
@@ -1963,6 +2253,7 @@ impl<'a> WaveLowerer<'a> {
                 let hi_i = self.fb.ins().ushr_imm_u(p, 16);
                 let lo_f = self.emit_f16x4_to_f32x4(lo_i);
                 let hi_f = self.emit_f16x4_to_f32x4(hi_i);
+                self.exact_f16_ssa.insert(res_id);
                 SimdVal::Vector(vec![lo_f, hi_f])
             }
             GlslStd450Op::FindILsb => {
@@ -2148,6 +2439,78 @@ impl<'a> WaveLowerer<'a> {
 
     pub(super) fn emit_inst(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let ops = &inst.operands;
+        // Defense-in-depth fail-closed guard: reject any instruction outside the
+        // `SPV_KHR_cooperative_matrix` allowlist if its result or actual ID operands are `CoopMat`.
+        if self.has_coopmat_types
+            && !matches!(
+                inst.op,
+                Op::Nop
+                    | Op::Line
+                    | Op::NoLine
+                    | Op::Phi
+                    | Op::Undef
+                    | Op::Load
+                    | Op::Store
+                    | Op::CopyMemory
+                    | Op::AccessChain
+                    | Op::InBoundsAccessChain
+                    | Op::CopyObject
+                    | Op::Select
+                    | Op::FunctionCall
+                    | Op::CompositeConstruct
+                    | Op::CompositeExtract
+                    | Op::CompositeInsert
+                    | Op::CooperativeMatrixLengthKHR
+                    | Op::CooperativeMatrixLoadKHR
+                    | Op::CooperativeMatrixStoreKHR
+                    | Op::CooperativeMatrixMulAddKHR
+                    | Op::FNegate
+                    | Op::SNegate
+                    | Op::FConvert
+                    | Op::SConvert
+                    | Op::UConvert
+                    | Op::ConvertSToF
+                    | Op::ConvertUToF
+                    | Op::ConvertFToS
+                    | Op::ConvertFToU
+                    | Op::Bitcast
+                    | Op::FAdd
+                    | Op::FSub
+                    | Op::FMul
+                    | Op::FDiv
+                    | Op::IAdd
+                    | Op::ISub
+                    | Op::IMul
+                    | Op::SDiv
+                    | Op::UDiv
+                    | Op::MatrixTimesScalar
+            )
+        {
+            let rt_cm = inst.result_type.is_some_and(|rt| self.is_coopmat_type(rt));
+            let is_non_semantic_ext = inst.op == Op::ExtInst
+                && ops
+                    .get(2)
+                    .is_some_and(|s| self.spv.non_semantic_ext_ids.contains(s));
+            let op_cm = if is_non_semantic_ext {
+                false
+            } else {
+                let mut input_ids = Vec::new();
+                prepass::spirv_inst_input_ids(inst, &mut input_ids);
+                input_ids.iter().any(|id| {
+                    matches!(self.ssa_vars.get(id), Some(SsaBinding::CoopMat { .. }))
+                        || self
+                            .ssa_types
+                            .get(id)
+                            .is_some_and(|&ty| self.is_coopmat_type(ty))
+                })
+            };
+            if rt_cm || op_cm {
+                return Err(CompileError::Unsupported(format!(
+                    "unsupported instruction {:?} on CooperativeMatrixKHR operand/result",
+                    inst.op
+                )));
+            }
+        }
         match inst.op {
             Op::Nop | Op::Line | Op::NoLine => Ok(()),
             Op::FunctionCall => self.emit_function_call(inst),
@@ -3007,6 +3370,10 @@ impl<'a> WaveLowerer<'a> {
             Op::RayQueryGetIntersectionTriangleVertexPositionsKHR => {
                 self.emit_ray_query_get(inst, crate::rt::RQ_PROP_TRIANGLE_VERTICES, true)
             }
+            Op::CooperativeMatrixLengthKHR => self.emit_coopmat_length(inst),
+            Op::CooperativeMatrixLoadKHR => self.emit_coopmat_load(inst),
+            Op::CooperativeMatrixStoreKHR => self.emit_coopmat_store(inst),
+            Op::CooperativeMatrixMulAddKHR => self.emit_coopmat_muladd(inst),
             Op::Load => self.emit_load(inst),
             Op::Store => self.emit_store(inst),
             Op::ExtInst => self.emit_ext_inst(inst),
@@ -3068,6 +3435,11 @@ impl<'a> WaveLowerer<'a> {
             Op::FAdd => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let exact_f16_rtz = self.spv.uses_float_controls
                     && self.rounding_mode_rtz_16
                     && self.float_scalar_width(rt) == Some(16);
@@ -3095,6 +3467,11 @@ impl<'a> WaveLowerer<'a> {
             Op::FSub => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let exact_f16_rtz = self.spv.uses_float_controls
                     && self.rounding_mode_rtz_16
                     && self.float_scalar_width(rt) == Some(16);
@@ -3122,6 +3499,11 @@ impl<'a> WaveLowerer<'a> {
             Op::FMul | Op::VectorTimesScalar | Op::MatrixTimesScalar => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().fmul(x, y));
                 let r = self.maybe_round_f16(r, rt);
                 self.define_ssa(rid, rt, r);
@@ -3253,6 +3635,11 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let const_div = self.try_const_uniform_f32(ops[3]);
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let bs = b.as_components();
                 let is_f32x4 = bs
                     .first()
@@ -3272,9 +3659,31 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::FRem => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
+                let const_div = self.try_const_uniform_f32(ops[3]);
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                let bs = b.as_components();
+                let is_f32x4 = bs
+                    .first()
+                    .is_some_and(|&v| self.fb.func.dfg.value_type(v) == types::F32X4);
+                let pow2_inv = if !self.spv.uses_float_controls && is_f32x4 {
+                    const_div.and_then(|c| {
+                        if c.is_normal()
+                            && (c.to_bits() & 0x007F_FFFF) == 0
+                            && (1.0 / c).is_normal()
+                        {
+                            Some(self.splat_f32(1.0 / c))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
                 let r = self.map_binary(&a, &b, |s, x, y| {
-                    let q = s.fb.ins().fdiv(x, y);
+                    let q = match pow2_inv {
+                        Some(inv) => s.fb.ins().fmul(x, inv),
+                        None => s.fb.ins().fdiv(x, y),
+                    };
                     let t = s.fb.ins().trunc(q);
                     let p = s.fb.ins().fmul(y, t);
                     s.fb.ins().fsub(x, p)
@@ -3285,9 +3694,31 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::FMod => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
+                let const_div = self.try_const_uniform_f32(ops[3]);
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                let bs = b.as_components();
+                let is_f32x4 = bs
+                    .first()
+                    .is_some_and(|&v| self.fb.func.dfg.value_type(v) == types::F32X4);
+                let pow2_inv = if !self.spv.uses_float_controls && is_f32x4 {
+                    const_div.and_then(|c| {
+                        if c.is_normal()
+                            && (c.to_bits() & 0x007F_FFFF) == 0
+                            && (1.0 / c).is_normal()
+                        {
+                            Some(self.splat_f32(1.0 / c))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
                 let r = self.map_binary(&a, &b, |s, x, y| {
-                    let q = s.fb.ins().fdiv(x, y);
+                    let q = match pow2_inv {
+                        Some(inv) => s.fb.ins().fmul(x, inv),
+                        None => s.fb.ins().fdiv(x, y),
+                    };
                     let fl = s.fb.ins().floor(q);
                     let p = s.fb.ins().fmul(y, fl);
                     s.fb.ins().fsub(x, p)
@@ -3299,6 +3730,11 @@ impl<'a> WaveLowerer<'a> {
             Op::FNegate => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = a {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_unary(&a, |s, x| s.fb.ins().fneg(x));
                 self.define_ssa(rid, rt, r);
                 Ok(())
@@ -3325,6 +3761,11 @@ impl<'a> WaveLowerer<'a> {
             Op::IAdd => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| {
                     // Place `iadd_pairwise` (4x8-bit packed dot product tree) on the left of `iadd`
                     // so Cranelift ISLE folds into AArch64 `sdot`/`usdot` and x86-64 `vpdpbusd`.
@@ -3347,6 +3788,11 @@ impl<'a> WaveLowerer<'a> {
             Op::ISub => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().isub(x, y));
                 let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
@@ -3355,6 +3801,11 @@ impl<'a> WaveLowerer<'a> {
             Op::IMul => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().imul(x, y));
                 let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
@@ -3363,6 +3814,11 @@ impl<'a> WaveLowerer<'a> {
             Op::SNegate => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let a = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = a {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let r = self.map_unary(&a, |s, x| s.fb.ins().ineg(x));
                 let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
@@ -3371,6 +3827,11 @@ impl<'a> WaveLowerer<'a> {
             Op::SDiv => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 if let Some((w, _)) = self.int_scalar_info(rt) {
                     if w == 8 || w == 16 {
                         a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, w, true));
@@ -3385,6 +3846,11 @@ impl<'a> WaveLowerer<'a> {
             Op::UDiv => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
+                if let SimdVal::CoopMat { backing, .. } = a {
+                    let r = self.emit_coopmat_binop(rt, backing, b, inst.op)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let int_w = self.int_scalar_info(rt).map(|(w, _)| w).unwrap_or(32);
                 if int_w == 8 || int_w == 16 {
                     a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, int_w, false));
@@ -3808,6 +4274,30 @@ impl<'a> WaveLowerer<'a> {
                         "OpSelect on unsupported pointer type %{rt} ({storage_class:?})"
                     )));
                 }
+                if self.is_coopmat_type(rt) {
+                    if cond.is_empty() {
+                        return Err(CompileError::Unsupported(
+                            "OpSelect on cooperative matrix missing condition".into(),
+                        ));
+                    }
+                    let (
+                        SimdVal::CoopMat {
+                            backing: a_back, ..
+                        },
+                        SimdVal::CoopMat {
+                            backing: b_back, ..
+                        },
+                    ) = (self.eval_val(ops[3])?, self.eval_val(ops[4])?)
+                    else {
+                        return Err(CompileError::Unsupported(
+                            "OpSelect on cooperative matrix requires cooperative matrix operands"
+                                .into(),
+                        ));
+                    };
+                    let r = self.emit_coopmat_select(rt, cond[0], a_back, b_back)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let t = self.eval_val(ops[3])?.as_components();
                 let f = self.eval_val(ops[4])?.as_components();
                 if cond.is_empty() || t.len() != f.len() {
@@ -3843,7 +4333,13 @@ impl<'a> WaveLowerer<'a> {
             Op::UConvert | Op::SConvert => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let signed = inst.op == Op::SConvert;
-                let src_comps = self.eval_val(ops[2])?.as_components();
+                let src_val = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = src_val {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let src_comps = src_val.as_components();
                 let src_is_64 = !src_comps.is_empty()
                     && self.fb.func.dfg.value_type(src_comps[0]) == types::I64;
                 let src_w = self
@@ -3925,6 +4421,11 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let src_id = ops[2];
                 let a = self.eval_val(src_id)?;
+                if let SimdVal::CoopMat { backing, ty_id } = a {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
                 let dst_w = self.float_scalar_width(rt).unwrap_or(32);
                 let src_w = self
                     .value_type_id(src_id)
@@ -3942,8 +4443,12 @@ impl<'a> WaveLowerer<'a> {
                 };
                 let src_already_exact_f16 = self.exact_f16_ssa.contains(&src_id)
                     || (src_w == 16 && self.spv.consts.contains_key(&src_id));
+                let fuse_to_store = !use_rtz && self.fconvert_store_only_ids.contains(&rid);
                 let out = if dst_w == 16 {
-                    if src_already_exact_f16 || (!use_rtz && Self::fast_f16_enabled()) {
+                    if src_already_exact_f16
+                        || fuse_to_store
+                        || (!use_rtz && Self::fast_f16_enabled())
+                    {
                         a
                     } else if !use_rtz {
                         self.map_unary(&a, |s, v| s.emit_f32x4_quantize_f16_rte(v))
@@ -3953,7 +4458,7 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     a
                 };
-                if dst_w == 16 || src_already_exact_f16 {
+                if !fuse_to_store && (dst_w == 16 || src_already_exact_f16) {
                     self.exact_f16_ssa.insert(rid);
                 }
                 self.define_ssa(rid, rt, out);
@@ -3963,7 +4468,13 @@ impl<'a> WaveLowerer<'a> {
             Op::ConvertSToF | Op::ConvertUToF => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let signed = inst.op == Op::ConvertSToF;
-                let a = self.eval_val(ops[2])?.as_components();
+                let src_val = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = src_val {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let a = src_val.as_components();
                 let src_w = self
                     .value_type_id(ops[2])
                     .and_then(|t| self.int_scalar_info(t))
@@ -4017,7 +4528,13 @@ impl<'a> WaveLowerer<'a> {
             Op::ConvertFToS | Op::ConvertFToU => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let signed = inst.op == Op::ConvertFToS;
-                let a = self.eval_val(ops[2])?.as_components();
+                let src_val = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = src_val {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let a = src_val.as_components();
                 let (dst_w, dst_signed) = self.int_scalar_info(rt).unwrap_or((32, signed));
                 let r = if dst_w == 64 {
                     let mut vs = Vec::with_capacity(a.len() * 4);
@@ -4102,7 +4619,13 @@ impl<'a> WaveLowerer<'a> {
                             .into(),
                     ));
                 }
-                let src = self.eval_val(ops[2])?.as_components();
+                let src_val = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = src_val {
+                    let r = self.emit_coopmat_unop(rt, backing, ty_id, inst.op, rid)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let src = src_val.as_components();
                 let dst_tys = self.type_component_types(rt);
                 let bitcast_layout = |ty: u32| -> Option<(u32, usize)> {
                     match self.spv.types.get(&ty) {
@@ -4721,7 +5244,94 @@ impl<'a> WaveLowerer<'a> {
                 if ops.len() > 2 {
                     self.fb.ins().fence();
                 }
+                if let PtrVal::CoopMatLocal {
+                    backing: dst_b,
+                    coopmat_ty: dst_cm,
+                    mat_offset: dst_mo,
+                    dyn_mat_offset: dst_dm,
+                    dyn_oob: dst_oob,
+                    total_mats: dst_tot,
+                    elem_index: dst_ei,
+                    dyn_elem_index: dst_dei,
+                    ..
+                } = dst_ptr
+                {
+                    if dst_ei.is_none() && dst_dei.is_none() {
+                        if let Some((cnt, _)) = self.coopmat_var_count(pointee_ty) {
+                            if cnt > 1 {
+                                let PtrVal::CoopMatLocal {
+                                    backing: src_b,
+                                    coopmat_ty: src_cm,
+                                    mat_offset: src_mo,
+                                    dyn_mat_offset: src_dm,
+                                    dyn_oob: src_oob,
+                                    total_mats: src_tot,
+                                    elem_index: None,
+                                    dyn_elem_index: None,
+                                    ..
+                                } = src_ptr
+                                else {
+                                    return Err(CompileError::Unsupported(
+                                        "OpCopyMemory of cooperative matrix array requires CoopMatLocal source"
+                                            .into(),
+                                    ));
+                                };
+                                let tmp_id = u32::MAX;
+                                for m in 0..cnt {
+                                    let val = self.emit_coopmat_local_load(
+                                        src_b,
+                                        src_cm,
+                                        src_mo + m,
+                                        src_dm,
+                                        src_oob,
+                                        src_tot,
+                                        None,
+                                        None,
+                                    )?;
+                                    self.define_ssa(tmp_id, dst_cm, val);
+                                    let res = self.emit_coopmat_local_store(
+                                        dst_b,
+                                        dst_cm,
+                                        dst_mo + m,
+                                        dst_dm,
+                                        dst_oob,
+                                        dst_tot,
+                                        None,
+                                        None,
+                                        tmp_id,
+                                    );
+                                    self.ssa_vars.remove(&tmp_id);
+                                    self.ssa_types.remove(&tmp_id);
+                                    res?;
+                                }
+                                if ops.len() > 2 {
+                                    self.fb.ins().fence();
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                    let val = self.load_from_ptr(src_ptr, pointee_ty)?;
+                    let tmp_id = u32::MAX;
+                    self.define_ssa(tmp_id, pointee_ty, val);
+                    let res = self.emit_coopmat_local_store(
+                        dst_b, dst_cm, dst_mo, dst_dm, dst_oob, dst_tot, dst_ei, dst_dei, tmp_id,
+                    );
+                    self.ssa_vars.remove(&tmp_id);
+                    self.ssa_types.remove(&tmp_id);
+                    res?;
+                    if ops.len() > 2 {
+                        self.fb.ins().fence();
+                    }
+                    return Ok(());
+                }
                 let val = self.load_from_ptr(src_ptr, pointee_ty)?;
+                if matches!(val, SimdVal::CoopMat { .. }) {
+                    return Err(CompileError::Unsupported(
+                        "OpCopyMemory of cooperative matrix to non-local target is unsupported"
+                            .into(),
+                    ));
+                }
                 let comps = val.as_components();
                 self.emit_store_to_ptr(dst_ptr, &comps)?;
                 if ops.len() > 2 {
@@ -4734,6 +5344,18 @@ impl<'a> WaveLowerer<'a> {
 
             Op::CompositeConstruct => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
+                if self.is_coopmat_type(rt) {
+                    let s_id = *ops.get(2).ok_or_else(|| {
+                        CompileError::Unsupported(
+                            "OpCompositeConstruct on cooperative matrix missing scalar operand"
+                                .into(),
+                        )
+                    })?;
+                    let s_v = self.eval_val(s_id)?.as_scalar()?;
+                    let cm = self.emit_coopmat_splat(rt, s_v)?;
+                    self.define_ssa(rid, rt, cm);
+                    return Ok(());
+                }
                 let mut comps = Vec::new();
                 for &cid in &ops[2..] {
                     comps.extend(self.eval_val(cid)?.as_components());
@@ -4751,7 +5373,18 @@ impl<'a> WaveLowerer<'a> {
                 if self.exact_f16_ssa.contains(&ops[2]) {
                     self.exact_f16_ssa.insert(rid);
                 }
-                let base = self.eval_val(ops[2])?.as_components();
+                let base_val = self.eval_val(ops[2])?;
+                if let SimdVal::CoopMat { backing, ty_id } = base_val {
+                    let idx = *ops.get(3).ok_or_else(|| {
+                        CompileError::Unsupported(
+                            "OpCompositeExtract on cooperative matrix missing index".into(),
+                        )
+                    })? as usize;
+                    let r = self.emit_coopmat_extract(backing, ty_id, idx)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let base = base_val.as_components();
                 let mut cur_ty = self.value_type_id(ops[2]).unwrap_or(0);
                 let mut offset = 0usize;
                 for &raw_idx in &ops[3..] {
@@ -4804,8 +5437,21 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::CompositeInsert => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
-                let obj = self.eval_val(ops[2])?.as_components();
-                let mut base = self.eval_val(ops[3])?.as_components();
+                let obj_val = self.eval_val(ops[2])?;
+                let base_val = self.eval_val(ops[3])?;
+                if let SimdVal::CoopMat { backing, ty_id } = base_val {
+                    let idx = *ops.get(4).ok_or_else(|| {
+                        CompileError::Unsupported(
+                            "OpCompositeInsert on cooperative matrix missing index".into(),
+                        )
+                    })? as usize;
+                    let elem_v = obj_val.as_scalar()?;
+                    let r = self.emit_coopmat_insert(backing, ty_id, elem_v, idx)?;
+                    self.define_ssa(rid, rt, r);
+                    return Ok(());
+                }
+                let obj = obj_val.as_components();
+                let mut base = base_val.as_components();
                 let mut cur_ty = self.value_type_id(ops[3]).unwrap_or(rt);
                 let mut offset = 0usize;
                 for &raw_idx in &ops[4..] {

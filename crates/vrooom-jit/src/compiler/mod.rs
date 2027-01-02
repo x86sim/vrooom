@@ -55,6 +55,7 @@
 
 mod alu;
 mod anchor;
+mod coopmat;
 mod dot_atomic;
 mod helpers;
 mod image;
@@ -107,17 +108,15 @@ use vrooom_spirv::{
     SpirvType, SpirvValidationError, StorageClass,
 };
 
-#[cfg(not(feature = "hardened"))]
-use crate::runtime::EMPTY_BUF_PAGE;
 use crate::runtime::{
-    empty_buf_dir_ptr, empty_img_dir_ptr, empty_samp_dir_ptr, ComputeWaveContext, ComputeWaveFn,
-    DbBindingDesc, DbPipelineLayoutDesc, DbSetLayoutDesc, DescriptorBufferBinding,
-    DescriptorBufferSetBinding, DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt,
-    DescriptorTable, FragmentWaveContext, FragmentWaveFn, GeometryWaveContext, GeometryWaveFn,
-    GsInVertex, SubgroupScratch, TexWaveRequest, VertexWaveContext, VertexWaveFn, DB_DESC_SIZE_AS,
-    DB_DESC_SIZE_BUFFER, DB_DESC_SIZE_COMBINED, DB_DESC_SIZE_IMAGE, DB_DESC_SIZE_SAMPLER,
-    DESC_PAGE_MASK, DESC_PAGE_SHIFT, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, FS_FLAG_SKIP_DEPTH,
-    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_SAMPLE_SITES, RUNTIME_SYMBOLS, SG_PHASE_BIT,
+    ComputeWaveContext, ComputeWaveFn, DbBindingDesc, DbPipelineLayoutDesc, DbSetLayoutDesc,
+    DescriptorBufferBinding, DescriptorBufferSetBinding, DescriptorImageBinding,
+    DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, FragmentWaveContext,
+    FragmentWaveFn, GeometryWaveContext, GeometryWaveFn, GsInVertex, SubgroupScratch,
+    TexWaveRequest, VertexWaveContext, VertexWaveFn, DB_DESC_SIZE_AS, DB_DESC_SIZE_BUFFER,
+    DB_DESC_SIZE_COMBINED, DB_DESC_SIZE_IMAGE, DB_DESC_SIZE_SAMPLER, DESC_PAGE_MASK,
+    DESC_PAGE_SHIFT, FS_FLAG_SKIP_DEPTH, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS,
+    MAX_SAMPLE_SITES, RUNTIME_SYMBOLS, SG_PHASE_BIT,
 };
 use crate::sampler_jit::{
     CompiledSamplerHelper, SampleSiteDesc, SamplerCacheKey, SamplerHelperCache,
@@ -314,6 +313,35 @@ impl CompiledGeometryShader {
     }
 }
 
+/// Static classification of trivial single-output fragment shaders whose color output
+/// can be evaluated directly inside the native-width SIMD tile ROP, bypassing the
+/// Cranelift fragment shader call and 1 KiB SOA color scratch buffer.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum FastColorSource {
+    /// Constant literal `vec4<f32>` RGBA color (e.g. `outColor = vec4(1.0, 0.0, 0.0, 1.0)`).
+    Literal([f32; 4]),
+    /// Push-constant `f32` channels (optionally mixed with literal fallbacks, e.g.
+    /// `outColor = pc.color` or `outColor = vec4(pc.rgb, 1.0)`).
+    PushConstant {
+        /// Byte offset in push constants for each channel, or `None` to use `fallback[c]`.
+        offsets: [Option<u32>; 4],
+        /// Constant fallback value used when `offsets[c]` is `None`.
+        fallback: [f32; 4],
+    },
+    /// Direct passthrough of interpolated `f32` vertex varyings and/or literal constants
+    /// (e.g. `outColor = vCol` or `outColor = vec4(vCol.rgb, 1.0)`).
+    Varying {
+        /// Per-channel scalar varying slot (`0..128`), or `None` to use `fallback[c]`.
+        slots: [Option<u8>; 4],
+        /// Constant fallback value used when `slots[c]` is `None`.
+        fallback: [f32; 4],
+        /// Bitmask of channels (0..4) decorated with `Flat`.
+        flat_mask: u8,
+        /// Bitmask of channels (0..4) decorated with `NoPerspective`.
+        nopersp_mask: u8,
+    },
+}
+
 /// Owned JIT-compiled pull-model fragment shader.
 pub struct CompiledFragmentShader {
     _code: JitCodeLease,
@@ -327,6 +355,8 @@ pub struct CompiledFragmentShader {
     /// no-depth, null-centroid waves (affine or perspective) using native-SIMD wave varying
     /// pre-evaluation.
     pub fast_persp_nodepth_fn: Option<FragmentWaveFn>,
+    /// Optional direct tile-ROP fast color source for trivial solid/push-constant/Gouraud shaders.
+    pub fast_color_source: Option<FastColorSource>,
     pub input_varying_scalars: usize,
     pub uses_discard: bool,
     pub writes_depth: bool,
@@ -437,14 +467,7 @@ fn create_jit_module(
     for &(name, ptr) in RUNTIME_SYMBOLS {
         jit_builder.symbol(name, ptr);
     }
-    jit_builder.symbol("vrooom_zero_page", RELOCATED_ZERO_PAGE.0.as_ptr());
     jit_builder.symbol("vrooom_f16_table", crate::texture::f16_table().as_ptr() as *const u8);
-    jit_builder.symbol("vrooom_empty_buf_page", EMPTY_BUF_PAGE.as_ptr() as *const u8);
-    jit_builder.symbol("vrooom_empty_img_page", EMPTY_IMG_PAGE.as_ptr() as *const u8);
-    jit_builder.symbol("vrooom_empty_samp_page", EMPTY_SAMP_PAGE.as_ptr() as *const u8);
-    jit_builder.symbol("vrooom_empty_buf_dir", empty_buf_dir_ptr() as *const u8);
-    jit_builder.symbol("vrooom_empty_img_dir", empty_img_dir_ptr() as *const u8);
-    jit_builder.symbol("vrooom_empty_samp_dir", empty_samp_dir_ptr() as *const u8);
     #[cfg(feature = "workload-hist")]
     {
         jit_builder.symbol(
@@ -506,6 +529,7 @@ struct StageCompileOut {
     full_color_output_mask: u8,
     fs_writes_dual_src: bool,
     fs_full_dual_src_output: bool,
+    fs_fast_color_source: Option<FastColorSource>,
     xfb: XfbLayout,
     sample_sites: Vec<SampleSiteDesc>,
 }
@@ -576,6 +600,7 @@ stage_meta! {
     full_color_output_mask: u8,
     fs_writes_dual_src: bool,
     fs_full_dual_src_output: bool,
+    fs_fast_color_source: Option<FastColorSource>,
     xfb: XfbLayout,
     sample_sites: Vec<SampleSiteDesc>,
 }
@@ -614,6 +639,43 @@ impl Blob for XfbSource {
             5 => XfbSource::PrimitiveId,
             6 => XfbSource::Layer,
             7 => XfbSource::ViewportIndex,
+            _ => return None,
+        })
+    }
+}
+
+impl Blob for FastColorSource {
+    fn put(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::Literal(color) => {
+                0u8.put(out);
+                color.put(out);
+            }
+            Self::PushConstant { offsets, fallback } => {
+                1u8.put(out);
+                offsets.put(out);
+                fallback.put(out);
+            }
+            Self::Varying { slots, fallback, flat_mask, nopersp_mask } => {
+                2u8.put(out);
+                slots.put(out);
+                fallback.put(out);
+                flat_mask.put(out);
+                nopersp_mask.put(out);
+            }
+        }
+    }
+
+    fn get(r: &mut Reader) -> Option<Self> {
+        Some(match u8::get(r)? {
+            0 => Self::Literal(Blob::get(r)?),
+            1 => Self::PushConstant { offsets: Blob::get(r)?, fallback: Blob::get(r)? },
+            2 => Self::Varying {
+                slots: Blob::get(r)?,
+                fallback: Blob::get(r)?,
+                flat_mask: Blob::get(r)?,
+                nopersp_mask: Blob::get(r)?,
+            },
             _ => return None,
         })
     }
@@ -1007,10 +1069,10 @@ fn extract_xfb_layout(spv: &SpirvModule, ep: &vrooom_spirv::EntryPoint) -> XfbLa
 /// 64-byte-aligned read-only zero page used as the branchless OOB/null fallback target
 /// for uniform read-only UBO and PushConstant loads (robustBufferAccess zero-fill semantics).
 #[repr(align(64))]
-struct AlignedZeroPage([u8; 4096]);
+pub(crate) struct AlignedZeroPage(pub(crate) [u8; 4096]);
 // Shader code names it by its symbol, `vrooom_zero_page`: saved code runs in other processes, where an address of
 // this one is wrong. Upstream bakes in the address of `ZERO_UBO_PAGE`; the other name here keeps that from compiling.
-static RELOCATED_ZERO_PAGE: AlignedZeroPage = AlignedZeroPage([0u8; 4096]);
+pub(crate) static RELOCATED_ZERO_PAGE: AlignedZeroPage = AlignedZeroPage([0u8; 4096]);
 
 /// Maximum Cranelift SSA value count for which we keep a `(Context, FunctionBuilderContext)`
 /// cached in thread-local storage; compilations exceeding this drop their buffers afterward so
@@ -1585,7 +1647,7 @@ fn define_optimized_function(
     uses_float_controls: bool,
     label: &str,
     saved: &mut Option<Vec<SavedFunction>>,
-) -> Result<(), CompileError> {
+) -> Result<usize, CompileError> {
     let prof = compile_profile_enabled();
     let t_demote = prof.then(std::time::Instant::now);
     let mut function = SavedFunction::default();
@@ -1623,6 +1685,7 @@ fn define_optimized_function(
         );
     }
     let compiled = ctx.compiled_code().unwrap();
+    let code_len = compiled.code_buffer().len();
     let align = alignment
         .max(emit_isa.function_alignment().minimum as u64)
         .max(emit_isa.symbol_alignment());
@@ -1644,7 +1707,8 @@ fn define_optimized_function(
     }
     jit_module
         .define_function_bytes(func_id, align, code, &relocs)
-        .map_err(|e| CompileError::Cranelift(format!("define_function({label}) failed: {e:?}")))
+        .map_err(|e| CompileError::Cranelift(format!("define_function({label}) failed: {e:?}")))?;
+    Ok(code_len)
 }
 
 /// SPIR-V words past which `compile_stage_internal` compiles one shader at a time.
@@ -1826,8 +1890,15 @@ fn compile_stage_once(
         inline_single_exit_helpers(&mut spv, func_id_spv);
         simplify_const_cfg(&mut spv, func_id_spv);
     }
-    if stage == CompileStage::Fragment && !spv.has_control_barrier {
-        unroll_small_const_loops(&mut spv, func_id_spv);
+    if matches!(stage, CompileStage::Fragment | CompileStage::Compute)
+        && !spv.has_control_barrier
+        && !pre_has_cross_strip_sg
+    {
+        let mut func_ids: Vec<u32> = spv.functions.keys().copied().collect();
+        func_ids.sort_unstable();
+        for fid in func_ids {
+            unroll_small_const_loops(&mut spv, fid);
+        }
     }
     let func = spv
         .functions
@@ -1852,6 +1923,7 @@ fn compile_stage_once(
             fs_static.sample_id_only_for_subpass_load = false;
         }
         fs_static.can_compile_fast_variant = false;
+        fs_static.fast_color_source = None;
     }
     let has_mem_writes = if matches!(
         stage,
@@ -1886,6 +1958,23 @@ fn compile_stage_once(
     ));
     let mut outlined_func_ids: HashMap<u32, cranelift_module::FuncId> =
         HashMap::with_capacity(outlined_plan.order.len());
+    let mut perf_syms: Vec<(cranelift_module::FuncId, usize, String)> = Vec::new();
+    let perf_tag = if crate::jit_arena::perf_map_enabled() {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &w in spirv_words {
+            h ^= w as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let stage_tag = match stage {
+            CompileStage::Compute => "cs",
+            CompileStage::Vertex => "vs",
+            CompileStage::Geometry => "gs",
+            CompileStage::Fragment => "fs",
+        };
+        Some(format!("vrooom_{stage_tag}_{h:016x}_{entry_point_name}"))
+    } else {
+        None
+    };
     let dump_asm = dump_asm_enabled();
     for &hfid in &outlined_plan.order {
         let Some(spec) = outlined_plan.specs.get(&hfid) else {
@@ -1947,6 +2036,7 @@ fn compile_stage_once(
                 h_refs,
                 true,
                 has_hw_fma,
+                has_mem_writes,
                 db_layout,
             );
             let prof = compile_profile_enabled();
@@ -1981,7 +2071,7 @@ fn compile_stage_once(
             .declare_function(&hname, Linkage::Local, &hsig)
             .map_err(|e| CompileError::Cranelift(e.to_string()))?;
         peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-        match define_optimized_function(
+        let h_code_len = match define_optimized_function(
             &mut jit_module,
             h_clif_id,
             &mut ctx,
@@ -1990,13 +2080,16 @@ fn compile_stage_once(
             &hname,
             &mut None,
         ) {
-            Ok(()) => {}
+            Ok(len) => len,
             Err(e @ CompileError::OutOfMemory(_)) => return Err(e),
             Err(_) => {
                 jit_module.clear_context(&mut ctx);
                 fb_ctx = FunctionBuilderContext::new();
                 continue;
             }
+        };
+        if let Some(ref tag) = perf_tag {
+            perf_syms.push((h_clif_id, h_code_len, format!("{tag}_h{hfid}")));
         }
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
@@ -2053,6 +2146,7 @@ fn compile_stage_once(
             h_refs,
             false,
             has_hw_fma,
+            has_mem_writes,
             db_layout,
         );
         lowerer.reads_only = stage != CompileStage::Compute && !has_mem_writes;
@@ -2141,7 +2235,7 @@ fn compile_stage_once(
     }
     let mut saved = outlined_func_ids.is_empty().then(Vec::new);
     peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-    define_optimized_function(
+    let main_code_len = define_optimized_function(
         &mut jit_module,
         clif_func_id,
         &mut ctx,
@@ -2150,6 +2244,9 @@ fn compile_stage_once(
         export_name,
         &mut saved,
     )?;
+    if let Some(ref tag) = perf_tag {
+        perf_syms.push((clif_func_id, main_code_len, tag.clone()));
+    }
     if dump_asm {
         if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
             eprintln!("=== VROOOM ASM: {export_name} ===\n{vcode}");
@@ -2196,6 +2293,7 @@ fn compile_stage_once(
                 h_refs,
                 false,
                 has_hw_fma,
+                has_mem_writes,
                 db_layout,
             );
             lowerer.reads_only = stage != CompileStage::Compute && !has_mem_writes;
@@ -2227,7 +2325,7 @@ fn compile_stage_once(
             lowerer.fb.finalize(target_cfg);
         }
         peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-        define_optimized_function(
+        let fast_code_len = define_optimized_function(
             &mut jit_module,
             fid,
             &mut ctx,
@@ -2236,6 +2334,10 @@ fn compile_stage_once(
             &fast_name,
             &mut saved,
         )?;
+        if let Some(ref tag) = perf_tag {
+            let suffix = fast_name.strip_prefix(export_name).unwrap_or("_fast");
+            perf_syms.push((fid, fast_code_len, format!("{tag}{suffix}")));
+        }
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
                 eprintln!("=== VROOOM ASM: {fast_name} ===\n{vcode}");
@@ -2287,6 +2389,7 @@ fn compile_stage_once(
                 h_refs,
                 false,
                 has_hw_fma,
+                has_mem_writes,
                 db_layout,
             );
             lowerer.reads_only = stage != CompileStage::Compute && !has_mem_writes;
@@ -2318,7 +2421,7 @@ fn compile_stage_once(
             lowerer.fb.finalize(target_cfg);
         }
         peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-        define_optimized_function(
+        let fast_code_len = define_optimized_function(
             &mut jit_module,
             fid,
             &mut ctx,
@@ -2327,6 +2430,10 @@ fn compile_stage_once(
             &fast_name,
             &mut saved,
         )?;
+        if let Some(ref tag) = perf_tag {
+            let suffix = fast_name.strip_prefix(export_name).unwrap_or("_fast");
+            perf_syms.push((fid, fast_code_len, format!("{tag}{suffix}")));
+        }
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
                 eprintln!("=== VROOOM ASM: {fast_name} ===\n{vcode}");
@@ -2340,6 +2447,14 @@ fn compile_stage_once(
 
     return_clif_scratch(ctx, fb_ctx, peak_clif_values);
     jit_module.finalize_definitions().map_err(map_module_err)?;
+
+    for (fid, code_len, sym_name) in &perf_syms {
+        crate::jit_arena::record_perf_map_symbol(
+            jit_module.get_finalized_function(*fid),
+            *code_len,
+            sym_name,
+        );
+    }
 
     let code_ptr = jit_module.get_finalized_function(clif_func_id);
     let fast_code_ptr = fast_func_id.map(|fid| jit_module.get_finalized_function(fid));
@@ -2481,6 +2596,11 @@ fn compile_stage_once(
         full_color_output_mask,
         fs_writes_dual_src,
         fs_full_dual_src_output,
+        fs_fast_color_source: if !uses_discard && !writes_depth && !fs_writes_dual_src {
+            fs_static.fast_color_source
+        } else {
+            None
+        },
         xfb: xfb_layout,
         sample_sites,
     };
@@ -3029,6 +3149,7 @@ fn compile_fragment_shader_uncached(
         entry_fn,
         fast_affine_nodepth_fn,
         fast_persp_nodepth_fn,
+        fast_color_source: out.fs_fast_color_source,
         input_varying_scalars: out.max_varying_scalars,
         uses_discard: out.uses_discard,
         writes_depth: out.writes_depth,

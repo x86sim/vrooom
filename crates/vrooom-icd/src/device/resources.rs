@@ -56,9 +56,8 @@ pub struct DeviceMemoryState {
     pub memory_object_id: u64,
     tracked_budget_key: SharedBudgetKey,
     pub imported: bool,
+    pub is_host_imported: bool,
     pub is_uncached_external: bool,
-    /// The application's own pages (`VK_EXT_external_memory_host`): used in place, never unmapped.
-    pub host_owned: bool,
     range_registered: AtomicBool,
 }
 
@@ -169,11 +168,6 @@ pub fn total_allocated_memory_bytes() -> u64 {
     TOTAL_ALLOCATED_MEM_BYTES.load(Ordering::Relaxed)
 }
 
-/// The host's page size, `minImportedHostPointerAlignment`.
-pub fn host_page_size() -> usize {
-    (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).max(4096) as usize
-}
-
 impl DeviceMemoryState {
     pub fn allocate(size: usize) -> Option<Self> {
         let alloc_size = try_align_up_page(size)?;
@@ -206,37 +200,8 @@ impl DeviceMemoryState {
             memory_object_id: 0,
             tracked_budget_key: SharedBudgetKey::None,
             imported: false,
+            is_host_imported: false,
             is_uncached_external: false,
-            host_owned: false,
-            range_registered: AtomicBool::new(true),
-        })
-    }
-
-    /// `size` bytes of the application's memory at `ptr`, which it keeps mapped until the memory
-    /// object is freed. None: not whole pages.
-    pub fn import_host(size: usize, ptr: *mut c_void) -> Option<Self> {
-        let page = host_page_size();
-        if ptr.is_null() || size == 0 || ptr as usize % page != 0 || size % page != 0 {
-            return None;
-        }
-        vrooom_jit::register_device_memory_range(ptr as u64, size as u64);
-        track_budget_alloc(SharedBudgetKey::None, size as u64);
-        Some(Self {
-            ptr: ptr as *mut u8,
-            size,
-            mapped: false,
-            fd: None,
-            ahb: core::ptr::null_mut(),
-            ahb_locked: false,
-            ahb_planes: [AhbLockedPlane::default(); 3],
-            ahb_plane_count: 0,
-            ahb_format: 0,
-            ahb_stride_pixels: 0,
-            memory_object_id: 0,
-            tracked_budget_key: SharedBudgetKey::None,
-            imported: true,
-            is_uncached_external: false,
-            host_owned: true,
             range_registered: AtomicBool::new(true),
         })
     }
@@ -307,8 +272,8 @@ impl DeviceMemoryState {
             memory_object_id: mem_id,
             tracked_budget_key: budget_key,
             imported: false,
+            is_host_imported: false,
             is_uncached_external: false,
-            host_owned: false,
             range_registered: AtomicBool::new(true),
         })
     }
@@ -441,8 +406,8 @@ impl DeviceMemoryState {
             memory_object_id: mem_id,
             tracked_budget_key: budget_key,
             imported: true,
+            is_host_imported: false,
             is_uncached_external: false,
-            host_owned: false,
             range_registered: AtomicBool::new(true),
         })
     }
@@ -484,8 +449,34 @@ impl DeviceMemoryState {
             memory_object_id: ahb_id,
             tracked_budget_key: budget_key,
             imported: true,
+            is_host_imported: false,
             is_uncached_external,
-            host_owned: false,
+            range_registered: AtomicBool::new(true),
+        }
+    }
+
+    /// Wrap an application-owned host pointer (`VK_EXT_external_memory_host`).
+    /// Never calls `munmap` or `track_budget_free` on drop, and marks the allocation
+    /// `is_uncached_external = true` so direct host writes are always coherent with sampled images.
+    #[cfg(not(feature = "hardened"))]
+    pub fn import_host_pointer(ptr: *mut u8, size: usize) -> Self {
+        vrooom_jit::register_device_memory_range(ptr as u64, size as u64);
+        Self {
+            ptr,
+            size,
+            mapped: false,
+            fd: None,
+            ahb: core::ptr::null_mut(),
+            ahb_locked: false,
+            ahb_planes: [AhbLockedPlane::default(); 3],
+            ahb_plane_count: 0,
+            ahb_format: 0,
+            ahb_stride_pixels: 0,
+            memory_object_id: 0,
+            tracked_budget_key: SharedBudgetKey::None,
+            imported: true,
+            is_host_imported: true,
+            is_uncached_external: true,
             range_registered: AtomicBool::new(true),
         }
     }
@@ -556,11 +547,13 @@ impl DeviceMemoryState {
 
 impl Drop for DeviceMemoryState {
     fn drop(&mut self) {
-        if self.size > 0 {
+        if self.size > 0 && !self.is_host_imported {
             track_budget_free(self.tracked_budget_key, self.size as u64);
         }
         self.unregister_range_once();
-        if self.host_owned {
+        if self.is_host_imported {
+            self.ptr = core::ptr::null_mut();
+            self.size = 0;
             return;
         }
         #[cfg(target_os = "android")]

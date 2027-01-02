@@ -12,11 +12,21 @@ security boundary.
   for untrusted workloads.
 - **Hardened build (`--features hardened`)**: Adds best-effort runtime bounds,
   pointer-range, and loop-fuel checks for untrusted shader inputs, provided
-  as-is without security guarantees. `VK_EXT_descriptor_buffer` is intentionally
-  omitted from `--features hardened` builds (and all
-  `VkPhysicalDeviceDescriptorBufferFeaturesEXT` bits report `VK_FALSE`) so
-  `vkGetDescriptorEXT` cannot disclose host virtual addresses in raw POD image
-  descriptors.
+  as-is without security guarantees. Under `--features hardened`:
+  - `VK_EXT_descriptor_buffer` is omitted (and all
+    `VkPhysicalDeviceDescriptorBufferFeaturesEXT` bits report `VK_FALSE`) so
+    `vkGetDescriptorEXT` cannot disclose host virtual addresses in raw POD image
+    descriptors.
+  - `VK_EXT_external_memory_host` is omitted and host-pointer imports are
+    rejected so untrusted callers cannot alias arbitrary host virtual memory.
+  - `VROOOM_PERF_MAP=1` is disabled so `/tmp/perf-<pid>.map` cannot leak JIT
+    code addresses or allow symlink/file-clobber attacks in `/tmp`.
+  - `VkPipelineCache` machine-code persistence (`VRMCAC02`) falls back to
+    keys-only serialization/import so untrusted cache blobs can never inject
+    executable code into `JitArenaPool`.
+  - `VK_KHR_cooperative_matrix` remains enabled with robust per-element OOB
+    clamping, `validate_device_addr_range` checks on BDA pointers, and a 1 MiB
+    per-shader cooperative-matrix stack/spill cap.
 
 ## Reporting Issues
 

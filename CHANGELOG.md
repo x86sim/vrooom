@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Cooperative Matrices (`VK_KHR_cooperative_matrix`)**:
+  - Full `16×16×16` `VK_SCOPE_SUBGROUP_KHR` compute-stage cooperative matrix support (`cooperativeMatrix` + `cooperativeMatrixRobustBufferAccess`) across `vrooom-spirv`, `vrooom-jit`, `vrooom-icd`, and `vrooom_compat_layer` (enabled in both default and `--features hardened` builds).
+  - Portable wide `fearless_simd 1.4.0` `16×16×16` GEMM microkernels (AVX-512 `f32x16`/`i32x16`, AVX2 `f32x8`/`i32x8`, SSE4.2/SSE2/NEON `f32x4`/`i32x4`; zero `core::arch` SIMD) supporting `F16×F16+F32→F32` (listed first for `llama.cpp` GEMM & FlashAttention), `F16×F16+F16→F16`, `F32×F32+F32→F32`, and `SINT8`/`UINT8×SINT8`/`UINT8+SINT32`/`UINT32→SINT32`/`UINT32` (wrapping, saturating, and arbitrary per-operand signedness flags).
+  - Zero-copy execution at `subgroup_size == 4`, 2-yield `SubgroupScratch` ping-pong across `subgroup_size ∈ {8, 16, 32, 64}`, persistent `spill_resident_bytes` surviving `OpControlBarrier`, `Function`/`Private` locals & arrays, element `AccessChain`/`CompositeExtract`/`CompositeInsert`, `OpPhi`, `OpSelect`, `OpFunctionCall`/`OpReturnValue`, `OpCopyMemory`, and element-wise ops/conversions.
+- **Persistent `VkPipelineCache` Compiled Shader Codegen (`VRMCAC02`)**:
+  - Persists relocated Cranelift shader machine code + metadata inside `VkPipelineCache` (`vkCreatePipelineCache` / `vkGetPipelineCacheData` / `vkMergePipelineCaches`), keyed by `code_cache_fingerprint()` (driver version, compiler ABI, `SubgroupScratch`/`Context` layouts, runtime symbol table, and host CPU ISA features) and verified with SHA-256.
+  - Zero-panic relinker for x86-64 and AArch64 directly into `JitArenaPool` with closed-set runtime symbol & `LibCall` allowlists (strictly keys-only under `--features hardened`).
+- **Host Memory Import & Profiling**:
+  - Added `VK_EXT_external_memory_host` (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT`, `vkGetMemoryHostPointerPropertiesEXT`, page-aligned zero-copy host pointer import; omitted/rejected under `--features hardened`).
+  - Added `VROOOM_PERF_MAP=1` (`/tmp/perf-<pid>.map` JIT symbol export for Linux `perf`, including relinked `VkPipelineCache` shaders; disabled under `--features hardened`).
+- **Wide `fearless_simd` Rasterizer, ROP & Texture Throughput**:
+  - Widened hot `vrooom-rast`, `vrooom-rop`, and `vrooom-tex` kernels to `fearless_simd 1.4.0` native `f32s`/`u32s`/`i32s` widths (AVX-512 16-wide, AVX2 8-wide, SSE/NEON 4-wide; zero `core::arch`), including edge-equation evaluation, 8×8/4×4 Early-Z & Hi-Z depth tests, UNORM8/sRGB/F16/F32 ROP blending, masked whole-tile SIMD blending, and 2D bilinear/trilinear/anisotropic texture sampling.
+  - Added direct solid-fill and Gouraud-interpolated tile ROP bypass (`FastColorSource`) skipping redundant fragment shading on trivially flat/linear-color triangles.
+- **Cranelift Shader JIT Uniformity, Hoisting, Memory & Math**:
+  - Added two-tier static uniformity (`Uniformity::Wave` + `Uniformity::Strip`, including `Uniformity::Strip` in pure outlined `CallConv::Tail` helpers), native scalar `brif` / `br_table` / 2-block uniform loops, wave-prologue uniform expression hoisting, and `NonWritable` SSBO LICM.
+  - Added stack-cached `ResolvedQuadSampler` for dynamic/loop texture sampling, inline SIMD transcendentals (`sin`/`cos`/`exp2`/`log2`/`pow`), single-instruction exact `NMin`/`NMax`, branchless inline SIMD FP16 loads/stores/quantization, and coalesced SSBO/BDA/vec2/vec4/f16 memory loads & stores.
+
 ## [0.1.1] - 2026-12-30
 
 Stabilization, extension completeness, security hardening, and Tier 1 performance release following `v0.1.0`.

@@ -736,11 +736,12 @@ impl<'a> WaveLowerer<'a> {
                     }
                 }
 
-                // In fast no-depth variants, hoist flat varyings into prologue registers.
-                if is_fast_nodepth {
+                // Hoist flat varyings into prologue registers across all fragment variants
+                // (not just fast no-depth), avoiding per-strip loads from TriangleSetup.
+                {
                     let slots = self.fs_static.pulled_input_slots.clone();
                     for (slot, flat, _) in slots {
-                        if flat {
+                        if flat && slot < vrooom_rast::MAX_VARYING_SCALARS {
                             let base_off = (offset_of!(TriangleSetup, varyings) + slot * 12) as i32;
                             let p0_s =
                                 self.fb
@@ -885,6 +886,12 @@ impl<'a> WaveLowerer<'a> {
             for inst in &blk.instructions {
                 if inst.op == Op::Phi {
                     if let (Some(ty_id), Some(res_id)) = (inst.result_type, inst.result_id) {
+                        if self.is_coopmat_type(ty_id) {
+                            let backing = self.alloc_coopmat_storage(1, ty_id)?;
+                            self.phi_coopmats.insert(res_id, (backing, ty_id));
+                            self.ssa_types.insert(res_id, ty_id);
+                            continue;
+                        }
                         let comp_tys = self.type_component_types(ty_id);
                         let mut vars = Vec::with_capacity(comp_tys.len());
                         for &vty in &comp_tys {
@@ -930,6 +937,12 @@ impl<'a> WaveLowerer<'a> {
                     .insert(lv.id, (storage, rq_count, lv.pointee_ty));
                 continue;
             }
+            if let Some((cm_count, cm_ty)) = self.coopmat_var_count(lv.pointee_ty) {
+                let backing = self.alloc_coopmat_storage(cm_count, cm_ty)?;
+                self.coopmat_vars
+                    .insert(lv.id, (backing, cm_count, cm_ty, lv.pointee_ty));
+                continue;
+            }
             let comp_tys = self.type_component_types(lv.pointee_ty);
             let is_dyn = self.dyn_indexed_locals.contains(&lv.id);
             let storage = self.declare_local_storage(lv.pointee_ty, &comp_tys, is_dyn);
@@ -960,6 +973,12 @@ impl<'a> WaveLowerer<'a> {
                 let storage = self.alloc_ray_query_storage(rq_count)?;
                 self.ray_query_vars
                     .insert(gv_id, (storage, rq_count, pointee_ty));
+                continue;
+            }
+            if let Some((cm_count, cm_ty)) = self.coopmat_var_count(pointee_ty) {
+                let backing = self.alloc_coopmat_storage(cm_count, cm_ty)?;
+                self.coopmat_vars
+                    .insert(gv_id, (backing, cm_count, cm_ty, pointee_ty));
                 continue;
             }
             let comp_tys = self.type_component_types(pointee_ty);
@@ -1049,6 +1068,15 @@ impl<'a> WaveLowerer<'a> {
         if !self.has_barrier_coroutine && self.math.sample_2d_planned.is_some() {
             self.emit_tex_plans();
         }
+        if !self.has_barrier_coroutine {
+            self.emit_wave_uniform_prepass(
+                is_fast_fs,
+                num_strips,
+                exec_mask_u64,
+                fs_active_qmask_opt,
+                all_ones_v,
+            )?;
+        }
         if self.stage == CompileStage::Fragment && !self.has_barrier_coroutine {
             self.emit_wave_tex_prepasses(
                 is_fast_fs,
@@ -1089,6 +1117,14 @@ impl<'a> WaveLowerer<'a> {
                     }
                 }
             }
+        }
+        if !self.has_barrier_coroutine {
+            self.emit_wave_resolved_samplers_prepass(
+                is_fast_fs,
+                num_strips,
+                exec_mask_u64,
+                fs_active_qmask_opt,
+            )?;
         }
         let strip_var = self.fb.declare_var(types::I32);
         self.strip_var_opt = Some(strip_var);
@@ -1641,6 +1677,10 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.ins().call(self.math.rq_zero, &[rq_ptr, cnt]);
                 continue;
             }
+            if let Some(&(backing, cm_count, cm_ty, _)) = self.coopmat_vars.get(&lv_id) {
+                self.init_coopmat_var(backing, cm_count, cm_ty, init_opt)?;
+                continue;
+            }
             let storage = self.local_vars[&lv_id].clone();
             let vars = match storage {
                 LocalStorage::Slot { slot, comp_tys } => {
@@ -1710,6 +1750,10 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.ins().call(self.math.rq_zero, &[rq_ptr, cnt]);
                 continue;
             }
+            if let Some(&(backing, cm_count, cm_ty, _)) = self.coopmat_vars.get(&gv_id) {
+                self.init_coopmat_var(backing, cm_count, cm_ty, init_opt)?;
+                continue;
+            }
             let storage = self.local_vars[&gv_id].clone();
             let vars = match storage {
                 LocalStorage::Slot { slot, comp_tys } => {
@@ -1764,6 +1808,10 @@ impl<'a> WaveLowerer<'a> {
                 self.init_local_vars(&vars, &comp_tys, init_opt, true)?;
             }
         }
+        let phi_cm_list: Vec<(CoopMatBacking, u32)> = self.phi_coopmats.values().copied().collect();
+        for (backing, cm_ty) in phi_cm_list {
+            self.emit_coopmat_zero(backing, 1, cm_ty)?;
+        }
         self.ptrs.clear();
         self.resources.clear();
         self.ssa_vars.clear();
@@ -1771,9 +1819,12 @@ impl<'a> WaveLowerer<'a> {
         self.fs_strip_centroid_bary = [None, None];
         self.sincos_cache.clear();
         self.cf_depth = 0;
+        self.divergent_cf_depth = 0;
         self.any_lane_killed_or_returned = false;
         self.callee_early_returned = false;
         self.early_exit_events = 0;
+        self.loop_exit_events = 0;
+        self.cur_arm_done_blk = None;
 
         // Apply SPIR-V `OpVariable` initializers on `StorageClass::Output` interface variables.
         if matches!(
@@ -1914,7 +1965,7 @@ impl<'a> WaveLowerer<'a> {
                 vec![Vec::new(); n_bar];
             const MAX_SPILL_FRAME_BYTES: u32 = crate::compiler::MAX_CU_OVERFLOW_SPILL as u32;
             self.spill_next_off = self
-                .ray_query_storage_bytes
+                .spill_resident_bytes
                 .checked_add(15)
                 .map(|v| v & !15)
                 .ok_or_else(|| {
@@ -3192,8 +3243,14 @@ impl<'a> WaveLowerer<'a> {
             self.fs_strip_centroid_bary = [None, None];
             self.sincos_cache.clear();
             self.cf_depth = 0;
+            self.divergent_cf_depth = 0;
 
             for &inst_idx in &plan.levels_insts[lvl] {
+                if !self.wave_unif_skip_entry.is_empty()
+                    && self.wave_unif_skip_entry.contains(&inst_idx)
+                {
+                    continue;
+                }
                 let inst = &entry_blk.instructions[inst_idx];
                 if let Some(&s_idx) = inst_to_sample
                     .get(&inst_idx)
@@ -3460,6 +3517,7 @@ impl<'a> WaveLowerer<'a> {
                 ptr_bounds: None,
                 ptr_is_readonly: false,
                 ptr_is_image: false,
+                coopmat: None,
             });
         }
 
@@ -3491,6 +3549,268 @@ impl<'a> WaveLowerer<'a> {
             ret_vals.push(self.fb.use_var(self.loop_fuel_var));
         }
         self.fb.ins().return_(&ret_vals);
+        Ok(())
+    }
+
+    /// Evaluate heavy `Wave`-uniform entry-block expressions (pure `OpFunctionCall`s like
+    /// `terrainLo`/`tunnelCenter`/`slRot` and heavy GLSL.std.450 transcendentals) ONCE per wave
+    /// in the wave prologue, storing lane-0 scalars into `wave_unif_slot` for `splat(load)` reuse.
+    pub(super) fn emit_wave_uniform_prepass(
+        &mut self,
+        is_fast_fs: bool,
+        num_strips: Value,
+        exec_mask_u64: Value,
+        fs_active_qmask_opt: Option<Value>,
+        all_ones_v: Value,
+    ) -> Result<(), CompileError> {
+        let plan =
+            plan_wave_uniform_hoist(self.spv, self.func, &self.func_unif, &self.outlined_plan);
+        if plan.outputs.is_empty() || plan.slot_bytes == 0 {
+            return Ok(());
+        }
+        let Some(entry_blk) = self.func.blocks.first() else {
+            return Ok(());
+        };
+        let slot = self.fb.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            plan.slot_bytes,
+            4,
+        ));
+        let done_blk = if is_fast_fs {
+            None
+        } else {
+            let run_blk = self.fb.create_block();
+            let done_b = self.fb.create_block();
+            let any_active = if let Some(qm) = fs_active_qmask_opt {
+                self.fb.ins().icmp_imm_u(IntCC::NotEqual, qm, 0)
+            } else {
+                let has_s = self.fb.ins().icmp_imm_u(IntCC::NotEqual, num_strips, 0);
+                let has_m = self.fb.ins().icmp_imm_u(IntCC::NotEqual, exec_mask_u64, 0);
+                self.fb.ins().band(has_s, has_m)
+            };
+            self.fb.ins().brif(any_active, run_blk, &[], done_b, &[]);
+            self.fb.switch_to_block(run_blk);
+            self.maybe_seal(run_blk);
+            Some(done_b)
+        };
+
+        self.in_wave_unif_prepass = true;
+        self.fb.def_var(self.exec_mask_var, all_ones_v);
+        self.fb.def_var(self.alive_mask_var, all_ones_v);
+        if let Some(flv) = self.fs_live_mask_var {
+            self.fb.def_var(flv, all_ones_v);
+        }
+        if let Some(fkv) = self.fs_killed_mask_var {
+            let z = self.splat_i32(0);
+            self.fb.def_var(fkv, z);
+        }
+        self.cf_depth = 0;
+        self.divergent_cf_depth = 0;
+        self.any_lane_killed_or_returned = false;
+        self.callee_early_returned = false;
+        self.early_exit_events = 0;
+        self.loop_exit_events = 0;
+        self.cur_arm_done_blk = None;
+
+        // Initialize only the Function local vars referenced by the hoisted slice.
+        for &lv_id in &plan.slice_local_vars {
+            let init_opt = self
+                .func
+                .local_vars
+                .iter()
+                .find(|lv| lv.id == lv_id)
+                .and_then(|lv| lv.initializer);
+            if let Some(storage) = self.local_vars.get(&lv_id).cloned() {
+                match storage {
+                    LocalStorage::Slot {
+                        slot: lslot,
+                        comp_tys,
+                    } => {
+                        self.init_local_slot(lslot, &comp_tys, init_opt)?;
+                    }
+                    LocalStorage::Vars(vars) => {
+                        let comp_tys = self.type_component_types(self.local_var_tys[&lv_id]);
+                        self.init_local_vars(&vars, &comp_tys, init_opt, true)?;
+                    }
+                }
+            }
+        }
+
+        let saved_cur_spv_block = self.cur_spv_block;
+        self.cur_spv_block = entry_blk.label_id;
+        let mut emit_err = Ok(());
+        for &inst_idx in &plan.slice_insts {
+            if let Err(e) = self.emit_inst(&entry_blk.instructions[inst_idx]) {
+                emit_err = Err(e);
+                break;
+            }
+        }
+        self.cur_spv_block = saved_cur_spv_block;
+        if emit_err.is_ok() {
+            let slot_ptr = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
+            let mf = MemFlagsData::trusted();
+            for out in &plan.outputs {
+                match self.eval_val(out.rid) {
+                    Ok(v) => {
+                        let comps = v.as_components();
+                        if comps.len() != out.comp_tys.len() {
+                            emit_err = Err(CompileError::Unsupported(format!(
+                                "wave-uniform hoisted %{0} component count mismatch",
+                                out.rid
+                            )));
+                            break;
+                        }
+                        for (c, &cv) in comps.iter().enumerate() {
+                            let s0 = self.fb.ins().extractlane(cv, 0);
+                            self.fb
+                                .ins()
+                                .store(mf, s0, slot_ptr, out.byte_offset + (c as i32) * 4);
+                        }
+                    }
+                    Err(e) => {
+                        emit_err = Err(e);
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.in_wave_unif_prepass = false;
+        self.ptrs.clear();
+        self.resources.clear();
+        self.ssa_vars.clear();
+        self.fs_strip_varying_cache.clear();
+        self.fs_strip_centroid_bary = [None, None];
+        self.sincos_cache.clear();
+        self.any_lane_killed_or_returned = false;
+        self.callee_early_returned = false;
+        self.early_exit_events = 0;
+        self.loop_exit_events = 0;
+        emit_err?;
+
+        if let Some(done_b) = done_blk {
+            self.fb.ins().jump(done_b, &[]);
+            self.fb.switch_to_block(done_b);
+            self.maybe_seal(done_b);
+        }
+
+        self.wave_unif_slot = Some(slot);
+        self.wave_unif_entry_label = entry_blk.label_id;
+        self.wave_unif_skip_entry = plan.skip_entry_insts;
+        for out in plan.outputs {
+            let _ = out.ty_id;
+            self.wave_unif_ready
+                .insert(out.rid, (out.comp_tys, out.byte_offset));
+        }
+        Ok(())
+    }
+
+    /// Pre-resolve static non-wave-batched `OpImageSample*` sites ONCE per wave into stack-cached
+    /// 64-byte [`vrooom_tex::ResolvedQuadSampler`] slots (plus 192 B sanitized stack copies for
+    /// descriptor-buffer sets under `--features hardened`).
+    pub(super) fn emit_wave_resolved_samplers_prepass(
+        &mut self,
+        is_fast_fs: bool,
+        num_strips: Value,
+        exec_mask_u64: Value,
+        fs_active_qmask_opt: Option<Value>,
+    ) -> Result<(), CompileError> {
+        let wave_tex_ready_ids: HashSet<u32> = self.wave_tex_ready.keys().copied().collect();
+        let plan =
+            plan_wave_resolved_samplers(self.spv, self.func, &wave_tex_ready_ids, self.db_layout);
+        if plan.keys.is_empty() {
+            return Ok(());
+        }
+        let slot_sz = core::mem::size_of::<vrooom_tex::ResolvedQuadSampler>() as u32;
+        #[cfg(feature = "hardened")]
+        let hardened_copy_sz = (core::mem::size_of::<DescriptorImageBinding>()
+            + core::mem::size_of::<DescriptorSamplerBinding>())
+            as u32;
+
+        let mut key_slots = Vec::with_capacity(plan.keys.len());
+        let mut key_copy_slots: Vec<Option<StackSlot>> = Vec::with_capacity(plan.keys.len());
+        for k in &plan.keys {
+            let slot = self.fb.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                slot_sz,
+                4,
+            ));
+            key_slots.push(slot);
+            let is_db = self.is_db_set(k.img_set) || self.is_db_set(k.samp_set);
+            #[cfg(feature = "hardened")]
+            let copy_slot = is_db.then(|| {
+                self.fb.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    hardened_copy_sz,
+                    4,
+                ))
+            });
+            #[cfg(not(feature = "hardened"))]
+            let copy_slot: Option<StackSlot> = {
+                let _ = is_db;
+                None
+            };
+            key_copy_slots.push(copy_slot);
+        }
+
+        let done_blk = if is_fast_fs {
+            None
+        } else {
+            let run_blk = self.fb.create_block();
+            let done_b = self.fb.create_block();
+            let any_active = if let Some(qm) = fs_active_qmask_opt {
+                self.fb.ins().icmp_imm_u(IntCC::NotEqual, qm, 0)
+            } else {
+                let has_s = self.fb.ins().icmp_imm_u(IntCC::NotEqual, num_strips, 0);
+                let has_m = self.fb.ins().icmp_imm_u(IntCC::NotEqual, exec_mask_u64, 0);
+                self.fb.ins().band(has_s, has_m)
+            };
+            self.fb.ins().brif(any_active, run_blk, &[], done_b, &[]);
+            self.fb.switch_to_block(run_blk);
+            self.maybe_seal(run_blk);
+            Some(done_b)
+        };
+
+        let zero_ptr = self.fb.ins().iconst(self.ptr_ty, 0);
+        for (idx, k) in plan.keys.iter().enumerate() {
+            let slot_ptr = self.fb.ins().stack_addr(self.ptr_ty, key_slots[idx], 0);
+            let flags_v = self.fb.ins().iconst(types::I32, k.flags as i64);
+            let is_db = self.is_db_set(k.img_set) || self.is_db_set(k.samp_set);
+            if is_db {
+                let img_ptr =
+                    self.emit_any_img_ptr_static(k.img_set, k.img_binding, k.img_arr_elem);
+                let samp_ptr = self.emit_any_samp_ptr_static(
+                    k.samp_set,
+                    k.samp_binding,
+                    k.samp_arr_elem,
+                    k.samp_is_combined,
+                );
+                let copy_ptr = key_copy_slots[idx]
+                    .map(|cs| self.fb.ins().stack_addr(self.ptr_ty, cs, 0))
+                    .unwrap_or(zero_ptr);
+                self.fb.ins().call(
+                    self.math.resolve_quad_sampler_db,
+                    &[img_ptr, samp_ptr, flags_v, slot_ptr, copy_ptr],
+                );
+            } else {
+                let img_sb = self.emit_sb_i32(k.img_set, k.img_binding, None);
+                let samp_sb = self.emit_sb_i32(k.samp_set, k.samp_binding, None);
+                self.fb.ins().call(
+                    self.math.resolve_quad_sampler,
+                    &[self.desc_table_ptr, img_sb, samp_sb, flags_v, slot_ptr],
+                );
+            }
+        }
+
+        if let Some(done_b) = done_blk {
+            self.fb.ins().jump(done_b, &[]);
+            self.fb.switch_to_block(done_b);
+            self.maybe_seal(done_b);
+        }
+
+        for (rid, kidx) in plan.inst_to_key {
+            self.resolved_samplers.insert(rid, key_slots[kidx]);
+        }
         Ok(())
     }
 }
