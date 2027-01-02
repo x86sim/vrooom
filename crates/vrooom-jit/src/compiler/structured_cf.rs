@@ -1098,6 +1098,115 @@ impl<'a> WaveLowerer<'a> {
         Ok(())
     }
 
+    /// A selection whose condition constants decide: the arm taken alone. False, and nothing done,
+    /// for any other. (Apart from `emit_region_inner`, whose frame every nested block takes again.)
+    fn emit_decided_arm(
+        &mut self,
+        cond: Value,
+        [if_true, if_false]: [u32; 2],
+        [from_label, merge_label]: [u32; 2],
+        mask: Value,
+        loop_ctx: Option<LoopCtx>,
+        switch_ctx: Option<&SwitchCtx>,
+    ) -> Result<bool, CompileError> {
+        if self.has_barrier_coroutine || !self.is_uniform(cond) {
+            return Ok(false);
+        }
+        let Some(cond) = self.decided(cond) else {
+            return Ok(false);
+        };
+        let block = self.fb.create_block();
+        self.fb.ins().jump(block, &[]);
+        let arm = if cond != 0 { if_true } else { if_false };
+        let arms = [(block, arm)];
+        self.emit_uniform_arms(&arms, from_label, merge_label, mask, loop_ctx, switch_ctx, None)?;
+        Ok(true)
+    }
+
+    /// A switch all lanes take together, each case entered by all of them: the one constants decide
+    /// alone. False, and nothing done, for one the lanes may part at, or with a case that falls into
+    /// the next. (Apart from `emit_region_inner`, as above.)
+    fn emit_uniform_switch(
+        &mut self,
+        selector: Value,
+        (default_block, targets): (u32, &[(u64, u32)]),
+        [from_label, merge_label]: [u32; 2],
+        saved_mask: Value,
+        loop_ctx: Option<LoopCtx>,
+        switch_ctx: Option<&SwitchCtx>,
+    ) -> Result<bool, CompileError> {
+        if self.has_barrier_coroutine
+            || self.has_cross_strip_subgroup_ops
+            || !self.is_uniform(selector)
+        {
+            return Ok(false);
+        }
+        let mut order = vec![default_block];
+        for &(_, target) in targets {
+            if !order.contains(&target) {
+                order.push(target);
+            }
+        }
+        let cases = order.iter().copied().collect();
+        let falls = order
+            .iter()
+            .any(|&t| self.find_switch_fallthrough(t, merge_label, &cases).is_some());
+        let decided = if falls { None } else { self.decided(selector) };
+        if let Some(value) = decided {
+            let arm = targets
+                .iter()
+                .find(|&&(literal, _)| literal as u32 as u64 == value)
+                .map_or(default_block, |&(_, target)| target);
+            let active_var = self.fb.declare_var(types::I32X4);
+            self.fb.def_var(active_var, saved_mask);
+            let block = self.fb.create_block();
+            self.fb.ins().jump(block, &[]);
+            let inner = SwitchCtx {
+                merge_label,
+                active_var,
+                target_masks: HashMap::new(),
+            };
+            self.emit_uniform_arms(
+                &[(block, arm)], from_label, merge_label, saved_mask, loop_ctx,
+                switch_ctx, Some(&inner),
+            )?;
+            return Ok(true);
+        }
+        if !falls {
+            let blocks: Vec<Block> =
+                order.iter().map(|_| self.fb.create_block()).collect();
+            let block_of =
+                |t: u32| blocks[order.iter().position(|&o| o == t).unwrap()];
+            // Before the jump: `Switch` may leave this block, for one some arms skip.
+            let active_var = self.fb.declare_var(types::I32X4);
+            self.fb.def_var(active_var, saved_mask);
+            let mut switch = cranelift_frontend::Switch::new();
+            for &(literal, target) in targets {
+                switch.set_entry(literal as u32 as u128, block_of(target));
+            }
+            let lane = self.fb.ins().extractlane(selector, 0);
+            switch.emit(&mut self.fb, lane, blocks[0]);
+            let arms: Vec<_> =
+                blocks.iter().copied().zip(order.iter().copied()).collect();
+            let inner = SwitchCtx {
+                merge_label,
+                active_var,
+                target_masks: HashMap::new(),
+            };
+            self.emit_uniform_arms(
+                &arms,
+                from_label,
+                merge_label,
+                saved_mask,
+                loop_ctx,
+                switch_ctx,
+                Some(&inner),
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(super) fn emit_region_inner(
         &mut self,
         start_label: u32,
@@ -1165,18 +1274,18 @@ impl<'a> WaveLowerer<'a> {
                             .region_has_subgroup_sync(&[*true_block, *false_block], &[merge_block]);
                     let saved_mask = self.fb.use_var(self.exec_mask_var);
                     let cond_v = self.eval_val(*cond_id)?.as_scalar()?;
-                    if !self.has_barrier_coroutine && !sync_sel && self.is_uniform(cond_v) {
-                        if let Some(cond) = self.decided(cond_v) {
-                            let block = self.fb.create_block();
-                            self.fb.ins().jump(block, &[]);
-                            let arm = if cond != 0 { *true_block } else { *false_block };
-                            self.emit_uniform_arms(
-                                &[(block, arm)], cur_label, merge_block, saved_mask, loop_ctx,
-                                switch_ctx, None,
-                            )?;
-                            cur_label = merge_block;
-                            continue;
-                        }
+                    if !sync_sel
+                        && self.emit_decided_arm(
+                            cond_v,
+                            [*true_block, *false_block],
+                            [cur_label, merge_block],
+                            saved_mask,
+                            loop_ctx,
+                            switch_ctx,
+                        )?
+                    {
+                        cur_label = merge_block;
+                        continue;
                     }
                     let cond_unif = self.func_unif.get(*cond_id);
                     let is_uniform_cond = *true_block != *false_block
@@ -1669,76 +1778,18 @@ impl<'a> WaveLowerer<'a> {
                             "OpSwitch selector must be a 32-bit or 64-bit integer scalar".into(),
                         ));
                     }
-                    if !self.has_barrier_coroutine
-                        && !self.has_cross_strip_subgroup_ops
-                        && !sel_is_i64
-                        && self.is_uniform(sel_comps[0])
+                    if !sel_is_i64
+                        && self.emit_uniform_switch(
+                            sel_comps[0],
+                            (*default_block, targets),
+                            [cur_label, merge_block],
+                            saved_mask,
+                            loop_ctx,
+                            switch_ctx,
+                        )?
                     {
-                        let mut order = vec![*default_block];
-                        for &(_, target) in targets {
-                            if !order.contains(&target) {
-                                order.push(target);
-                            }
-                        }
-                        let cases = order.iter().copied().collect();
-                        let falls = order
-                            .iter()
-                            .any(|&t| self.find_switch_fallthrough(t, merge_block, &cases).is_some());
-                        let decided = if falls { None } else { self.decided(sel_comps[0]) };
-                        if let Some(value) = decided {
-                            let arm = targets
-                                .iter()
-                                .find(|&&(literal, _)| literal as u32 as u64 == value)
-                                .map_or(*default_block, |&(_, target)| target);
-                            let active_var = self.fb.declare_var(types::I32X4);
-                            self.fb.def_var(active_var, saved_mask);
-                            let block = self.fb.create_block();
-                            self.fb.ins().jump(block, &[]);
-                            let inner = SwitchCtx {
-                                merge_label: merge_block,
-                                active_var,
-                                target_masks: HashMap::new(),
-                            };
-                            self.emit_uniform_arms(
-                                &[(block, arm)], cur_label, merge_block, saved_mask, loop_ctx,
-                                switch_ctx, Some(&inner),
-                            )?;
-                            cur_label = merge_block;
-                            continue;
-                        }
-                        if !falls {
-                            let blocks: Vec<Block> =
-                                order.iter().map(|_| self.fb.create_block()).collect();
-                            let block_of =
-                                |t: u32| blocks[order.iter().position(|&o| o == t).unwrap()];
-                            // Before the jump: `Switch` may leave this block, for one some arms skip.
-                            let active_var = self.fb.declare_var(types::I32X4);
-                            self.fb.def_var(active_var, saved_mask);
-                            let mut switch = cranelift_frontend::Switch::new();
-                            for &(literal, target) in targets {
-                                switch.set_entry(literal as u32 as u128, block_of(target));
-                            }
-                            let lane = self.fb.ins().extractlane(sel_comps[0], 0);
-                            switch.emit(&mut self.fb, lane, blocks[0]);
-                            let arms: Vec<_> =
-                                blocks.iter().copied().zip(order.iter().copied()).collect();
-                            let inner = SwitchCtx {
-                                merge_label: merge_block,
-                                active_var,
-                                target_masks: HashMap::new(),
-                            };
-                            self.emit_uniform_arms(
-                                &arms,
-                                cur_label,
-                                merge_block,
-                                saved_mask,
-                                loop_ctx,
-                                switch_ctx,
-                                Some(&inner),
-                            )?;
-                            cur_label = merge_block;
-                            continue;
-                        }
+                        cur_label = merge_block;
+                        continue;
                     }
 
                     // Order unique non-merge targets topologically with respect to fallthrough.

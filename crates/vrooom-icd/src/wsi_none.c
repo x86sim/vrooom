@@ -24,7 +24,13 @@ void *vrooom_xcb_swapchain_create(void) { return NULL; }
 void vrooom_xcb_swapchain_destroy(void) {}
 int32_t vrooom_xcb_swapchain_using_shm(void) { return 0; }
 uint32_t vrooom_xcb_swapchain_get_image(void) { return 0; }
-int32_t vrooom_xcb_swapchain_acquire(void) { return -1; }
+int32_t vrooom_xcb_query_present_supported(void) { return 0; }
+int32_t vrooom_xcb_swapchain_using_present(void) { return 0; }
+void vrooom_xcb_swapchain_set_present_mode(void) {}
+int32_t vrooom_xcb_swapchain_try_acquire(void) { return -1; }
+int32_t vrooom_xcb_swapchain_probe_liveness(void) { return -1; }
+int32_t vrooom_xcb_swapchain_get_progress(void) { return -1; }
+void vrooom_xcb_swapchain_release(void) {}
 int32_t vrooom_xcb_swapchain_present(void) { return -1; }
 
 void *vrooom_wl_swapchain_create(void) { return NULL; }

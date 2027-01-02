@@ -5065,6 +5065,45 @@ impl<'a> WaveLowerer<'a> {
         Ok(())
     }
 
+    /// One address for the four lanes (uniforms, argument buffers): one load, or none where it is an
+    /// input that is built in. False, and nothing done, for addresses that may differ.
+    fn emit_shared_raw_load(
+        &mut self,
+        addrs: &[Value; 4],
+        byte_delta: u32,
+        kind: MemElemKind,
+        out: &mut Vec<Value>,
+    ) -> bool {
+        if !addrs[1..].iter().all(|&a| self.same_scalar(addrs[0], a, 0)) {
+            return false;
+        }
+        if let Some((pointer, delta)) = self.pushed_address(addrs[0]) {
+            let delta = delta.wrapping_add(byte_delta as u64);
+            let input = Input::Memory { pointer, delta, len: kind.bytes() };
+            if let Some(v) = self.built_in(input, kind) {
+                out.extend(v);
+                return true;
+            }
+        }
+        let mask = self.fb.use_var(self.exec_mask_var);
+        let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, addrs[0], 0);
+        let (ok, flags) = self.shared_load_guard(mask, non_null);
+        let addr = if byte_delta == 0 {
+            addrs[0]
+        } else {
+            self.fb.ins().iadd_imm_u(addrs[0], byte_delta as i64)
+        };
+        let loaded = self.emit_mem_load_or_zero(ok, addr, kind, flags);
+        match kind {
+            MemElemKind::I64 => out.extend_from_slice(&[loaded; 4]),
+            MemElemKind::F16 | MemElemKind::F32 => {
+                out.push(self.fb.ins().splat(types::F32X4, loaded));
+            }
+            _ => out.push(self.fb.ins().splat(types::I32X4, loaded)),
+        }
+        true
+    }
+
     pub(super) fn emit_raw_load_elem(
         &mut self,
         addrs: [Value; 4],
@@ -5073,6 +5112,10 @@ impl<'a> WaveLowerer<'a> {
         kind: MemElemKind,
         out: &mut Vec<Value>,
     ) {
+        // (before the check for four neighbours below, which one address never passes)
+        if self.emit_shared_raw_load(&addrs, byte_delta, kind, out) {
+            return;
+        }
         if kind == MemElemKind::F16 {
             // Load raw 4×u16 once (using coalesced 8-byte fast path when contiguous) and run
             // a single 4-lane SIMD f16->f32 conversion instead of 4 redundant conversions.
@@ -5228,34 +5271,6 @@ impl<'a> WaveLowerer<'a> {
             self.zero_vec(types::I32X4)
         };
         let mut i64_lanes = [zero_scalar; 4];
-
-        // One address for the four lanes (uniforms, argument buffers): one load.
-        let shared = addrs[1..].iter().all(|&a| self.same_scalar(addrs[0], a, 0));
-        if shared {
-            if let Some((pointer, delta)) = self.pushed_address(addrs[0]) {
-                let delta = delta.wrapping_add(byte_delta as u64);
-                let input = Input::Memory { pointer, delta, len: kind.bytes() };
-                if let Some(v) = self.built_in(input, kind) {
-                    out.extend(v);
-                    return;
-                }
-            }
-            let non_null = self.fb.ins().icmp_imm_u(IntCC::NotEqual, addrs[0], 0);
-            let (ok, flags) = self.shared_load_guard(mask, non_null);
-            let addr = if byte_delta == 0 {
-                addrs[0]
-            } else {
-                self.fb.ins().iadd_imm_u(addrs[0], byte_delta as i64)
-            };
-            let loaded = self.emit_mem_load_or_zero(ok, addr, kind, flags);
-            if kind == MemElemKind::I64 {
-                out.extend_from_slice(&[loaded; 4]);
-            } else {
-                let vec_ty = scalar_ty.by(4).unwrap();
-                out.push(self.fb.ins().splat(vec_ty, loaded));
-            }
-            return;
-        }
 
         for lane in 0..4u8 {
             let m_lane = self.fb.ins().extractlane(mask, lane);
